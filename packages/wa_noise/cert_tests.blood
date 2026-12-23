@@ -1,0 +1,101 @@
+/// Certificate chain: structure, pinned issuer checks, and the signature claims handed to the caller.
+namespace wa_noise;
+
+/// Builds a `Details` { serial = 1, issuerSerial = 2, key = 3 } message.
+priv fn cert_tests_details(serial: u64, issuer: u64, key: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x08)
+    pb_put_varint(mut b, serial)
+    b.push_byte(0x10)
+    pb_put_varint(mut b, issuer)
+    pb_put_field(mut b, 3, key)
+    b.into_vec()
+}
+
+/// Builds a `NoiseCertificate` { details = 1, signature = 2 }.
+priv fn cert_tests_cert(details: [u8], signature: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    pb_put_field(mut b, 1, details)
+    pb_put_field(mut b, 2, signature)
+    b.into_vec()
+}
+
+/// Builds a `CertChain` { leaf = 1, intermediate = 2 } from encoded certificates.
+priv fn cert_tests_chain(leaf: [u8], intermediate: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    pb_put_field(mut b, 1, leaf)
+    pb_put_field(mut b, 2, intermediate)
+    b.into_vec()
+}
+
+test "the sent chain decodes into its two certificates with the fields the handshake reads" {
+    let vec = std.enc.hex_decode_vec(VEC_CERT_CHAIN)?
+    let chain = cert_chain_parse(vec)?
+    assert chain.intermediate.serial == 1
+    assert chain.intermediate.issuer_serial == 0
+    assert chain.leaf.serial == 2
+    assert chain.leaf.issuer_serial == 1
+    assert chain.leaf.not_before == 1700000500
+    assert chain.leaf.not_after == 1899999500
+    assert chain.intermediate.details.len() > 0
+    assert chain.leaf.signature.len() == 64
+}
+
+test "the pinned checks pass when the leaf is the server static key" {
+    let vec = std.enc.hex_decode_vec(VEC_CERT_CHAIN)?
+    let chain = cert_chain_parse(vec)?
+    let server = KeyPair.from_secret(cert_tests_secret(VEC_SERVER_IDENTITY_SECRET)?)
+    cert_chain_check_pinned(chain, server.public_key)?
+}
+
+test "the pinned checks refuse a leaf key that is not the server static key" {
+    let vec = std.enc.hex_decode_vec(VEC_CERT_CHAIN)?
+    let chain = cert_chain_parse(vec)?
+    let other: [u8; 32] = [0xAA; 32]
+    let r = try cert_chain_check_pinned(chain, other)
+    assert r.is_err()
+}
+
+test "the pinned checks refuse an intermediate not issued by the WhatsApp root" {
+    let details = cert_tests_details(1, 7, b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20")
+    let inter = cert_tests_cert(details, b"\x00")
+    let leaf_details = cert_tests_details(2, 1, b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20")
+    let leaf = cert_tests_cert(leaf_details, b"\x00")
+    let chain = cert_chain_parse(cert_tests_chain(leaf, inter))?
+    let r = try cert_chain_check_pinned(chain, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20])
+    assert r.is_err()
+}
+
+test "a certificate without a signature is refused before any check" {
+    let details = cert_tests_details(1, 0, b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20")
+    let unsigned = cert_tests_cert(details, [])
+    let r = try cert_chain_parse(cert_tests_chain(unsigned, unsigned))
+    assert r.is_err()
+}
+
+test "the intermediate claim is the root key over the intermediate details" {
+    let vec = std.enc.hex_decode_vec(VEC_CERT_CHAIN)?
+    let chain = cert_chain_parse(vec)?
+    let want = chain.intermediate.details.clone()
+    let claim = chain.intermediate_claim()
+    assert claim.step == "intermediate"
+    assert std.bytes.eq(claim.issuer_key, WA_ROOT_KEY)
+    assert std.bytes.eq(claim.message, want)
+    assert claim.signature.len() == 64
+}
+
+test "the leaf claim is the intermediate key over the leaf details" {
+    let vec = std.enc.hex_decode_vec(VEC_CERT_CHAIN)?
+    let chain = cert_chain_parse(vec)?
+    let want = chain.leaf.details.clone()
+    let claim = chain.leaf_claim()
+    assert claim.step == "leaf"
+    assert std.bytes.eq(claim.issuer_key, chain.intermediate.key)
+    assert std.bytes.eq(claim.message, want)
+}
+
+/// Decodes a 32-byte secret from hex for a test.
+priv fn cert_tests_secret(s: str) -> [u8; 32] fails { std.Malformed } {
+    let v = std.enc.hex_decode_vec(s)?
+    arr32_at(v, 0)
+}

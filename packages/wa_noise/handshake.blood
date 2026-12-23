@@ -1,0 +1,169 @@
+/// Noise XX initiator for WhatsApp: ClientHello out, ServerHello in, ClientFinish out, then
+/// transport. Each step is a value, so the order cannot be skipped.
+///
+///   let x = XxClient.start(identity, ephemeral, payload)
+///   send(XxClient.client_hello(x))                        // ClientHello
+///   let a = XxClient.read_server_hello(x, server_hello)?  // ServerHello, server cert chain
+///   // The caller checks a.intermediate_claim() and a.leaf_claim() with XEdDSA.
+///   let f = XxAwaitingCert.finish(a, intermediate_verdict, leaf_verdict)?
+///   send(f.client_finish)                                 // ClientFinish, before transport data
+///   let t = f.transport                                   // Transport.seal / Transport.open
+namespace wa_noise;
+
+/// A Curve25519 key pair. The secret is the input, the public key is derived from it.
+@derive(Copy)
+pub struct KeyPair {
+    priv secret: [u8; 32],
+    pub public_key: [u8; 32],
+}
+
+/// The key pair for a 32-byte Curve25519 secret.
+pub fn KeyPair.from_secret(secret: [u8; 32]) -> KeyPair {
+    KeyPair { secret: secret, public_key: std.crypto.x25519_public(secret) }
+}
+
+/// Client state after ClientHello is fixed. Holds the transcript hash and both key pairs.
+pub struct XxClient {
+    priv state: SymState,
+    priv ephemeral: KeyPair,
+    priv identity: KeyPair,
+    priv payload: Vec<u8>,
+}
+
+/// Server state after its ServerHello decrypts. The cert chain is checked for structure and
+/// pins, and the signatures still need the caller's verdicts.
+pub struct XxAwaitingCert {
+    priv state: SymState,
+    priv ephemeral: KeyPair,
+    priv identity: KeyPair,
+    priv payload: Vec<u8>,
+    priv server_ephemeral: [u8; 32],
+    priv server_static: [u8; 32],
+    priv chain: CertChain,
+}
+
+/// The outcome of a successful handshake.
+pub struct XxFinished {
+    /// `HandshakeMessage` bytes of the ClientFinish. Send them in a frame before any transport data.
+    pub client_finish: Vec<u8>,
+    pub transport: Transport,
+    pub trust: CertTrust,
+}
+
+/// Begins an XX handshake. Mixes the prologue and the ephemeral public key into the transcript.
+pub fn XxClient.start(move identity: KeyPair, move ephemeral: KeyPair, move payload: Vec<u8>) -> XxClient {
+    let st = sym_start()
+    sym_mix_hash(mut st, ephemeral.public_key)
+    XxClient { state: st, ephemeral: ephemeral, identity: identity, payload: payload }
+}
+
+/// The ClientHello: `HandshakeMessage { clientHello { ephemeral } }`.
+pub fn XxClient.client_hello(c: XxClient) -> Vec<u8> {
+    pb_client_hello_bytes(c.ephemeral.public_key)
+}
+
+/// Consumes the ServerHello and decrypts the server's static key and certificate chain. Fails on
+/// a malformed message, a low-order key, a bad tag, or a failed pinned check.
+pub fn XxClient.read_server_hello(move c: XxClient, server_hello: [u8]) -> XxAwaitingCert fails { NoiseError } {
+    let parts = parse_server_hello(server_hello)?
+    let server_eph = arr32_of(parts.ephemeral, "server ephemeral")?
+    let st = c.state
+    sym_mix_hash(mut st, server_eph)
+    sym_mix_key(mut st, dh(c.ephemeral.secret, server_eph)?)?
+    let static_bytes = sym_decrypt(mut st, parts.identity)?
+    let server_static = arr32_of(static_bytes, "server static")?
+    sym_mix_key(mut st, dh(c.ephemeral.secret, server_static)?)?
+    let cert_bytes = sym_decrypt(mut st, parts.payload)?
+    let chain = cert_chain_parse(cert_bytes)?
+    cert_chain_check_pinned(chain, server_static)?
+    XxAwaitingCert {
+        state: st,
+        ephemeral: c.ephemeral,
+        identity: c.identity,
+        payload: c.payload,
+        server_ephemeral: server_eph,
+        server_static: server_static,
+        chain: chain,
+    }
+}
+
+/// The chain the server sent. Structure and pins passed. Signatures are not checked here.
+pub fn XxAwaitingCert.cert_chain(a: XxAwaitingCert) -> CertChain {
+    a.chain.clone()
+}
+
+/// The intermediate's XEdDSA statement, for the caller to check.
+pub fn XxAwaitingCert.intermediate_claim(a: XxAwaitingCert) -> SignatureClaim {
+    a.chain.intermediate_claim()
+}
+
+/// The leaf's XEdDSA statement, for the caller to check.
+pub fn XxAwaitingCert.leaf_claim(a: XxAwaitingCert) -> SignatureClaim {
+    a.chain.leaf_claim()
+}
+
+/// Sends the ClientFinish after the caller's verdicts. Both verdicts are required, and a
+/// `Rejected` verdict stops the handshake. Only two `Verified` verdicts yield a trusted chain.
+pub fn XxAwaitingCert.finish(move a: XxAwaitingCert, intermediate: SignatureVerdict, leaf: SignatureVerdict) -> XxFinished fails { NoiseError } {
+    if intermediate is .Rejected {
+        fail NoiseError.SignatureRejected { step: "intermediate" }
+    }
+    if leaf is .Rejected {
+        fail NoiseError.SignatureRejected { step: "leaf" }
+    }
+    let trusted = intermediate is .Verified && leaf is .Verified
+    let st = a.state
+    let encrypted_identity = sym_encrypt(mut st, a.identity.public_key)?
+    sym_mix_key(mut st, dh(a.identity.secret, a.server_ephemeral)?)?
+    let encrypted_payload = sym_encrypt(mut st, a.payload)?
+    let keys = sym_split(st)?
+    let transport = Transport.from_keys(keys.0, keys.1)?
+    let trust = if trusted { CertTrust.Verified(a.chain) } else { CertTrust.Unverified }
+    XxFinished {
+        client_finish: pb_client_finish_bytes(encrypted_identity, encrypted_payload),
+        transport: transport,
+        trust: trust,
+    }
+}
+
+/// X25519 agreement. A low-order peer key yields an all-zero secret, which is refused.
+priv fn dh(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { NoiseError } {
+    std.crypto.x25519_shared(secret, peer) catch { _ => fail NoiseError.BadKey { what: "low-order point" } }
+}
+
+/// The three fields of a ServerHello. Each is copied out of the message.
+priv struct ServerHelloParts {
+    ephemeral: Vec<u8>,
+    identity: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+/// Reads `HandshakeMessage.serverHello` { ephemeral = 1, static = 2, payload = 3 }. All three
+/// are required: this handshake never runs without them.
+priv fn parse_server_hello(msg: [u8]) -> ServerHelloParts fails { NoiseError } {
+    let hello = pb_last_span(msg, 3)?
+    let .Some(h) = hello else {
+        fail NoiseError.Malformed { what: "serverHello missing" }
+    }
+    let body = msg[h.0..h.1]
+    let eph = pb_last_span(body, 1)?
+    let identity = pb_last_span(body, 2)?
+    let payload = pb_last_span(body, 3)?
+    let .Some(e) = eph else {
+        fail NoiseError.Malformed { what: "serverHello ephemeral missing" }
+    }
+    let .Some(i) = identity else {
+        fail NoiseError.Malformed { what: "serverHello static missing" }
+    }
+    let .Some(p) = payload else {
+        fail NoiseError.Malformed { what: "serverHello payload missing" }
+    }
+    if i.1 == i.0 || p.1 == p.0 {
+        fail NoiseError.Malformed { what: "serverHello static or payload is empty" }
+    }
+    ServerHelloParts {
+        ephemeral: pb_copy(body, e),
+        identity: pb_copy(body, i),
+        payload: pb_copy(body, p),
+    }
+}

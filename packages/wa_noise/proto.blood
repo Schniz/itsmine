@@ -1,0 +1,150 @@
+/// Protobuf wire codec for the WAProto subset the Noise handshake uses.
+///
+/// Field numbers follow WAProto: `HandshakeMessage` { clientHello = 2, serverHello = 3,
+/// clientFinish = 4 }, `ClientHello` { ephemeral = 1 }, `ServerHello` { ephemeral = 1,
+/// static = 2, payload = 3 }, `ClientFinish` { static = 1, payload = 2 }, `CertChain` { leaf = 1,
+/// intermediate = 2 }, `NoiseCertificate` { details = 1, signature = 2 }, `Details` { serial = 1,
+/// issuerSerial = 2, key = 3, notBefore = 4, notAfter = 5 }.
+///
+/// Reads are total. Each length is checked against the bytes that remain, unknown fields are
+/// skipped by wire type, and nothing is allocated from a declared length.
+namespace wa_noise;
+
+/// One field header, the span of its value, and where the next field starts.
+@derive(Copy)
+priv struct PbItem {
+    num: u64,
+    wire: u64,
+    start: u64,
+    end: u64,
+    next: u64,
+}
+
+/// Reads a base-128 varint at `at`. Returns the value and the position after it.
+priv fn pb_read_varint(d: [u8], at: u64) -> (u64, u64) fails { NoiseError } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let i: u64 = at
+    while i < d.len() {
+        let b: u64 = d[i].to_u64()
+        // The tenth byte carries bit 63 and must end the varint. Anything above 1 overflows.
+        if shift == 63 && b > 1 {
+            fail NoiseError.Malformed { what: "varint overflows 64 bits" }
+        }
+        value = value | ((b & 0x7f) << shift)
+        i += 1
+        if (b & 0x80) == 0 {
+            return (value, i)
+        }
+        shift += 7
+    }
+    fail NoiseError.Malformed { what: "varint runs past the end" }
+}
+
+/// Reads the field header at `at` and the span of its value. Groups and bad lengths fail.
+priv fn pb_next(d: [u8], at: u64) -> PbItem fails { NoiseError } {
+    let tagged = pb_read_varint(d, at)?
+    let tag: u64 = tagged.0
+    let p: u64 = tagged.1
+    let num: u64 = tag >> 3
+    let wire: u64 = tag & 7
+    if num == 0 {
+        fail NoiseError.Malformed { what: "field number 0" }
+    }
+    if wire == 0 {
+        let v = pb_read_varint(d, p)?
+        return PbItem { num: num, wire: wire, start: p, end: v.1, next: v.1 }
+    }
+    if wire == 1 {
+        if d.len() - p < 8 {
+            fail NoiseError.Malformed { what: "fixed64 runs past the end" }
+        }
+        return PbItem { num: num, wire: wire, start: p, end: p + 8, next: p + 8 }
+    }
+    if wire == 5 {
+        if d.len() - p < 4 {
+            fail NoiseError.Malformed { what: "fixed32 runs past the end" }
+        }
+        return PbItem { num: num, wire: wire, start: p, end: p + 4, next: p + 4 }
+    }
+    if wire == 2 {
+        let l = pb_read_varint(d, p)?
+        if l.0 > d.len() - l.1 {
+            fail NoiseError.Malformed { what: "length-delimited field runs past the end" }
+        }
+        return PbItem { num: num, wire: wire, start: l.1, end: l.1 + l.0, next: l.1 + l.0 }
+    }
+    fail NoiseError.Malformed { what: "unsupported wire type" }
+}
+
+/// Span of the last length-delimited field `num` in message `d`, or None when it is absent.
+priv fn pb_last_span(d: [u8], num: u64) -> Option<(u64, u64)> fails { NoiseError } {
+    let found: Option<(u64, u64)> = .None
+    let at: u64 = 0
+    while at < d.len() {
+        let it = pb_next(d, at)?
+        if it.num == num && it.wire == 2 {
+            found = .Some((it.start, it.end))
+        }
+        at = it.next
+    }
+    found
+}
+
+/// Value of the last varint field `num` in message `d`, or None when it is absent.
+priv fn pb_last_varint(d: [u8], num: u64) -> Option<u64> fails { NoiseError } {
+    let found: Option<u64> = .None
+    let at: u64 = 0
+    while at < d.len() {
+        let it = pb_next(d, at)?
+        if it.num == num && it.wire == 0 {
+            let v = pb_read_varint(d, it.start)?
+            found = .Some(v.0)
+        }
+        at = it.next
+    }
+    found
+}
+
+/// Copies the span `sp` out of `d`.
+priv fn pb_copy(d: [u8], sp: (u64, u64)) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(sp.1 - sp.0)
+    b.push_bytes(d[sp.0..sp.1])
+    b.into_vec()
+}
+
+/// Appends a base-128 varint.
+priv fn pb_put_varint(mut b: std.bytes.Bytes, value: u64) {
+    let v: u64 = value
+    while v >= 0x80 {
+        b.push_byte(((v & 0x7f) | 0x80).to_u8())
+        v = v >> 7
+    }
+    b.push_byte(v.to_u8())
+}
+
+/// Appends a length-delimited field: tag, length, then `data`.
+priv fn pb_put_field(mut b: std.bytes.Bytes, num: u64, data: [u8]) {
+    pb_put_varint(mut b, (num << 3) | 2)
+    pb_put_varint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+/// `HandshakeMessage { clientHello { ephemeral } }`.
+priv fn pb_client_hello_bytes(ephemeral: [u8]) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    pb_put_field(mut inner, 1, ephemeral)
+    let outer = std.bytes.Bytes.new()
+    pb_put_field(mut outer, 2, inner.view_of())
+    outer.into_vec()
+}
+
+/// `HandshakeMessage { clientFinish { static, payload } }`.
+priv fn pb_client_finish_bytes(identity: [u8], payload: [u8]) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    pb_put_field(mut inner, 1, identity)
+    pb_put_field(mut inner, 2, payload)
+    let outer = std.bytes.Bytes.new()
+    pb_put_field(mut outer, 4, inner.view_of())
+    outer.into_vec()
+}
