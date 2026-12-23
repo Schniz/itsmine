@@ -1,0 +1,303 @@
+namespace wa_events;
+
+// Expected values are the sources in packages/wa_proto/vectors/gen_vectors.mjs, decoded by protobufjs.
+
+test "conversation is a text row, then the chat and the contact" {
+    let raw = hex_bytes(wa_proto.vector_message_conversation())
+    let out = decode_live(contact_env(false), raw.view_of(), false)
+    assert out.faults.len() == 0
+    assert tags(out) == "message:text,chat,contact"
+    match out.events[0] {
+        connector.Event.Message(m) => {
+            assert m.id == "3EB0NEW0001"
+            assert m.chat_id == "15551234567@s.whatsapp.net"
+            assert m.sender_id == "15557654321@s.whatsapp.net"
+            assert m.from_me == false
+            assert m.timestamp_s == 1700000100
+            assert m.text == "hello 👋"
+            assert m.target_id == ""
+            assert bytes_eq(m.raw.view_of(), raw.view_of())
+        },
+        _ => assert false,
+    }
+    match out.events[2] {
+        connector.Event.Contact(c) => assert c.push_name == "Ada" && c.id == "15557654321@s.whatsapp.net",
+        _ => assert false,
+    }
+}
+
+test "reaction targets the reacted message and keeps its own id" {
+    let out = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_reaction()).view_of(), false)
+    assert out.faults.len() == 0
+    assert tags(out) == "message:reaction,contact"
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "reaction" && m.text == "👍" && m.target_id == "3EB0C767D0D0A4E3B1C2" && m.id == "3EB0NEW0001",
+        _ => assert false,
+    }
+}
+
+test "revoke targets the revoked message" {
+    let out = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_protocol_revoke()).view_of(), false)
+    assert out.faults.len() == 0
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "revoke" && m.text == "" && m.target_id == "3EB0C767D0D0A4E3B1C2",
+        _ => assert false,
+    }
+}
+
+test "edit carries the edited text and targets the edited message" {
+    let out = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_protocol_edit()).view_of(), false)
+    assert out.faults.len() == 0
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "edit" && m.text == "edited text" && m.target_id == "3EB0C767D0D0A4E3B1C2",
+        _ => assert false,
+    }
+}
+
+test "history notification from this account queues the bundle, with no row" {
+    let out = decode_live(contact_env(true), hex_bytes(wa_proto.vector_message_protocol_history_sync()).view_of(), false)
+    assert out.faults.len() == 0
+    assert out.events.len() == 0
+    assert out.history.len() == 1
+    let h = out.history[0]
+    assert h.sync_type == .Some(wa_proto.MessageHistorySyncType.Recent)
+    assert h.chunk_order == 2
+    assert h.progress == 40
+    assert h.peer_session == "peer-session-1"
+    assert bytes_eq(h.inline_payload.view_of(), wa_proto.pattern(12, 83).view_of())
+    match h.media {
+        .Some(req) => {
+            assert req.kind == MediaKind.History
+            assert req.direct_path == "/v/t62.7119-24/hist.enc"
+            assert req.file_length == 777777
+            assert bytes_eq(req.media_key.view_of(), wa_proto.pattern(32, 81).view_of())
+            assert bytes_eq(req.file_sha256.view_of(), wa_proto.pattern(32, 80).view_of())
+            assert bytes_eq(req.file_enc_sha256.view_of(), wa_proto.pattern(32, 82).view_of())
+            assert req.message_id == "3EB0NEW0001"
+        },
+        .None => assert false,
+    }
+}
+
+test "history notification from another account is a spoof: kept as other, no effect" {
+    let out = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_protocol_history_sync()).view_of(), false)
+    assert out.history.len() == 0
+    assert out.faults.len() == 1
+    assert out.faults[0] == Fault.Spoofed
+    assert tags(out) == "message:other,contact"
+}
+
+test "app-state key share from this account lists the keys that have data" {
+    let out = decode_live(contact_env(true), hex_bytes(wa_proto.vector_message_protocol_app_state_key_share()).view_of(), false)
+    assert out.faults.len() == 0
+    assert out.events.len() == 0
+    assert out.app_state_keys.len() == 2
+    let k = out.app_state_keys[0]
+    assert bytes_eq(k.key_id.view_of(), wa_proto.pattern(6, 90).view_of())
+    assert bytes_eq(k.key_data.view_of(), wa_proto.pattern(32, 91).view_of())
+    assert k.raw_id == 3
+    assert k.current_index == 4
+    assert k.device_indexes.len() == 3
+    assert k.timestamp_s == 1700000006
+    let j = out.app_state_keys[1]
+    assert bytes_eq(j.key_id.view_of(), wa_proto.pattern(6, 92).view_of())
+    assert j.timestamp_s == 1700000007
+}
+
+test "sender-key distribution is a side effect, with its group and sender" {
+    let out = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_sender_key_distribution()).view_of(), false)
+    assert out.faults.len() == 0
+    assert tags(out) == "contact"
+    assert out.sender_keys.len() == 1
+    let s = out.sender_keys[0]
+    assert s.group_id == "15551234567@s.whatsapp.net"
+    assert s.sender_id == "15557654321@s.whatsapp.net"
+    assert bytes_eq(s.data.view_of(), wa_proto.pattern(40, 100).view_of())
+}
+
+test "device-sent wrapper is unwrapped to its text" {
+    let out = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_device_sent()).view_of(), false)
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "text" && m.text == "sent from my phone",
+        _ => assert false,
+    }
+}
+
+test "ephemeral and view-once wrappers are unwrapped" {
+    let eph = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_ephemeral()).view_of(), false)
+    match eph.events[0] {
+        connector.Event.Message(m) => assert m.kind == "text" && m.text == "disappears",
+        _ => assert false,
+    }
+    let once = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_view_once_v2()).view_of(), false)
+    match once.events[0] {
+        connector.Event.Message(m) => assert m.kind == "image" && m.text == "",
+        _ => assert false,
+    }
+    assert once.media.len() == 0
+}
+
+test "image is a row with a download request" {
+    let raw = hex_bytes(wa_proto.vector_message_image())
+    let out = decode_live(contact_env(false), raw.view_of(), false)
+    assert out.faults.len() == 0
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "image" && m.text == "sunset",
+        _ => assert false,
+    }
+    assert out.media.len() == 1
+    let req = out.media[0]
+    assert req.kind == MediaKind.Image
+    assert req.mime == "image/jpeg"
+    assert req.url == "https://mmg.whatsapp.net/v/t62.7118-24/abc.enc"
+    assert req.direct_path == "/v/t62.7118-24/abc.enc?ccb=11-4"
+    assert req.file_length == 5000000000
+    assert req.message_id == "3EB0NEW0001"
+    assert req.chat_id == "15551234567@s.whatsapp.net"
+    assert bytes_eq(req.media_key.view_of(), wa_proto.pattern(32, 31).view_of())
+    assert bytes_eq(req.file_enc_sha256.view_of(), wa_proto.pattern(32, 32).view_of())
+    assert bytes_eq(req.file_sha256.view_of(), wa_proto.pattern(32, 30).view_of())
+}
+
+test "document keeps its file name and caption" {
+    let out = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_document()).view_of(), false)
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "document" && m.text == "see attached",
+        _ => assert false,
+    }
+    assert out.media.len() == 1
+    let req = out.media[0]
+    assert req.kind == MediaKind.Document
+    assert req.file_name == "invoice-2026.pdf"
+    assert req.mime == "application/pdf"
+    assert bytes_eq(req.media_key.view_of(), wa_proto.pattern(32, 61).view_of())
+}
+
+test "sticker has a download request and no caption" {
+    let out = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_sticker()).view_of(), false)
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "sticker" && m.text == "",
+        _ => assert false,
+    }
+    assert out.media.len() == 1
+    assert out.media[0].kind == MediaKind.Sticker
+}
+
+test "contact, contacts array, location, live location and poll are rows with their title" {
+    let c = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_contact()).view_of(), false)
+    match c.events[0] {
+        connector.Event.Message(m) => assert m.kind == "contact" && m.text == "Ada",
+        _ => assert false,
+    }
+    let a = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_contacts_array()).view_of(), false)
+    match a.events[0] {
+        connector.Event.Message(m) => assert m.kind == "contacts" && m.text == "Two people",
+        _ => assert false,
+    }
+    let l = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_location()).view_of(), false)
+    match l.events[0] {
+        connector.Event.Message(m) => assert m.kind == "location" && m.text == "Ferry Building",
+        _ => assert false,
+    }
+    let v = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_live_location()).view_of(), false)
+    match v.events[0] {
+        connector.Event.Message(m) => assert m.kind == "live_location" && m.text == "on my way",
+        _ => assert false,
+    }
+    let p = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_poll_creation()).view_of(), false)
+    match p.events[0] {
+        connector.Event.Message(m) => assert m.kind == "poll" && m.text == "Lunch?",
+        _ => assert false,
+    }
+}
+
+test "unknown field numbers are skipped, the text is still read" {
+    let out = decode_live(contact_env(false), hex_bytes(wa_proto.vector_message_unknown_fields()).view_of(), false)
+    assert out.faults.len() == 0
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "text" && m.text == "with unknown fields",
+        _ => assert false,
+    }
+}
+
+test "padding is removed, and the raw bytes are the unpadded message" {
+    let raw = hex_bytes(wa_proto.vector_message_conversation())
+    let padded = with_suffix(raw.view_of(), [4, 4, 4, 4])
+    let out = decode_live(contact_env(false), padded.view_of(), true)
+    assert out.faults.len() == 0
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.text == "hello 👋" && bytes_eq(m.raw.view_of(), raw.view_of()),
+        _ => assert false,
+    }
+}
+
+test "a pad count larger than the payload is a fault; the payload is kept as other" {
+    let raw = hex_bytes(wa_proto.vector_message_conversation())
+    let bad = with_suffix(raw.view_of(), [0xff])
+    let out = decode_live(contact_env(false), bad.view_of(), true)
+    assert out.faults.len() >= 1
+    match out.faults[0] {
+        Fault.BadPadding { pad, len } => assert pad == 255 && len == bad.len(),
+        _ => assert false,
+    }
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "other" && bytes_eq(m.raw.view_of(), bad.view_of()),
+        _ => assert false,
+    }
+}
+
+test "an empty padded payload is a fault and an empty other row" {
+    let empty: Vec<u8> = []
+    let out = decode_live(contact_env(false), empty.view_of(), true)
+    assert out.faults[0] == Fault.Empty
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "other" && m.raw.len() == 0,
+        _ => assert false,
+    }
+}
+
+test "bytes that are not protobuf are kept as other, with the decode fault" {
+    let junk: Vec<u8> = [0x00]
+    let out = decode_live(contact_env(false), junk.view_of(), false)
+    match out.faults[0] {
+        Fault.Decode { at, fault } => assert at == 0,
+        _ => assert false,
+    }
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "other" && bytes_eq(m.raw.view_of(), junk.view_of()),
+        _ => assert false,
+    }
+}
+
+test "eight wrappers are unwrapped; nine are kept as other with a too-deep fault" {
+    let inner = hex_bytes(wa_proto.vector_message_conversation())
+    let eight = wrap_n(inner.view_of(), 8)
+    let ok = decode_live(contact_env(false), eight.view_of(), false)
+    assert ok.faults.len() == 0
+    match ok.events[0] {
+        connector.Event.Message(m) => assert m.kind == "text" && m.text == "hello 👋",
+        _ => assert false,
+    }
+    let nine = wrap_n(inner.view_of(), 9)
+    let deep = decode_live(contact_env(false), nine.view_of(), false)
+    assert deep.faults[0] == Fault.TooDeep
+    match deep.events[0] {
+        connector.Event.Message(m) => assert m.kind == "other" && bytes_eq(m.raw.view_of(), nine.view_of()),
+        _ => assert false,
+    }
+}
+
+test "a message without an id is skipped, with a fault" {
+    let env = contact_env(false)
+    env.message_id = ""
+    let out = decode_live(env, hex_bytes(wa_proto.vector_message_conversation()).view_of(), false)
+    assert out.events.len() == 0
+    assert out.faults[0] == Fault.MissingKey
+}
+
+test "no push name, no contact" {
+    let env = contact_env(false)
+    env.push_name = ""
+    let out = decode_live(env, hex_bytes(wa_proto.vector_message_conversation()).view_of(), false)
+    assert tags(out) == "message:text,chat"
+}

@@ -1,0 +1,233 @@
+/// History bundles: a zlib `HistorySync`, read in batches.
+///
+/// The inflated bytes are held once. Each `History.next` call decodes only the items it returns, so
+/// memory follows the batch size, not the size of the history. A message is read once, into its
+/// rows, and then dropped.
+namespace wa_events;
+
+pub struct History {
+    priv data: Vec<u8>,
+    /// Top-level `HistorySync` fields.
+    priv top: proto.Reader,
+    /// The conversation being read, when `in_conv`.
+    priv conv: proto.Reader,
+    priv in_conv: bool,
+    priv done: bool,
+    priv me_id: str,
+    priv opts: proto.Options,
+}
+
+/// Inflates `blob`, a decrypted history bundle or an inline payload (both zlib). `me_id` is this
+/// account: it authors the messages it sent. A bundle that inflates past `max_bytes` fails `Inflate`.
+pub fn History.open(blob: [u8], me_id: str, max_bytes: u64) -> History fails { Fault } {
+    let data: Vec<u8> = inflate_zlib_or_fail(blob, max_bytes)?
+    let opts = proto.Options { max_message_bytes: max_bytes }
+    let top: proto.Reader = try { proto.Reader.new(data.view_of(), opts)? } catch { e => fail Fault.Decode { at: e.at, fault: e.fault } }
+    History { data: data, top: top, conv: top, in_conv: false, done: false, me_id: me_id.clone(), opts: opts }
+}
+
+/// The next batch: up to `max_items` protobuf items (conversation headers, messages, push names).
+/// A batch holds at most two events per item. `more` is false once the history is done. A broken
+/// bundle ends the history with a `Decode` fault; the events decoded before it are returned.
+pub fn History.next(mut h: History, max_items: u64) -> Output {
+    let out: Output = Output {}
+    let budget: u64 = if max_items == 0 { 1 } else { max_items }
+    let items: u64 = 0
+    while !h.done {
+        if items >= budget {
+            out.more = true
+            return out
+        }
+        if h.in_conv {
+            let step = try h.conv.next(h.data.view_of())
+            match step {
+                .Ok(.Some(f)) => {
+                    items += 1
+                    if f.number() == 2 {
+                        let r = try history_sync_msg(f.payload(h.data.view_of()), h.opts, h.me_id, mut out)
+                        record_failure(r, mut out)
+                    }
+                },
+                .Ok(.None) => h.in_conv = false,
+                .Err(e) => {
+                    record_error(e, mut out)
+                    h.in_conv = false
+                },
+            }
+        } else {
+            let step = try h.top.next(h.data.view_of())
+            match step {
+                .Ok(.Some(f)) => {
+                    items += 1
+                    if f.number() == 2 {
+                        open_conversation(mut h, f, mut out)
+                    } else if f.number() == 3 {
+                        let r = try web_message(f.payload(h.data.view_of()), h.opts, h.me_id, mut out)
+                        record_failure(r, mut out)
+                    } else if f.number() == 7 {
+                        let r = try push_name_item(f.payload(h.data.view_of()), h.opts, mut out)
+                        record_failure(r, mut out)
+                    }
+                },
+                .Ok(.None) => h.done = true,
+                .Err(e) => {
+                    record_error(e, mut out)
+                    h.done = true
+                },
+            }
+        }
+    }
+    out
+}
+
+priv fn inflate_zlib_or_fail(blob: [u8], max_bytes: u64) -> Vec<u8> fails { Fault } {
+    let inflated = try std.compress.deflate.inflate_zlib(blob, std.compress.deflate.Options { max_out: max_bytes })
+    match inflated {
+        .Ok(d) => d,
+        .Err(_) => fail Fault.Inflate,
+    }
+}
+
+priv fn record_error(e: proto.Error, mut out: Output) {
+    out.faults.push(Fault.Decode { at: e.at, fault: e.fault })
+}
+
+/// Keeps a failed item as a fault. The rest of the history goes on, since each item is delimited.
+priv fn record_failure(r: Result<(), proto.Error>, mut out: Output) {
+    match r {
+        .Ok(_) => {},
+        .Err(e) => record_error(e, mut out),
+    }
+}
+
+/// Starts a conversation: emits its chat (and contact, when it has a name) from its header fields,
+/// then arms the reader for its messages. The header is read first, so the chat comes before them.
+priv fn open_conversation(mut h: History, f: proto.Field, mut out: Output) {
+    let child = try h.top.child(h.data.view_of(), f)
+    match child {
+        .Ok(c) => {
+            h.conv = c
+            h.in_conv = true
+            let r = try conversation_header(c, h.data.view_of(), mut out)
+            record_failure(r, mut out)
+        },
+        .Err(e) => record_error(e, mut out),
+    }
+}
+
+/// The chat header of a conversation: its id, names and last activity. Messages are skipped here.
+priv fn conversation_header(c: proto.Reader, data: [u8], mut out: Output) -> () fails { proto.Error } {
+    let r: proto.Reader = c
+    let id: str = ""
+    let name: str = ""
+    let display: str = ""
+    let username: str = ""
+    let last: u64 = 0
+    let conv_ts: u64 = 0
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => id = r.string(data, f)?,
+            5 => last = r.uint64(data, f)?,
+            12 => conv_ts = r.uint64(data, f)?,
+            13 => name = r.string(data, f)?,
+            38 => display = r.string(data, f)?,
+            43 => username = r.string(data, f)?,
+            _ => {},
+        }
+    }
+    if id.len() == 0 { return }
+    let title: str = if display.len() > 0 { display } else if name.len() > 0 { name } else { username }
+    let when: u64 = if last > 0 { last } else { conv_ts }
+    out.events.push(connector.Event.Chat(connector.Chat {
+        id: id.clone(),
+        name: title.clone(),
+        is_group: is_group_jid(id),
+        last_message_s: secs(when),
+    }))
+    if title.len() > 0 {
+        out.events.push(connector.Event.Contact(connector.Contact { id: id, name: title, push_name: "" }))
+    }
+}
+
+/// A push name entry of the history: the name a contact chose.
+priv fn push_name_item(payload: [u8], opts: proto.Options, mut out: Output) -> () fails { proto.Error } {
+    let p = wa_proto.Pushname.decode(payload, opts)?
+    let id: str = str_of(p.id)
+    let name: str = str_of(p.pushname)
+    if id.len() > 0 && name.len() > 0 {
+        out.events.push(connector.Event.Contact(connector.Contact { id: id, name: "", push_name: name }))
+    }
+}
+
+/// A conversation message: a `HistorySyncMsg`, whose field 1 is the `WebMessageInfo`.
+priv fn history_sync_msg(payload: [u8], opts: proto.Options, me: str, mut out: Output) -> () fails { proto.Error } {
+    let r = proto.Reader.new(payload, opts)?
+    let seen: bool = false
+    while r.next(payload)? is .Some(f) {
+        if f.number() == 1 {
+            seen = true
+            let item = try web_message(f.payload(payload), opts, me, mut out)
+            record_failure(item, mut out)
+        }
+    }
+    if !seen { out.faults.push(Fault.MissingKey) }
+}
+
+/// A `WebMessageInfo`: the key (chat, id, author), the timestamp, the push name and the `Message`.
+/// Its message bytes are decoded once, and kept verbatim as the raw payload.
+priv fn web_message(payload: [u8], opts: proto.Options, me: str, mut out: Output) -> () fails { proto.Error } {
+    let r = proto.Reader.new(payload, opts)?
+    let key: Option<wa_proto.MessageKey> = .None
+    let body: Option<proto.Field> = .None
+    let ts: u64 = 0
+    let participant: Option<str> = .None
+    let push: str = ""
+    while r.next(payload)? is .Some(f) {
+        match f.number() {
+            1 => key = .Some(wa_proto.MessageKey.decode(f.payload(payload), opts)?),
+            2 => body = .Some(f),
+            3 => ts = r.uint64(payload, f)?,
+            5 => participant = .Some(r.string(payload, f)?),
+            19 => push = r.string(payload, f)?,
+            _ => {},
+        }
+    }
+    let k: wa_proto.MessageKey = match key {
+        .Some(k) => k,
+        .None => wa_proto.MessageKey {},
+    }
+    let chat_id: str = str_of(k.remote_jid)
+    let message_id: str = str_of(k.id)
+    if chat_id.len() == 0 || message_id.len() == 0 {
+        out.faults.push(Fault.MissingKey)
+        return
+    }
+    let from_me: bool = bool_of(k.from_me)
+    let author: str = str_of(participant)
+    let sender: str = if from_me { me.clone() } else if author.len() > 0 { author } else { chat_id.clone() }
+    let env = Envelope {
+        chat_id: chat_id.clone(),
+        sender_id: sender,
+        message_id: message_id,
+        from_me: from_me,
+        timestamp_s: secs(ts),
+        push_name: push,
+        is_group: is_group_jid(chat_id),
+    }
+    match body {
+        .Some(f) => {
+            let decoded = try wa_proto.Message.decode(f.payload(payload), opts)
+            match decoded {
+                .Ok(m) => process(env, f.payload(payload), move m, false, mut out),
+                .Err(e) => {
+                    out.faults.push(Fault.Decode { at: e.at, fault: e.fault })
+                    emit_row(env, f.payload(payload), other_row(), false, mut out)
+                },
+            }
+        },
+        .None => {
+            let empty: Vec<u8> = []
+            emit_row(env, empty.view_of(), other_row(), false, mut out)
+        },
+    }
+}

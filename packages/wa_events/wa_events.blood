@@ -1,1 +1,189 @@
+/// Decodes WhatsApp payloads into `connector` events and the side effects a client must run.
+///
+/// Pure: bytes in, events and effects out. The client downloads media and history, applies sender
+/// keys and app-state keys, and writes the events through `connector.Sink`. Follows Baileys
+/// (`Utils/generics.ts`, `process-message.ts`, `history.ts`, `messages.ts`).
 namespace wa_events;
+
+/// Who sent one message, where, and when. The caller fills it from the stanza and the decryption.
+pub struct Envelope {
+    pub chat_id: str,
+    /// The participant in a group, the chat in a one-to-one chat. The caller's own id when `from_me`.
+    pub sender_id: str,
+    pub message_id: str,
+    pub from_me: bool,
+    /// Unix seconds. 0 when unknown.
+    pub timestamp_s: i64,
+    /// Name the sender chose. Empty when unknown.
+    pub push_name: str,
+    pub is_group: bool,
+}
+
+/// Something that could not be stored or applied as written. Every fault is reported; none is silent.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// Nothing to unpad.
+    Empty,
+    /// The pad count is larger than the payload. The payload is kept as is.
+    BadPadding { pad: u64, len: u64 },
+    /// Protobuf decoding failed at byte `at`. The message is kept as kind "other", with its raw bytes.
+    Decode { at: u64, fault: proto.Fault },
+    /// No chat or message id, so the item cannot be stored. It is skipped.
+    MissingKey,
+    /// A self-only protocol message came from another account. Kept as kind "other", with no effect.
+    Spoofed,
+    /// Wrappers nest deeper than the limit. Kept as kind "other".
+    TooDeep,
+    /// Sender-key distribution without a group id. Ignored.
+    MissingGroup,
+    /// History notification with neither media to download nor an inline payload.
+    NoHistoryPayload,
+    /// The history bundle is not zlib, or inflates past the caller's bound.
+    Inflate,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind {
+    Image
+    Video
+    Audio
+    Document
+    Sticker
+    /// The history bundle a `HistorySyncNotification` points at.
+    History
+}
+
+/// A download the client runs and decrypts with `media_key`. `file_sha256` and `file_enc_sha256`
+/// verify the bytes. The client emits the result as a `connector.Media` event.
+pub struct MediaRequest {
+    pub chat_id: str,
+    pub message_id: str,
+    pub kind: MediaKind,
+    pub mime: str,
+    pub file_name: str,
+    pub url: str,
+    pub direct_path: str,
+    pub media_key: Vec<u8>,
+    pub file_enc_sha256: Vec<u8>,
+    pub file_sha256: Vec<u8>,
+    /// Bytes of the decrypted media. 0 when unknown.
+    pub file_length: u64,
+}
+
+/// The phone asks for a history bundle. Download `media` (or use `inline_payload`, which is already
+/// clear), then pass the bytes to `History.open`.
+pub struct HistoryNotification {
+    pub sync_type: Option<wa_proto.MessageHistorySyncType>,
+    pub chunk_order: u32,
+    pub progress: u32,
+    pub peer_session: str,
+    /// Zlib-compressed `HistorySync`, not encrypted. Empty when the bundle must be downloaded.
+    pub inline_payload: Vec<u8>,
+    /// Absent when there is nothing to download.
+    pub media: Option<MediaRequest>,
+}
+
+/// A Signal sender-key distribution for one group and one sender. `data` is opaque here; the signal
+/// package parses it.
+pub struct SenderKeyDistribution {
+    pub group_id: str,
+    pub sender_id: str,
+    pub data: Vec<u8>,
+}
+
+/// An app-state sync key the phone shared. Keys without data are not listed: the phone does not
+/// have them.
+pub struct AppStateKey {
+    pub key_id: Vec<u8>,
+    pub key_data: Vec<u8>,
+    pub raw_id: u32,
+    pub current_index: u32,
+    pub device_indexes: Vec<u32>,
+    pub timestamp_s: i64,
+}
+
+/// What one payload produced. `events` are for `connector.Sink.append`. The lists are side effects
+/// for the client. `faults` are problems that were kept as kind "other" or skipped.
+@derive(std.Default)
+pub struct Output {
+    pub events: Vec<connector.Event> = [],
+    pub media: Vec<MediaRequest> = [],
+    pub history: Vec<HistoryNotification> = [],
+    pub sender_keys: Vec<SenderKeyDistribution> = [],
+    pub app_state_keys: Vec<AppStateKey> = [],
+    pub faults: Vec<Fault> = [],
+    /// History only: call `History.next` again for more. Always false for a live message.
+    pub more: bool = false,
+}
+
+/// Removes the WhatsApp padding, as Baileys' `unpadRandomMax16` does: the last byte is the count of
+/// bytes to drop. A count larger than the payload fails `BadPadding`.
+pub fn unpad(data: [u8]) -> [u8] fails { Fault } {
+    if data.len() == 0 { fail Fault.Empty }
+    let pad: u64 = data[data.len() - 1].to_u64()
+    if pad > data.len() { fail Fault.BadPadding { pad: pad, len: data.len() } }
+    data[0..data.len() - pad]
+}
+
+/// Unix seconds from a protobuf `uint64`. Values past year 9999 are unknown and become 0.
+pub fn secs(v: u64) -> i64 {
+    if v > 253_402_300_799 { 0 } else { v.to_i64() }
+}
+
+/// An owned copy of `data`.
+pub fn owned(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        out.push(data[i])
+        i += 1
+    }
+    out
+}
+
+/// True for a group chat, by its JID server.
+pub fn is_group_jid(id: str) -> bool {
+    id.ends_with("@g.us")
+}
+
+priv fn str_of(o: Option<str>) -> str {
+    match o {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn bytes_of(o: Option<Vec<u8>>) -> Vec<u8> {
+    match o {
+        .Some(b) => b.clone(),
+        .None => [],
+    }
+}
+
+priv fn u32_of(o: Option<u32>) -> u32 {
+    match o {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+priv fn u64_of(o: Option<u64>) -> u64 {
+    match o {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+priv fn i64_of(o: Option<i64>) -> i64 {
+    match o {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+priv fn bool_of(o: Option<bool>) -> bool {
+    match o {
+        .Some(v) => v,
+        .None => false,
+    }
+}

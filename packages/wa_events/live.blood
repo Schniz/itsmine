@@ -1,0 +1,35 @@
+/// Live messages: one decrypted payload, decoded in one call.
+namespace wa_events;
+
+/// Decodes one decrypted message. `body` is the plaintext the decrypt step returned. `padded` is
+/// false for `plaintext` stanzas, which carry no padding. Never fails: a problem is a fault in the
+/// output, and an unreadable message is still stored (kind "other", with its raw bytes).
+pub fn decode_live(env: Envelope, body: [u8], padded: bool) -> Output {
+    let out: Output = Output {}
+    if env.chat_id.len() == 0 || env.message_id.len() == 0 {
+        out.faults.push(Fault.MissingKey)
+        return out
+    }
+    let plain: Vec<u8> = owned(if padded { strip(body, mut out) } else { body })
+    let decoded = try wa_proto.Message.decode(plain.view_of(), proto.Options.standard())
+    match decoded {
+        .Ok(m) => process(env, plain.view_of(), move m, true, mut out),
+        .Err(e) => {
+            out.faults.push(Fault.Decode { at: e.at, fault: e.fault })
+            emit_row(env, plain.view_of(), other_row(), true, mut out)
+        },
+    }
+    out
+}
+
+/// The payload without its padding. A bad pad count is a fault, and the payload is kept as it is.
+priv fn strip(data: [u8], mut out: Output) -> [u8] {
+    let unpadded = try unpad(data)
+    match unpadded {
+        .Ok(p) => p,
+        .Err(f) => {
+            out.faults.push(f)
+            data
+        },
+    }
+}
