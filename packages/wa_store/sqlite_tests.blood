@@ -1,0 +1,92 @@
+/// File-level behaviour of `Store.Sqlite`: permissions, reopening, the pin across reopening, and the
+/// migrations. Case-level rules are in `store_tests.blood`.
+namespace wa_store;
+
+/// Permission bits of a file, without the type bits.
+priv fn mode_bits(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    st.mode & 511u16
+}
+
+/// An empty file made with the default mode, 0644, the way an unprotected file would be.
+priv fn make_loose_file(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+test "the device file, its WAL and its shared memory are owner-only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wa-store-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            Store.commit(pairing("111:1@s.whatsapp.net"))?
+        }
+        assert mode_bits(path)? == 384u16
+        // SQLite keeps the modes that already exist, so a write through a plain connection shows
+        // whether the side files were made private before it opened them.
+        ensure_side_files(path)?
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true }) } {
+            let _ = sql.exec_script("CREATE TABLE probe (x INTEGER)")?
+            assert mode_bits("${path}-wal")? == 384u16
+            assert mode_bits("${path}-shm")? == 384u16
+        }
+    }
+}
+
+test "a loose WAL or main file that already exists is tightened to owner-only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wa-store-loose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        make_loose_file(path)?
+        make_loose_file("${path}-wal")?
+        assert mode_bits(path)? != 384u16
+        ensure_side_files(path)?
+        assert mode_bits("${path}-wal")? == 384u16
+        provide { Store.Sqlite(path) } {
+            assert Store.credentials()? is .None
+        }
+        assert mode_bits(path)? == 384u16
+    }
+}
+
+test "state and the pin survive reopening the file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wa-store-reopen")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            Store.commit(pairing("111:1@s.whatsapp.net"))?
+            Store.commit(Commit {
+                sessions: [AddressRecord { address: "a@s.whatsapp.net:1", data: bytes_of(16u64, 5u8) }],
+            })?
+        }
+        provide { Store.Sqlite(path) } {
+            assert pinned_is("111")?
+            assert stored_credentials()?.own_jid == "111:1@s.whatsapp.net"
+            let found: Found = Store.lookup(Lookup { addresses: ["a@s.whatsapp.net:1"] })?
+            assert data_of(found.sessions, "a@s.whatsapp.net:1") == bytes_of(16u64, 5u8)
+            assert commit_error(pairing("222:1@s.whatsapp.net")) is .Some(StoreError.AccountMismatch)
+        }
+    }
+}
+
+test "migrations are recorded once, however often the file opens" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wa-store-migrate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            assert Store.pinned_account()? is .None
+        }
+        provide { Store.Sqlite(path) } {
+            assert Store.pinned_account()? is .None
+        }
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true }) } {
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM schema_migrations", [])? == 1i64
+            assert sql.scalar<i64>("SELECT MAX(version) FROM schema_migrations", [])? == 1i64
+            assert sql.scalar<str>("PRAGMA integrity_check", [])? == "ok"
+        }
+    }
+}

@@ -1,0 +1,68 @@
+/// Forward-only schema of one device file. Append new versions; never edit an applied one.
+namespace wa_store;
+
+/// The migrations every device file goes through. `sql.migrate` records each applied version.
+priv fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1,
+            name: "initial",
+            up: """
+            CREATE TABLE account_pin (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                account TEXT NOT NULL
+            );
+            CREATE TABLE device (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                noise_public BLOB NOT NULL,
+                noise_private BLOB NOT NULL,
+                identity_public BLOB NOT NULL,
+                identity_private BLOB NOT NULL,
+                signed_prekey_id INTEGER NOT NULL,
+                signed_prekey_public BLOB NOT NULL,
+                signed_prekey_private BLOB NOT NULL,
+                signed_prekey_signature BLOB NOT NULL,
+                registration_id INTEGER NOT NULL,
+                adv_secret BLOB NOT NULL,
+                next_prekey_id INTEGER NOT NULL,
+                first_unuploaded_prekey_id INTEGER NOT NULL,
+                platform TEXT NOT NULL,
+                account_identity BLOB NOT NULL,
+                routing_info BLOB NOT NULL,
+                own_jid TEXT NOT NULL,
+                own_lid TEXT NOT NULL
+            );
+            CREATE TABLE prekeys (
+                id INTEGER PRIMARY KEY,
+                public_key BLOB NOT NULL,
+                private_key BLOB NOT NULL
+            );
+            CREATE TABLE sessions (
+                address TEXT PRIMARY KEY,
+                record BLOB NOT NULL
+            );
+            CREATE TABLE identities (
+                address TEXT PRIMARY KEY,
+                identity_key BLOB NOT NULL
+            );
+            CREATE TABLE sender_keys (
+                group_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL,
+                record BLOB NOT NULL,
+                PRIMARY KEY (group_id, sender_id)
+            );
+            CREATE TABLE lid_mappings (
+                pn TEXT PRIMARY KEY,
+                lid TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE app_state_keys (
+                key_id BLOB PRIMARY KEY,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE history_markers (
+                marker TEXT PRIMARY KEY
+            );
+            """,
+        },
+    ]
+}
