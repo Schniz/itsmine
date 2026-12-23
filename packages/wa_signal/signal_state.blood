@@ -1,0 +1,267 @@
+/// Versioned byte encodings for pairwise sessions and sender-key records, and key generation
+/// from caller-supplied randomness.
+///
+/// Layout: one format byte (`SIGNAL_STATE_FORMAT`, currently 1), then big-endian fields. Counts
+/// are checked against the same limits the live code enforces, so a corrupt or hostile blob
+/// cannot allocate more than those limits allow. Decoding never traps: every read is bounds
+/// checked and fails `Malformed`.
+namespace wa_signal;
+
+/// Format byte written first in every encoded session and sender-key record.
+pub const SIGNAL_STATE_FORMAT: u8 = 1
+
+priv fn signal_w_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push((v >> 16).to_u8())
+    out.push((v >> 8).to_u8())
+    out.push(v.to_u8())
+}
+
+priv fn signal_w_raw(mut out: Vec<u8>, data: [u8]) {
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+}
+
+/// Reads `n` bytes at `pos` or fails. The caller then indexes within bounds.
+priv fn signal_r_need(data: [u8], pos: u64, n: u64) fails { SignalError } {
+    if pos > data.len() || n > data.len() - pos {
+        fail SignalError.Malformed
+    }
+}
+
+priv fn signal_r_u8(data: [u8], pos: u64) -> (u8, u64) fails { SignalError } {
+    signal_r_need(data, pos, 1)?
+    (data[pos], pos + 1)
+}
+
+priv fn signal_r_u32(data: [u8], pos: u64) -> (u32, u64) fails { SignalError } {
+    signal_r_need(data, pos, 4)?
+    let v: u32 = 0
+    for i in 0..4 {
+        v = (v << 8) | data[pos + i].to_u32()
+    }
+    (v, pos + 4)
+}
+
+priv fn signal_r_key(data: [u8], pos: u64) -> ([u8; 32], u64) fails { SignalError } {
+    signal_r_need(data, pos, 32)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = data[pos + i]
+    }
+    (out, pos + 32)
+}
+
+priv fn signal_r_flag(data: [u8], pos: u64) -> (bool, u64) fails { SignalError } {
+    let (b, next) = signal_r_u8(data, pos)?
+    if b == 0 {
+        return (false, next)
+    }
+    if b == 1 {
+        return (true, next)
+    }
+    fail SignalError.Malformed
+}
+
+/// Encodes a pairwise session.
+pub fn SignalSession.to_bytes(s: SignalSession) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(512)
+    out.push(SIGNAL_STATE_FORMAT)
+    signal_w_raw(mut out, s.local_identity)
+    signal_w_raw(mut out, s.remote_identity)
+    signal_w_u32(mut out, s.local_registration)
+    signal_w_u32(mut out, s.remote_registration)
+    signal_w_raw(mut out, s.root)
+    signal_w_u32(mut out, s.previous_counter)
+    signal_w_raw(mut out, s.base_key)
+    if s.pending is .Some(p) {
+        out.push(1u8)
+        if p.pre_key_id is .Some(id) {
+            out.push(1u8)
+            signal_w_u32(mut out, id)
+        } else {
+            out.push(0u8)
+            signal_w_u32(mut out, 0)
+        }
+        signal_w_u32(mut out, p.signed_pre_key_id)
+        signal_w_raw(mut out, p.base_key)
+    } else {
+        out.push(0u8)
+    }
+    signal_w_raw(mut out, s.sender.ratchet_private)
+    signal_w_raw(mut out, s.sender.ratchet)
+    signal_w_raw(mut out, s.sender.key)
+    signal_w_u32(mut out, s.sender.index)
+    signal_w_u32(mut out, s.receivers.len().to_u32())
+    for i in 0..s.receivers.len() {
+        let r = s.receivers[i].clone()
+        signal_w_raw(mut out, r.ratchet)
+        signal_w_raw(mut out, r.key)
+        signal_w_u32(mut out, r.index)
+        signal_w_u32(mut out, r.skipped.len().to_u32())
+        for j in 0..r.skipped.len() {
+            signal_w_u32(mut out, r.skipped[j].index)
+            signal_w_raw(mut out, r.skipped[j].seed)
+        }
+    }
+    out
+}
+
+/// Decodes a pairwise session. Rejects unknown formats, counts past the live limits, and any
+/// trailing bytes.
+pub fn SignalSession.from_bytes(data: [u8]) -> SignalSession fails { SignalError } {
+    let (fmt, p0) = signal_r_u8(data, 0)?
+    if fmt != SIGNAL_STATE_FORMAT {
+        fail SignalError.Malformed
+    }
+    let (local_identity, p1) = signal_r_key(data, p0)?
+    let (remote_identity, p2) = signal_r_key(data, p1)?
+    let (local_reg, p3) = signal_r_u32(data, p2)?
+    let (remote_reg, p4) = signal_r_u32(data, p3)?
+    let (root, p5) = signal_r_key(data, p4)?
+    let (previous, p6) = signal_r_u32(data, p5)?
+    let (base_key, p7) = signal_r_key(data, p6)?
+    let (has_pending, p8) = signal_r_flag(data, p7)?
+    let pending: Option<SignalPending> = .None
+    let pos = p8
+    if has_pending {
+        let (has_id, q1) = signal_r_flag(data, pos)?
+        let (id, q2) = signal_r_u32(data, q1)?
+        let (signed_id, q3) = signal_r_u32(data, q2)?
+        let (pbase, q4) = signal_r_key(data, q3)?
+        pending = .Some(SignalPending {
+            pre_key_id: if has_id { .Some(id) } else { .None },
+            signed_pre_key_id: signed_id,
+            base_key: pbase,
+        })
+        pos = q4
+    }
+    let (ratchet_private, s1) = signal_r_key(data, pos)?
+    let (ratchet, s2) = signal_r_key(data, s1)?
+    let (sending_key, s3) = signal_r_key(data, s2)?
+    let (sending_index, s4) = signal_r_u32(data, s3)?
+    let (count, s5) = signal_r_u32(data, s4)?
+    if count.to_u64() > SIGNAL_MAX_RECEIVER_CHAINS {
+        fail SignalError.Malformed
+    }
+    pos = s5
+    let receivers: Vec<SignalRecvChain> = Vec.new()
+    for _i in 0..count {
+        let (rr, c1) = signal_r_key(data, pos)?
+        let (rk, c2) = signal_r_key(data, c1)?
+        let (ri, c3) = signal_r_u32(data, c2)?
+        let (skipped_count, c4) = signal_r_u32(data, c3)?
+        if skipped_count.to_u64() > SIGNAL_MAX_SKIPPED + 51 {
+            fail SignalError.Malformed
+        }
+        pos = c4
+        let skipped: Vec<SignalSkippedKey> = Vec.new()
+        for _j in 0..skipped_count {
+            let (si, d1) = signal_r_u32(data, pos)?
+            let (seed, d2) = signal_r_key(data, d1)?
+            skipped.push(SignalSkippedKey { index: si, seed: seed })
+            pos = d2
+        }
+        receivers.push(SignalRecvChain { ratchet: rr, key: rk, index: ri, skipped: skipped })
+    }
+    if pos != data.len() {
+        fail SignalError.Malformed
+    }
+    SignalSession {
+        local_identity: local_identity,
+        remote_identity: remote_identity,
+        local_registration: local_reg,
+        remote_registration: remote_reg,
+        root: root,
+        previous_counter: previous,
+        base_key: base_key,
+        pending: pending,
+        sender: SignalSendChain {
+            ratchet_private: ratchet_private,
+            ratchet: ratchet,
+            key: sending_key,
+            index: sending_index,
+        },
+        receivers: receivers,
+    }
+}
+
+/// Encodes a sender-key record.
+pub fn SignalSenderKeyRecord.to_bytes(r: SignalSenderKeyRecord) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(256)
+    out.push(SIGNAL_STATE_FORMAT)
+    signal_w_u32(mut out, r.states.len().to_u32())
+    for i in 0..r.states.len() {
+        let st = r.states[i].clone()
+        signal_w_u32(mut out, st.id)
+        signal_w_u32(mut out, st.iteration)
+        signal_w_raw(mut out, st.chain_key)
+        signal_w_raw(mut out, st.signing_public)
+        if st.signing_private is .Some(k) {
+            out.push(1u8)
+            signal_w_raw(mut out, k)
+        } else {
+            out.push(0u8)
+        }
+        signal_w_u32(mut out, st.skipped.len().to_u32())
+        for j in 0..st.skipped.len() {
+            signal_w_u32(mut out, st.skipped[j].index)
+            signal_w_raw(mut out, st.skipped[j].seed)
+        }
+    }
+    out
+}
+
+/// Decodes a sender-key record. Rejects unknown formats, counts past the limits, and trailing
+/// bytes.
+pub fn SignalSenderKeyRecord.from_bytes(data: [u8]) -> SignalSenderKeyRecord fails { SignalError } {
+    let (fmt, p0) = signal_r_u8(data, 0)?
+    if fmt != SIGNAL_STATE_FORMAT {
+        fail SignalError.Malformed
+    }
+    let (count, p1) = signal_r_u32(data, p0)?
+    if count.to_u64() > SIGNAL_MAX_SENDER_STATES {
+        fail SignalError.Malformed
+    }
+    let pos = p1
+    let states: Vec<SignalSenderKeyState> = Vec.new()
+    for _i in 0..count {
+        let (id, c1) = signal_r_u32(data, pos)?
+        let (iteration, c2) = signal_r_u32(data, c1)?
+        let (chain_key, c3) = signal_r_key(data, c2)?
+        let (signing_public, c4) = signal_r_key(data, c3)?
+        let (has_private, c5) = signal_r_flag(data, c4)?
+        let private: Option<[u8; 32]> = .None
+        pos = c5
+        if has_private {
+            let (k, d1) = signal_r_key(data, c5)?
+            private = .Some(k)
+            pos = d1
+        }
+        let (skipped_count, d2) = signal_r_u32(data, pos)?
+        if skipped_count.to_u64() > SIGNAL_MAX_SENDER_SKIPPED {
+            fail SignalError.Malformed
+        }
+        pos = d2
+        let skipped: Vec<SignalSkippedKey> = Vec.new()
+        for _j in 0..skipped_count {
+            let (si, e1) = signal_r_u32(data, pos)?
+            let (seed, e2) = signal_r_key(data, e1)?
+            skipped.push(SignalSkippedKey { index: si, seed: seed })
+            pos = e2
+        }
+        states.push(SignalSenderKeyState {
+            id: id,
+            iteration: iteration,
+            chain_key: chain_key,
+            signing_public: signing_public,
+            signing_private: private,
+            skipped: skipped,
+        })
+    }
+    if pos != data.len() {
+        fail SignalError.Malformed
+    }
+    SignalSenderKeyRecord { states: states }
+}

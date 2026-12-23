@@ -1,0 +1,200 @@
+/// Arithmetic in GF(2^255 - 19) for the curve code, using 16 signed limbs of 16 bits.
+///
+/// This is the TweetNaCl representation: products of two limbs and the 38-fold reduction of
+/// the top half fit in `i64`, so no step wraps or traps. Every operation is branch-free on its
+/// operands except fixed loop bounds. Secret values only pass through `fe_cswap`, `fe_pack` and
+/// the fixed-exponent `fe_invert`/`fe_pow2523`.
+namespace wa_signal;
+
+/// Carries every limb into `[0, 2^16)` except the top one, which keeps the excess (TweetNaCl
+/// `car25519`). Run it at least twice after a multiplication.
+priv fn curve_fe_carry(mut o: [i64; 16]) {
+    for i in 0..16 {
+        o[i] = o[i] + 65536
+        let c: i64 = o[i] >> 16
+        if i < 15 {
+            o[i + 1] = o[i + 1] + c - 1
+        } else {
+            o[0] = o[0] + 38 * (c - 1)
+        }
+        o[i] = o[i] - (c << 16)
+    }
+}
+
+pub fn curve_fe_zero() -> [i64; 16] {
+    [0; 16]
+}
+
+pub fn curve_fe_one() -> [i64; 16] {
+    let o: [i64; 16] = [0; 16]
+    o[0] = 1
+    o
+}
+
+pub fn curve_fe_add(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let o: [i64; 16] = [0; 16]
+    for i in 0..16 {
+        o[i] = a[i] + b[i]
+    }
+    o
+}
+
+pub fn curve_fe_sub(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let o: [i64; 16] = [0; 16]
+    for i in 0..16 {
+        o[i] = a[i] - b[i]
+    }
+    o
+}
+
+pub fn curve_fe_mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let t: [i64; 31] = [0; 31]
+    for i in 0..16 {
+        for j in 0..16 {
+            t[i + j] = t[i + j] + a[i] * b[j]
+        }
+    }
+    for i in 0..15 {
+        t[i] = t[i] + 38 * t[i + 16]
+    }
+    let o: [i64; 16] = [0; 16]
+    for i in 0..16 {
+        o[i] = t[i]
+    }
+    curve_fe_carry(mut o)
+    curve_fe_carry(mut o)
+    o
+}
+
+pub fn curve_fe_sq(a: [i64; 16]) -> [i64; 16] {
+    curve_fe_mul(a, a)
+}
+
+/// Swaps `a` and `b` when `bit` is 1 and leaves them alone when it is 0, with no branch.
+pub fn curve_fe_cswap(bit: i64, a: [i64; 16], b: [i64; 16]) -> ([i64; 16], [i64; 16]) {
+    let mask: i64 = 0 - bit
+    let x: [i64; 16] = [0; 16]
+    let y: [i64; 16] = [0; 16]
+    for i in 0..16 {
+        let t: i64 = mask & (a[i] ^ b[i])
+        x[i] = a[i] ^ t
+        y[i] = b[i] ^ t
+    }
+    (x, y)
+}
+
+/// Writes `x^(p - 2)`, that is `1/x`. `x` must not be zero for the result to be meaningful.
+pub fn curve_fe_invert(x: [i64; 16]) -> [i64; 16] {
+    let c: [i64; 16] = x
+    for k in 0..254 {
+        let a: u64 = 253 - k
+        c = curve_fe_sq(c)
+        if a != 2 && a != 4 {
+            c = curve_fe_mul(c, x)
+        }
+    }
+    c
+}
+
+/// Writes `x^((p - 5) / 8)`, the exponent used by square roots.
+pub fn curve_fe_pow2523(x: [i64; 16]) -> [i64; 16] {
+    let c: [i64; 16] = x
+    for k in 0..251 {
+        let a: u64 = 250 - k
+        c = curve_fe_sq(c)
+        if a != 1 {
+            c = curve_fe_mul(c, x)
+        }
+    }
+    c
+}
+
+/// Canonical 32-byte little-endian encoding, fully reduced modulo p.
+pub fn curve_fe_pack(n: [i64; 16]) -> [u8; 32] {
+    let t: [i64; 16] = n
+    curve_fe_carry(mut t)
+    curve_fe_carry(mut t)
+    curve_fe_carry(mut t)
+    for _pass in 0..2 {
+        let m: [i64; 16] = [0; 16]
+        m[0] = t[0] - 0xffed
+        for i in 1..15 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1)
+            m[i - 1] = m[i - 1] & 0xffff
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1)
+        let borrow: i64 = (m[15] >> 16) & 1
+        m[14] = m[14] & 0xffff
+        let (lo, _other) = curve_fe_cswap(1 - borrow, t, m)
+        t = lo
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..16 {
+        out[2 * i] = (t[i] & 0xff).to_u8()
+        out[2 * i + 1] = ((t[i] >> 8) & 0xff).to_u8()
+    }
+    out
+}
+
+/// Reads 32 little-endian bytes into 16 limbs, bit 255 included. Callers pass canonical values
+/// (constants, or inputs already checked to be below p).
+pub fn curve_fe_unpack(n: [u8; 32]) -> [i64; 16] {
+    let o: [i64; 16] = [0; 16]
+    for i in 0..16 {
+        o[i] = n[2 * i].to_i64() + (n[2 * i + 1].to_i64() << 8)
+    }
+    o
+}
+
+/// The low bit of the canonical encoding.
+pub fn curve_fe_parity(a: [i64; 16]) -> u8 {
+    curve_fe_pack(a)[0] & 1
+}
+
+/// True when two field elements are equal as residues. Not constant-time (public data only).
+pub fn curve_fe_equal(a: [i64; 16], b: [i64; 16]) -> bool {
+    let x: [u8; 32] = curve_fe_pack(a)
+    let y: [u8; 32] = curve_fe_pack(b)
+    let same = true
+    for i in 0..32 {
+        if x[i] != y[i] {
+            same = false
+        }
+    }
+    same
+}
+
+/// Square root of `u / v` with the nonnegative (even) root, as RFC 8032 §5.1.3 computes it.
+/// Returns `None` when `u / v` is not a square. `v` must be nonzero.
+pub fn curve_fe_sqrt_ratio(u: [i64; 16], v: [i64; 16]) -> Option<[i64; 16]> {
+    let v3 = curve_fe_mul(curve_fe_sq(v), v)
+    let v7 = curve_fe_mul(curve_fe_sq(v3), v)
+    let r = curve_fe_mul(curve_fe_mul(u, v3), curve_fe_pow2523(curve_fe_mul(u, v7)))
+    let check = curve_fe_mul(v, curve_fe_sq(r))
+    let neg_u = curve_fe_sub(curve_fe_zero(), u)
+    let root: [i64; 16] = r
+    if curve_fe_equal(check, neg_u) {
+        root = curve_fe_mul(r, curve_fe_sqrt_m1())
+    } else if !curve_fe_equal(check, u) {
+        return .None
+    }
+    if curve_fe_parity(root) == 1 {
+        root = curve_fe_sub(curve_fe_zero(), root)
+    }
+    .Some(root)
+}
+
+/// sqrt(-1) mod p, as little-endian bytes.
+priv fn curve_fe_sqrt_m1() -> [i64; 16] {
+    curve_fe_unpack([0xb0, 0xa0, 0x0e, 0x4a, 0x27, 0x1b, 0xee, 0xc4, 0x78, 0xe4, 0x2f, 0xad, 0x06, 0x18, 0x43, 0x2f, 0xa7, 0xd7, 0xfb, 0x3d, 0x99, 0x00, 0x4d, 0x2b, 0x0b, 0xdf, 0xc1, 0x4f, 0x80, 0x24, 0x83, 0x2b])
+}
+
+/// The Edwards curve constant d = -121665 / 121666.
+pub fn curve_fe_d() -> [i64; 16] {
+    curve_fe_unpack([0xa3, 0x78, 0x59, 0x13, 0xca, 0x4d, 0xeb, 0x75, 0xab, 0xd8, 0x41, 0x41, 0x4d, 0x0a, 0x70, 0x00, 0x98, 0xe8, 0x79, 0x77, 0x79, 0x40, 0xc7, 0x8c, 0x73, 0xfe, 0x6f, 0x2b, 0xee, 0x6c, 0x03, 0x52])
+}
+
+/// 2d, the constant used by the unified addition formula.
+pub fn curve_fe_d2() -> [i64; 16] {
+    curve_fe_unpack([0x59, 0xf1, 0xb2, 0x26, 0x94, 0x9b, 0xd6, 0xeb, 0x56, 0xb1, 0x83, 0x82, 0x9a, 0x14, 0xe0, 0x00, 0x30, 0xd1, 0xf3, 0xee, 0xf2, 0x80, 0x8e, 0x19, 0xe7, 0xfc, 0xdf, 0x56, 0xdc, 0xd9, 0x06, 0x24])
+}

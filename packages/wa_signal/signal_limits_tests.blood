@@ -1,0 +1,47 @@
+/// Bounds on the receiving chain: the future-counter window and the skipped-key budget. These
+/// are the limits that keep untrusted counters from growing state or work without bound.
+namespace wa_signal;
+
+priv fn slm_chain() -> SignalRecvChain {
+    SignalRecvChain { ratchet: [0x09u8; 32], key: [0x0au8; 32], index: 0, skipped: Vec.new() }
+}
+
+/// True when the advance is refused as `FutureMessage`.
+priv fn slm_refused_as_future(move c: SignalRecvChain, counter: u32, limit: u32) -> bool {
+    let refused: bool = try {
+        let _x = signal_recv_take(move c, counter, limit)?
+        false
+    } catch {
+        SignalError.Malformed => false,
+        SignalError.Version => false,
+        SignalError.Authentication => false,
+        SignalError.Duplicate => false,
+        SignalError.FutureMessage => true,
+        SignalError.MissingKey => false,
+        SignalError.IdentityChanged => false,
+        SignalError.InvalidKey => false,
+        SignalError.Crypto => false,
+        SignalError.Padding => false,
+        SignalError.Exhausted => false,
+    }
+    refused
+}
+
+test "limits: a counter past the future window is refused" {
+    let c = slm_chain()
+    assert slm_refused_as_future(move c, 2001u32, SIGNAL_PEER_FUTURE_LIMIT)
+}
+
+test "limits: a counter at the edge of the window is accepted and stores every skipped seed" {
+    let c = slm_chain()
+    let (_seed, advanced) = signal_recv_take(move c, 1999u32, SIGNAL_PEER_FUTURE_LIMIT)?
+    assert advanced.index == 2000u32
+    assert advanced.skipped.len() == 1999
+}
+
+test "limits: skipped seeds stay within the budget, and the oldest are pruned first" {
+    let c = slm_chain()
+    let (_seed, advanced) = signal_recv_take(move c, 2100u32, 2200u32)?
+    assert advanced.skipped.len() <= 2051
+    assert advanced.skipped[0].index > 0u32
+}

@@ -1,0 +1,439 @@
+/// Pairwise sessions: X3DH (initiator and responder) and the v3 Double Ratchet, sans-I/O.
+///
+/// Randomness is an input, not a hidden source. Only a DH ratchet step on receive draws a new
+/// sending key, so `signal_decrypt` takes the 32 bytes that become that key. A caller with a
+/// real RNG passes fresh bytes; a test that replays a transcript passes the recorded key.
+///
+/// Every operation takes the session by value and returns the new one. A failure returns an
+/// error and no session, so the caller keeps the bytes it stored. Nothing is written on
+/// failure: the receive path works on a copy of the chain it changes.
+///
+/// Semantics follow whatsapp-rust `wacore/libsignal/src/engine/{pairwise,state,crypto}.rs`.
+/// That source keeps several archived sessions per address. This package keeps one session per
+/// peer, so a new session replaces the old one.
+namespace wa_signal;
+
+/// Receiving chains kept per session. The oldest is dropped when a new one is added.
+pub const SIGNAL_MAX_RECEIVER_CHAINS: u64 = 5
+/// Skipped message keys kept per receiving chain before the oldest are pruned.
+pub const SIGNAL_MAX_SKIPPED: u64 = 2000
+/// Largest counter gap accepted ahead of a receiving chain.
+pub const SIGNAL_PEER_FUTURE_LIMIT: u32 = 2000
+
+/// One peer's signed pre-key bundle, as published on the server. `pre_key` is used only when
+/// `pre_key` is `Some`.
+pub struct SignalBundle {
+    pub registration: u32,
+    pub identity: [u8; 32],
+    pub signed_pre_key_id: u32,
+    pub signed_pre_key: [u8; 32],
+    pub signed_pre_key_sig: [u8; 64],
+    pub pre_key: Option<SignalPublicPreKey>,
+}
+
+/// A one-time pre-key public key, with the id the server gave it.
+@derive(Copy)
+pub struct SignalPublicPreKey {
+    pub id: u32,
+    pub public: [u8; 32],
+}
+
+/// A message key seed kept for a counter that has not arrived yet.
+@derive(Copy)
+pub struct SignalSkippedKey {
+    pub index: u32,
+    pub seed: [u8; 32],
+}
+
+/// A receiving chain: the peer's ratchet key, the chain key for the next counter, and seeds
+/// of counters that were skipped.
+pub struct SignalRecvChain {
+    pub ratchet: [u8; 32],
+    pub key: [u8; 32],
+    pub index: u32,
+    pub skipped: Vec<SignalSkippedKey>,
+}
+
+/// The sending chain. `index` is the counter the next message uses.
+pub struct SignalSendChain {
+    pub ratchet_private: [u8; 32],
+    pub ratchet: [u8; 32],
+    pub key: [u8; 32],
+    pub index: u32,
+}
+
+/// Prekey information that wraps every outgoing message until the peer replies.
+@derive(Copy)
+pub struct SignalPending {
+    pub pre_key_id: Option<u32>,
+    pub signed_pre_key_id: u32,
+    pub base_key: [u8; 32],
+}
+
+/// One pairwise session. All keys are 32-byte u-coordinates; the 0x05 wire form is applied
+/// only when bytes are written or hashed.
+pub struct SignalSession {
+    pub local_identity: [u8; 32],
+    pub remote_identity: [u8; 32],
+    pub local_registration: u32,
+    pub remote_registration: u32,
+    pub root: [u8; 32],
+    pub previous_counter: u32,
+    /// The base key of the X3DH run that made this session. The initiator uses its own; the
+    /// responder uses the peer's.
+    pub base_key: [u8; 32],
+    pub pending: Option<SignalPending>,
+    pub sender: SignalSendChain,
+    pub receivers: Vec<SignalRecvChain>,
+}
+
+/// Agreement with a peer key, with the curve error mapped to a signal error.
+priv fn signal_agree(private: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { SignalError } {
+    try {
+        curve_agreement(private, peer)?
+    } catch {
+        CurveError.InvalidKey => fail SignalError.InvalidKey,
+        CurveError.Crypto => fail SignalError.Crypto,
+    }
+}
+
+/// Appends raw bytes to a buffer.
+priv fn signal_push_raw(mut out: Vec<u8>, data: [u8]) {
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+}
+
+/// The message MAC: HMAC(mac_key, tagged(first) || tagged(second) || unsigned), first 8 bytes.
+/// `first` is the sender's identity, then the receiver's.
+priv fn signal_message_mac(mac_key: [u8; 32], first: [u8; 32], second: [u8; 32], unsigned: [u8]) -> [u8; 8] {
+    let a = curve_public_to_wire(first)
+    let b = curve_public_to_wire(second)
+    let data: Vec<u8> = Vec.with_capacity(66 + unsigned.len())
+    signal_push_raw(mut data, a[0..33])
+    signal_push_raw(mut data, b[0..33])
+    signal_push_raw(mut data, unsigned)
+    signal_mac8(mac_key, data.view_of())
+}
+
+/// Constant-time equality of two 8-byte MACs.
+priv fn signal_mac_eq(a: [u8; 8], b: [u8; 8]) -> bool {
+    let acc: u8 = 0
+    for i in 0..8 {
+        acc = acc | (a[i] ^ b[i])
+    }
+    acc == 0
+}
+
+/// X3DH transcript: 0xff*32 || DH1 || DH2 || DH3 [|| DH4], then the X3DH KDF.
+priv fn signal_x3dh(d1: [u8; 32], d2: [u8; 32], d3: [u8; 32], d4: Option<[u8; 32]>) -> ([u8; 32], [u8; 32]) fails { SignalError } {
+    let input: Vec<u8> = Vec.with_capacity(160)
+    for _i in 0..32 {
+        input.push(0xffu8)
+    }
+    signal_push_raw(mut input, d1)
+    signal_push_raw(mut input, d2)
+    signal_push_raw(mut input, d3)
+    if d4 is .Some(d) {
+        signal_push_raw(mut input, d)
+    }
+    signal_x3dh_keys(input.view_of())?
+}
+
+/// Fresh sending key after a DH step against `remote`: returns (new key pair, next root, chain).
+priv fn signal_fresh_step(root: [u8; 32], remote: [u8; 32], random: [u8; 32]) -> (CurveKeyPair, [u8; 32], [u8; 32]) fails { SignalError } {
+    let fresh = curve_keypair_from_random(random)
+    let shared = signal_agree(fresh.private, remote)?
+    let (next_root, chain) = signal_root_step(root, shared)?
+    (fresh, next_root, chain)
+}
+
+/// Receiving-side DH step: root step with the sender's current private key against `remote`.
+priv fn signal_recv_step(root: [u8; 32], private: [u8; 32], remote: [u8; 32]) -> ([u8; 32], [u8; 32]) fails { SignalError } {
+    let shared = signal_agree(private, remote)?
+    signal_root_step(root, shared)?
+}
+
+/// Starts a session as the sender. The bundle's signed pre-key must verify under its identity key.
+/// `base` is a fresh X25519 key pair for this session, and `fresh_random` seeds the first ratchet key.
+pub fn signal_initiate(local: CurveKeyPair, local_registration: u32, bundle: SignalBundle, base: CurveKeyPair, fresh_random: [u8; 32]) -> SignalSession fails { SignalError } {
+    let id_wire = curve_public_to_wire(bundle.identity)
+    let spk_wire = curve_public_to_wire(bundle.signed_pre_key)
+    if !curve_verify(id_wire[0..33], spk_wire[0..33], bundle.signed_pre_key_sig) {
+        fail SignalError.Authentication
+    }
+    let d1 = signal_agree(local.private, bundle.signed_pre_key)?
+    let d2 = signal_agree(base.private, bundle.identity)?
+    let d3 = signal_agree(base.private, bundle.signed_pre_key)?
+    let d4: Option<[u8; 32]> = .None
+    let pre_key_id: Option<u32> = .None
+    if bundle.pre_key is .Some(pk) {
+        d4 = .Some(signal_agree(base.private, pk.public)?)
+        pre_key_id = .Some(pk.id)
+    }
+    let (root, chain) = signal_x3dh(d1, d2, d3, d4)?
+    let (fresh, next_root, sending) = signal_fresh_step(root, bundle.signed_pre_key, fresh_random)?
+    let receivers: Vec<SignalRecvChain> = Vec.new()
+    receivers.push(SignalRecvChain {
+        ratchet: bundle.signed_pre_key,
+        key: chain,
+        index: 0,
+        skipped: Vec.new(),
+    })
+    SignalSession {
+        local_identity: local.public,
+        remote_identity: bundle.identity,
+        local_registration: local_registration,
+        remote_registration: bundle.registration,
+        root: next_root,
+        previous_counter: 0,
+        base_key: base.public,
+        pending: .Some(SignalPending {
+            pre_key_id: pre_key_id,
+            signed_pre_key_id: bundle.signed_pre_key_id,
+            base_key: base.public,
+        }),
+        sender: SignalSendChain {
+            ratchet_private: fresh.private,
+            ratchet: fresh.public,
+            key: sending,
+            index: 0,
+        },
+        receivers: receivers,
+    }
+}
+
+/// Starts a session as the recipient, from the sender's pre-key message. The caller has
+/// already chosen `spk` and `opk` by the ids in the message.
+priv fn signal_respond(local: CurveKeyPair, local_registration: u32, spk: CurveKeyPair, opk: Option<CurveKeyPair>, remote_identity: [u8; 32], remote_base: [u8; 32], remote_registration: u32) -> SignalSession fails { SignalError } {
+    let d1 = signal_agree(spk.private, remote_identity)?
+    let d2 = signal_agree(local.private, remote_base)?
+    let d3 = signal_agree(spk.private, remote_base)?
+    let d4: Option<[u8; 32]> = .None
+    if opk is .Some(k) {
+        d4 = .Some(signal_agree(k.private, remote_base)?)
+    }
+    let (root, chain) = signal_x3dh(d1, d2, d3, d4)?
+    SignalSession {
+        local_identity: local.public,
+        remote_identity: remote_identity,
+        local_registration: local_registration,
+        remote_registration: remote_registration,
+        root: root,
+        previous_counter: 0,
+        base_key: remote_base,
+        pending: .None,
+        sender: SignalSendChain {
+            ratchet_private: spk.private,
+            ratchet: spk.public,
+            key: chain,
+            index: 0,
+        },
+        receivers: Vec.new(),
+    }
+}
+
+/// Skipped keys after adding `key`, pruning the oldest once the budget is exceeded. Indices
+/// stay in increasing order, so the oldest keys are at the front. This matches the reference's
+/// `push_skipped`, which prunes only past the budget plus 50.
+priv fn signal_skip_push(skipped: [SignalSkippedKey], key: SignalSkippedKey) -> Vec<SignalSkippedKey> {
+    let budget: u64 = SIGNAL_MAX_SKIPPED
+    let len: u64 = skipped.len()
+    let start: u64 = 0
+    if len > budget && len - budget > 50 {
+        start = len - budget
+    }
+    let out: Vec<SignalSkippedKey> = Vec.new()
+    for i in start..len {
+        out.push(skipped[i])
+    }
+    out.push(key)
+    out
+}
+
+/// Advances a receiving chain to `counter` and returns the message seed and the advanced
+/// chain. The input is consumed; the caller keeps the result only after the MAC verifies.
+priv fn signal_recv_take(move chain_in: SignalRecvChain, counter: u32, limit: u32) -> ([u8; 32], SignalRecvChain) fails { SignalError } {
+    let chain = chain_in
+    if counter < chain.index {
+        let found: Option<u64> = .None
+        for i in 0..chain.skipped.len() {
+            if found is .None && chain.skipped[i].index == counter {
+                found = .Some(i)
+            }
+        }
+        if found is .Some(pos) {
+            let seed = chain.skipped[pos].seed
+            let kept: Vec<SignalSkippedKey> = Vec.new()
+            for i in 0..chain.skipped.len() {
+                if i != pos {
+                    kept.push(chain.skipped[i])
+                }
+            }
+            chain.skipped = kept
+            return (seed, chain)
+        }
+        fail SignalError.Duplicate
+    }
+    if counter - chain.index > limit {
+        fail SignalError.FutureMessage
+    }
+    if counter == 4294967295u32 {
+        fail SignalError.Exhausted
+    }
+    let key = chain.key
+    for c in chain.index..counter {
+        let (seed_c, advanced) = signal_chain_step(key)
+        chain.skipped = signal_skip_push(chain.skipped.view_of(), SignalSkippedKey { index: c, seed: seed_c })
+        key = advanced
+    }
+    let (seed, advanced_key) = signal_chain_step(key)
+    chain.key = advanced_key
+    chain.index = counter + 1
+    (seed, chain)
+}
+
+/// Index of the receiving chain with this ratchet key, if any.
+priv fn signal_find_receiver(receivers: [SignalRecvChain], ratchet: [u8; 32]) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..receivers.len() {
+        if found is .None && receivers[i].ratchet == ratchet {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Decrypts one SignalMessage (already parsed). On any failure nothing is returned, so the
+/// caller's session is unchanged.
+priv fn signal_receive_message(move session_in: SignalSession, msg: SignalWireMessage, random: [u8; 32]) -> (SignalSession, Vec<u8>) fails { SignalError } {
+    let session = session_in
+    let existing = signal_find_receiver(session.receivers, msg.ratchet)
+    if existing is .Some(i) {
+        let working = session.receivers[i].clone()
+        let (seed, advanced) = signal_recv_take(move working, msg.counter, SIGNAL_PEER_FUTURE_LIMIT)?
+        let (cipher, mac, iv) = signal_message_keys(seed)?
+        let tag = signal_message_mac(mac, session.remote_identity, session.local_identity, msg.unsigned.view_of())
+        if !signal_mac_eq(tag, msg.mac) {
+            fail SignalError.Authentication
+        }
+        let plain = try {
+            aes256_cbc_decrypt(cipher, iv, msg.ciphertext.view_of())?
+        } catch {
+            AesError.BadLength => fail SignalError.Malformed,
+            AesError.BadPadding => fail SignalError.Padding,
+        }
+        let replaced: Vec<SignalRecvChain> = Vec.new()
+        for j in 0..session.receivers.len() {
+            if j == i {
+                replaced.push(advanced.clone())
+            } else {
+                replaced.push(session.receivers[j].clone())
+            }
+        }
+        session.receivers = replaced
+        session.pending = .None
+        return (session, plain)
+    }
+
+    let sender = session.sender.clone()
+    let (recv_root, recv_key) = signal_recv_step(session.root, sender.ratchet_private, msg.ratchet)?
+    let working = SignalRecvChain {
+        ratchet: msg.ratchet,
+        key: recv_key,
+        index: 0,
+        skipped: Vec.new(),
+    }
+    let (seed, advanced) = signal_recv_take(move working, msg.counter, SIGNAL_PEER_FUTURE_LIMIT)?
+    let (cipher, mac, iv) = signal_message_keys(seed)?
+    let tag = signal_message_mac(mac, session.remote_identity, session.local_identity, msg.unsigned.view_of())
+    if !signal_mac_eq(tag, msg.mac) {
+        fail SignalError.Authentication
+    }
+    let plain = try {
+        aes256_cbc_decrypt(cipher, iv, msg.ciphertext.view_of())?
+    } catch {
+        AesError.BadLength => fail SignalError.Malformed,
+        AesError.BadPadding => fail SignalError.Padding,
+    }
+
+    // Authenticated: now the DH reply and the fresh key.
+    let (fresh, next_root, sending) = signal_fresh_step(recv_root, msg.ratchet, random)?
+    let kept: Vec<SignalRecvChain> = Vec.new()
+    let start: u64 = 0
+    if session.receivers.len() >= SIGNAL_MAX_RECEIVER_CHAINS {
+        start = 1
+    }
+    for i in start..session.receivers.len() {
+        kept.push(session.receivers[i].clone())
+    }
+    kept.push(advanced)
+    session.receivers = kept
+    session.previous_counter = if sender.index > 0 { sender.index - 1 } else { 0 }
+    session.root = next_root
+    session.sender = SignalSendChain {
+        ratchet_private: fresh.private,
+        ratchet: fresh.public,
+        key: sending,
+        index: 0,
+    }
+    session.pending = .None
+    (session, plain)
+}
+
+/// Decrypts a SignalMessage (msg). `random` is used only if the message starts a DH ratchet step.
+pub fn signal_decrypt(move session: SignalSession, wire: [u8], random: [u8; 32]) -> (SignalSession, Vec<u8>) fails { SignalError } {
+    let msg = signal_parse_message(wire)?
+    signal_receive_message(move session, msg, random)?
+}
+
+/// Decrypts a PreKeySignalMessage (pkmsg). The caller picked `spk` and `opk` by the ids inside
+/// the message, and passes the registration id it expects from the peer.
+///
+/// With `existing` set and a matching base key and identity, the message goes to that session.
+/// Otherwise a new responder session starts, if the one-time pre-key matches what the message
+/// names. An existing session with another identity is refused.
+pub fn signal_receive_prekey(move existing: Option<SignalSession>, wire: [u8], local: CurveKeyPair, local_registration: u32, spk: CurveKeyPair, opk: Option<CurveKeyPair>, remote_registration: u32, random: [u8; 32]) -> (SignalSession, Vec<u8>) fails { SignalError } {
+    let w = signal_parse_prekey(wire)?
+    if w.registration != remote_registration {
+        fail SignalError.IdentityChanged
+    }
+    let inner = signal_parse_message(w.message.view_of())?
+    if existing is .Some(s) {
+        if s.remote_identity != w.identity {
+            fail SignalError.IdentityChanged
+        }
+        if s.base_key == w.base_key {
+            return signal_receive_message(s.clone(), inner, random)?
+        }
+    }
+    if w.pre_key_id.is_some() != opk.is_some() {
+        fail SignalError.MissingKey
+    }
+    let session = signal_respond(local, local_registration, spk, opk, w.identity, w.base_key, remote_registration)?
+    signal_receive_message(move session, inner, random)?
+}
+
+/// Encrypts one message. The output is a PreKeySignalMessage while the session is pending,
+/// otherwise a SignalMessage. No randomness is needed: the sending chain is deterministic.
+pub fn signal_encrypt(move session_in: SignalSession, plaintext: [u8]) -> (SignalSession, Vec<u8>) fails { SignalError } {
+    let session = session_in
+    let sender = session.sender.clone()
+    if sender.index == 4294967295u32 {
+        fail SignalError.Exhausted
+    }
+    let index = sender.index
+    let (seed, next_key) = signal_chain_step(sender.key)
+    session.sender.key = next_key
+    session.sender.index = index + 1
+    let (cipher, mac, iv) = signal_message_keys(seed)?
+    let ct = aes256_cbc_encrypt(cipher, iv, plaintext)
+    let unsigned = signal_build_message_unsigned(sender.ratchet, index, session.previous_counter, ct.view_of())
+    let tag = signal_message_mac(mac, session.local_identity, session.remote_identity, unsigned.view_of())
+    signal_push_raw(mut unsigned, tag[0..8])
+    if session.pending is .Some(p) {
+        let wrapped = signal_build_prekey(session.local_registration, p.pre_key_id, p.signed_pre_key_id, p.base_key, session.local_identity, unsigned.view_of())
+        return (session, wrapped)
+    }
+    (session, unsigned)
+}

@@ -1,0 +1,234 @@
+/// Sender keys for group chats: SenderKeyDistributionMessage (SKDM) processing, SenderKeyMessage
+/// encryption and decryption. Sans-I/O: randomness is an input, and every operation takes the
+/// record by value and returns the new one.
+///
+/// Semantics follow whatsapp-rust `wacore/libsignal/src/engine/sender.rs`.
+namespace wa_signal;
+
+/// Sender-key states kept per group. The newest is at the front.
+pub const SIGNAL_MAX_SENDER_STATES: u64 = 5
+/// Skipped sender-key message seeds kept per state. The oldest is dropped past this.
+pub const SIGNAL_MAX_SENDER_SKIPPED: u64 = 2000
+/// Largest iteration gap accepted ahead of a sender-key state.
+pub const SIGNAL_SENDER_FUTURE_LIMIT: u32 = 2000
+
+/// One sender key state: a chain, the sender's signing key, and skipped seeds.
+/// `signing_private` is present only for our own sending states.
+pub struct SignalSenderKeyState {
+    pub id: u32,
+    pub iteration: u32,
+    pub chain_key: [u8; 32],
+    pub signing_public: [u8; 32],
+    pub signing_private: Option<[u8; 32]>,
+    pub skipped: Vec<SignalSkippedKey>,
+}
+
+/// All sender key states for one group, newest first.
+pub struct SignalSenderKeyRecord {
+    pub states: Vec<SignalSenderKeyState>,
+}
+
+/// Creates a sending state and puts it at the front. `chain_key`, `id` and `signing` come from
+/// the caller's randomness.
+pub fn signal_group_create_sender(move record: SignalSenderKeyRecord, chain_key: [u8; 32], id: u32, signing: CurveKeyPair) -> SignalSenderKeyRecord {
+    let states: Vec<SignalSenderKeyState> = Vec.new()
+    states.push(SignalSenderKeyState {
+        id: id,
+        iteration: 0,
+        chain_key: chain_key,
+        signing_public: signing.public,
+        signing_private: .Some(signing.private),
+        skipped: Vec.new(),
+    })
+    let limit: u64 = SIGNAL_MAX_SENDER_STATES - 1
+    for i in 0..record.states.len() {
+        if i < limit {
+            states.push(record.states[i].clone())
+        }
+    }
+    SignalSenderKeyRecord { states: states }
+}
+
+/// The SKDM for the front state. Fails `MissingKey` when there is no state.
+pub fn signal_group_distribution(record: SignalSenderKeyRecord) -> Vec<u8> fails { SignalError } {
+    if record.states.len() == 0 {
+        fail SignalError.MissingKey
+    }
+    let st = record.states[0].clone()
+    signal_build_sender_key_distribution(st.id, st.iteration, st.chain_key, st.signing_public)
+}
+
+/// Stores the state described by an SKDM. A repeated id keeps the existing state when its
+/// signing key matches, so a re-sent SKDM does not rewind the chain.
+pub fn signal_group_process_distribution(move record: SignalSenderKeyRecord, skdm: [u8]) -> SignalSenderKeyRecord fails { SignalError } {
+    let d = signal_parse_sender_key_distribution(skdm)?
+    let found: Option<u64> = .None
+    for i in 0..record.states.len() {
+        if found is .None && record.states[i].id == d.id && record.states[i].signing_public == d.signing_key {
+            found = .Some(i)
+        }
+    }
+    let next = SignalSenderKeyState {
+        id: d.id,
+        iteration: d.iteration,
+        chain_key: d.chain_key,
+        signing_public: d.signing_key,
+        signing_private: .None,
+        skipped: Vec.new(),
+    }
+    if found is .Some(i) {
+        next = record.states[i].clone()
+    }
+    let states: Vec<SignalSenderKeyState> = Vec.new()
+    states.push(next)
+    for i in 0..record.states.len() {
+        let s = record.states[i].clone()
+        if s.id != d.id && states.len() < SIGNAL_MAX_SENDER_STATES {
+            states.push(s)
+        }
+    }
+    SignalSenderKeyRecord { states: states }
+}
+
+/// Advances a state to `iteration` and returns that message seed. Skipped seeds are stored
+/// for iterations that come later. The input is consumed.
+priv fn signal_group_take(move st_in: SignalSenderKeyState, iteration: u32) -> ([u8; 32], SignalSenderKeyState) fails { SignalError } {
+    let st = st_in
+    if iteration < st.iteration {
+        let found: Option<u64> = .None
+        for i in 0..st.skipped.len() {
+            if found is .None && st.skipped[i].index == iteration {
+                found = .Some(i)
+            }
+        }
+        if found is .Some(pos) {
+            let seed = st.skipped[pos].seed
+            let kept: Vec<SignalSkippedKey> = Vec.new()
+            for i in 0..st.skipped.len() {
+                if i != pos {
+                    kept.push(st.skipped[i])
+                }
+            }
+            st.skipped = kept
+            return (seed, st)
+        }
+        fail SignalError.Duplicate
+    }
+    if iteration - st.iteration > SIGNAL_SENDER_FUTURE_LIMIT {
+        fail SignalError.FutureMessage
+    }
+    if iteration == 4294967295u32 {
+        fail SignalError.Exhausted
+    }
+    let key = st.chain_key
+    for c in st.iteration..iteration {
+        let (seed_c, advanced) = signal_chain_step(key)
+        let kept: Vec<SignalSkippedKey> = Vec.new()
+        for j in 0..st.skipped.len() {
+            kept.push(st.skipped[j])
+        }
+        kept.push(SignalSkippedKey { index: c, seed: seed_c })
+        while kept.len() > SIGNAL_MAX_SENDER_SKIPPED {
+            kept = signal_drop_first(kept.view_of())
+        }
+        st.skipped = kept
+        key = advanced
+    }
+    let (seed, advanced_key) = signal_chain_step(key)
+    st.chain_key = advanced_key
+    st.iteration = iteration + 1
+    (seed, st)
+}
+
+/// The vector without its first element.
+priv fn signal_drop_first(v: [SignalSkippedKey]) -> Vec<SignalSkippedKey> {
+    let out: Vec<SignalSkippedKey> = Vec.new()
+    for i in 1..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+/// Replaces the state at `index`, keeping the others in place.
+priv fn signal_group_put(move record: SignalSenderKeyRecord, index: u64, st: SignalSenderKeyState) -> SignalSenderKeyRecord {
+    let states: Vec<SignalSenderKeyState> = Vec.new()
+    for j in 0..record.states.len() {
+        if j == index {
+            states.push(st.clone())
+        } else {
+            states.push(record.states[j].clone())
+        }
+    }
+    SignalSenderKeyRecord { states: states }
+}
+
+/// Decrypts a SenderKeyMessage. The signature is checked before the chain moves, so a bad
+/// signature leaves the record unchanged.
+pub fn signal_group_decrypt(move record: SignalSenderKeyRecord, wire: [u8]) -> (SignalSenderKeyRecord, Vec<u8>) fails { SignalError } {
+    let msg = signal_parse_sender_key(wire)?
+    let index: Option<u64> = .None
+    for i in 0..record.states.len() {
+        if index is .None && record.states[i].id == msg.id {
+            index = .Some(i)
+        }
+    }
+    if index is .None {
+        fail SignalError.MissingKey
+    }
+    let pos: u64 = 0
+    if index is .Some(i) {
+        pos = i
+    }
+    let st = record.states[pos].clone()
+    let pub_wire = curve_public_to_wire(st.signing_public)
+    if !curve_verify(pub_wire[0..33], msg.signed.view_of(), msg.signature) {
+        fail SignalError.Authentication
+    }
+    let (seed, advanced) = signal_group_take(st, msg.iteration)?
+    let (cipher, iv) = signal_sender_message_keys(seed)?
+    let plain = try {
+        aes256_cbc_decrypt(cipher, iv, msg.ciphertext.view_of())?
+    } catch {
+        AesError.BadLength => fail SignalError.Malformed,
+        AesError.BadPadding => fail SignalError.Padding,
+    }
+    (signal_group_put(record, pos, advanced), plain)
+}
+
+/// Encrypts with the front state and returns the body without the signature trailer. This is
+/// the part a holder of the chain can produce without the signing key.
+pub fn signal_group_seal(move record: SignalSenderKeyRecord, plaintext: [u8]) -> (SignalSenderKeyRecord, Vec<u8>) fails { SignalError } {
+    if record.states.len() == 0 {
+        fail SignalError.MissingKey
+    }
+    let st = record.states[0].clone()
+    let iteration = st.iteration
+    let (seed, advanced) = signal_group_take_next(st)?
+    let (cipher, iv) = signal_sender_message_keys(seed)?
+    let ct = aes256_cbc_encrypt(cipher, iv, plaintext)
+    let body = signal_build_sender_key_unsigned(advanced.id, iteration, ct.view_of())
+    (signal_group_put(record, 0, advanced), body)
+}
+
+/// Steps the front state by one message: the seed for its current iteration.
+priv fn signal_group_take_next(move st_in: SignalSenderKeyState) -> ([u8; 32], SignalSenderKeyState) fails { SignalError } {
+    let st = st_in
+    if st.iteration == 4294967295u32 {
+        fail SignalError.Exhausted
+    }
+    let (seed, advanced) = signal_chain_step(st.chain_key)
+    st.chain_key = advanced
+    st.iteration = st.iteration + 1
+    (seed, st)
+}
+
+/// Encrypts and signs with the front state. `random` seeds the XEdDSA nonce.
+pub fn signal_group_encrypt(move record: SignalSenderKeyRecord, plaintext: [u8], random: [u8; 64]) -> (SignalSenderKeyRecord, Vec<u8>) fails { SignalError } {
+    let (next, body) = signal_group_seal(record, plaintext)?
+    if next.states[0].signing_private is .Some(private) {
+        let sig = curve_sign(private, body.view_of(), random)
+        signal_push_raw(mut body, sig)
+        return (next, body)
+    }
+    fail SignalError.MissingKey
+}

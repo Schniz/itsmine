@@ -1,0 +1,282 @@
+/// AES-256 block cipher and CBC with PKCS#7 padding, for Signal message bodies.
+///
+/// `std.crypto` exposes AES only through GCM, so the block cipher lives here. It has no lookup
+/// tables and no secret-dependent branch: the S-box is evaluated as a GF(2^8) inversion (x^254)
+/// followed by the affine map, so there is no cache line that depends on the key or the data.
+/// The price is speed: about 200 field multiplications per byte of S-box work, i.e. roughly
+/// 0.1 ms per 16-byte block. Signal messages are short, so this is acceptable here.
+namespace wa_signal;
+
+/// Failure of CBC decryption: wrong length, or invalid padding. Callers must not tell these
+/// apart, and must authenticate the ciphertext before calling this.
+@derive(Eq, Copy)
+pub enum AesError {
+    BadLength,
+    BadPadding,
+}
+
+/// Multiplication in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 (0x11b), with no branch on operands.
+priv fn aes_gmul(a: u8, b: u8) -> u8 {
+    let p: u8 = 0
+    let aa: u8 = a
+    let bb: u8 = b
+    for _i in 0..8 {
+        let low: u8 = 0u8.wrapping_sub(bb & 1u8)
+        p = p ^ (aa & low)
+        let high: u8 = 0u8.wrapping_sub(aa >> 7)
+        aa = (aa << 1) ^ (0x1bu8 & high)
+        bb = bb >> 1
+    }
+    p
+}
+
+/// Multiplicative inverse in GF(2^8), with 0 mapping to 0 (x^254).
+priv fn aes_ginv(x: u8) -> u8 {
+    let r: u8 = 1
+    for k in 0..8 {
+        r = aes_gmul(r, r)
+        // 254 = 0b11111110: the low bit is 0 and the rest are 1.
+        if k != 7 {
+            r = aes_gmul(r, x)
+        }
+    }
+    r
+}
+
+priv fn aes_rotl8(b: u8, n: u8) -> u8 {
+    (b << n) | (b >> (8 - n))
+}
+
+/// SubBytes: the affine map of the inverse, computed without a table.
+priv fn aes_sbox(x: u8) -> u8 {
+    let s = aes_ginv(x)
+    s ^ aes_rotl8(s, 1) ^ aes_rotl8(s, 2) ^ aes_rotl8(s, 3) ^ aes_rotl8(s, 4) ^ 0x63u8
+}
+
+/// Inverse SubBytes.
+priv fn aes_inv_sbox(y: u8) -> u8 {
+    let s = aes_rotl8(y, 1) ^ aes_rotl8(y, 3) ^ aes_rotl8(y, 6) ^ 0x05u8
+    aes_ginv(s)
+}
+
+/// Round constants for AES-256 key expansion (Rcon[1..=7]).
+priv fn aes_rcon(i: u64) -> u8 {
+    let t: [u8; 8] = [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40]
+    t[i]
+}
+
+/// Expands a 32-byte key into 15 round keys of 16 bytes (FIPS 197 §5.2).
+pub fn aes256_expand(key: [u8; 32]) -> [u8; 240] {
+    let rk: [u8; 240] = [0; 240]
+    for i in 0..32 {
+        rk[i] = key[i]
+    }
+    for word in 8..60 {
+        let base: u64 = 4 * (word - 1)
+        let t0: u8 = rk[base]
+        let t1: u8 = rk[base + 1]
+        let t2: u8 = rk[base + 2]
+        let t3: u8 = rk[base + 3]
+        if word % 8 == 0 {
+            let u0: u8 = aes_sbox(t1) ^ aes_rcon(word / 8)
+            let u1: u8 = aes_sbox(t2)
+            let u2: u8 = aes_sbox(t3)
+            let u3: u8 = aes_sbox(t0)
+            t0 = u0
+            t1 = u1
+            t2 = u2
+            t3 = u3
+        } else if word % 8 == 4 {
+            t0 = aes_sbox(t0)
+            t1 = aes_sbox(t1)
+            t2 = aes_sbox(t2)
+            t3 = aes_sbox(t3)
+        }
+        let prev: u64 = 4 * (word - 8)
+        rk[4 * word] = rk[prev] ^ t0
+        rk[4 * word + 1] = rk[prev + 1] ^ t1
+        rk[4 * word + 2] = rk[prev + 2] ^ t2
+        rk[4 * word + 3] = rk[prev + 3] ^ t3
+    }
+    rk
+}
+
+priv fn aes_add_round_key(s: [u8; 16], rk: [u8; 240], round: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = s[i] ^ rk[16 * round + i]
+    }
+    out
+}
+
+/// Column-major state: byte `r + 4c` is row `r`, column `c`.
+priv fn aes_shift_rows(s: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r + 4 * c] = s[r + 4 * ((c + r) % 4)]
+        }
+    }
+    out
+}
+
+priv fn aes_inv_shift_rows(s: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r + 4 * ((c + r) % 4)] = s[r + 4 * c]
+        }
+    }
+    out
+}
+
+priv fn aes_mix_columns(s: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for c in 0..4 {
+        let a0 = s[4 * c]
+        let a1 = s[4 * c + 1]
+        let a2 = s[4 * c + 2]
+        let a3 = s[4 * c + 3]
+        out[4 * c] = aes_gmul(a0, 2) ^ aes_gmul(a1, 3) ^ a2 ^ a3
+        out[4 * c + 1] = a0 ^ aes_gmul(a1, 2) ^ aes_gmul(a2, 3) ^ a3
+        out[4 * c + 2] = a0 ^ a1 ^ aes_gmul(a2, 2) ^ aes_gmul(a3, 3)
+        out[4 * c + 3] = aes_gmul(a0, 3) ^ a1 ^ a2 ^ aes_gmul(a3, 2)
+    }
+    out
+}
+
+priv fn aes_inv_mix_columns(s: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for c in 0..4 {
+        let a0 = s[4 * c]
+        let a1 = s[4 * c + 1]
+        let a2 = s[4 * c + 2]
+        let a3 = s[4 * c + 3]
+        out[4 * c] = aes_gmul(a0, 14) ^ aes_gmul(a1, 11) ^ aes_gmul(a2, 13) ^ aes_gmul(a3, 9)
+        out[4 * c + 1] = aes_gmul(a0, 9) ^ aes_gmul(a1, 14) ^ aes_gmul(a2, 11) ^ aes_gmul(a3, 13)
+        out[4 * c + 2] = aes_gmul(a0, 13) ^ aes_gmul(a1, 9) ^ aes_gmul(a2, 14) ^ aes_gmul(a3, 11)
+        out[4 * c + 3] = aes_gmul(a0, 11) ^ aes_gmul(a1, 13) ^ aes_gmul(a2, 9) ^ aes_gmul(a3, 14)
+    }
+    out
+}
+
+priv fn aes_sub_bytes(s: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = aes_sbox(s[i])
+    }
+    out
+}
+
+priv fn aes_inv_sub_bytes(s: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = aes_inv_sbox(s[i])
+    }
+    out
+}
+
+/// Encrypts one 16-byte block with expanded round keys `rk`.
+pub fn aes256_encrypt_block(rk: [u8; 240], block: [u8; 16]) -> [u8; 16] {
+    let s = aes_add_round_key(block, rk, 0)
+    for round in 1..14 {
+        s = aes_sub_bytes(s)
+        s = aes_shift_rows(s)
+        s = aes_mix_columns(s)
+        s = aes_add_round_key(s, rk, round)
+    }
+    s = aes_sub_bytes(s)
+    s = aes_shift_rows(s)
+    aes_add_round_key(s, rk, 14)
+}
+
+/// Decrypts one 16-byte block with expanded round keys `rk` (FIPS 197 §5.3).
+pub fn aes256_decrypt_block(rk: [u8; 240], block: [u8; 16]) -> [u8; 16] {
+    let s = aes_add_round_key(block, rk, 14)
+    for k in 0..13 {
+        let round: u64 = 13 - k
+        s = aes_inv_shift_rows(s)
+        s = aes_inv_sub_bytes(s)
+        s = aes_add_round_key(s, rk, round)
+        s = aes_inv_mix_columns(s)
+    }
+    s = aes_inv_shift_rows(s)
+    s = aes_inv_sub_bytes(s)
+    aes_add_round_key(s, rk, 0)
+}
+
+/// CBC encryption with PKCS#7 padding. The output is always a multiple of 16 bytes and longer
+/// than the input (a full padding block is added when the input is already aligned).
+pub fn aes256_cbc_encrypt(key: [u8; 32], iv: [u8; 16], plaintext: [u8]) -> Vec<u8> {
+    let rk = aes256_expand(key)
+    let pad: u64 = 16 - (plaintext.len % 16)
+    let total: u64 = plaintext.len + pad
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let prev: [u8; 16] = iv
+    let block: [u8; 16] = [0; 16]
+    let blocks: u64 = total / 16
+    for b in 0..blocks {
+        for i in 0..16 {
+            let idx: u64 = 16 * b + i
+            if idx < plaintext.len {
+                block[i] = plaintext[idx]
+            } else {
+                block[i] = pad.to_u8()
+            }
+            block[i] = block[i] ^ prev[i]
+        }
+        prev = aes256_encrypt_block(rk, block)
+        for i in 0..16 {
+            out.push(prev[i])
+        }
+    }
+    out
+}
+
+/// CBC decryption with PKCS#7 unpadding. Fails `BadLength` unless the input is a non-empty
+/// multiple of 16 bytes, and `BadPadding` when the padding is not exactly valid. The padding
+/// check reads every byte of the last block and makes one decision at the end, with no early
+/// exit. Verify the MAC before calling this.
+pub fn aes256_cbc_decrypt(key: [u8; 32], iv: [u8; 16], ciphertext: [u8]) -> Vec<u8> fails { AesError } {
+    if ciphertext.len == 0 || ciphertext.len % 16 != 0 {
+        fail AesError.BadLength
+    }
+    let rk = aes256_expand(key)
+    let blocks: u64 = ciphertext.len / 16
+    let plain: Vec<u8> = Vec.with_capacity(ciphertext.len)
+    let prev: [u8; 16] = iv
+    let cur: [u8; 16] = [0; 16]
+    for b in 0..blocks {
+        for i in 0..16 {
+            cur[i] = ciphertext[16 * b + i]
+        }
+        let dec = aes256_decrypt_block(rk, cur)
+        for i in 0..16 {
+            plain.push(dec[i] ^ prev[i])
+        }
+        prev = cur
+    }
+    // Padding check without secret-dependent branches. `last` is the pad length claimed by the
+    // final byte. A pad length outside 1..=16 is replaced by 16 and reported through `bad_len`.
+    let last: i64 = plain[plain.len() - 1].to_i64()
+    let too_small: i64 = ((last - 1) >> 63) & 1
+    let too_big: i64 = ((16 - last) >> 63) & 1
+    let bad_len: i64 = too_small | too_big
+    let n: i64 = last ^ ((last ^ 16) & (0 - bad_len))
+    let bad: u8 = 0
+    for i in 0..16 {
+        let d: i64 = i.to_i64() + n - 16
+        let in_pad: u8 = (1 - ((d >> 63) & 1)).to_u8()
+        let mask: u8 = 0u8.wrapping_sub(in_pad)
+        bad = bad | (mask & (plain[plain.len() - 16 + i] ^ n.to_u8()))
+    }
+    if bad_len != 0 || bad != 0 {
+        fail AesError.BadPadding
+    }
+    let n_len: u64 = n.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(plain.len() - n_len)
+    for i in 0..(plain.len() - n_len) {
+        out.push(plain[i])
+    }
+    out
+}
