@@ -1,0 +1,208 @@
+/// The decrypt step: one payload of a stanza becomes events, store writes and sender keys.
+///
+/// The payload kinds are `pkmsg` (starts a session), `msg` (pairwise), `skmsg` (group), and `plaintext`
+/// (not encrypted). Pairwise payloads run before group payloads, so a sender-key distribution in the same
+/// stanza applies first.
+namespace wa_inbound;
+
+/// What one payload did.
+@derive(Copy)
+priv enum Step {
+    /// Decrypted and applied.
+    Done,
+    /// Decrypted before: skipped, with no event.
+    Duplicate,
+    /// Not decrypted. `reason` is the retry reason, 0 when there is none.
+    Failed { reason: u64 },
+}
+
+/// The stanza facts the decrypt step needs.
+priv struct Ctx {
+    chat_id: str,
+    sender_id: str,
+    message_id: str,
+    from_me: bool,
+    timestamp_s: i64,
+    push_name: str,
+    is_group: bool,
+    /// The pairwise Signal address of the author.
+    address: str,
+    /// The other form of that address, which a session may still sit under.
+    alt: Option<str>,
+}
+
+/// The envelope that `wa_events.decode_live` reads.
+priv fn envelope_of(c: Ctx) -> wa_events.Envelope {
+    wa_events.Envelope {
+        chat_id: c.chat_id.clone(),
+        sender_id: c.sender_id.clone(),
+        message_id: c.message_id.clone(),
+        from_me: c.from_me,
+        timestamp_s: c.timestamp_s,
+        push_name: c.push_name.clone(),
+        is_group: c.is_group,
+    }
+}
+
+/// The stored session bytes at `address`, without decoding them.
+priv fn session_bytes_of(w: Work, address: str) -> Option<Vec<u8>> {
+    for r in w.commit.sessions {
+        if r.address == address { return .Some(r.data.clone()) }
+    }
+    .None
+}
+
+/// Applies one decoded payload: its sender-key distributions first, so a group message in the same stanza can
+/// use them, then its events, media, history and app state keys.
+priv fn apply_output(mut w: Work, c: Ctx, body: [u8], padded: bool) -> Step needs { wa_store.Store } fails { InboundError } {
+    let out: wa_events.Output = wa_events.decode_live(envelope_of(c), body, padded)
+    for skd in out.sender_keys {
+        if !wa_events.is_group_jid(skd.group_id) { continue }
+        let key: wa_store.SenderKeyId = wa_store.SenderKeyId { group_id: skd.group_id.clone(), sender_id: skd.sender_id.clone() }
+        ensure_sender_key(mut w, key.clone())?
+        let base: wa_signal.SignalSenderKeyRecord = match sender_key_of(w, key) {
+            .Some(r) => r,
+            .None => wa_signal.SignalSenderKeyRecord { states: [] },
+        }
+        let processed = try wa_signal.signal_group_process_distribution(move base, skd.data.view_of())
+        match move processed {
+            .Ok(next) => put_sender_key(mut w, move key, wa_signal.SignalSenderKeyRecord.to_bytes(next)),
+            .Err(e) => return Step.Failed { reason: reason_of(e) },
+        }
+    }
+    for f in out.faults {
+        if f == wa_events.Fault.NoHistoryPayload { w.history_seen = true }
+    }
+    if out.history.len() > 0 { w.history_seen = true }
+    for k in out.app_state_keys {
+        w.commit.app_state_keys.push(wa_store.AppStateKey { key_id: k.key_id.clone(), data: k.key_data.clone() })
+    }
+    w.events.append_move(out.events)
+    w.media.append_move(out.media)
+    w.history.append_move(out.history)
+    Step.Done
+}
+
+/// Decrypts a `pkmsg`, a message that starts a session.
+///
+/// An identity key that differs from the stored one is accepted and replaces it, as whatsapp-rust's
+/// `accept_received_identity` does. A session built from a one-time pre-key consumes that pre-key. A pre-key
+/// message on an existing session that uses the same base key does not consume anything.
+priv fn decrypt_prekey(mut w: Work, c: Ctx, body: [u8], creds: wa_store.Credentials, random: [u8; 32]) -> Step needs { wa_store.Store } fails { InboundError } {
+    let peeked = try wa_signal.signal_peek_prekey(body)
+    let hdr: wa_signal.SignalPreKeyHeader = match move peeked {
+        .Ok(h) => h,
+        .Err(e) => return Step.Failed { reason: reason_of(e) },
+    }
+    if hdr.signed_pre_key_id != creds.signed_prekey_id { return Step.Failed { reason: 3 } }
+    let local: wa_signal.CurveKeyPair = match identity_pair(creds) {
+        .Some(p) => p,
+        .None => return Step.Failed { reason: 0 },
+    }
+    let spk: wa_signal.CurveKeyPair = match signed_pair(creds) {
+        .Some(p) => p,
+        .None => return Step.Failed { reason: 0 },
+    }
+    ensure_address(mut w, c.address)?
+    let stored: Option<Vec<u8>> = identity_of(w, c.address)
+    let changed: bool = match stored {
+        .Some(k) => !same_key(k.view_of(), hdr.identity),
+        .None => false,
+    }
+    let existing: Option<wa_signal.SignalSession> = .None
+    if !changed { existing = session_of(w, c.address) }
+    let is_new: bool = match existing {
+        .Some(s) => s.base_key != hdr.base_key,
+        .None => true,
+    }
+    let opk: Option<wa_signal.CurveKeyPair> = .None
+    if hdr.pre_key_id is .Some(pid) {
+        ensure_prekey(mut w, pid)?
+        if prekey_of(w, pid) is .Some(pk) {
+            opk = pair_of(pk.public_key.view_of(), pk.private_key.view_of())
+        }
+    }
+    let received = try wa_signal.signal_receive_prekey(move existing, body, local, creds.registration_id, spk, opk, random)
+    match move received {
+        .Ok((session, plaintext)) => {
+            put_session(mut w, c.address.clone(), wa_signal.SignalSession.to_bytes(session))
+            if changed || stored is .None {
+                put_identity(mut w, c.address.clone(), vec_of(hdr.identity))
+            }
+            if is_new {
+                if hdr.pre_key_id is .Some(pid) { consume_prekey(mut w, pid) }
+            }
+            apply_output(mut w, c, plaintext.view_of(), true)?
+        },
+        .Err(e) => {
+            if e == wa_signal.SignalError.Duplicate { return Step.Duplicate }
+            Step.Failed { reason: reason_of(e) }
+        },
+    }
+}
+
+/// Decrypts a `msg`, a message on an established session.
+///
+/// When only the other address form holds a session, that session moves to the chosen form. This happens
+/// once, for this device only.
+priv fn decrypt_msg(mut w: Work, c: Ctx, body: [u8], random: [u8; 32]) -> Step needs { wa_store.Store } fails { InboundError } {
+    ensure_address(mut w, c.address)?
+    if c.alt is .Some(alt) {
+        ensure_address(mut w, alt)?
+        if session_of(w, c.address).is_none() {
+            let moved: Option<Vec<u8>> = session_bytes_of(w, alt)
+            match move moved {
+                .Some(b) => {
+                    remove_session(mut w, alt.clone())
+                    put_session(mut w, c.address.clone(), move b)
+                },
+                .None => (),
+            }
+        }
+    }
+    let session: wa_signal.SignalSession = match session_of(w, c.address) {
+        .Some(s) => s,
+        .None => return Step.Failed { reason: 1 },
+    }
+    let decrypted = try wa_signal.signal_decrypt(move session, body, random)
+    match move decrypted {
+        .Ok((next, plaintext)) => {
+            put_session(mut w, c.address.clone(), wa_signal.SignalSession.to_bytes(next))
+            apply_output(mut w, c, plaintext.view_of(), true)?
+        },
+        .Err(e) => {
+            if e == wa_signal.SignalError.Duplicate { return Step.Duplicate }
+            Step.Failed { reason: reason_of(e) }
+        },
+    }
+}
+
+/// Decrypts a `skmsg`, a group message, with the sender key of this group and author.
+priv fn decrypt_group(mut w: Work, c: Ctx, body: [u8]) -> Step needs { wa_store.Store } fails { InboundError } {
+    let key: wa_store.SenderKeyId = wa_store.SenderKeyId { group_id: c.chat_id.clone(), sender_id: c.sender_id.clone() }
+    ensure_sender_key(mut w, key.clone())?
+    let record: wa_signal.SignalSenderKeyRecord = match sender_key_of(w, key) {
+        .Some(r) => r,
+        .None => return Step.Failed { reason: 1 },
+    }
+    let decrypted = try wa_signal.signal_group_decrypt(move record, body)
+    match move decrypted {
+        .Ok((next, plaintext)) => {
+            put_sender_key(mut w, move key, wa_signal.SignalSenderKeyRecord.to_bytes(next))
+            apply_output(mut w, c, plaintext.view_of(), true)?
+        },
+        .Err(e) => {
+            if e == wa_signal.SignalError.Duplicate { return Step.Duplicate }
+            Step.Failed { reason: reason_of(e) }
+        },
+    }
+}
+
+/// Applies one payload of the stanza, by its kind. An unknown kind fails without a retry reason.
+priv fn apply_payload(mut w: Work, c: Ctx, kind: str, body: [u8], creds: wa_store.Credentials, random: [u8; 32]) -> Step needs { wa_store.Store } fails { InboundError } {
+    if kind == "pkmsg" { return decrypt_prekey(mut w, c, body, creds, random)? }
+    if kind == "msg" { return decrypt_msg(mut w, c, body, random)? }
+    if kind == "skmsg" { return decrypt_group(mut w, c, body)? }
+    if kind == "plaintext" { return apply_output(mut w, c, body, false)? }
+    Step.Failed { reason: 0 }
+}

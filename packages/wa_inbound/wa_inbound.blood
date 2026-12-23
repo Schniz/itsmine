@@ -41,5 +41,232 @@ pub struct Fresh {
 /// Fails `InboundError` only when no reply can be built (no `id` or `from`) or when the store fails.
 /// In that case nothing is acknowledged, so the server redelivers the stanza.
 pub fn handle_message(node: wa_binary.Node, me: Me, fresh: Fresh) -> Outcome needs { wa_store.Store } fails { InboundError } {
-    fail InboundError { message: "handle_message: not implemented" }
+    if fresh.random.len() < FRESH_BYTES {
+        fail InboundError { message: "fresh randomness holds fewer than 512 bytes" }
+    }
+    let id: str = required(node, "id")?
+    let from_attr: str = required(node, "from")?
+    let me_id: str = me.jid.clone()
+    let me_pn: wa_binary.Jid = match wa_binary.Jid.parse(me.jid) {
+        .Some(j) => j,
+        .None => fail InboundError { message: "own JID does not parse" },
+    }
+    let me_lid: Option<wa_binary.Jid> = jid_of(me.lid)
+    if node.tag != "message" && node.tag != "status" {
+        return ack_only(node, me_id, 489)
+    }
+    let participant_attr: str = attr_or(node, "participant")
+    let recipient_attr: str = attr_or(node, "recipient")
+    let participant: Option<wa_binary.Jid> = jid_of(participant_attr)
+    let recipient: Option<wa_binary.Jid> = jid_of(recipient_attr)
+    if (participant_attr.len() > 0 && participant.is_none()) || (recipient_attr.len() > 0 && recipient.is_none()) {
+        return ack_only(node, me_id, 500)
+    }
+    let from: wa_binary.Jid = match jid_of(from_attr) {
+        .Some(j) => j,
+        .None => return ack_only(node, me_id, 500),
+    }
+    let is_status_list: bool = from.server == wa_binary.Server.Broadcast && from.user == "status"
+    let is_group: bool = from.server == wa_binary.Server.Group
+    let is_newsletter: bool = from.server == wa_binary.Server.Newsletter
+    if node.tag == "status" && !is_status_list && !is_group && !is_newsletter {
+        return ack_only(node, me_id, 487)
+    }
+    let route: Route = match route_of(move from, move participant, move recipient, me_pn, me_lid) {
+        .Some(r) => r,
+        .None => return ack_only(node, me_id, 500),
+    }
+    let ts: i64 = timestamp_of(attr_or(node, "t"))
+    if has_unavailable(node) {
+        let excluded: str = excluded_unavailable(node)
+        let stubs: Vec<connector.Event> = []
+        if excluded.len() > 0 {
+            stubs.push(stub_event(route.chat.to_non_ad().to_text(), route.author.to_text(), id.clone(), route.from_me, ts, []))
+        }
+        return Outcome { events: stubs, changes: wa_store.Commit {}, replies: [ack_node(node, me_id, 0)], media: [], history: [] }
+    }
+    let payloads: Vec<Payload> = match payloads_of(node) {
+        .Some(p) => p,
+        .None => return ack_only(node, me_id, 487),
+    }
+    if payloads.len() == 0 { return ack_only(node, me_id, 487) }
+    for p in payloads {
+        if p.kind == "msmsg" { return ack_only(node, me_id, 495) }
+        if is_newsletter && p.kind != "plaintext" { return ack_only(node, me_id, 487) }
+    }
+    let chat_text: str = route.chat.to_non_ad().to_text()
+    let author_text: str = route.author.to_text()
+    let stanza_rows: Vec<wa_store.LidMapping> = mappings_of(node, route.author)
+    let creds: wa_store.Credentials = own_credentials()?
+    let rows: Vec<wa_store.LidMapping> = stanza_rows.clone()
+    if has_pairwise(payloads) {
+        rows.append_move(stored_mappings(route.author)?)
+    }
+    let (address, alt) = addresses_of(route.author, rows)
+    let ctx: Ctx = Ctx {
+        chat_id: chat_text.clone(),
+        sender_id: author_text.clone(),
+        message_id: id.clone(),
+        from_me: route.from_me,
+        timestamp_s: ts,
+        push_name: attr_or(node, "notify"),
+        is_group: is_group,
+        address: address,
+        alt: alt,
+    }
+    let w: Work = work_new()
+    let registration: u32 = creds.registration_id
+    let failed: bool = false
+    let applied: bool = false
+    let reason: u64 = 0
+    let incoming: u64 = 0
+    let failed_body: Vec<u8> = []
+    for pass in 0u64..2u64 {
+        for i in 0u64..payloads.len() {
+            if (payloads[i].kind == "skmsg") != (pass == 1u64) { continue }
+            if failed { continue }
+            if payloads[i].count > incoming { incoming = payloads[i].count }
+            let random: [u8; 32] = block_at(fresh.random.view_of(), 32u64 * i)
+            let step: Step = apply_payload(mut w, ctx, payloads[i].kind, payloads[i].body.view_of(), creds, random)?
+            match step {
+                Step.Done => { applied = true },
+                Step.Duplicate => (),
+                Step.Failed { reason: r } => {
+                    failed = true
+                    reason = r
+                    failed_body = payloads[i].body.clone()
+                },
+            }
+        }
+    }
+    if failed {
+        let retry_count: u64 = incoming + 1
+        if retry_count > MAX_RETRIES {
+            // No retry is left, so the message is kept as a stub instead of being lost.
+            let stubs: Vec<connector.Event> = []
+            stubs.push(stub_event(ctx.chat_id.clone(), ctx.sender_id.clone(), ctx.message_id.clone(), ctx.from_me, ctx.timestamp_s, failed_body))
+            return Outcome { events: stubs, changes: wa_store.Commit { lid_mappings: stanza_rows }, replies: [ack_node(node, me_id, 0)], media: [], history: [] }
+        }
+        let status: bool = is_status_list
+        if retry_count > 1 {
+            let bundle = retry_bundle(creds, block_at(fresh.random.view_of(), 256u64), me.account_identity.clone())?
+            let prekeys: Vec<wa_store.PreKey> = []
+            prekeys.push(bundle.1)
+            let receipt: wa_binary.Node = retry_node(node, retry_count, reason, registration, status, .Some(bundle.2))
+            return Outcome { events: [], changes: wa_store.Commit { credentials: .Some(bundle.0), prekeys: prekeys, lid_mappings: stanza_rows }, replies: [receipt], media: [], history: [] }
+        }
+        let receipt: wa_binary.Node = retry_node(node, retry_count, reason, registration, status, .None)
+        return Outcome { events: [], changes: wa_store.Commit { lid_mappings: stanza_rows }, replies: [receipt], media: [], history: [] }
+    }
+    if !applied {
+        // Every payload was a duplicate: ack, and apply nothing.
+        return Outcome { events: [], changes: wa_store.Commit { lid_mappings: stanza_rows }, replies: [ack_node(node, me_id, 487)], media: [], history: [] }
+    }
+    let replies: Vec<wa_binary.Node> = []
+    if is_newsletter {
+        replies.push(ack_node(node, me_id, 0))
+    } else {
+        let kind: str = "inactive"
+        if attr_or(node, "category") == "peer" {
+            kind = "peer_msg"
+        } else if route.from_me {
+            kind = "sender"
+        }
+        let listed: bool = route.chat.server == wa_binary.Server.Group || route.chat.server == wa_binary.Server.Broadcast
+        let receipt_participant: str = if listed { author_text.clone() } else { participant_attr.clone() }
+        replies.push(receipt_node(id, kind, chat_text, is_user(route.chat), author_text, receipt_participant, is_status_list))
+        if w.history_seen {
+            replies.push(receipt_node(id, "hist_sync", chat_text, false, "", "", false))
+        }
+    }
+    w.commit.lid_mappings = stanza_rows
+    Outcome { events: w.events, changes: w.commit, replies: replies, media: w.media, history: w.history }
+}
+
+/// The number of random bytes the caller supplies: one 32-byte block per payload, then one for a retry key.
+priv const FRESH_BYTES: u64 = 512
+
+/// Retries before a message is given up on. Baileys' `maxMsgRetryCount`.
+priv const MAX_RETRIES: u64 = 5
+
+/// An outcome that acks and changes nothing.
+priv fn ack_only(node: wa_binary.Node, me_id: str, error: u64) -> Outcome {
+    Outcome { events: [], changes: wa_store.Commit {}, replies: [ack_node(node, me_id, error)], media: [], history: [] }
+}
+
+/// A message this package cannot decrypt or show, kept as a kind "other" stub, with its raw bytes when it has any.
+priv fn stub_event(move chat_id: str, move sender_id: str, move message_id: str, from_me: bool, timestamp_s: i64, move raw: Vec<u8>) -> connector.Event {
+    connector.Event.Message(connector.Message { id: message_id, chat_id: chat_id, sender_id: sender_id, from_me: from_me, timestamp_s: timestamp_s, kind: "other", text: "", target_id: "", raw: raw })
+}
+
+/// The timestamp of a stanza in seconds. 0 when it has none, or when it does not parse.
+priv fn timestamp_of(text: str) -> i64 {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    match move parsed {
+        .Some(v) => wa_events.secs(v),
+        .None => 0,
+    }
+}
+
+/// Whether a stanza carries an `<unavailable>` child: a placeholder for a message the server withholds.
+priv fn has_unavailable(node: wa_binary.Node) -> bool {
+    node.child("unavailable").is_some()
+}
+
+/// Whether `kind` is a placeholder type that the device shows without asking the phone. Baileys'
+/// `EXCLUDED_PLACEHOLDER_UNAVAILABLE_TYPES`.
+priv fn is_excluded_type(kind: str) -> bool {
+    kind == "sender_drop" || kind == "acp_unavailable_fanout" || kind == "bot_unavailable_fanout" || kind == "hosted" || kind == "hosted_unavailable_fanout" || kind == "view_once_unavailable_fanout" || kind == "view_once"
+}
+
+/// The placeholder type of the stanza's `<unavailable>` child, when the device shows it. "" otherwise.
+/// Baileys' `getExcludedUnavailableType`.
+priv fn excluded_unavailable(node: wa_binary.Node) -> str {
+    for i in 0u64..node.child_count() {
+        let .Some(c) = node.child_at(i) else { continue }
+        if c.tag != "unavailable" { continue }
+        let kind: str = attr_or(c, "type")
+        if is_excluded_type(kind) { return kind }
+        if attr_or(c, "hosted") == "true" { return "hosted" }
+        if c.child("bot").is_some() { return "bot_unavailable_fanout" }
+        return ""
+    }
+    ""
+}
+
+/// Whether a payload is a pairwise message, which needs the author's stored LID mapping.
+priv fn has_pairwise(payloads: Vec<Payload>) -> bool {
+    for p in payloads {
+        if p.kind == "pkmsg" || p.kind == "msg" { return true }
+    }
+    false
+}
+
+/// The LID mappings the store holds for the author: its phone number's LID, or its LID's phone number.
+priv fn stored_mappings(author: wa_binary.Jid) -> Vec<wa_store.LidMapping> needs { wa_store.Store } fails { InboundError } {
+    if author.server == wa_binary.Server.Pn {
+        let found: wa_store.Found = lookup(wa_store.Lookup { phone_numbers: [account_text(author.user, wa_binary.Server.Pn)] })?
+        return found.lid_mappings
+    }
+    if author.server == wa_binary.Server.Lid {
+        let found: wa_store.Found = lookup(wa_store.Lookup { lids: [account_text(author.user, wa_binary.Server.Lid)] })?
+        return found.lid_mappings
+    }
+    []
+}
+
+/// The fresh key bundle of a retry receipt. It makes one new one-time pre-key from `random`, takes the next
+/// pre-key ID for it, and returns the credentials with that ID used, the pre-key to store, and the `keys` node.
+priv fn retry_bundle(move creds: wa_store.Credentials, random: [u8; 32], move account: Vec<u8>) -> (wa_store.Credentials, wa_store.PreKey, wa_binary.Node) fails { InboundError } {
+    let pair: wa_signal.CurveKeyPair = wa_signal.signal_one_time_pre_key_from_random(random)
+    let signed_public: [u8; 32] = match key32(creds.signed_prekey_public.view_of()) {
+        .Some(k) => k,
+        .None => fail InboundError { message: "signed pre-key is not 32 bytes" },
+    }
+    let prekey_id: u32 = creds.next_prekey_id
+    let prekey: wa_store.PreKey = wa_store.PreKey { id: prekey_id, public_key: vec_of(pair.public), private_key: vec_of(pair.private) }
+    let keys: wa_binary.Node = keys_node(creds.identity_public.clone(), prekey_id, vec_of(wa_signal.curve_public_to_wire(pair.public)), creds.signed_prekey_id, vec_of(wa_signal.curve_public_to_wire(signed_public)), creds.signed_prekey_signature.clone(), account)
+    let next: wa_store.Credentials = creds
+    next.next_prekey_id = prekey_id + 1
+    (next, prekey, keys)
 }

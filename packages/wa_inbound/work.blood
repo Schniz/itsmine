@@ -145,7 +145,7 @@ priv fn sender_key_index(list: Vec<wa_store.SenderKey>, key: wa_store.SenderKeyI
 
 /// Stores `data` at `address` in `list`, replacing any earlier record.
 priv fn put_record(mut list: Vec<wa_store.AddressRecord>, move address: str, move data: Vec<u8>) -> () {
-    let at: u64 = record_index(list, address.clone())
+    let at: u64 = record_index(list, address)
     if at < list.len() {
         list[at] = wa_store.AddressRecord { address: address, data: data }
     } else {
@@ -175,7 +175,7 @@ priv fn put_identity(mut w: Work, move address: str, move key: Vec<u8>) -> () {
 
 /// Stores the sender key record of `key`, replacing any earlier one.
 priv fn put_sender_key(mut w: Work, move key: wa_store.SenderKeyId, move data: Vec<u8>) -> () {
-    let at: u64 = sender_key_index(w.commit.sender_keys, key.clone())
+    let at: u64 = sender_key_index(w.commit.sender_keys, key)
     if at < w.commit.sender_keys.len() {
         w.commit.sender_keys[at] = wa_store.SenderKey { key: key, data: data }
     } else {

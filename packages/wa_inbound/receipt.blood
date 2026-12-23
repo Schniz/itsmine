@@ -31,7 +31,7 @@ priv fn ack_node(node: wa_binary.Node, me_id: str, error: u64) -> wa_binary.Node
     let attrs: Vec<wa_binary.Attr> = []
     attrs.push(attr("id", attr_or(node, "id")))
     attrs.push(attr("to", attr_or(node, "from")))
-    attrs.push(attr("class", node.tag.clone()))
+    attrs.push(attr("class", node.tag))
     if error > 0 { attrs.push(attr("error", "${error}")) }
     copy_attr(mut attrs, node, "participant")
     copy_attr(mut attrs, node, "recipient")
