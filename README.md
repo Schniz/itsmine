@@ -114,5 +114,4 @@ curl -sS http://127.0.0.1:8765/mcp \
 ## Limits
 
 - WhatsApp is receive-only and has not been verified against a paired account yet. It prints a QR code on stdout when it needs pairing. Contacts and labels sync is not implemented.
-- No pairing step yet. The QR code is not printed.
 - Path checks compare normalized strings. Symlinks and case-insensitive file systems are not resolved, so two spellings of one file can pass.
