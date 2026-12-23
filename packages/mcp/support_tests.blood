@@ -1,0 +1,105 @@
+/// Shared fixtures for the MCP tests: a fake catalog that echoes its arguments into its rows, so a
+/// test can see exactly what the tool passed, and request builders for [[respond]].
+namespace mcp;
+
+priv const TEST_TOKEN: str = "test-token-0123456789abcdef0123456789"
+
+priv layer FakeCatalog: connector.Catalog {
+    fn sources() -> Vec<str> fails { connector.CatalogError } {
+        ["wa-main", "wa-work"]
+    }
+
+    fn chats(source: str, contains: str, limit: u64) -> Vec<connector.Chat> fails { connector.CatalogError } {
+        if source != "wa-main" {
+            fail connector.CatalogError { message: "unknown source: ${source}" }
+        }
+        [connector.Chat { id: "111@g.us", name: "limit ${limit} contains ${contains}", is_group: true, last_message_s: 1700000100 }]
+    }
+
+    fn contacts(source: str, contains: str, limit: u64) -> Vec<connector.Contact> fails { connector.CatalogError } {
+        if source != "wa-main" {
+            fail connector.CatalogError { message: "unknown source: ${source}" }
+        }
+        [connector.Contact { id: "222@s.whatsapp.net", name: "limit ${limit} contains ${contains}", push_name: "Ana P" }]
+    }
+
+    fn messages(source: str, query: connector.MessageQuery) -> Vec<connector.StoredMessage> fails { connector.CatalogError } {
+        if source != "wa-main" {
+            fail connector.CatalogError { message: "unknown source: ${source}" }
+        }
+        let note: str = "chat=${query.chat_id} contains=${query.contains} since=${query.since_s} until=${query.until_s} limit=${query.limit}"
+        [
+            connector.StoredMessage {
+                id: "m1",
+                chat_id: "111@g.us",
+                chat_name: "Family",
+                sender_id: "222@s.whatsapp.net",
+                sender_name: "Ana",
+                from_me: false,
+                timestamp_s: 1700000200,
+                kind: "text",
+                text: note,
+                target_id: "",
+            },
+            connector.StoredMessage {
+                id: "m2",
+                chat_id: "111@g.us",
+                chat_name: "Family",
+                sender_id: "333@s.whatsapp.net",
+                sender_name: "Bo",
+                from_me: true,
+                timestamp_s: 1700000300,
+                kind: "text",
+                text: "say \"hi\"\nthen run it",
+                target_id: "m1",
+            },
+        ]
+    }
+}
+
+priv fn test_config() -> Config {
+    Config.new(TEST_TOKEN.clone())
+}
+
+/// A config whose only allowed browser origin is `origin`.
+priv fn config_with_origin(move origin: str) -> Config {
+    let base: Config = test_config()
+    let origins: Vec<str> = [origin]
+    Config { allowed_origins: origins, ..base }
+}
+
+priv fn good_auth() -> Option<str> {
+    .Some("Bearer ${TEST_TOKEN}")
+}
+
+priv fn request(move origin: Option<str>, move authorization: Option<str>) -> Request {
+    Request {
+        method: http.Method.Post,
+        origin,
+        authorization,
+        protocol_version: .None,
+        content_type: .Some("application/json"),
+    }
+}
+
+/// Sends `body` to [[respond]] under `config` and `req`.
+priv fn reply(config: Config, req: Request, body: str) -> http.Response needs { connector.Catalog } {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    respond(config, req, bytes.view_of())
+}
+
+/// A valid request: right token, no `Origin`, JSON media type.
+priv fn send(body: str) -> http.Response needs { connector.Catalog } {
+    reply(test_config(), request(.None, good_auth()), body)
+}
+
+priv fn body_of(move res: http.Response) -> str {
+    match move res.body {
+        http.Body.Text(s) => s,
+        _ => "",
+    }
+}
+
+priv fn call_tool_body(name: str, arguments: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${arguments}}}"
+}

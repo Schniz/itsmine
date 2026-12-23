@@ -1,0 +1,140 @@
+/// The endpoint's gates: bearer token, `Origin`, body size, and the config that must refuse to start.
+namespace mcp;
+
+priv const PING: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sources","arguments":{}}}"#
+
+test "a request with no Authorization header is 401 with a Bearer challenge" {
+    provide { FakeCatalog } {
+        let res = reply(test_config(), request(.None, .None), PING)
+        assert res.status == 401
+        assert res.headers.contains("WWW-Authenticate: Bearer")
+        assert body_of(res) == ""
+    }
+}
+
+test "a wrong bearer token is 401 and no tool runs" {
+    provide { FakeCatalog } {
+        let res = reply(test_config(), request(.None, .Some("Bearer nope-nope-nope-nope-nope-nope-nope")), PING)
+        assert res.status == 401
+        assert !body_of(res).contains("wa-main")
+    }
+}
+
+test "a token one byte short is 401" {
+    provide { FakeCatalog } {
+        let short: str = TEST_TOKEN[0..TEST_TOKEN.len() - 1]
+        assert reply(test_config(), request(.None, .Some("Bearer ${short}")), PING).status == 401
+    }
+}
+
+test "a token with extra bytes appended is 401" {
+    provide { FakeCatalog } {
+        assert reply(test_config(), request(.None, .Some("Bearer ${TEST_TOKEN}x")), PING).status == 401
+    }
+}
+
+test "the token alone, without the Bearer scheme, is 401" {
+    provide { FakeCatalog } {
+        assert reply(test_config(), request(.None, .Some(TEST_TOKEN)), PING).status == 401
+    }
+}
+
+test "a Basic scheme carrying the token is 401" {
+    provide { FakeCatalog } {
+        assert reply(test_config(), request(.None, .Some("Basic ${TEST_TOKEN}")), PING).status == 401
+    }
+}
+
+test "an oversized Authorization value is 401 without comparing it" {
+    provide { FakeCatalog } {
+        let long: std.bytes.Bytes = std.bytes.Bytes.new()
+        long.push_str("Bearer ")
+        for _ in 0..5000 {
+            long.push_byte(97)
+        }
+        let value: str = long.to_str() ?? ""
+        assert reply(test_config(), request(.None, .Some(value)), PING).status == 401
+    }
+}
+
+test "a missing token is checked before the body, so a bad body still gets 401" {
+    provide { FakeCatalog } {
+        assert reply(test_config(), request(.None, .None), "{not json").status == 401
+    }
+}
+
+test "a foreign browser origin is 403 even with the right token" {
+    provide { FakeCatalog } {
+        let res = reply(test_config(), request(.Some("https://evil.example"), good_auth()), PING)
+        assert res.status == 403
+        assert !body_of(res).contains("wa-main")
+    }
+}
+
+test "the literal null origin from a sandboxed page is 403" {
+    provide { FakeCatalog } {
+        assert reply(test_config(), request(.Some("null"), good_auth()), PING).status == 403
+    }
+}
+
+test "an origin is refused before the token is looked at" {
+    provide { FakeCatalog } {
+        assert reply(test_config(), request(.Some("https://evil.example"), .None), PING).status == 403
+    }
+}
+
+test "an origin on the allow list is accepted" {
+    provide { FakeCatalog } {
+        let cfg: Config = config_with_origin("http://localhost:6274")
+        assert reply(cfg, request(.Some("http://localhost:6274"), good_auth()), PING).status == 200
+    }
+}
+
+test "an allowed origin must match exactly, port and scheme included" {
+    provide { FakeCatalog } {
+        let cfg: Config = config_with_origin("http://localhost:6274")
+        assert reply(cfg, request(.Some("http://localhost:6275"), good_auth()), PING).status == 403
+        assert reply(cfg, request(.Some("https://localhost:6274"), good_auth()), PING).status == 403
+    }
+}
+
+test "a request body over max_body_bytes is 413 and not parsed" {
+    provide { FakeCatalog } {
+        let base: Config = test_config()
+        let cfg: Config = Config { max_body_bytes: 16, ..base }
+        let res = reply(cfg, request(.None, good_auth()), PING)
+        assert res.status == 413
+        assert body_of(res) == ""
+    }
+}
+
+test "a request body exactly at max_body_bytes is parsed" {
+    provide { FakeCatalog } {
+        let body: str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+        let base: Config = test_config()
+        let cfg: Config = Config { max_body_bytes: body.len(), ..base }
+        assert reply(cfg, request(.None, good_auth()), body).status == 200
+    }
+}
+
+test "validate refuses a missing token" {
+    let missing: Config = Config.new("")
+    assert (try Config.validate(missing)).is_err()
+}
+
+test "validate refuses a token shorter than MIN_TOKEN_BYTES" {
+    let short: Config = Config.new("0123456789")
+    assert (try Config.validate(short)).is_err()
+}
+
+test "validate accepts a long enough token on the defaults" {
+    let ok: Config = test_config()
+    assert (try Config.validate(ok)).is_ok()
+    assert ok.addr == http.LOOPBACK
+}
+
+test "validate refuses a zero limit" {
+    let base: Config = test_config()
+    let zero: Config = Config { max_connections: 0, ..base }
+    assert (try Config.validate(zero)).is_err()
+}

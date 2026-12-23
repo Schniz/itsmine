@@ -1,0 +1,63 @@
+/// The `http.App` adapter: routing, header extraction and the answer path, in memory and without a
+/// socket. The socket loop itself is exercised by the end-to-end run, not by unit tests.
+namespace mcp;
+
+priv fn app_headers(extra: str) -> str {
+    "Authorization: Bearer ${TEST_TOKEN}\r\nContent-Type: application/json\r\n${extra}"
+}
+
+test "a POST to the endpoint runs the protocol through the App layer" {
+    provide { FakeCatalog, McpApp(move test_config()) } {
+        let res = http.call(.Post, ENDPOINT, app_headers(""), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        assert res.status == 200
+        let text: str = body_of(res)
+        assert text.contains("\"result\":{}")
+        assert text.contains("\"id\":1")
+    }
+}
+
+test "a tool call through the App layer reaches the catalog" {
+    provide { FakeCatalog, McpApp(move test_config()) } {
+        let body = call_tool_body("list_sources", "{}")
+        let res = http.call(.Post, ENDPOINT, app_headers(""), body)
+        assert res.status == 200
+        assert body_of(res).contains("\"sources\":[\"wa-main\",\"wa-work\"]")
+    }
+}
+
+test "the App layer reads the Origin header and refuses a foreign page" {
+    provide { FakeCatalog, McpApp(move test_config()) } {
+        let res = http.call(.Post, ENDPOINT, app_headers("Origin: https://evil.example\r\n"), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        assert res.status == 403
+    }
+}
+
+test "the App layer refuses a POST with no token" {
+    provide { FakeCatalog, McpApp(move test_config()) } {
+        let res = http.call(.Post, ENDPOINT, "Content-Type: application/json\r\n", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        assert res.status == 401
+    }
+}
+
+test "the App layer answers GET on the endpoint with 405 and Allow POST" {
+    provide { FakeCatalog, McpApp(move test_config()) } {
+        let res = http.call(.Get, ENDPOINT, app_headers(""), "")
+        assert res.status == 405
+        assert res.headers.contains("Allow: POST")
+    }
+}
+
+test "the App layer answers any other path with 404" {
+    provide { FakeCatalog, McpApp(move test_config()) } {
+        let res = http.call(.Post, "/elsewhere", app_headers(""), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        assert res.status == 404
+    }
+}
+
+test "the App layer's notification answer is 202 with no body" {
+    provide { FakeCatalog, McpApp(move test_config()) } {
+        let res = http.call(.Post, ENDPOINT, app_headers(""), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        assert res.status == 202
+        assert body_of(res) == ""
+    }
+}

@@ -1,1 +1,7 @@
+/// Remote MCP server over Streamable HTTP (spec revision 2025-06-18), reading archived chats
+/// through `connector.Catalog`.
+///
+/// Layout: `config` (settings and their checks), `protocol` (the pure request -> response
+/// function: transport checks and JSON-RPC dispatch), `tools` (the tool list and its calls),
+/// `serve` (the socket loop and the `http.App` layer that adapts requests to `protocol`).
 namespace mcp;

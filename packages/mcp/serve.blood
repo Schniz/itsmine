@@ -1,0 +1,47 @@
+/// The socket loop and the `http.App` layer that adapts HTTP requests to [[respond]].
+namespace mcp;
+
+/// Path of the MCP endpoint. Only `POST` is routed here; `GET` and `DELETE` get `405`, which the
+/// spec allows when the server offers no SSE stream and no session to end.
+pub const ENDPOINT: str = "/mcp"
+
+/// The MCP endpoint as an `http.App`. It holds the config and reads the catalog per request.
+priv layer McpApp(move config: Config): http.App needs { connector.Catalog } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, ENDPOINT, 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        let transport: Request = Request {
+            method: req.method(),
+            origin: req.header("origin"),
+            authorization: req.header("authorization"),
+            protocol_version: req.header("mcp-protocol-version"),
+            content_type: req.header("content-type"),
+        }
+        respond(config, transport, req.body_bytes())
+    }
+}
+
+/// Serves the MCP endpoint on `config`'s address until the task scope around it is cancelled. A
+/// cancelled server stops at once; it does not drain. Refuses to start on an invalid config,
+/// including a missing or short bearer token.
+pub fn serve(move config: Config) needs { connector.Catalog, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConfigError, std.sys.IoError, http.RouteConflict } {
+    Config.validate(config)?
+    let port: u16 = config.port
+    let options: http.ServeOptions = http.ServeOptions {
+        addr: config.addr,
+        config: http.Config {
+            max_body: config.max_body_bytes,
+            idle_ms: config.request_timeout_ms,
+            write_ms: config.write_timeout_ms,
+        },
+        max_conns: config.max_connections,
+    }
+    provide { McpApp(move config) } {
+        http.serve_with(port, options, { _ => .Continue })?
+    }
+}

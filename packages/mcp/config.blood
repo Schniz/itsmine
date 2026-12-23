@@ -1,0 +1,77 @@
+/// Settings of the MCP server: where it listens, the bearer token that guards it, the browser
+/// origins it accepts, and the limits that bound one request.
+namespace mcp;
+
+/// Shortest bearer token accepted. `openssl rand -hex 16` gives 32 characters.
+pub const MIN_TOKEN_BYTES: u64 = 32
+
+/// Port used by [[Config.new]].
+pub const DEFAULT_PORT: u16 = 8765
+
+/// Why a [[Config]] cannot start a server.
+@derive(std.Eq, std.Show)
+pub enum ConfigError {
+    /// No bearer token. The endpoint serves private messages, so it never starts without one.
+    MissingToken,
+    /// The token is shorter than [[MIN_TOKEN_BYTES]].
+    TokenTooShort,
+    /// A limit that must be above zero is zero. `field` names it.
+    ZeroLimit { field: str },
+}
+
+/// Where the server listens and what it accepts.
+pub struct Config {
+    /// IPv4 address to bind, host byte order. [[Config.new]] sets loopback (127.0.0.1).
+    pub addr: u32,
+    pub port: u16,
+    /// Bearer token every request must present. Never logged, never echoed back.
+    pub token: str,
+    /// Exact `Origin` values a browser may send. A request with no `Origin` header did not come
+    /// from a browser page and is accepted; one with an `Origin` not listed here gets `403`.
+    pub allowed_origins: Vec<str>,
+    /// Largest accepted request body in bytes. A longer body gets `413`.
+    pub max_body_bytes: u64,
+    /// Connections held open at once. Excess connections wait or are refused by the reactor.
+    pub max_connections: u64,
+    /// How long a request may take to arrive whole, and how long an idle keep-alive connection
+    /// stays open.
+    pub request_timeout_ms: u64,
+    /// How long the peer may take to read one response.
+    pub write_timeout_ms: u64,
+}
+
+/// A loopback config on [[DEFAULT_PORT]] with no allowed origins and conservative limits.
+pub fn Config.new(move token: str) -> Config {
+    Config {
+        addr: http.LOOPBACK,
+        port: DEFAULT_PORT,
+        token,
+        allowed_origins: [],
+        max_body_bytes: 65536,
+        max_connections: 16,
+        request_timeout_ms: 10000,
+        write_timeout_ms: 10000,
+    }
+}
+
+/// Refuses a config that must not start the server.
+pub fn Config.validate(c: Config) fails { ConfigError } {
+    if c.token.len() == 0 {
+        fail ConfigError.MissingToken
+    }
+    if c.token.len() < MIN_TOKEN_BYTES {
+        fail ConfigError.TokenTooShort
+    }
+    if c.max_body_bytes == 0 {
+        fail ConfigError.ZeroLimit { field: "max_body_bytes" }
+    }
+    if c.max_connections == 0 {
+        fail ConfigError.ZeroLimit { field: "max_connections" }
+    }
+    if c.request_timeout_ms == 0 {
+        fail ConfigError.ZeroLimit { field: "request_timeout_ms" }
+    }
+    if c.write_timeout_ms == 0 {
+        fail ConfigError.ZeroLimit { field: "write_timeout_ms" }
+    }
+}

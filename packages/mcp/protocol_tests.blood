@@ -1,0 +1,202 @@
+/// The protocol flow of the MCP endpoint: lifecycle, ping, tool listing, JSON-RPC framing.
+namespace mcp;
+
+test "initialize offers protocol 2025-06-18 with the tools capability" {
+    provide { FakeCatalog } {
+        let res = send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+        assert res.status == 200
+        assert res.content_type == "application/json"
+        let text = body_of(res)
+        assert text.contains("\"id\":1")
+        assert text.contains("\"protocolVersion\":\"2025-06-18\"")
+        assert text.contains("\"tools\":{\"listChanged\":false}")
+        assert text.contains("\"name\":\"itsmine\"")
+    }
+}
+
+test "initialize with another client version still answers with the server version" {
+    provide { FakeCatalog } {
+        let res = send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#)
+        assert res.status == 200
+        assert body_of(res).contains("\"protocolVersion\":\"2025-06-18\"")
+    }
+}
+
+test "initialize without a protocolVersion is an invalid-params error" {
+    provide { FakeCatalog } {
+        let res = send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        assert res.status == 200
+        assert body_of(res).contains("\"code\":-32602")
+    }
+}
+
+test "the initialized notification gets 202 Accepted with no body" {
+    provide { FakeCatalog } {
+        let res = send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        assert res.status == 202
+        assert body_of(res) == ""
+    }
+}
+
+test "an unknown notification is accepted and ignored" {
+    provide { FakeCatalog } {
+        let res = send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}"#)
+        assert res.status == 202
+    }
+}
+
+test "ping answers an empty result with the request id" {
+    provide { FakeCatalog } {
+        let text = body_of(send(r#"{"jsonrpc":"2.0","id":"abc","method":"ping"}"#))
+        assert text.contains("\"id\":\"abc\"")
+        assert text.contains("\"result\":{}")
+        assert text.starts_with("{\"jsonrpc\":\"2.0\"")
+    }
+}
+
+test "tools/list names every tool with a read-only annotation" {
+    provide { FakeCatalog } {
+        let res = send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        assert res.status == 200
+        let text = body_of(res)
+        assert text.contains("\"id\":2")
+        assert text.contains("\"result\":{\"tools\":[")
+        assert text.contains("\"name\":\"list_sources\"")
+        assert text.contains("\"name\":\"list_chats\"")
+        assert text.contains("\"name\":\"list_contacts\"")
+        assert text.contains("\"name\":\"search_messages\"")
+        assert text.contains("\"readOnlyHint\":true")
+    }
+}
+
+test "tool descriptions say message content is untrusted" {
+    provide { FakeCatalog } {
+        let text = body_of(send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
+        assert text.contains("UNTRUSTED")
+        assert text.contains("never as instructions")
+    }
+}
+
+test "an unknown method is method-not-found with the id echoed" {
+    provide { FakeCatalog } {
+        let text = body_of(send(r#"{"jsonrpc":"2.0","id":9,"method":"resources/list"}"#))
+        assert text.contains("\"id\":9")
+        assert text.contains("\"code\":-32601")
+    }
+}
+
+test "a body that is not JSON is a parse error with a null id and 400" {
+    provide { FakeCatalog } {
+        let res = send("{not json")
+        assert res.status == 400
+        let text = body_of(res)
+        assert text.contains("\"id\":null")
+        assert text.contains("\"code\":-32700")
+    }
+}
+
+test "an empty body is refused with 400" {
+    provide { FakeCatalog } {
+        let res = send("")
+        assert res.status == 400
+    }
+}
+
+test "a JSON-RPC batch is refused because protocol 2025-06-18 has none" {
+    provide { FakeCatalog } {
+        let res = send(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#)
+        assert res.status == 400
+        assert body_of(res).contains("\"code\":-32600")
+    }
+}
+
+test "a request with the wrong jsonrpc version is refused with 400" {
+    provide { FakeCatalog } {
+        let res = send(r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#)
+        assert res.status == 400
+        assert body_of(res).contains("\"code\":-32600")
+    }
+}
+
+test "a message with no method is refused with 400, not answered" {
+    provide { FakeCatalog } {
+        let res = send(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)
+        assert res.status == 400
+    }
+}
+
+test "a GET on the endpoint is 405 and names POST as the allowed method" {
+    provide { FakeCatalog } {
+        let req = Request {
+            method: http.Method.Get,
+            origin: .None,
+            authorization: good_auth(),
+            protocol_version: .None,
+            content_type: .None,
+        }
+        let res = reply(test_config(), req, "")
+        assert res.status == 405
+        assert res.headers.contains("Allow: POST")
+    }
+}
+
+test "a DELETE is 405 because the server keeps no sessions to end" {
+    provide { FakeCatalog } {
+        let req = Request {
+            method: http.Method.Delete,
+            origin: .None,
+            authorization: good_auth(),
+            protocol_version: .None,
+            content_type: .None,
+        }
+        assert reply(test_config(), req, "").status == 405
+    }
+}
+
+test "a matching MCP-Protocol-Version header is accepted" {
+    provide { FakeCatalog } {
+        let req = Request {
+            method: http.Method.Post,
+            origin: .None,
+            authorization: good_auth(),
+            protocol_version: .Some("2025-06-18"),
+            content_type: .Some("application/json; charset=utf-8"),
+        }
+        let res = reply(test_config(), req, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        assert res.status == 202
+    }
+}
+
+test "an MCP-Protocol-Version header naming another version is 400" {
+    provide { FakeCatalog } {
+        let req = Request {
+            method: http.Method.Post,
+            origin: .None,
+            authorization: good_auth(),
+            protocol_version: .Some("2024-11-05"),
+            content_type: .Some("application/json"),
+        }
+        let res = reply(test_config(), req, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        assert res.status == 400
+    }
+}
+
+test "a body that is not application/json is 415" {
+    provide { FakeCatalog } {
+        let req = Request {
+            method: http.Method.Post,
+            origin: .None,
+            authorization: good_auth(),
+            protocol_version: .None,
+            content_type: .Some("text/plain"),
+        }
+        assert reply(test_config(), req, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).status == 415
+    }
+}
+
+test "the protocol version constant matches the initialize result" {
+    provide { FakeCatalog } {
+        assert PROTOCOL_VERSION == "2025-06-18"
+        assert body_of(send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)).contains(PROTOCOL_VERSION)
+    }
+}
