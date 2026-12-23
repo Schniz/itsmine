@@ -1,0 +1,29 @@
+# itsmine configuration. Copy to itsmine.toml (git-ignored) and edit.
+# Relative paths are resolved against the directory of this file.
+
+[mcp]
+# IPv4 address and port the MCP endpoint listens on. Optional. Default: 127.0.0.1:8765
+listen = "127.0.0.1:8765"
+
+# The bearer token: set exactly one of these two.
+# token_env names an environment variable that holds the token. Prefer this: the secret stays out of the file.
+token_env = "ITSMINE_MCP_TOKEN"
+# token = "..."  # a literal token, instead of token_env
+
+# Browser origins allowed to call the endpoint. Optional. Default: []
+# A request without an Origin header (a client, not a browser page) is always allowed.
+allowed_origins = []
+
+# One [[whatsapp]] table per account. At least one connector is required.
+[[whatsapp]]
+# Source name that MCP tools take. Only a-z, 0-9, _ and -. Unique across all connectors.
+name = "personal"
+
+# The archive (SQLite). Required.
+database = "data/personal.db"
+
+# The login state. Optional. Default: the database path with .session.db in place of .db.
+# session = "data/personal.session.db"
+
+# The media directory. Optional. Default: the database path with .media in place of .db.
+# media_dir = "data/personal.media"

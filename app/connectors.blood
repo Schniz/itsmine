@@ -1,0 +1,103 @@
+/// Connector runners. Every configured instance runs under `supervise`: when an attempt fails or
+/// stops, the error is logged and the attempt starts again after a delay that doubles from 1 s up
+/// to 60 s. A failing connector never takes the MCP server or the other connectors down.
+namespace itsmine;
+
+/// Why one connector attempt failed. `supervise` logs `message` and starts the attempt again.
+pub struct ConnectorError {
+    pub message: str,
+}
+
+/// First retry delay, in seconds.
+priv const FIRST_BACKOFF_S: u64 = 1
+
+/// Longest retry delay, in seconds.
+priv const MAX_BACKOFF_S: u64 = 60
+
+/// Nanoseconds in one second.
+priv const NS_PER_S: u64 = 1000000000
+
+/// The WhatsApp connector `name`, which is not implemented yet. It checks that its archive accepts
+/// writes (an empty batch), says so on stderr, and waits until its scope is cancelled.
+pub fn run_whatsapp(name: str, session: str) -> () needs { connector.Sink, std.tasks.Tasks, std.sys.Stdio } fails { connector.SinkError } {
+    let _ = connector.Sink.append([])?
+    std.sys.Stdio.eprintln("itsmine: whatsapp '${name}' (session ${session}): not implemented")
+    scope {
+        std.tasks.CancelToken.wait(std.tasks.scope_token())
+    }
+}
+
+/// What `with_archive` does once the archive is open.
+@derive(Copy)
+priv enum Step {
+    /// Only create the archive and apply its migrations.
+    Migrate,
+    /// Run the connector with the archive as its `connector.Sink`.
+    Run,
+}
+
+/// THE place that constructs `archive.Writer`. Opening the writer creates the archive file and
+/// applies its migrations. Kinds are matched here; a new kind is a new arm. A change to the
+/// writer's arguments is an edit to the `archive.Writer(...)` call below and nowhere else.
+priv fn with_archive(c: ConnectorConfig, step: Step) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+    match c {
+        .WhatsApp { config } => try {
+            provide { archive.Writer(config.database) } {
+                match step {
+                    .Migrate => (),
+                    .Run => run_whatsapp(config.name, config.session)?,
+                }
+            }
+        } catch {
+            connector.SinkError { message } => fail ConnectorError { message },
+        },
+    }
+}
+
+/// Creates the archive of connector `c` if needed and applies its migrations. Used at start-up,
+/// before the MCP server opens the archives.
+pub fn open_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+    with_archive(c, Step.Migrate)?
+}
+
+/// One attempt at connector `c`: its archive open, then the connector run.
+priv fn run_once(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+    with_archive(c, Step.Run)?
+}
+
+/// Runs connector `c` until its scope is cancelled. After each attempt that fails or returns, the
+/// reason is logged and the next attempt waits, starting at 1 s and doubling up to 60 s.
+pub fn supervise(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        let delay: u64 = FIRST_BACKOFF_S
+        loop {
+            let reason: str = try {
+                run_once(c)?
+                "stopped without an error"
+            } catch {
+                ConnectorError { message } => message,
+            }
+            if token.is_cancelled() {
+                return
+            }
+            std.sys.Stdio.eprintln("itsmine: connector '${ConnectorConfig.name(c)}' ${reason}; retrying in ${delay} s")
+            if token.wait_timeout(delay * NS_PER_S) {
+                return
+            }
+            delay = if delay >= MAX_BACKOFF_S { MAX_BACKOFF_S } else { delay * 2 }
+        }
+    }
+}
+
+/// Supervises `connectors[i..]`, one task each, and returns once every one of them has returned.
+pub fn supervise_all(connectors: Vec<ConnectorConfig>, i: u64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if i >= connectors.len() {
+        return
+    }
+    scope {
+        let job: std.tasks.Task<(), std.tasks.NoError> = fork { supervise(connectors[i].clone()) }
+        supervise_all(connectors, i + 1)
+        let _ = std.tasks.Task.join_ok(move job)
+    }
+}

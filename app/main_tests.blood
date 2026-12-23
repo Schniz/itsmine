@@ -1,0 +1,39 @@
+/// Tests for `main.blood`: command-line parsing and the address format used in the startup line.
+namespace itsmine;
+
+test "no arguments runs the default config" {
+    match parse_args([]) {
+        .Ok(Command.Run { path }) => assert path == DEFAULT_CONFIG_PATH,
+        _ => assert false,
+    }
+}
+
+test "--config takes the next argument or follows an equals sign" {
+    match parse_args(["--config", "a/b.toml"]) {
+        .Ok(Command.Run { path }) => assert path == "a/b.toml",
+        _ => assert false,
+    }
+    match parse_args(["--config=c.toml"]) {
+        .Ok(Command.Run { path }) => assert path == "c.toml",
+        _ => assert false,
+    }
+}
+
+test "--help and -h ask for usage" {
+    assert parse_args(["--help"]).is_ok()
+    match parse_args(["-h"]) {
+        .Ok(Command.Help) => assert true,
+        _ => assert false,
+    }
+}
+
+test "--config without a path and unknown arguments are refused" {
+    assert parse_args(["--config"]).is_err()
+    assert parse_args(["extra"]).is_err()
+}
+
+test "addresses print in dotted decimal" {
+    assert format_addr(2130706433) == "127.0.0.1"
+    assert format_addr(0) == "0.0.0.0"
+    assert format_addr(4294967295) == "255.255.255.255"
+}

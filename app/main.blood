@@ -1,3 +1,260 @@
+/// `itsmine`: archives the configured chats into SQLite, serves them over MCP, and runs one
+/// supervised task per connector until Ctrl-C (SIGINT or SIGTERM).
 namespace itsmine;
 
-pub fn main() -> u8 { 0 }
+/// Usage line, printed on `--help` and after a bad argument.
+priv const USAGE: str = "usage: itsmine [--config PATH]"
+
+/// Nanoseconds between two checks of the shutdown wait for cancellation.
+priv const POLL_NS: u64 = 250000000
+
+/// A fatal error. `message` is printed on stderr. It never holds a token.
+pub struct AppError {
+    pub message: str,
+}
+
+/// What the command line asked for.
+priv enum Command {
+    Run { path: str },
+    Help,
+}
+
+/// The process entry point. Host services and the task layer are provided here, once.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run(std.os.args())
+    }
+}
+
+/// Parses the arguments, then runs the config they name, or prints usage.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } {
+    let command: Command = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("itsmine: ${message}")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        },
+    }
+    match command {
+        .Help => {
+            std.sys.Stdio.eprintln(USAGE)
+            0
+        },
+        .Run { path } => run_config(path),
+    }
+}
+
+/// `--config PATH` (or `--config=PATH`), `-h`, or `--help`. The config defaults to `./itsmine.toml`.
+priv fn parse_args(args: Vec<str>) -> Result<Command, str> {
+    let path: str = DEFAULT_CONFIG_PATH
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            return .Ok(Command.Help)
+        }
+        if arg == "--config" {
+            if i + 1 >= args.len() {
+                return .Err("--config needs a path")
+            }
+            path = args[i + 1].clone()
+            i += 2
+        } else if arg.starts_with("--config=") {
+            path = arg["--config=".len()..].clone()
+            i += 1
+        } else {
+            return .Err("unknown argument '${arg}'")
+        }
+    }
+    .Ok(Command.Run { path })
+}
+
+/// Runs the config at `path` and returns the exit status: 0 after a clean shutdown, 1 on an error.
+priv fn run_config(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } {
+    try {
+        serve_config(path)?
+        0
+    } catch {
+        AppError { message } => {
+            std.sys.Stdio.eprintln("itsmine: ${message}")
+            1
+        },
+    }
+}
+
+/// Loads the config, creates and migrates every archive, then serves until shutdown.
+priv fn serve_config(path: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { AppError } {
+    let config: Config = try {
+        load(path)?
+    } catch {
+        ConfigError { message } => fail AppError { message },
+    }
+    for c in config.connectors.clone() {
+        prepare_archive(c)?
+    }
+    let sources: Vec<archive.Source> = sources_of(config.connectors)
+    let watcher: std.sys.SignalWatcher = open_watcher()?
+    let served: Result<(), AppError> = try serve_catalog(move sources, move config, watcher)
+    close_watcher(move watcher)?
+    served?
+}
+
+/// The archive `source` for every connector: its name and its database file.
+priv fn sources_of(connectors: Vec<ConnectorConfig>) -> Vec<archive.Source> {
+    let out: Vec<archive.Source> = []
+    for c in connectors {
+        out.push(archive.Source { name: ConnectorConfig.name(c), path: ConnectorConfig.database(c) })
+    }
+    out
+}
+
+/// Makes the directories a connector writes to, then creates and migrates its archive.
+priv fn prepare_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
+    make_dir(parent_dir(ConnectorConfig.database(c)))?
+    make_dir(parent_dir(ConnectorConfig.session(c)))?
+    make_dir(ConnectorConfig.media_dir(c))?
+    try {
+        open_archive(c)?
+    } catch {
+        ConnectorError { message } => fail AppError { message },
+    }
+}
+
+/// The directory that holds `path`, or `.` when `path` has none.
+priv fn parent_dir(path: str) -> str {
+    std.path.parent(path) ?? "."
+}
+
+/// Creates `dir` and the directories above it.
+priv fn make_dir(dir: str) -> () needs { std.sys.Fs } fails { AppError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail AppError { message: "cannot create ${dir}: ${e}" },
+    }
+}
+
+/// Opens the signal watcher for Ctrl-C and SIGTERM. Done before any task starts, so every thread
+/// the runtime creates inherits the blocked signals.
+priv fn open_watcher() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { AppError } {
+    let signals: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+    try {
+        std.sys.Signals.open(signals)?
+    } catch {
+        e => fail AppError { message: "cannot watch for Ctrl-C: ${e}" },
+    }
+}
+
+/// Stops watching signals. A failure here is reported, not ignored.
+priv fn close_watcher(move watcher: std.sys.SignalWatcher) -> () needs { std.sys.Signals } fails { AppError } {
+    try {
+        std.sys.Signals.close(move watcher)?
+    } catch {
+        e => fail AppError { message: "cannot stop watching signals: ${e}" },
+    }
+}
+
+/// Serves the archives through the catalog reader, and runs services until a signal or a failure.
+/// The services run in a forked task of one scope. The calling task waits for a signal in that
+/// scope. A failing service cancels the scope, which wakes the wait and stops the other services.
+/// The watcher stays with the calling task: it is linear, so a fork cannot hold it.
+priv fn serve_catalog(move sources: Vec<archive.Source>, move config: Config, watcher: std.sys.SignalWatcher) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { AppError } {
+    let outcome: Result<(), AppError> = provide { archive.Reader(move sources) } {
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let services: std.tasks.Task<Result<(), AppError>, std.tasks.NoError> = fork {
+                let result: Result<(), AppError> = try run_services(config.mcp.clone(), config.connectors.clone(), tok)
+                if result is .Err(_) {
+                    tok.cancel()
+                }
+                result
+            }
+            let waited: Result<(), AppError> = try wait_for_shutdown(watcher)
+            tok.cancel()
+            let served: Result<(), AppError> = std.tasks.Task.join_ok(move services)
+            if waited.is_err() { waited } else { served }
+        }
+    }
+    outcome?
+}
+
+/// The MCP server and the connector supervisors. The first to fail cancels the other, and the
+/// failure is returned. Connectors never fail here: `supervise` absorbs their errors.
+priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { AppError } {
+    let _ = all {
+        serve_mcp(mcp_settings, shutdown)?,
+        supervise_all(connectors, 0),
+    }
+}
+
+/// Serves the MCP endpoint until `shutdown` is cancelled. Fails when it cannot start or stops with
+/// an error. The endpoint can fail in three ways. Each one is named here, so a new failure kind is
+/// a compile error rather than a silent catch-all.
+priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
+    let addr: str = format_addr(settings.addr)
+    let port: u16 = settings.port
+    let config: mcp.Config = mcp_config(settings)
+    std.sys.Stdio.eprintln("itsmine: MCP on http://${addr}:${port}/mcp")
+    try {
+        serve_mcp_endpoint(move config, shutdown)?
+    } catch {
+        mcp.ConfigError.MissingToken => fail AppError { message: "mcp: the token is missing" },
+        mcp.ConfigError.TokenTooShort => fail AppError { message: "mcp: the token is too short" },
+        mcp.ConfigError.ZeroLimit { field } => fail AppError { message: "mcp: ${field} must be above zero" },
+        std.sys.IoError { .. } => fail AppError { message: "mcp: cannot serve on ${addr}:${port} (is the port already in use?)" },
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => fail AppError { message: "mcp: the route table is invalid" },
+    }
+}
+
+/// The `mcp.Config` for `settings`: loopback defaults, with the configured address, port, token
+/// and origins.
+priv fn mcp_config(settings: McpSettings) -> mcp.Config {
+    let config: mcp.Config = mcp.Config.new(settings.token.clone())
+    config.addr = settings.addr
+    config.port = settings.port
+    config.allowed_origins = settings.allowed_origins.clone()
+    config
+}
+
+/// `addr` in dotted decimal, such as `127.0.0.1`.
+priv fn format_addr(addr: u32) -> str {
+    let a: u64 = addr.to_u64()
+    "${a / 16777216}.${(a / 65536) % 256}.${(a / 256) % 256}.${a % 256}"
+}
+
+/// The conventional name of a watched signal, for the log line.
+priv fn signal_name(sig: std.sys.Signal) -> str {
+    match sig {
+        .Int => "SIGINT",
+        .Term => "SIGTERM",
+        _ => "signal",
+    }
+}
+
+/// Returns when SIGINT or SIGTERM arrives, or when the enclosing scope is cancelled because a
+/// service failed.
+priv fn wait_for_shutdown(watcher: std.sys.SignalWatcher) -> () needs { std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
+    scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        loop {
+            let got: Option<std.sys.Signal> = try {
+                std.sys.Signals.wait(watcher, .Some(POLL_NS))?
+            } catch {
+                e => fail AppError { message: "cannot read signals: ${e}" },
+            }
+            if got is .Some(sig) {
+                std.sys.Stdio.eprintln("itsmine: ${signal_name(sig)} received, shutting down")
+                return
+            }
+            if token.is_cancelled() {
+                return
+            }
+        }
+    }
+}
