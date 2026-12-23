@@ -1,0 +1,4 @@
+Package {
+    name: "wa_proto"
+    deps: [Dep { name: "proto", source: .Blood }]
+}

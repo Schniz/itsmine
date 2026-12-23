@@ -1,0 +1,35 @@
+# itsmine
+
+Archives your own chat data into SQLite and serves it over MCP. Written in Blood.
+Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing Blood.
+`export PATH="$HOME/.blood/bin:$PATH"`
+
+## Layout
+
+| Path | Owns |
+|---|---|
+| `packages/connector` | Contract: events, `Sink`, `Catalog`. No I/O. Change only with the principal engineer. |
+| `packages/archive` | SQLite implementation of `Sink` and `Catalog` |
+| `packages/mcp` | Remote MCP server (Streamable HTTP) over `Catalog` |
+| `packages/wa_binary` | WhatsApp binary XML nodes, tokens, JIDs |
+| `packages/wa_proto` | Hand-written protobuf codecs for the WAProto subset we use |
+| `packages/wa_noise` | Noise XX handshake and framing. Sans-I/O. |
+| `packages/wa_signal` | Curve25519/XEdDSA, Signal sessions, sender keys. Sans-I/O. |
+| `packages/qr` | QR code encoder and terminal renderer |
+| `app` | TOML config, connector wiring, `main` |
+
+The WhatsApp connector is receive-only: it never sends user messages.
+
+## Upstream references (read-only, not in git)
+
+`/Users/schniz/Code/Schniz/itsmine/.tmp.dontcommit/`: `baileys` (TS), `whatsapp-rust` (the Rust core Baileys wraps), `blood-src` (std and pkg sources).
+Test vectors: `/Users/schniz/Code/Schniz/itsmine/fixtures/`.
+
+## Rules
+
+- Keep protocol code sans-I/O: bytes in, bytes and events out. Services for clock and randomness.
+- Untrusted input never traps. Check lengths and fail with a typed error. Bound allocations and recursion.
+- Tests go in `*_tests.blood`. Verify against upstream vectors, not only against your own encoder.
+- No `unsafe`, no FFI.
+- Do not edit `workspace.blood`, `package.lock` or another package. Ask.
+- Done means: `blood test packages/<pkg>`, `blood check` and `blood lint` are clean. Paste the output.

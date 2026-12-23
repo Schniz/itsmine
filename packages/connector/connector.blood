@@ -1,1 +1,101 @@
+/// Source-agnostic contract between connectors (WhatsApp, ...), storage and readers.
+/// Connectors write through `Sink`. Readers (MCP) query through `Catalog`.
 namespace connector;
+
+pub struct Message {
+    /// Connector-native id. Unique together with `chat_id`.
+    pub id: str,
+    pub chat_id: str,
+    pub sender_id: str,
+    pub from_me: bool,
+    /// Unix seconds. 0 when unknown.
+    pub timestamp_s: i64,
+    /// "text", "image", "video", "audio", "document", "sticker", "reaction", "edit", "revoke", "other"...
+    pub kind: str,
+    /// Body, caption or reaction emoji. Empty when there is none.
+    pub text: str,
+    /// Quoted, reacted-to, edited or revoked message id. Empty when there is none.
+    pub target_id: str,
+    /// Original payload, so that data we do not decode yet is not lost.
+    pub raw: Vec<u8>,
+}
+
+pub struct Chat {
+    pub id: str,
+    /// Empty means "unknown": it must not overwrite a known name.
+    pub name: str,
+    pub is_group: bool,
+    pub last_message_s: i64,
+}
+
+pub struct Contact {
+    pub id: str,
+    /// Name from the address book. Empty means unknown.
+    pub name: str,
+    /// Name the contact chose. Empty means unknown.
+    pub push_name: str,
+}
+
+pub struct Media {
+    pub chat_id: str,
+    pub message_id: str,
+    pub mime: str,
+    pub file_name: str,
+    pub data: Vec<u8>,
+}
+
+pub enum Event {
+    Message(Message),
+    Chat(Chat),
+    Contact(Contact),
+    Media(Media),
+}
+
+pub struct SinkError {
+    pub message: str,
+}
+
+/// Destination of one connector instance.
+pub service Sink {
+    /// Writes the batch in one transaction. Idempotent: a redelivered message is ignored.
+    /// Returns the number of new messages.
+    fn append(events: [Event]) -> u64 fails { SinkError }
+}
+
+pub struct MessageQuery {
+    /// Empty matches every chat.
+    pub chat_id: str,
+    /// Case-insensitive substring of the text. Empty matches everything.
+    pub contains: str,
+    /// Inclusive lower bound, Unix seconds. 0 means no bound.
+    pub since_s: i64,
+    /// Exclusive upper bound, Unix seconds. 0 means no bound.
+    pub until_s: i64,
+    /// Newest first. Readers clamp it to 1..=500.
+    pub limit: u64,
+}
+
+pub struct StoredMessage {
+    pub id: str,
+    pub chat_id: str,
+    pub chat_name: str,
+    pub sender_id: str,
+    pub sender_name: str,
+    pub from_me: bool,
+    pub timestamp_s: i64,
+    pub kind: str,
+    pub text: str,
+    pub target_id: str,
+}
+
+pub struct CatalogError {
+    pub message: str,
+}
+
+/// Read side of one connector instance.
+pub service Catalog {
+    /// Most recently active first. `contains` matches the name or id; empty matches everything.
+    fn chats(contains: str, limit: u64) -> Vec<Chat> fails { CatalogError }
+    fn contacts(contains: str, limit: u64) -> Vec<Contact> fails { CatalogError }
+    fn messages(query: MessageQuery) -> Vec<StoredMessage> fails { CatalogError }
+}

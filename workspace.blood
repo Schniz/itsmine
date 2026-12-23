@@ -1,4 +1,7 @@
 Workspace {
     members: ["app", "packages/*"]
-    grants: [Grant { via: ["http", "schedule"], caps: [.Clock] }]
+    grants: [
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },Grant { via: ["http", "schedule"], caps: [.Clock] }]
 }
