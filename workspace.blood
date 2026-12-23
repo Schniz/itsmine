@@ -1,0 +1,4 @@
+Workspace {
+    members: ["app", "packages/*"]
+    grants: [Grant { via: ["http", "schedule"], caps: [.Clock] }]
+}

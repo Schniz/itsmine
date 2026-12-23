@@ -1,0 +1,10 @@
+.tmp.dontcommit/
+.blood/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+build/
+/itsmine.toml
+node_modules/
+.DS_Store
