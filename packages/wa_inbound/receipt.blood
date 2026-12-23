@@ -76,8 +76,9 @@ priv fn vec_of(data: [u8]) -> Vec<u8> {
 }
 
 /// The `keys` child of a retry receipt (Baileys' `keys`): the key type, the identity, one fresh one-time
-/// pre-key, the signed pre-key, and the device identity. `identity` is 32 bytes. Each pre-key `value` is the
-/// 33-byte wire form.
+/// pre-key, the signed pre-key, and the device identity. `identity` is 32 bytes. Each `value` is the raw
+/// 32-byte public key: Baileys' key pairs drop the 0x05 type byte, and `xmppPreKey` and `xmppSignedPreKey`
+/// send `keyPair.public` as it is.
 priv fn keys_node(move identity: Vec<u8>, prekey_id: u32, move prekey_wire: Vec<u8>, signed_id: u32, move signed_wire: Vec<u8>, move signature: Vec<u8>, move device_identity: Vec<u8>) -> wa_binary.Node {
     let key_type: Vec<u8> = []
     key_type.push(5)

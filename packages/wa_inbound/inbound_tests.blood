@@ -238,13 +238,13 @@ priv fn it_bytes(node: wa_binary.Node) -> Vec<u8> {
     []
 }
 
-/// Whether `wire` is the 33-byte wire form of `key`: 0x05, then the 32 bytes of `key`.
-priv fn it_is_wire_of(wire: [u8], key: [u8]) -> bool {
-    if wire.len() != 33 || key.len() != 32 || wire[0] != 5u8 {
+/// Whether `wire` is the raw public key `key`: the same 32 bytes, with no type byte, as Baileys sends them.
+priv fn it_is_raw_of(wire: [u8], key: [u8]) -> bool {
+    if wire.len() != 32 || key.len() != 32 {
         return false
     }
     for i in 0u64..32u64 {
-        if wire[i + 1] != key[i] {
+        if wire[i] != key[i] {
             return false
         }
     }
@@ -397,7 +397,7 @@ priv fn check_second_retry_carries_fresh_keys() needs { wa_store.Store } fails {
     let wire: Vec<u8> = it_bytes(it_child(key, "value"))
     assert out.changes.prekeys.len() == 1
     assert out.changes.prekeys[0].id == 102u32
-    assert it_is_wire_of(wire.view_of(), out.changes.prekeys[0].public_key.view_of())
+    assert it_is_raw_of(wire.view_of(), out.changes.prekeys[0].public_key.view_of())
     wa_store.Store.commit(out.changes)?
     match wa_store.Store.credentials()? {
         Option.Some(c) => assert c.next_prekey_id == 103u32,
@@ -405,7 +405,7 @@ priv fn check_second_retry_carries_fresh_keys() needs { wa_store.Store } fails {
     }
     let stored: wa_store.Found = wa_store.Store.lookup(wa_store.Lookup { prekey_ids: [102u32] })?
     assert stored.prekeys.len() == 1
-    assert it_is_wire_of(wire.view_of(), stored.prekeys[0].public_key.view_of())
+    assert it_is_raw_of(wire.view_of(), stored.prekeys[0].public_key.view_of())
 }
 
 /// A message past the retry budget (count 5 means retry 6, and the budget is 5) is kept as an `other` stub with its

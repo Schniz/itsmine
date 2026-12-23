@@ -1,0 +1,544 @@
+/// Inbound stanzas from a Signal sender written in Blood. The sender is `wa_signal`: `signal_initiate` from the
+/// device's pre-key bundle, `signal_encrypt` for every message, and `signal_decrypt` for the device's replies.
+/// The device is Bob, device 7 of account 15550002222. It reads each stanza through `handle_message`, and the
+/// commit of each outcome is applied before the next stanza, as the client does.
+///
+/// Every key comes from a fixed byte, so a failure reproduces. The payloads are real WAProto `Message`s:
+/// `conversation` (field 1) for text, and `senderKeyDistributionMessage` (field 2) for a group distribution.
+/// Each is padded the way WhatsApp pads it: 1 to 16 bytes, each of value equal to the count.
+namespace wa_inbound;
+
+/// The Blood device's own JID and LID, and the peers of these cases.
+priv const SX_OWN_JID: str = "15550002222:7@s.whatsapp.net"
+priv const SX_OWN_LID: str = "200000000000002@lid"
+priv const SX_ALICE: str = "15550001111@s.whatsapp.net"
+priv const SX_ALICE_ADDR: str = "15550001111.0"
+priv const SX_DANA: str = "15550005555@s.whatsapp.net"
+priv const SX_PHONE: str = "15550002222@s.whatsapp.net"
+priv const SX_PEER_A: str = "15550003333@s.whatsapp.net"
+priv const SX_PEER_B: str = "15550004444@s.whatsapp.net"
+priv const SX_GROUP: str = "120363000000000001@g.us"
+/// The device's registration id, as its credentials and bundle carry it.
+priv const SX_BOB_REG: u32 = 4242u32
+
+// ---- keys and bytes --------------------------------------------------------------------------------------------
+
+/// A 32-byte key whose every byte is `b`. Any such value is a valid X25519 scalar.
+priv fn sx_fill(b: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = b
+    }
+    out
+}
+
+/// A 64-byte fill, for signing nonces.
+priv fn sx_fill64(b: u8) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        out[i] = b
+    }
+    out
+}
+
+/// An owned copy of a byte slice.
+priv fn sx_vec(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+/// `n` bytes of value `b`, as a string of that many characters.
+priv fn sx_repeat(b: u8, n: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _i in 0u64..n {
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+/// The randomness of one stanza: `seed` is the 32 bytes of its first payload, the rest is filler.
+priv fn sx_fresh(seed: u8) -> Fresh {
+    let out: Vec<u8> = []
+    for i in 0u64..512u64 {
+        if i < 32u64 {
+            out.push(seed)
+        } else {
+            out.push(90u8)
+        }
+    }
+    Fresh { random: out }
+}
+
+/// The identity key pair of the Blood device (Bob). Its public key is what the bundle publishes.
+priv fn sx_bob_identity() -> wa_signal.CurveKeyPair {
+    wa_signal.signal_identity_from_random(sx_fill(17u8))
+}
+
+/// The device's signed pre-key and its signature under the identity key.
+priv fn sx_bob_spk() -> (wa_signal.CurveKeyPair, [u8; 64]) {
+    wa_signal.signal_signed_pre_key_from_random(sx_bob_identity(), sx_fill(34u8), sx_fill64(153u8))
+}
+
+/// The device's one-time pre-key `id`: 100, 101 or 102.
+priv fn sx_bob_opk(id: u32) -> wa_signal.CurveKeyPair {
+    if id == 100u32 {
+        return wa_signal.signal_one_time_pre_key_from_random(sx_fill(51u8))
+    }
+    if id == 101u32 {
+        return wa_signal.signal_one_time_pre_key_from_random(sx_fill(68u8))
+    }
+    wa_signal.signal_one_time_pre_key_from_random(sx_fill(85u8))
+}
+
+/// The pre-key bundle the device publishes, with one-time pre-key `id`.
+priv fn sx_bundle(id: u32) -> wa_signal.SignalBundle {
+    let (spk, sig) = sx_bob_spk()
+    let opk: wa_signal.CurveKeyPair = sx_bob_opk(id)
+    wa_signal.SignalBundle {
+        registration: SX_BOB_REG,
+        identity: sx_bob_identity().public,
+        signed_pre_key_id: 1u32,
+        signed_pre_key: spk.public,
+        signed_pre_key_sig: sig,
+        pre_key: .Some(wa_signal.SignalPublicPreKey { id: id, public: opk.public }),
+    }
+}
+
+/// The device's credentials, with next pre-key 103.
+priv fn sx_creds() -> wa_store.Credentials {
+    let (spk, sig) = sx_bob_spk()
+    let identity: wa_signal.CurveKeyPair = sx_bob_identity()
+    wa_store.Credentials {
+        noise_public: it_pattern(32u64, 1u8),
+        noise_private: it_pattern(32u64, 2u8),
+        identity_public: sx_vec(identity.public),
+        identity_private: sx_vec(identity.private),
+        signed_prekey_id: 1u32,
+        signed_prekey_public: sx_vec(spk.public),
+        signed_prekey_private: sx_vec(spk.private),
+        signed_prekey_signature: sx_vec(sig),
+        registration_id: SX_BOB_REG,
+        adv_secret: it_pattern(32u64, 8u8),
+        next_prekey_id: 103u32,
+        first_unuploaded_prekey_id: 103u32,
+        platform: "android",
+        account_identity: it_pattern(3u64, 11u8),
+        routing_info: [],
+        own_jid: SX_OWN_JID,
+        own_lid: SX_OWN_LID,
+    }
+}
+
+/// The stored one-time pre-key `id`, from the device's key pair.
+priv fn sx_prekey(id: u32) -> wa_store.PreKey {
+    let pair: wa_signal.CurveKeyPair = sx_bob_opk(id)
+    wa_store.PreKey { id: id, public_key: sx_vec(pair.public), private_key: sx_vec(pair.private) }
+}
+
+/// Pairs the device: credentials and one-time pre-keys 100, 101 and 102.
+priv fn sx_pair() -> () needs { wa_store.Store } fails { wa_store.StoreError } {
+    wa_store.Store.commit(wa_store.Commit {
+        credentials: .Some(sx_creds()),
+        prekeys: [sx_prekey(100u32), sx_prekey(101u32), sx_prekey(102u32)],
+    })?
+}
+
+/// The device's `Me`, as its credentials give it.
+priv fn sx_me() -> Me {
+    Me { jid: SX_OWN_JID, lid: SX_OWN_LID, account_identity: it_pattern(3u64, 11u8) }
+}
+
+/// A sender's identity key, from `seed`.
+priv fn sx_identity(seed: u8) -> wa_signal.CurveKeyPair {
+    wa_signal.signal_identity_from_random(sx_fill(seed))
+}
+
+/// The public identity of a sender, as the pre-key message carries it, from `seed`.
+priv fn sx_identity_public(seed: u8) -> Vec<u8> {
+    sx_vec(sx_identity(seed).public)
+}
+
+/// A new session from a sender with identity `seed` and registration `registration` to the device's pre-key
+/// `pre_key`. `base_seed` makes the X3DH base key, and `fresh_seed` the first ratchet key.
+priv fn sx_initiate(seed: u8, registration: u32, pre_key: u32, base_seed: u8, fresh_seed: u8) -> wa_signal.SignalSession fails { wa_signal.SignalError } {
+    let base: wa_signal.CurveKeyPair = wa_signal.signal_one_time_pre_key_from_random(sx_fill(base_seed))
+    wa_signal.signal_initiate(sx_identity(seed), registration, sx_bundle(pre_key), base, sx_fill(fresh_seed))?
+}
+
+// ---- WAProto messages, padded --------------------------------------------------------------------------------
+
+/// A varint, as protobuf writes lengths.
+priv fn sx_varint(mut out: Vec<u8>, value: u64) -> () {
+    let v: u64 = value
+    while v >= 128 {
+        out.push(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+/// A length-delimited field: its key byte (field number times 8, plus wire type 2), the length, then `body`.
+priv fn sx_field(mut out: Vec<u8>, key: u8, body: [u8]) -> () {
+    out.push(key)
+    sx_varint(mut out, body.len())
+    for b in body {
+        out.push(b)
+    }
+}
+
+/// Appends `n` bytes of value `n`: WhatsApp's padding, which is 1 to 16 bytes.
+priv fn sx_pad(move out: Vec<u8>, n: u64) -> Vec<u8> {
+    let padded: Vec<u8> = out
+    for _i in 0u64..n {
+        padded.push(n.to_u8())
+    }
+    padded
+}
+
+/// A WAProto `Message` with `conversation` set to `text`, padded with `pad` bytes.
+priv fn sx_text(text: str, pad: u64) -> Vec<u8> {
+    let body: Vec<u8> = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    sx_field(mut out, 10u8, body.view_of())
+    sx_pad(out, pad)
+}
+
+/// A WAProto `Message` that carries a sender-key distribution for `group`:
+/// `senderKeyDistributionMessage` (field 2) holds `groupId` (field 1) and the distribution bytes (field 2).
+priv fn sx_distribution(group: str, skdm: [u8], pad: u64) -> Vec<u8> {
+    let group_bytes: Vec<u8> = std.bytes.of_str(group)
+    let inner: Vec<u8> = []
+    sx_field(mut inner, 10u8, group_bytes.view_of())
+    sx_field(mut inner, 18u8, skdm)
+    let out: Vec<u8> = []
+    sx_field(mut out, 18u8, inner.view_of())
+    sx_pad(out, pad)
+}
+
+// ---- stanzas and outcomes ------------------------------------------------------------------------------------
+
+/// A one-to-one `<message>` from `from` at `t`, with `more` attributes and `kids` as its payloads.
+priv fn sx_dm(id: str, from: str, t: str, move more: Vec<wa_binary.Attr>, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
+    it_dm_with(id, from, t, more, kids)
+}
+
+/// A group `<message>` from `author` in `SX_GROUP`.
+priv fn sx_group(id: str, t: str, author: str, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
+    let more: Vec<wa_binary.Attr> = []
+    more.push(it_attr("participant", author))
+    it_dm_with(id, SX_GROUP, t, more, kids)
+}
+
+/// An `<enc>` payload of `kind`, with no retry count.
+priv fn sx_enc(kind: str, move body: Vec<u8>) -> wa_binary.Node {
+    it_enc(kind, 0u64, body)
+}
+
+/// The outcome shows one text message, as expected, and then the chat it is in. A live message emits both.
+priv fn sx_expect_text(out: Outcome, id: str, chat: str, sender: str, from_me: bool, text: str) -> () {
+    assert out.events.len() == 2
+    match out.events[0] {
+        connector.Event.Message(m) => {
+            assert m.id == id
+            assert m.chat_id == chat
+            assert m.sender_id == sender
+            assert m.from_me == from_me
+            assert m.kind == "text"
+            assert m.text == text
+        },
+        _ => assert false,
+    }
+    match out.events[1] {
+        connector.Event.Chat(c) => assert c.id == chat,
+        _ => assert false,
+    }
+}
+
+/// The outcome acks with one receipt of `kind` for `id`, to `to`, with `participant` ("<none>" when absent).
+priv fn sx_expect_receipt(out: Outcome, id: str, kind: str, to: str, participant: str) -> () {
+    assert out.replies.len() == 1
+    let r: wa_binary.Node = out.replies[0].clone()
+    assert r.tag == "receipt"
+    assert it_attr_text(r, "id") == id
+    assert it_attr_text(r, "type") == kind
+    assert it_attr_text(r, "to") == to
+    assert it_attr_text(r, "participant") == participant
+}
+
+/// The outcome acks a device-sent message with a `sender` receipt: `recipient` is the chat, `to` is the phone.
+priv fn sx_expect_sender_receipt(out: Outcome, id: str, recipient: str, to: str) -> () {
+    assert out.replies.len() == 1
+    let r: wa_binary.Node = out.replies[0].clone()
+    assert r.tag == "receipt"
+    assert it_attr_text(r, "id") == id
+    assert it_attr_text(r, "type") == "sender"
+    assert it_attr_text(r, "recipient") == recipient
+    assert it_attr_text(r, "to") == to
+}
+
+/// The device sends `plain` as a reply to `peer`: its session is read from the store, encrypted, and written back.
+priv fn sx_reply(peer: str, plain: [u8]) -> Vec<u8> needs { wa_store.Store } fails { wa_store.StoreError, wa_signal.SignalError } {
+    let found: wa_store.Found = wa_store.Store.lookup(wa_store.Lookup { addresses: [peer.clone()] })?
+    let row: Vec<u8> = []
+    for r in found.sessions {
+        if r.address == peer {
+            row = r.data.clone()
+        }
+    }
+    let session: wa_signal.SignalSession = wa_signal.SignalSession.from_bytes(row.view_of())?
+    let (next, wire) = wa_signal.signal_encrypt(session, plain)?
+    wa_store.Store.commit(wa_store.Commit {
+        sessions: [wa_store.AddressRecord { address: peer.clone(), data: wa_signal.SignalSession.to_bytes(next) }],
+    })?
+    wire
+}
+
+/// Alice's decrypt of a reply must give back the bytes the device encrypted.
+priv fn sx_check_plain(got: Vec<u8>, want: Vec<u8>) -> () {
+    assert std.enc.hex_str(got.view_of()) == std.enc.hex_str(want.view_of())
+}
+
+// ---- cases ---------------------------------------------------------------------------------------------------
+
+/// A pairwise conversation. Alice sends two pre-key messages with no reply in between. Then the device replies,
+/// Alice ratchets on that reply, and her next message is a plain msg. A second round trip turns the ratchet
+/// again, and a long body spans several cipher blocks.
+priv fn check_sx_conversation() needs { wa_store.Store } fails { InboundError, wa_store.StoreError, wa_signal.SignalError } {
+    sx_pair()?
+    let alice0: wa_signal.SignalSession = sx_initiate(102u8, 1111u32, 100u32, 119u8, 136u8)?
+
+    // Pre-key message 1: starts the session and uses pre-key 100.
+    let t1: Vec<u8> = sx_text("hello bob", 3u64)
+    let (alice1, w1) = wa_signal.signal_encrypt(alice0, t1.view_of())?
+    let out1: Outcome = handle_message(sx_dm("S1", SX_ALICE, "1766700001", [], [sx_enc("pkmsg", w1)]), sx_me(), sx_fresh(161u8))?
+    sx_expect_text(out1, "S1", SX_ALICE, SX_ALICE, false, "hello bob")
+    sx_expect_receipt(out1, "S1", "inactive", SX_ALICE, "<none>")
+    assert out1.changes.removed_prekey_ids.len() == 1
+    assert out1.changes.removed_prekey_ids[0] == 100u32
+    wa_store.Store.commit(out1.changes)?
+
+    // Pre-key message 2: no reply yet, so it is still a pre-key message. It uses no pre-key.
+    let t2: Vec<u8> = sx_text("still no reply", 9u64)
+    let (alice2, w2) = wa_signal.signal_encrypt(alice1, t2.view_of())?
+    let out2: Outcome = handle_message(sx_dm("S2", SX_ALICE, "1766700002", [], [sx_enc("pkmsg", w2)]), sx_me(), sx_fresh(162u8))?
+    sx_expect_text(out2, "S2", SX_ALICE, SX_ALICE, false, "still no reply")
+    assert out2.changes.removed_prekey_ids.len() == 0
+    wa_store.Store.commit(out2.changes)?
+
+    // The device replies. Alice reads it, which ratchets her sending chain and ends her pre-key messages.
+    let hi: Vec<u8> = sx_text("hi alice", 2u64)
+    let reply1: Vec<u8> = sx_reply(SX_ALICE_ADDR, hi.view_of())?
+    let (alice3, got1) = wa_signal.signal_decrypt(alice2, reply1.view_of(), sx_fill(177u8))?
+    sx_check_plain(got1, sx_text("hi alice", 2u64))
+
+    // A msg on the ratcheted session: the device takes the new ratchet key from it.
+    let t3: Vec<u8> = sx_text("after the reply", 16u64)
+    let (alice4, w3) = wa_signal.signal_encrypt(alice3, t3.view_of())?
+    let out3: Outcome = handle_message(sx_dm("S3", SX_ALICE, "1766700003", [], [sx_enc("msg", w3)]), sx_me(), sx_fresh(163u8))?
+    sx_expect_text(out3, "S3", SX_ALICE, SX_ALICE, false, "after the reply")
+    assert out3.changes.removed_prekey_ids.len() == 0
+    wa_store.Store.commit(out3.changes)?
+
+    // Second round trip: the ratchet turns again.
+    let hi2: Vec<u8> = sx_text("second reply", 5u64)
+    let reply2: Vec<u8> = sx_reply(SX_ALICE_ADDR, hi2.view_of())?
+    let (alice5, got2) = wa_signal.signal_decrypt(alice4, reply2.view_of(), sx_fill(178u8))?
+    sx_check_plain(got2, sx_text("second reply", 5u64))
+
+    let t4: Vec<u8> = sx_text("third round", 1u64)
+    let (alice6, w4) = wa_signal.signal_encrypt(alice5, t4.view_of())?
+    let out4: Outcome = handle_message(sx_dm("S4", SX_ALICE, "1766700004", [], [sx_enc("msg", w4)]), sx_me(), sx_fresh(164u8))?
+    sx_expect_text(out4, "S4", SX_ALICE, SX_ALICE, false, "third round")
+    wa_store.Store.commit(out4.changes)?
+
+    // A long body: 300 characters, which spans many cipher blocks.
+    let long: str = sx_repeat(121u8, 300u64)
+    let t5: Vec<u8> = sx_text(long, 7u64)
+    let (_alice7, w5) = wa_signal.signal_encrypt(alice6, t5.view_of())?
+    let out5: Outcome = handle_message(sx_dm("S5", SX_ALICE, "1766700005", [], [sx_enc("msg", w5)]), sx_me(), sx_fresh(165u8))?
+    sx_expect_text(out5, "S5", SX_ALICE, SX_ALICE, false, sx_repeat(121u8, 300u64))
+    wa_store.Store.commit(out5.changes)?
+}
+
+/// A distribution rides in a pkmsg, and the group message is an skmsg, both in one stanza. The next group message
+/// comes alone and uses the distribution that the first stanza stored.
+priv fn check_sx_group() needs { wa_store.Store } fails { InboundError, wa_store.StoreError, wa_signal.SignalError } {
+    sx_pair()?
+    let dana0: wa_signal.SignalSession = sx_initiate(165u8, 5555u32, 102u32, 166u8, 167u8)?
+    let signing: wa_signal.CurveKeyPair = wa_signal.signal_one_time_pre_key_from_random(sx_fill(168u8))
+    let empty: wa_signal.SignalSenderKeyRecord = wa_signal.SignalSenderKeyRecord { states: [] }
+    let record0: wa_signal.SignalSenderKeyRecord = wa_signal.signal_group_create_sender(empty, sx_fill(169u8), 1u32, signing)
+    let skdm: Vec<u8> = wa_signal.signal_group_distribution(record0)?
+    let distribution: Vec<u8> = sx_distribution(SX_GROUP, skdm.view_of(), 4u64)
+    let (_dana1, pk1) = wa_signal.signal_encrypt(dana0, distribution.view_of())?
+    let hello: Vec<u8> = sx_text("group hello", 6u64)
+    let (record1, sk1) = wa_signal.signal_group_encrypt(record0, hello.view_of(), sx_fill64(170u8))?
+
+    let g1: Outcome = handle_message(sx_group("G1", "1766700101", SX_DANA, [sx_enc("pkmsg", pk1), sx_enc("skmsg", sk1)]), sx_me(), sx_fresh(171u8))?
+    sx_expect_text(g1, "G1", SX_GROUP, SX_DANA, false, "group hello")
+    sx_expect_receipt(g1, "G1", "inactive", SX_GROUP, SX_DANA)
+    assert g1.changes.removed_prekey_ids.len() == 1
+    assert g1.changes.removed_prekey_ids[0] == 102u32
+    wa_store.Store.commit(g1.changes)?
+
+    let again: Vec<u8> = sx_text("group again", 2u64)
+    let (_record2, sk2) = wa_signal.signal_group_encrypt(record1, again.view_of(), sx_fill64(172u8))?
+    let g2: Outcome = handle_message(sx_group("G2", "1766700102", SX_DANA, [sx_enc("skmsg", sk2)]), sx_me(), sx_fresh(173u8))?
+    sx_expect_text(g2, "G2", SX_GROUP, SX_DANA, false, "group again")
+    sx_expect_receipt(g2, "G2", "inactive", SX_GROUP, SX_DANA)
+    wa_store.Store.commit(g2.changes)?
+}
+
+/// The user's own phone sends to a peer. The stanza's `from` is the phone, and `recipient` is the peer. The
+/// message is from this account, so it shows as sent by it, in the peer's chat, and the receipt is a sender receipt.
+priv fn check_sx_device_sent() needs { wa_store.Store } fails { InboundError, wa_store.StoreError, wa_signal.SignalError } {
+    sx_pair()?
+    let phone0: wa_signal.SignalSession = sx_initiate(193u8, 7777u32, 100u32, 194u8, 195u8)?
+    let t1: Vec<u8> = sx_text("sent from my phone", 4u64)
+    let (phone1, w1) = wa_signal.signal_encrypt(phone0, t1.view_of())?
+    let to_a: Vec<wa_binary.Attr> = [it_attr("recipient", SX_PEER_A)]
+    let d1: Outcome = handle_message(sx_dm("D1", SX_PHONE, "1766700201", to_a, [sx_enc("pkmsg", w1)]), sx_me(), sx_fresh(181u8))?
+    sx_expect_text(d1, "D1", SX_PEER_A, SX_PHONE, true, "sent from my phone")
+    sx_expect_sender_receipt(d1, "D1", SX_PEER_A, SX_PHONE)
+    assert d1.changes.removed_prekey_ids.len() == 1
+    wa_store.Store.commit(d1.changes)?
+
+    let t2: Vec<u8> = sx_text("and another one", 8u64)
+    let (_phone2, w2) = wa_signal.signal_encrypt(phone1, t2.view_of())?
+    let to_b: Vec<wa_binary.Attr> = [it_attr("recipient", SX_PEER_B)]
+    let d2: Outcome = handle_message(sx_dm("D2", SX_PHONE, "1766700202", to_b, [sx_enc("pkmsg", w2)]), sx_me(), sx_fresh(182u8))?
+    sx_expect_text(d2, "D2", SX_PEER_B, SX_PHONE, true, "and another one")
+    sx_expect_sender_receipt(d2, "D2", SX_PEER_B, SX_PHONE)
+    assert d2.changes.removed_prekey_ids.len() == 0
+    wa_store.Store.commit(d2.changes)?
+}
+
+/// A contact reinstalls: a new identity key and a new registration. Its pre-key message is accepted, the stored
+/// identity becomes the new one, and the old session is replaced by the new one.
+priv fn check_sx_reinstall() needs { wa_store.Store } fails { InboundError, wa_store.StoreError, wa_signal.SignalError } {
+    sx_pair()?
+    let old0: wa_signal.SignalSession = sx_initiate(102u8, 1111u32, 100u32, 119u8, 136u8)?
+    let t1: Vec<u8> = sx_text("before the reinstall", 3u64)
+    let (_old1, w1) = wa_signal.signal_encrypt(old0, t1.view_of())?
+    let o1: Outcome = handle_message(sx_dm("I1", SX_ALICE, "1766700301", [], [sx_enc("pkmsg", w1)]), sx_me(), sx_fresh(191u8))?
+    sx_expect_text(o1, "I1", SX_ALICE, SX_ALICE, false, "before the reinstall")
+    assert o1.changes.identities.len() == 1
+    sx_check_plain(sx_vec(o1.changes.identities[0].data.view_of()), sx_identity_public(102u8))
+    wa_store.Store.commit(o1.changes)?
+
+    let new0: wa_signal.SignalSession = sx_initiate(209u8, 2222u32, 101u32, 210u8, 211u8)?
+    let t2: Vec<u8> = sx_text("after the reinstall", 5u64)
+    let (new1, w2) = wa_signal.signal_encrypt(new0, t2.view_of())?
+    let o2: Outcome = handle_message(sx_dm("I2", SX_ALICE, "1766700302", [], [sx_enc("pkmsg", w2)]), sx_me(), sx_fresh(192u8))?
+    sx_expect_text(o2, "I2", SX_ALICE, SX_ALICE, false, "after the reinstall")
+    assert o2.changes.removed_prekey_ids.len() == 1
+    assert o2.changes.removed_prekey_ids[0] == 101u32
+    assert o2.changes.identities.len() == 1
+    sx_check_plain(sx_vec(o2.changes.identities[0].data.view_of()), sx_identity_public(209u8))
+    wa_store.Store.commit(o2.changes)?
+
+    let stored: wa_store.Found = wa_store.Store.lookup(wa_store.Lookup { addresses: [SX_ALICE_ADDR] })?
+    assert stored.identities.len() == 1
+    sx_check_plain(sx_vec(stored.identities[0].data.view_of()), sx_identity_public(209u8))
+
+    let t3: Vec<u8> = sx_text("after the reinstall, again", 6u64)
+    let (_new2, w3) = wa_signal.signal_encrypt(new1, t3.view_of())?
+    let o3: Outcome = handle_message(sx_dm("I3", SX_ALICE, "1766700303", [], [sx_enc("pkmsg", w3)]), sx_me(), sx_fresh(193u8))?
+    sx_expect_text(o3, "I3", SX_ALICE, SX_ALICE, false, "after the reinstall, again")
+    assert o3.changes.removed_prekey_ids.len() == 0
+    // The stored identity is loaded and written back as it is: nothing about the identity changes.
+    for r in o3.changes.identities {
+        sx_check_plain(sx_vec(r.data.view_of()), sx_identity_public(209u8))
+    }
+    wa_store.Store.commit(o3.changes)?
+}
+
+/// A stanza whose first payload fails carries its retry count on a later payload. That payload is never tried,
+/// and the count still counts: Baileys reads every `<enc count>` of the stanza. So the receipt asks for retry 3
+/// and carries the key bundle.
+priv fn check_sx_retry_count_reads_every_payload() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    sx_pair()?
+    let junk1: Vec<u8> = [7u8, 7u8, 7u8]
+    let junk2: Vec<u8> = [7u8, 7u8, 7u8]
+    let out: Outcome = handle_message(sx_dm("C1", SX_ALICE, "1766700401", [], [sx_enc("msg", junk1), it_enc("msg", 2u64, junk2)]), sx_me(), sx_fresh(201u8))?
+    assert out.events.len() == 0
+    // The retry bundle is the only write: its pre-key and the credentials that move past it.
+    assert out.changes.sessions.len() == 0
+    assert out.changes.identities.len() == 0
+    assert out.changes.sender_keys.len() == 0
+    assert out.changes.removed_prekey_ids.len() == 0
+    assert out.changes.prekeys.len() == 1
+    assert out.changes.credentials is .Some(_)
+    assert out.replies.len() == 1
+    let r: wa_binary.Node = out.replies[0].clone()
+    assert it_attr_text(it_child(r, "retry"), "count") == "3"
+    assert it_attr_text(it_child(r, "retry"), "error") == "1"
+    let keys: wa_binary.Node = it_child(r, "keys")
+    assert keys.tag == "keys"
+    let bob_identity: Vec<u8> = sx_vec(sx_bob_identity().public)
+    assert std.enc.hex_str(it_bytes(it_child(keys, "identity")).view_of()) == std.enc.hex_str(bob_identity.view_of())
+}
+
+/// A stanza with no `<enc>` child, whose only payload is a `<plaintext>` that fails: a sender-key distribution that
+/// does not process. Baileys sends the key bundle at once for such a stanza (`forceIncludeKeys`), not only from the
+/// second retry. The `count` on the `<plaintext>` does not count, since only `<enc>` children carry a retry count.
+priv fn check_sx_plaintext_retry_forces_keys() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    sx_pair()?
+    let junk: Vec<u8> = [1u8, 2u8, 3u8]
+    let body: Vec<u8> = sx_distribution(SX_GROUP, junk.view_of(), 0u64)
+    let attrs: Vec<wa_binary.Attr> = [it_attr("count", "5")]
+    let plain: wa_binary.Node = it_leaf("plaintext", attrs, body)
+    let kids: Vec<wa_binary.Node> = [plain]
+    let out: Outcome = handle_message(sx_dm("F1", SX_ALICE, "1766700501", [], kids), sx_me(), sx_fresh(211u8))?
+    assert out.events.len() == 0
+    assert out.changes.sessions.len() == 0
+    assert out.changes.sender_keys.len() == 0
+    assert out.changes.prekeys.len() == 1
+    assert out.changes.credentials is .Some(_)
+    assert out.replies.len() == 1
+    let r: wa_binary.Node = out.replies[0].clone()
+    assert it_attr_text(it_child(r, "retry"), "count") == "1"
+    let keys: wa_binary.Node = it_child(r, "keys")
+    assert keys.tag == "keys"
+    let bob_identity: Vec<u8> = sx_vec(sx_bob_identity().public)
+    assert std.enc.hex_str(it_bytes(it_child(keys, "identity")).view_of()) == std.enc.hex_str(bob_identity.view_of())
+}
+
+test "a Blood sender: a pre-key message, a reply-less pre-key message, then msg after the device's replies" {
+    provide { wa_store.Store.Memory } {
+        check_sx_conversation()?
+    }
+}
+
+test "a Blood sender: a distribution in a pre-key message with the group message, then the group message alone" {
+    provide { wa_store.Store.Memory } {
+        check_sx_group()?
+    }
+}
+
+test "a Blood sender: a message from the own phone shows as sent by this account, with a sender receipt" {
+    provide { wa_store.Store.Memory } {
+        check_sx_device_sent()?
+    }
+}
+
+test "a Blood sender: a contact reinstall is accepted, and its identity replaces the old one" {
+    provide { wa_store.Store.Memory } {
+        check_sx_reinstall()?
+    }
+}
+
+test "a retry count reads every enc child, so a later payload's count sets the retry and the keys" {
+    provide { wa_store.Store.Memory } {
+        check_sx_retry_count_reads_every_payload()?
+    }
+}
+
+test "a failed plaintext with no enc child gets its keys on the first retry, and its count attribute does not count" {
+    provide { wa_store.Store.Memory } {
+        check_sx_plaintext_retry_forces_keys()?
+    }
+}
