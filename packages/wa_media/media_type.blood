@@ -1,0 +1,62 @@
+/// The kinds of WhatsApp media that have their own keys. Each one has its own HKDF info string.
+namespace wa_media;
+
+/// A kind of media file. One variant per Baileys `MEDIA_HKDF_KEY_MAPPING` key.
+@derive(Eq, Copy)
+pub enum MediaType {
+    Audio,
+    Document,
+    Gif,
+    Image,
+    /// Profile picture. Not encrypted in practice, but Baileys derives keys for it, so do we.
+    Ppic,
+    Product,
+    Ptt,
+    Sticker,
+    Video,
+    ThumbnailDocument,
+    ThumbnailImage,
+    ThumbnailVideo,
+    ThumbnailLink,
+    MdMsgHist,
+    MdAppState,
+    ProductCatalogImage,
+    PaymentBgImage,
+    Ptv,
+    BizCoverPhoto,
+    GroupHistory,
+    StickerPack,
+    ThumbnailStickerPack,
+    ChatWallpaperImage,
+}
+
+/// The HKDF info string that makes this kind's keys. Written from Baileys' `hkdfInfoKey`:
+/// `WhatsApp <name> Keys`, except `group-history`, whose info is exactly `Group History`.
+/// Kinds with an empty name (`ppic`, `product-catalog-image`) give `WhatsApp  Keys`.
+pub fn MediaType.hkdf_info(media_type: MediaType) -> str {
+    match media_type {
+        MediaType.Audio => "WhatsApp Audio Keys",
+        MediaType.Document => "WhatsApp Document Keys",
+        MediaType.Gif => "WhatsApp Video Keys",
+        MediaType.Image => "WhatsApp Image Keys",
+        MediaType.Ppic => "WhatsApp  Keys",
+        MediaType.Product => "WhatsApp Image Keys",
+        MediaType.Ptt => "WhatsApp Audio Keys",
+        MediaType.Sticker => "WhatsApp Image Keys",
+        MediaType.Video => "WhatsApp Video Keys",
+        MediaType.ThumbnailDocument => "WhatsApp Document Thumbnail Keys",
+        MediaType.ThumbnailImage => "WhatsApp Image Thumbnail Keys",
+        MediaType.ThumbnailVideo => "WhatsApp Video Thumbnail Keys",
+        MediaType.ThumbnailLink => "WhatsApp Link Thumbnail Keys",
+        MediaType.MdMsgHist => "WhatsApp History Keys",
+        MediaType.MdAppState => "WhatsApp App State Keys",
+        MediaType.ProductCatalogImage => "WhatsApp  Keys",
+        MediaType.PaymentBgImage => "WhatsApp Payment Background Keys",
+        MediaType.Ptv => "WhatsApp Video Keys",
+        MediaType.BizCoverPhoto => "WhatsApp Image Keys",
+        MediaType.GroupHistory => "Group History",
+        MediaType.StickerPack => "WhatsApp Sticker Pack Keys",
+        MediaType.ThumbnailStickerPack => "WhatsApp Sticker Pack Thumbnail Keys",
+        MediaType.ChatWallpaperImage => "WhatsApp Chat Wallpaper Keys",
+    }
+}

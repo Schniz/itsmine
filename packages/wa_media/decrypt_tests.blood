@@ -1,0 +1,198 @@
+/// `decrypt` against the Baileys vectors (media_vectors_tests.blood, generated) and against
+/// tampered copies of one sample file. Each tampered file is either rejected at the check named
+/// here, or the test fails.
+namespace wa_media;
+
+priv fn mv_bytes(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+priv fn mv_zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0..n {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn mv_copy_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len)
+    for i in 0..src.len {
+        out.push(src[i])
+    }
+    out
+}
+
+/// `v` with bit 0 of byte `i` flipped.
+priv fn mv_flip(move v: Vec<u8>, i: u64) -> Vec<u8> {
+    v[i] = v[i] ^ 1u8
+    v
+}
+
+priv fn media_error_name(err: MediaError) -> str {
+    match err {
+        MediaError.Malformed => "Malformed",
+        MediaError.EncHashMismatch => "EncHashMismatch",
+        MediaError.MacMismatch => "MacMismatch",
+        MediaError.BadPadding => "BadPadding",
+        MediaError.PlainHashMismatch => "PlainHashMismatch",
+        MediaError.Expired { status } => "Expired ${status}",
+        MediaError.Http { status } => "Http ${status}",
+        MediaError.UntrustedHost => "UntrustedHost",
+        MediaError.TooLarge { max } => "TooLarge ${max}",
+        MediaError.Unavailable => "Unavailable",
+    }
+}
+
+/// `ok <plaintext hex>` or `err <name>`: one line per outcome, so a failing assert shows it.
+priv fn media_outcome(r: Result<Vec<u8>, MediaError>) -> str {
+    match r {
+        .Ok(plain) => {
+            let hex: str = std.enc.hex_str(plain.view_of())
+            "ok ${hex}"
+        },
+        .Err(err) => "err ${media_error_name(err)}",
+    }
+}
+
+/// Runs `decrypt` on the given parts and names the outcome.
+priv fn mv_run(blob: [u8], key: [u8], media_type: MediaType, enc_sha256: [u8], plain_sha256: [u8]) -> str {
+    let r = try decrypt(blob, key, media_type, enc_sha256, plain_sha256)
+    media_outcome(r)
+}
+
+/// One Baileys vector: `plain` is the expected plaintext as hex.
+priv fn check_media_vector(media_type: MediaType, key: str, blob: str, enc_sha256: str, plain_sha256: str, plain: str) {
+    let key_b: Vec<u8> = mv_bytes(key)
+    let blob_b: Vec<u8> = mv_bytes(blob)
+    let enc_b: Vec<u8> = mv_bytes(enc_sha256)
+    let plain_b: Vec<u8> = mv_bytes(plain_sha256)
+    let got: str = mv_run(blob_b.view_of(), key_b.view_of(), media_type, enc_b.view_of(), plain_b.view_of())
+    assert got == "ok ${plain}"
+}
+
+// The negative sample: an Image file from the generator, `media_sample_*` in media_vectors_tests.blood.
+
+priv fn mv_sample_file() -> Vec<u8> {
+    mv_bytes(media_sample_file())
+}
+
+priv fn mv_sample_key() -> Vec<u8> {
+    mv_bytes(media_sample_key())
+}
+
+priv fn mv_sample_enc() -> Vec<u8> {
+    mv_bytes(media_sample_enc_sha256())
+}
+
+priv fn mv_sample_plain_sha() -> Vec<u8> {
+    mv_bytes(media_sample_plain_sha256())
+}
+
+/// The file hash a message would carry for `blob`.
+priv fn mv_hash_of(blob: [u8]) -> Vec<u8> {
+    let h = std.crypto.sha256(blob)
+    mv_copy_vec(h)
+}
+
+/// Builds an encrypted file from `ciphertext` with a MAC that verifies under `media_key`.
+/// The MAC is HMAC-SHA256(macKey, iv || ciphertext) truncated to 10 bytes.
+priv fn mv_make_file(media_key: [u8], media_type: MediaType, move ciphertext: Vec<u8>) -> Vec<u8> fails { MediaError } {
+    let keys: Vec<u8> = media_expand_keys(media_key, media_type)?
+    let iv: [u8; 16] = media_copy_16(keys.view_of(), 0)
+    let mac_key: [u8; 32] = media_copy_32(keys.view_of(), 48)
+    let mac = std.crypto.HmacSha256.new(mac_key)
+    mac.update(iv)
+    mac.update(ciphertext.view_of())
+    let tag: [u8; 32] = mac.finish()
+    let file: Vec<u8> = ciphertext
+    for i in 0..MEDIA_MAC_LEN {
+        file.push(tag[i])
+    }
+    file
+}
+
+test "decrypt: the negative sample decrypts to its plaintext" {
+    let blob = mv_sample_file()
+    let key = mv_sample_key()
+    let enc = mv_sample_enc()
+    let plain_sha = mv_sample_plain_sha()
+    assert mv_run(blob.view_of(), key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "ok ${media_sample_plain()}"
+}
+
+test "decrypt: a flipped file hash is refused before any MAC check" {
+    let blob = mv_sample_file()
+    let key = mv_sample_key()
+    let enc = mv_flip(mv_sample_enc(), 0)
+    let plain_sha = mv_sample_plain_sha()
+    assert mv_run(blob.view_of(), key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "err EncHashMismatch"
+}
+
+test "decrypt: a changed ciphertext with a recomputed file hash fails the MAC" {
+    let blob = mv_flip(mv_sample_file(), 0)
+    let key = mv_sample_key()
+    let enc = mv_hash_of(blob.view_of())
+    let plain_sha = mv_sample_plain_sha()
+    assert mv_run(blob.view_of(), key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "err MacMismatch"
+}
+
+test "decrypt: a changed MAC with a recomputed file hash fails the MAC" {
+    let original = mv_sample_file()
+    let last: u64 = original.len() - 1
+    let blob = mv_flip(original, last)
+    let key = mv_sample_key()
+    let enc = mv_hash_of(blob.view_of())
+    let plain_sha = mv_sample_plain_sha()
+    assert mv_run(blob.view_of(), key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "err MacMismatch"
+}
+
+test "decrypt: the wrong media key fails the MAC" {
+    let blob = mv_sample_file()
+    let key = mv_flip(mv_sample_key(), 5)
+    let enc = mv_sample_enc()
+    let plain_sha = mv_sample_plain_sha()
+    assert mv_run(blob.view_of(), key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "err MacMismatch"
+}
+
+test "decrypt: the wrong media type derives other keys and fails the MAC" {
+    let blob = mv_sample_file()
+    let key = mv_sample_key()
+    let enc = mv_sample_enc()
+    let plain_sha = mv_sample_plain_sha()
+    assert mv_run(blob.view_of(), key.view_of(), MediaType.Video, enc.view_of(), plain_sha.view_of()) == "err MacMismatch"
+}
+
+test "decrypt: a wrong plaintext hash is refused after a good decryption" {
+    let blob = mv_sample_file()
+    let key = mv_sample_key()
+    let enc = mv_sample_enc()
+    let plain_sha = mv_flip(mv_sample_plain_sha(), 31)
+    assert mv_run(blob.view_of(), key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "err PlainHashMismatch"
+}
+
+test "decrypt: a file whose MAC is valid but whose padding is not fails as BadPadding" {
+    let key = mv_sample_key()
+    let zeros: Vec<u8> = mv_zeros(16)
+    let file: Vec<u8> = mv_make_file(key.view_of(), MediaType.Image, zeros)?
+    let enc = mv_hash_of(file.view_of())
+    let plain_sha = mv_sample_plain_sha()
+    assert mv_run(file.view_of(), key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "err BadPadding"
+}
+
+test "decrypt: sizes are checked first" {
+    let key = mv_sample_key()
+    let enc = mv_sample_enc()
+    let plain_sha = mv_sample_plain_sha()
+    let blob = mv_sample_file()
+    let last: u64 = blob.len() - 1
+    let truncated = blob.slice(0, last)
+    assert mv_run(truncated.view_of(), key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "err Malformed"
+    let empty: Vec<u8> = []
+    assert mv_run(empty.view_of(), key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "err Malformed"
+    let ten: Vec<u8> = mv_zeros(10)
+    assert mv_run(ten.view_of(), key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "err Malformed"
+    let short_key = key.slice(0, 31)
+    assert mv_run(blob.view_of(), short_key.view_of(), MediaType.Image, enc.view_of(), plain_sha.view_of()) == "err Malformed"
+    let short_enc = enc.slice(0, 31)
+    assert mv_run(blob.view_of(), key.view_of(), MediaType.Image, short_enc.view_of(), plain_sha.view_of()) == "err Malformed"
+}

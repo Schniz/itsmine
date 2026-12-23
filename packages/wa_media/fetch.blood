@@ -1,0 +1,153 @@
+/// Downloads the encrypted bytes of a media file, the way Baileys' `downloadEncryptedContent`
+/// does, with the SSRF guard and a bounded retry.
+///
+/// Effects: only `needs { http.Client }`. The app provides a live client; tests provide
+/// `http.Client.Stub`. Redirects are not followed: the live client sets `max_redirects: 0`, and
+/// `fetch` does not add `http.Client.Redirects`. A 3xx answer is therefore `MediaError.Http`.
+/// Do not wrap the client in `http.Client.Redirects` at the call site: that would let a redirect
+/// leave the WhatsApp media hosts.
+namespace wa_media;
+
+/// Most requests one `fetch` makes, across all candidate hosts. No backoff: the budget is the bound.
+pub const MEDIA_MAX_ATTEMPTS: u64 = 3
+
+/// What to download. Give `direct_path` (what the message carries, the usual case), or a full `url`
+/// that is used only when `direct_path` is empty.
+pub struct MediaRequest {
+    /// Path and query from the message, for example `/v/t62.7118-24/...enc?ccb=...`.
+    pub direct_path: str,
+    /// Full link from the message. Its host must be a WhatsApp media host, or nothing is requested.
+    pub url: str,
+    /// Largest file to accept, in bytes. Must be above zero.
+    pub max_bytes: u64,
+    /// Connect, header, total and idle timeouts for each attempt.
+    pub timeout: http.ClientTimeout,
+}
+
+/// A request from a `directPath` and the size cap, with the default timeouts.
+pub fn MediaRequest.from_path(direct_path: str, max_bytes: u64) -> MediaRequest {
+    MediaRequest {
+        direct_path: direct_path.clone(),
+        url: "",
+        max_bytes: max_bytes,
+        timeout: http.ClientTimeout.default(),
+    }
+}
+
+/// A request from a full `url` in the message and the size cap, with the default timeouts.
+pub fn MediaRequest.from_url(url: str, max_bytes: u64) -> MediaRequest {
+    MediaRequest {
+        direct_path: "",
+        url: url.clone(),
+        max_bytes: max_bytes,
+        timeout: http.ClientTimeout.default(),
+    }
+}
+
+/// The path to request and the hosts to try, in order. Every host has passed `media_host_ok`.
+priv struct MediaTarget {
+    path: str,
+    hosts: Vec<str>,
+}
+
+/// Works out where the request may go. Refuses before any network call.
+priv fn media_target(request: MediaRequest, hosts: [str]) -> MediaTarget fails { MediaError } {
+    if request.direct_path.len() > 0 {
+        if !media_path_ok(request.direct_path) {
+            fail MediaError.Malformed
+        }
+        // The server's hosts first; anything that is not a WhatsApp media host is skipped.
+        let candidates: Vec<str> = []
+        for host in hosts {
+            if media_host_ok(host) {
+                candidates.push(host.clone())
+            }
+        }
+        // No hosts from the server at all: use the default, as Baileys does.
+        if hosts.len == 0 {
+            candidates.push(MEDIA_DEFAULT_HOST.clone())
+        }
+        if candidates.len() == 0 {
+            fail MediaError.UntrustedHost
+        }
+        return MediaTarget { path: request.direct_path.clone(), hosts: candidates }
+    }
+    if request.url.len() > 0 {
+        let host: str = media_url_host(request.url)
+        let path: str = media_url_path(request.url)
+        if host.len() == 0 || path.len() == 0 {
+            fail MediaError.UntrustedHost
+        }
+        let candidates: Vec<str> = []
+        candidates.push(host.clone())
+        return MediaTarget { path: path.clone(), hosts: candidates }
+    }
+    fail MediaError.Malformed
+}
+
+/// Failure for a non-2xx status. Expired links are their own case.
+priv fn media_status_error(status: u16) -> MediaError {
+    if status == 403 || status == 404 || status == 410 {
+        MediaError.Expired { status: status }
+    } else {
+        MediaError.Http { status: status }
+    }
+}
+
+/// Statuses worth another attempt: timeouts, too early, too many requests, and server errors.
+priv fn media_status_retryable(status: u16) -> bool {
+    status == 408 || status == 425 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+priv fn media_error_of(err: http.ClientError) -> MediaError {
+    match err {
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { max, .. } => MediaError.TooLarge { max: max },
+            _ => media_status_error(status),
+        },
+        http.ClientError.Request { .. } => MediaError.Unavailable,
+    }
+}
+
+/// Downloads the encrypted file for `request` and returns its bytes, still encrypted: pass them to
+/// `decrypt`.
+///
+/// Tries up to `MEDIA_MAX_ATTEMPTS` times, rotating through `hosts` (the server's media hosts,
+/// best first). Retries only transient failures; a 403, 404 or 410 fails at once as
+/// `MediaError.Expired`. The body is capped at `request.max_bytes`.
+pub fn fetch(request: MediaRequest, hosts: [str]) -> Vec<u8> needs { http.Client } fails { MediaError } {
+    if request.max_bytes == 0 {
+        fail MediaError.Malformed
+    }
+    let target: MediaTarget = media_target(request, hosts)?
+    let last: MediaError = MediaError.Unavailable
+    for attempt in 0..MEDIA_MAX_ATTEMPTS {
+        let idx: u64 = attempt % target.hosts.len()
+        let host: str = target.hosts[idx].clone()
+        let url: str = "https://${host}${target.path}"
+        let req = http.ClientRequest.get(url)
+            .with_max_response_bytes(request.max_bytes)
+            .with_timeout(request.timeout)
+        let outcome = try http.Client.execute(req)
+        match move outcome {
+            .Ok(resp) => {
+                if resp.is_ok() {
+                    return resp.body
+                }
+                let failure: MediaError = media_status_error(resp.status)
+                if !media_status_retryable(resp.status) {
+                    fail failure
+                }
+                last = failure
+            },
+            .Err(err) => {
+                let failure: MediaError = media_error_of(err)
+                if !http.ClientError.is_retryable(err) {
+                    fail failure
+                }
+                last = failure
+            },
+        }
+    }
+    fail last
+}

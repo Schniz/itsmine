@@ -1,0 +1,158 @@
+/// `fetch` against `http.Client.Stub`: no network. Each test checks the outcome and how many
+/// requests the client actually saw (`http.ClientStubCtrl.request_count()`).
+namespace wa_media;
+
+priv fn fetch_route(url: str, status: u16, body: str) -> http.StubRoute {
+    http.StubRoute.text(http.Method.Get, http.StubMatch.Url { url: url.clone() }, status, body)
+}
+
+priv fn fetch_hosts_of(a: str, b: str) -> Vec<str> {
+    let hosts: Vec<str> = []
+    hosts.push(a.clone())
+    hosts.push(b.clone())
+    hosts
+}
+
+test "fetch: a directPath goes to the default host, once" {
+    let cfg = http.ClientStubConfig.empty().with_route(fetch_route("https://mmg.whatsapp.net/v/t62/a.enc?x=1", 200, "abcd"))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = []
+        let req = MediaRequest.from_path("/v/t62/a.enc?x=1", 1024)
+        assert media_outcome(try fetch(req, hosts.view_of())) == "ok 61626364"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "fetch: a full url in the message is used when it is a WhatsApp media link" {
+    let cfg = http.ClientStubConfig.empty().with_route(fetch_route("https://media-fra3-2.whatsapp.net/v/t62/b.enc?x=2", 200, "xy"))
+    provide { http.Client.Stub(move cfg) } {
+        let req = MediaRequest.from_url("https://media-fra3-2.whatsapp.net/v/t62/b.enc?x=2", 1024)
+        let hosts: Vec<str> = []
+        assert media_outcome(try fetch(req, hosts.view_of())) == "ok 7879"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "fetch: the server's hosts are tried in order, and a transient failure moves to the next" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(fetch_route("https://media-fra3-2.whatsapp.net/v/t62/c.enc", 503, ""))
+        .with_route(fetch_route("https://mmg.whatsapp.net/v/t62/c.enc", 200, "ok!"))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = fetch_hosts_of("media-fra3-2.whatsapp.net", "mmg.whatsapp.net")
+        let req = MediaRequest.from_path("/v/t62/c.enc", 1024)
+        assert media_outcome(try fetch(req, hosts.view_of())) == "ok 6f6b21"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "fetch: a server host that is not a WhatsApp media host is skipped, never called" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(fetch_route("https://evil.example/v/t62/d.enc", 200, "evil"))
+        .with_route(fetch_route("https://mmg.whatsapp.net/v/t62/d.enc", 200, "fine"))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = fetch_hosts_of("evil.example", "mmg.whatsapp.net")
+        let req = MediaRequest.from_path("/v/t62/d.enc", 1024)
+        assert media_outcome(try fetch(req, hosts.view_of())) == "ok 66696e65"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "fetch: only untrusted hosts means nothing is requested" {
+    let cfg = http.ClientStubConfig.empty().with_route(fetch_route("https://evil.example/v/t62/e.enc", 200, "evil"))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = fetch_hosts_of("evil.example", "a.whatsapp.net")
+        let req = MediaRequest.from_path("/v/t62/e.enc", 1024)
+        assert media_outcome(try fetch(req, hosts.view_of())) == "err UntrustedHost"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "fetch: a full url to another host is refused and nothing is requested" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(fetch_route("https://evil.example/v/x", 200, "evil"))
+        .with_route(fetch_route("http://mmg.whatsapp.net/v/x", 200, "plain"))
+        .with_route(fetch_route("https://a.whatsapp.net/v/x", 200, "placeholder"))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = []
+        assert media_outcome(try fetch(MediaRequest.from_url("https://evil.example/v/x", 1024), hosts.view_of())) == "err UntrustedHost"
+        assert media_outcome(try fetch(MediaRequest.from_url("http://mmg.whatsapp.net/v/x", 1024), hosts.view_of())) == "err UntrustedHost"
+        assert media_outcome(try fetch(MediaRequest.from_url("https://a.whatsapp.net/v/x", 1024), hosts.view_of())) == "err UntrustedHost"
+        assert media_outcome(try fetch(MediaRequest.from_url("https://mmg.whatsapp.net:8443/v/x", 1024), hosts.view_of())) == "err UntrustedHost"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "fetch: a directPath that could change the host is refused and nothing is requested" {
+    let cfg = http.ClientStubConfig.empty().with_route(fetch_route("https://evil.example/x", 200, "evil"))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = []
+        assert media_outcome(try fetch(MediaRequest.from_path("//evil.example/x", 1024), hosts.view_of())) == "err Malformed"
+        assert media_outcome(try fetch(MediaRequest.from_path("/x@evil.example", 1024), hosts.view_of())) == "err Malformed"
+        assert media_outcome(try fetch(MediaRequest.from_path("", 1024), hosts.view_of())) == "err Malformed"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "fetch: an expired link is its own error and is not retried" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(fetch_route("https://mmg.whatsapp.net/v/t62/f.enc", 403, ""))
+        .with_route(fetch_route("https://media-fra3-2.whatsapp.net/v/t62/g.enc", 404, ""))
+        .with_route(fetch_route("https://mmg.whatsapp.net/v/t62/h.enc", 410, ""))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = []
+        assert media_outcome(try fetch(MediaRequest.from_path("/v/t62/f.enc", 1024), hosts.view_of())) == "err Expired 403"
+        assert http.ClientStubCtrl.request_count() == 1
+        let hosts2: Vec<str> = fetch_hosts_of("media-fra3-2.whatsapp.net", "mmg.whatsapp.net")
+        assert media_outcome(try fetch(MediaRequest.from_path("/v/t62/g.enc", 1024), hosts2.view_of())) == "err Expired 404"
+        assert http.ClientStubCtrl.request_count() == 2
+        assert media_outcome(try fetch(MediaRequest.from_path("/v/t62/h.enc", 1024), hosts.view_of())) == "err Expired 410"
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "fetch: a permanent client error is not retried" {
+    let cfg = http.ClientStubConfig.empty().with_route(fetch_route("https://mmg.whatsapp.net/v/t62/i.enc", 400, ""))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = []
+        assert media_outcome(try fetch(MediaRequest.from_path("/v/t62/i.enc", 1024), hosts.view_of())) == "err Http 400"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "fetch: a redirect is not followed" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(fetch_route("https://mmg.whatsapp.net/v/t62/j.enc", 302, ""))
+        .with_route(fetch_route("https://evil.example/v/t62/j.enc", 200, "evil"))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = []
+        assert media_outcome(try fetch(MediaRequest.from_path("/v/t62/j.enc", 1024), hosts.view_of())) == "err Http 302"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "fetch: a server error is retried, and the retries are bounded" {
+    let cfg = http.ClientStubConfig.empty().with_route(fetch_route("https://mmg.whatsapp.net/v/t62/k.enc", 503, ""))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = []
+        assert media_outcome(try fetch(MediaRequest.from_path("/v/t62/k.enc", 1024), hosts.view_of())) == "err Http 503"
+        assert http.ClientStubCtrl.request_count() == MEDIA_MAX_ATTEMPTS
+    }
+}
+
+test "fetch: a file over the size cap is refused" {
+    let cfg = http.ClientStubConfig.empty().with_route(fetch_route("https://mmg.whatsapp.net/v/t62/l.enc", 200, "0123456789abcdefXYZ"))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = []
+        assert media_outcome(try fetch(MediaRequest.from_path("/v/t62/l.enc", 16), hosts.view_of())) == "err TooLarge 16"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "fetch: a zero size cap is refused before any request" {
+    let cfg = http.ClientStubConfig.empty().with_route(fetch_route("https://mmg.whatsapp.net/v/t62/m.enc", 200, "x"))
+    provide { http.Client.Stub(move cfg) } {
+        let hosts: Vec<str> = []
+        assert media_outcome(try fetch(MediaRequest.from_path("/v/t62/m.enc", 0), hosts.view_of())) == "err Malformed"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

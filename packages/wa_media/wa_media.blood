@@ -1,1 +1,39 @@
+/// Download and decryption of WhatsApp media.
+///
+/// `decrypt` is pure: bytes in, plaintext or a typed failure out. It authenticates the file (its
+/// SHA-256 from the message, then the truncated MAC) before it decrypts anything.
+/// `fetch` is the only effect: an HTTPS GET of the encrypted file from a WhatsApp media host,
+/// through `needs { http.Client }`, so tests can swap in `http.Client.Stub`.
+///
+/// Mirrors Baileys' `Utils/messages-media.ts`: `getMediaKeys`, `downloadEncryptedContent`,
+/// `getUrlFromDirectPath` and `isWhatsAppMediaHost`.
 namespace wa_media;
+
+/// Bytes of truncated HMAC-SHA256 at the end of every encrypted media file.
+pub const MEDIA_MAC_LEN: u64 = 10
+
+/// Failure of a media download or decryption. No failure returns partial plaintext.
+@derive(Eq, Copy)
+pub enum MediaError {
+    /// An input has the wrong size or shape, or the request is empty.
+    Malformed,
+    /// The file's SHA-256 is not the message's `fileEncSha256`. Nothing was decrypted.
+    EncHashMismatch,
+    /// The truncated MAC is wrong, so the file was changed or the key is wrong. Nothing was decrypted.
+    MacMismatch,
+    /// The MAC matched, but the CBC padding is not valid.
+    BadPadding,
+    /// The decrypted bytes are not the message's `fileSha256`.
+    PlainHashMismatch,
+    /// WhatsApp no longer serves the file: the server answered 403, 404 or 410. Ask for a new link
+    /// (media retry) before trying again. Not retried.
+    Expired { status: u16 },
+    /// The server answered with another non-2xx status. Retried only when the status is transient.
+    Http { status: u16 },
+    /// The link is not an https URL on a WhatsApp media host. Nothing was requested.
+    UntrustedHost,
+    /// The file is larger than the caller's cap.
+    TooLarge { max: u64 },
+    /// Every attempt failed at the transport level.
+    Unavailable,
+}

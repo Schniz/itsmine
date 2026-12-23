@@ -1,0 +1,103 @@
+/// Decryption of an encrypted WhatsApp media file, the way Baileys' `downloadEncryptedContent`
+/// and `getMediaKeys` do it.
+///
+/// Keys: HKDF-SHA256 over the 32-byte media key, with an empty salt and the media type's info
+/// string, 112 bytes: `iv` (16) | `cipherKey` (32) | `macKey` (32).
+/// File: `ciphertext || mac`, where `mac` is the first 10 bytes of HMAC-SHA256(macKey, iv || ciphertext).
+/// Plaintext: AES-256-CBC with PKCS#7 padding.
+namespace wa_media;
+
+/// Expands the media key into the 112 bytes of `iv | cipherKey | macKey`.
+priv fn media_expand_keys(media_key: [u8], media_type: MediaType) -> Vec<u8> fails { MediaError } {
+    let no_salt: Vec<u8> = []
+    let prk = std.crypto.hkdf_sha256_extract(no_salt.view_of(), media_key)
+    let info: Vec<u8> = std.bytes.of_str(MediaType.hkdf_info(media_type))
+    try {
+        std.crypto.hkdf_sha256_expand(prk, info.view_of(), 112)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail MediaError.Malformed,
+    }
+}
+
+/// Copies `n` bytes of `src` from `from` into a fixed-size array.
+priv fn media_copy_16(src: [u8], from: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        out[i] = src[from + i]
+    }
+    out
+}
+
+priv fn media_copy_32(src: [u8], from: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = src[from + i]
+    }
+    out
+}
+
+/// Decrypts a WhatsApp media file, `blob` = ciphertext followed by the 10-byte MAC.
+///
+/// `expected_enc_sha256` is the message's `fileEncSha256` (the SHA-256 of `blob`).
+/// `expected_sha256` is the message's `fileSha256` (the SHA-256 of the plaintext).
+/// Both are 32 bytes, and so is `media_key`.
+///
+/// Order: sizes, then `EncHashMismatch`, then `MacMismatch` (both before any decryption), then
+/// the CBC decryption, then `PlainHashMismatch`. Each comparison is constant time.
+/// The 112-byte expanded key buffer is wiped on return. The three copied key arrays are plain
+/// locals and are not wiped, so wiping them is best effort only.
+pub fn decrypt(
+    blob: [u8],
+    media_key: [u8],
+    media_type: MediaType,
+    expected_enc_sha256: [u8],
+    expected_sha256: [u8],
+) -> Vec<u8> fails { MediaError } {
+    if media_key.len != 32 || expected_enc_sha256.len != 32 || expected_sha256.len != 32 {
+        fail MediaError.Malformed
+    }
+    // At least one ciphertext block, and a whole number of blocks before the MAC.
+    if blob.len < 16 + MEDIA_MAC_LEN || (blob.len - MEDIA_MAC_LEN) % 16 != 0 {
+        fail MediaError.Malformed
+    }
+
+    // 1. The whole file, against the hash the message carries.
+    let enc_sha = std.crypto.sha256(blob)
+    if !std.crypto.ct_eq_fixed(enc_sha, expected_enc_sha256) {
+        fail MediaError.EncHashMismatch
+    }
+
+    // 2. The MAC over iv || ciphertext, truncated to 10 bytes.
+    let keys = media_expand_keys(media_key, media_type)?
+    defer std.crypto.Wipe.wipe_in_place(mut keys)
+    let iv: [u8; 16] = media_copy_16(keys.view_of(), 0)
+    let cipher_key: [u8; 32] = media_copy_32(keys.view_of(), 16)
+    let mac_key: [u8; 32] = media_copy_32(keys.view_of(), 48)
+
+    let ciphertext_len: u64 = blob.len - MEDIA_MAC_LEN
+    let ciphertext = blob[0..ciphertext_len]
+    let mac = std.crypto.HmacSha256.new(mac_key)
+    mac.update(iv)
+    mac.update(ciphertext)
+    let tag: [u8; 32] = mac.finish()
+    let file_mac = blob[ciphertext_len..blob.len]
+    if !std.crypto.ct_eq(tag[0..MEDIA_MAC_LEN], file_mac) {
+        fail MediaError.MacMismatch
+    }
+
+    // 3. Only now the ciphertext is decrypted.
+    let plain: Vec<u8> = try {
+        wa_signal.aes256_cbc_decrypt(cipher_key, iv, ciphertext)?
+    } catch {
+        wa_signal.AesError.BadLength => fail MediaError.Malformed,
+        wa_signal.AesError.BadPadding => fail MediaError.BadPadding,
+    }
+    errdefer std.crypto.Wipe.wipe_in_place(mut plain)
+
+    // 4. The plaintext, against the hash the message carries.
+    let plain_sha = std.crypto.sha256(plain.view_of())
+    if !std.crypto.ct_eq_fixed(plain_sha, expected_sha256) {
+        fail MediaError.PlainHashMismatch
+    }
+    plain
+}
