@@ -1,0 +1,51 @@
+/// The one place that calls `wa_inbound`, and the order in which an outcome is applied.
+///
+/// `wa_inbound` never writes. The caller applies what it returns in this order, so a crash between two
+/// steps only makes the server send the message again: events, then state, then replies. Media and
+/// history come back for the caller to run once the state is stored.
+namespace whatsapp;
+
+/// What the link still has to do after an outcome is stored.
+pub struct Applied {
+    /// Acks and receipts to send, in order.
+    pub replies: Vec<wa_binary.Node>,
+    /// Media to download, decrypt and store.
+    pub media: Vec<wa_events.MediaRequest>,
+    /// History bundles to import.
+    pub history: Vec<wa_events.HistoryNotification>,
+}
+
+/// Why an outcome was not stored. No reply is sent after either.
+@derive(Eq, Show)
+pub enum ApplyError {
+    /// The connector did not take the events. No state was written.
+    Sink { message: str },
+    /// The store did not take the state change. `what` names the rule, never a value.
+    Store { what: str },
+}
+
+/// Turns one inbound `<message>` into an outcome.
+///
+/// The `wa_inbound` engine is not exported yet, so every message fails here. The message is then not
+/// acknowledged, and the server sends it again on a later link.
+pub fn inbound_receive(node: wa_binary.Node) -> Result<wa_inbound.Outcome, wa_inbound.InboundError> {
+    Result.Err(wa_inbound.InboundError { message: "wa_inbound is not wired yet, so a ${node.tag} is not handled" })
+}
+
+/// Stores `outcome`: the events to the sink, then the state to the store. Returns what the link still
+/// has to send and run. Fails before anything is sent.
+pub fn inbound_apply(move outcome: wa_inbound.Outcome) -> Result<Applied, ApplyError> needs { connector.Sink, wa_store.Store } {
+    let events: Vec<connector.Event> = outcome.events.clone()
+    let changes: wa_store.Commit = outcome.changes.clone()
+    if events.len() > 0 {
+        let appended: Result<u64, connector.SinkError> = try connector.Sink.append(events.view_of())
+        if appended is .Err(e) {
+            return Result.Err(ApplyError.Sink { message: e.message.clone() })
+        }
+    }
+    let committed: Result<(), wa_store.StoreError> = try wa_store.Store.commit(changes)
+    if committed is .Err(e) {
+        return Result.Err(ApplyError.Store { what: "${e}" })
+    }
+    Result.Ok(Applied { replies: outcome.replies.clone(), media: outcome.media.clone(), history: outcome.history.clone() })
+}

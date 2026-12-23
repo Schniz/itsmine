@@ -31,6 +31,18 @@ pub const KEY_BUNDLE_TYPE: [u8; 1] = [5]
 
 /// How long one socket read waits before the loop checks its timers again.
 pub const READ_SLICE_NS: u64 = 250000000
+/// Connect, TLS and upgrade timeout for one dial, in ms. Baileys' `connectTimeoutMs`.
+pub const CONNECT_TIMEOUT_MS: u64 = 20000
+/// The Noise handshake, from the first frame to the client finish, in ns.
+pub const HANDSHAKE_TIMEOUT_NS: u64 = 20000000000
+/// One socket write, in ns.
+pub const SEND_TIMEOUT_NS: u64 = 10000000000
+/// How long the close frame may take, in ms.
+pub const CLOSE_TIMEOUT_MS: u64 = 1000
+/// Sleeps are cut into slices this long, so a cancelled run stops within one slice, in ms.
+pub const SLEEP_SLICE_MS: u64 = 250
+/// Nanoseconds in one millisecond.
+pub const NS_PER_MS: u64 = 1000000
 
 /// Status codes the client acts on. They are Baileys' `DisconnectReason` values.
 pub const STATUS_LOGGED_OUT: u64 = 401
