@@ -1,0 +1,7 @@
+Package {
+    name: "wa_media"
+    deps: [
+        Dep { name: "wa_signal" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

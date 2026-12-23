@@ -1,0 +1,8 @@
+Package {
+    name: "wa_events"
+    deps: [
+        Dep { name: "connector" }
+        Dep { name: "wa_proto" }
+        Dep { name: "proto", source: .Blood }
+    ]
+}
