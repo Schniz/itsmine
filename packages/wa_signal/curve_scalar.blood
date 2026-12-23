@@ -1,0 +1,100 @@
+/// Arithmetic modulo the prime group order L = 2^252 + 27742317777372353535851937790883648493.
+///
+/// The reduction is TweetNaCl's `modL`: a fixed sequence of signed 8-bit carries over a 64-limb
+/// accumulator. It has no data-dependent branch, so secret scalars (signing nonces, the private
+/// key) can pass through it.
+namespace wa_signal;
+
+priv fn curve_scalar_order() -> [i64; 32] {
+    [0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10]
+}
+
+/// Reduces a 64-limb little-endian accumulator (limbs in [0, 2^63)) modulo L into 32 bytes.
+priv fn curve_scalar_modl(mut x: [i64; 64]) -> [u8; 32] {
+    let l = curve_scalar_order()
+    let i: u64 = 63
+    while i >= 32 {
+        let carry: i64 = 0
+        let j: u64 = i - 32
+        while j < i - 12 {
+            x[j] = x[j] + carry - 16 * x[i] * l[j - (i - 32)]
+            carry = (x[j] + 128) >> 8
+            x[j] = x[j] - (carry << 8)
+            j = j + 1
+        }
+        x[j] = x[j] + carry
+        x[i] = 0
+        i = i - 1
+    }
+    let carry: i64 = 0
+    for j in 0..32 {
+        x[j] = x[j] + carry - (x[31] >> 4) * l[j]
+        carry = x[j] >> 8
+        x[j] = x[j] & 255
+    }
+    for j in 0..32 {
+        x[j] = x[j] - carry * l[j]
+    }
+    let out: [u8; 32] = [0; 32]
+    for k in 0..32 {
+        x[k + 1] = x[k + 1] + (x[k] >> 8)
+        out[k] = (x[k] & 255).to_u8()
+    }
+    out
+}
+
+/// Reduces a 64-byte little-endian integer (such as a SHA-512 output) modulo L.
+pub fn curve_scalar_reduce_wide(v: [u8; 64]) -> [u8; 32] {
+    let x: [i64; 64] = [0; 64]
+    for i in 0..64 {
+        x[i] = v[i].to_i64()
+    }
+    curve_scalar_modl(mut x)
+}
+
+/// Reduces a 32-byte little-endian integer modulo L.
+pub fn curve_scalar_reduce(v: [u8; 32]) -> [u8; 32] {
+    let x: [i64; 64] = [0; 64]
+    for i in 0..32 {
+        x[i] = v[i].to_i64()
+    }
+    curve_scalar_modl(mut x)
+}
+
+/// (a * b + c) mod L for 32-byte little-endian scalars. Used for S = r + h * a.
+pub fn curve_scalar_muladd(a: [u8; 32], b: [u8; 32], c: [u8; 32]) -> [u8; 32] {
+    let x: [i64; 64] = [0; 64]
+    for i in 0..32 {
+        x[i] = c[i].to_i64()
+    }
+    for i in 0..32 {
+        for j in 0..32 {
+            x[i + j] = x[i + j] + a[i].to_i64() * b[j].to_i64()
+        }
+    }
+    curve_scalar_modl(mut x)
+}
+
+/// (L - a) mod L, for a canonical scalar a. Negation of a point's scalar when normalising.
+pub fn curve_scalar_negate(a: [u8; 32]) -> [u8; 32] {
+    let l = curve_scalar_order()
+    let v: [u8; 32] = [0; 32]
+    let borrow: i64 = 0
+    for i in 0..32 {
+        let d: i64 = l[i] - a[i].to_i64() - borrow
+        borrow = (d >> 63) & 1
+        v[i] = (d + (borrow << 8)).to_u8()
+    }
+    curve_scalar_reduce(v)
+}
+
+/// True when a 32-byte little-endian integer is strictly below L. Public data only.
+pub fn curve_scalar_is_canonical(a: [u8; 32]) -> bool {
+    let l = curve_scalar_order()
+    let borrow: i64 = 0
+    for i in 0..32 {
+        let d: i64 = a[i].to_i64() - l[i] - borrow
+        borrow = (d >> 63) & 1
+    }
+    borrow == 1
+}

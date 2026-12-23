@@ -1,0 +1,223 @@
+/// Curve25519 keys in Signal's form, X25519 agreement, and XEdDSA signatures.
+///
+/// Private keys are 32 clamped bytes. Public keys are Montgomery u-coordinates. On the wire a
+/// public key is 33 bytes: a 0x05 type byte, then the 32-byte u-coordinate. Agreement comes from
+/// `std.crypto` (RFC 7748). XEdDSA follows whatsapp-rust's `curve/xeddsa.rs`, so signatures and
+/// verdicts match the reference, including its sign-bit handling. Sans-I/O: every random byte
+/// is an argument.
+namespace wa_signal;
+
+/// Failure of a curve operation.
+@derive(Eq, Copy)
+pub enum CurveError {
+    /// Wrong length or type byte, or a u-coordinate that is not a valid public key.
+    InvalidKey,
+    /// The agreement produced the all-zero secret (low-order peer key).
+    Crypto,
+}
+
+/// Private scalar (clamped) and public u-coordinate.
+@derive(Copy)
+pub struct CurveKeyPair {
+    pub private: [u8; 32],
+    pub public: [u8; 32],
+}
+
+/// Type byte that prefixes a serialized Curve25519 public key.
+pub const CURVE_KEY_TYPE: u8 = 5
+
+/// RFC 7748 scalar clamping: clear the low 3 bits, clear bit 255, set bit 254.
+pub fn curve_clamp(k: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = k
+    out[0] = out[0] & 0xf8u8
+    out[31] = (out[31] & 0x7fu8) | 0x40u8
+    out
+}
+
+/// Key pair from 32 random bytes. The private key is clamped; the public key is X25519(k, 9).
+pub fn curve_keypair_from_random(random: [u8; 32]) -> CurveKeyPair {
+    let private = curve_clamp(random)
+    CurveKeyPair { private: private, public: std.crypto.x25519_public(private) }
+}
+
+/// The 33-byte wire form: 0x05 followed by the u-coordinate.
+pub fn curve_public_to_wire(public: [u8; 32]) -> [u8; 33] {
+    let out: [u8; 33] = [0; 33]
+    out[0] = CURVE_KEY_TYPE
+    for i in 0..32 {
+        out[i + 1] = public[i]
+    }
+    out
+}
+
+/// Parses a public key given either in wire form (33 bytes, 0x05 first) or raw (32 bytes).
+pub fn curve_public_from_wire(bytes: [u8]) -> [u8; 32] fails { CurveError } {
+    let out: [u8; 32] = [0; 32]
+    if bytes.len == 33 {
+        if bytes[0] != CURVE_KEY_TYPE {
+            fail CurveError.InvalidKey
+        }
+        for i in 0..32 {
+            out[i] = bytes[i + 1]
+        }
+        return out
+    }
+    if bytes.len == 32 {
+        for i in 0..32 {
+            out[i] = bytes[i]
+        }
+        return out
+    }
+    fail CurveError.InvalidKey
+}
+
+/// X25519(private, peer), the shared secret of two Curve25519 keys.
+/// Fails `CurveError.Crypto` when the secret is all zero (low-order peer key).
+pub fn curve_agreement(private: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { CurveError } {
+    try {
+        std.crypto.x25519_shared(private, peer)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail CurveError.Crypto,
+    }
+}
+
+/// SHA-512 over the concatenation of three byte strings.
+priv fn curve_hash3(a: [u8], b: [u8], c: [u8]) -> [u8; 64] {
+    let buf: Vec<u8> = Vec.with_capacity(a.len + b.len + c.len)
+    for i in 0..a.len {
+        buf.push(a[i])
+    }
+    for i in 0..b.len {
+        buf.push(b[i])
+    }
+    for i in 0..c.len {
+        buf.push(c[i])
+    }
+    std.crypto.sha512(buf.view_of())
+}
+
+/// SHA-512 over the concatenation of four byte strings.
+priv fn curve_hash4(a: [u8], b: [u8], c: [u8], d: [u8]) -> [u8; 64] {
+    let buf: Vec<u8> = Vec.with_capacity(a.len + b.len + c.len + d.len)
+    for i in 0..a.len {
+        buf.push(a[i])
+    }
+    for i in 0..b.len {
+        buf.push(b[i])
+    }
+    for i in 0..c.len {
+        buf.push(c[i])
+    }
+    for i in 0..d.len {
+        buf.push(d[i])
+    }
+    std.crypto.sha512(buf.view_of())
+}
+
+/// XEdDSA signature (64 bytes, R || S) over `message`, with 64 fresh random bytes for the nonce.
+///
+/// Follows whatsapp-rust: the signing scalar is the clamped private key reduced modulo L. When
+/// its public point has the sign bit set, the scalar is negated and the public key is taken
+/// with that bit cleared, so the signature always verifies against the positive point. The
+/// signature's own sign bit is therefore 0.
+pub fn curve_sign(private: [u8; 32], message: [u8], random: [u8; 64]) -> [u8; 64] {
+    let k = curve_clamp(private)
+    let a = curve_scalar_reduce(k)
+    let enc = curve_ed_encode(curve_ed_scalarmult_base(a))
+    if (enc[31] >> 7) == 1 {
+        a = curve_scalar_negate(a)
+    }
+    let pub_enc: [u8; 32] = enc
+    pub_enc[31] = pub_enc[31] & 0x7fu8
+
+    let domain: [u8; 32] = [0xff; 32]
+    domain[0] = 0xfeu8
+    let nonce_hash = curve_hash4(domain, a, message, random)
+    let nonce = curve_scalar_reduce_wide(nonce_hash)
+    let r_enc = curve_ed_encode(curve_ed_scalarmult_base(nonce))
+
+    let challenge_hash = curve_hash3(r_enc, pub_enc, message)
+    let h = curve_scalar_reduce_wide(challenge_hash)
+    let s = curve_scalar_muladd(h, a, nonce)
+
+    let out: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        out[i] = r_enc[i]
+        out[32 + i] = s[i]
+    }
+    out
+}
+
+/// True when the 32-byte little-endian integer is below p = 2^255 - 19.
+priv fn curve_u_is_canonical(u: [u8; 32]) -> bool {
+    let p: [u8; 32] = [0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]
+    let borrow: i64 = 0
+    for i in 0..32 {
+        let d: i64 = u[i].to_i64() - p[i].to_i64() - borrow
+        borrow = (d >> 63) & 1
+    }
+    borrow == 1
+}
+
+/// Verifies an XEdDSA signature, following whatsapp-rust's `RustCrypto::verify`.
+///
+/// `public` is a 32-byte u-coordinate or its 33-byte wire form. The signature's bit 511 (byte 63,
+/// bit 7) selects the sign of the Edwards point, and is hashed into the challenge. The check is
+/// cofactorless: R must equal sB - hA byte for byte. Public inputs only, so it is not constant
+/// time. Malformed input returns `false`; it never traps.
+pub fn curve_verify(public: [u8], message: [u8], signature: [u8]) -> bool {
+    if signature.len != 64 {
+        return false
+    }
+    let u: [u8; 32] = [0; 32]
+    let parsed: bool = try {
+        u = curve_public_from_wire(public)?
+        true
+    } catch {
+        CurveError.InvalidKey => false,
+        CurveError.Crypto => false,
+    }
+    if !parsed || !curve_u_is_canonical(u) {
+        return false
+    }
+    let sign_bit: u8 = signature[63] >> 7
+    let pos = match curve_ed_from_montgomery(u) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if curve_ed_is_small_order(pos) {
+        return false
+    }
+    let point: CurveEdPoint = pos
+    if sign_bit == 1 {
+        point = curve_ed_neg(pos)
+    }
+
+    let s_bytes: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        s_bytes[i] = signature[32 + i]
+    }
+    s_bytes[31] = s_bytes[31] & 0x7fu8
+    if (s_bytes[31] & 0xe0u8) != 0 {
+        return false
+    }
+    let s = curve_scalar_reduce(s_bytes)
+
+    let r_bytes: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        r_bytes[i] = signature[i]
+    }
+    let enc = curve_ed_encode(point)
+    let h = curve_scalar_reduce_wide(curve_hash3(r_bytes, enc, message))
+
+    let sb = curve_ed_scalarmult_base(s)
+    let ha = curve_ed_scalarmult(point, h)
+    let r_check = curve_ed_encode(curve_ed_add(sb, curve_ed_neg(ha)))
+    let same = true
+    for i in 0..32 {
+        if r_check[i] != r_bytes[i] {
+            same = false
+        }
+    }
+    same
+}

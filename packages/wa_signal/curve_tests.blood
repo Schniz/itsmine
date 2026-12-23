@@ -1,0 +1,197 @@
+/// Curve25519 and XEdDSA tests: RFC 7748 and RFC 8032 vectors, cross-checks against `std.crypto`,
+/// round trips, and negative cases.
+namespace wa_signal;
+
+priv fn curve_t_hex32(s: str) -> [u8; 32] {
+    let v: Vec<u8> = std.text.from_hex(s) ?? []
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn curve_t_concat_hash(a: [u8], b: [u8]) -> [u8; 64] {
+    let buf: Vec<u8> = Vec.with_capacity(a.len + b.len)
+    for i in 0..a.len {
+        buf.push(a[i])
+    }
+    for i in 0..b.len {
+        buf.push(b[i])
+    }
+    std.crypto.sha512(buf.view_of())
+}
+
+priv fn curve_t_concat_hash3(a: [u8], b: [u8], c: [u8]) -> [u8; 64] {
+    let buf: Vec<u8> = Vec.with_capacity(a.len + b.len + c.len)
+    for i in 0..a.len {
+        buf.push(a[i])
+    }
+    for i in 0..b.len {
+        buf.push(b[i])
+    }
+    for i in 0..c.len {
+        buf.push(c[i])
+    }
+    std.crypto.sha512(buf.view_of())
+}
+
+/// RFC 8032 §5.1.6 signing rebuilt from this package's primitives. Returns R || S.
+priv fn curve_t_rfc_sign(seed: [u8; 32], message: [u8]) -> [u8; 64] {
+    let h = std.crypto.sha512(seed[0..32])
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        a[i] = h[i]
+    }
+    a[0] = a[0] & 0xf8u8
+    a[31] = (a[31] & 0x7fu8) | 0x40u8
+    let prefix: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        prefix[i] = h[32 + i]
+    }
+    let r = curve_scalar_reduce_wide(curve_t_concat_hash(prefix, message))
+    let r_enc = curve_ed_encode(curve_ed_scalarmult_base(r))
+    let pub_enc = curve_ed_encode(curve_ed_scalarmult_base(a))
+    let k = curve_scalar_reduce_wide(curve_t_concat_hash3(r_enc, pub_enc, message))
+    let s = curve_scalar_muladd(k, a, r)
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..32 {
+        out[i] = r_enc[i]
+        out[32 + i] = s[i]
+    }
+    out
+}
+
+test "RFC 8032 TEST 1 public key from the seed" {
+    let seed = curve_t_hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let h = std.crypto.sha512(seed[0..32])
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        a[i] = h[i]
+    }
+    a[0] = a[0] & 0xf8u8
+    a[31] = (a[31] & 0x7fu8) | 0x40u8
+    let got = curve_ed_encode(curve_ed_scalarmult_base(a))
+    assert std.enc.hex_str(got) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    assert std.enc.hex_str(std.crypto.ed25519_public(seed)) == std.enc.hex_str(got)
+}
+
+test "RFC 8032 signatures rebuilt from the primitives match std.crypto" {
+    let seed = curve_t_hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let empty_v: Vec<u8> = Vec.new<u8>()
+    let one_v: Vec<u8> = Vec.filled(1, 0x72u8)
+    let want0 = std.enc.hex_str(std.crypto.ed25519_sign_bytes(seed, empty_v.view_of()))
+    assert std.enc.hex_str(curve_t_rfc_sign(seed, empty_v.view_of())) == want0
+    assert std.enc.hex_str(curve_t_rfc_sign(seed, one_v.view_of())) == std.enc.hex_str(std.crypto.ed25519_sign_bytes(seed, one_v.view_of()))
+}
+
+test "scalar arithmetic: (L-1)^2 = 1 and negation" {
+    let lm1 = curve_t_hex32("ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    let zero: [u8; 32] = [0u8; 32]
+    let one: [u8; 32] = [0u8; 32]
+    one[0] = 1u8
+    assert std.enc.hex_str(curve_scalar_muladd(lm1, lm1, zero)) == std.enc.hex_str(one)
+    assert std.enc.hex_str(curve_scalar_negate(one)) == std.enc.hex_str(lm1)
+    assert std.enc.hex_str(curve_scalar_negate(zero)) == std.enc.hex_str(zero)
+    assert curve_scalar_is_canonical(lm1) == true
+    assert curve_scalar_is_canonical(one) == true
+}
+
+test "field: y * (1 / y) = 1 and pack round trip" {
+    let nine = curve_t_hex32("0900000000000000000000000000000000000000000000000000000000000000")
+    let y = curve_fe_add(curve_fe_unpack(nine), curve_fe_one())
+    let v = curve_fe_mul(y, curve_fe_invert(y))
+    assert std.enc.hex_str(curve_fe_pack(v)) == "0100000000000000000000000000000000000000000000000000000000000000"
+    let w = curve_fe_sq(y)
+    assert curve_fe_equal(curve_fe_unpack(curve_fe_pack(w)), w)
+}
+
+test "scalar multiplication by the group order gives the identity" {
+    let l = curve_t_hex32("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    let p = curve_ed_scalarmult_base(l)
+    assert std.enc.hex_str(curve_ed_encode(p)) == "0100000000000000000000000000000000000000000000000000000000000000"
+}
+
+test "XEdDSA sign then verify, and rejects tampering" {
+    let kp = curve_keypair_from_random(curve_t_hex32("4f6a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0011223344556677"))
+    let msg_v: Vec<u8> = std.bytes.of_str("hello wa")
+    let rnd: [u8; 64] = [0x42u8; 64]
+    let sig = curve_sign(kp.private, msg_v.view_of(), rnd)
+    let wire = curve_public_to_wire(kp.public)
+    assert curve_verify(wire[0..33], msg_v.view_of(), sig[0..64])
+    assert curve_verify(kp.public[0..32], msg_v.view_of(), sig[0..64])
+    let bad_v: Vec<u8> = std.bytes.of_str("hello wb")
+    assert curve_verify(wire[0..33], bad_v.view_of(), sig[0..64]) == false
+    let bad_sig: [u8; 64] = sig
+    bad_sig[5] = bad_sig[5] ^ 1u8
+    assert curve_verify(wire[0..33], msg_v.view_of(), bad_sig[0..64]) == false
+    let other = curve_keypair_from_random([0x11u8; 32])
+    assert curve_verify(other.public[0..32], msg_v.view_of(), sig[0..64]) == false
+}
+
+test "XEdDSA signing is deterministic for fixed randomness; sign bit is clear" {
+    let kp = curve_keypair_from_random([0x07u8; 32])
+    let msg_v: Vec<u8> = std.bytes.of_str("abc")
+    let rnd: [u8; 64] = [0x09u8; 64]
+    let a = curve_sign(kp.private, msg_v.view_of(), rnd)
+    let b = curve_sign(kp.private, msg_v.view_of(), rnd)
+    assert std.enc.hex_str(a) == std.enc.hex_str(b)
+    assert (a[63] >> 7) == 0u8
+    assert curve_verify(kp.public[0..32], msg_v.view_of(), a[0..64])
+}
+
+test "XEdDSA verify rejects malformed inputs without trapping" {
+    let zero_u: [u8; 32] = [0u8; 32]
+    let sig: [u8; 64] = [0u8; 64]
+    let msg_v: Vec<u8> = std.bytes.of_str("x")
+    assert curve_verify(zero_u[0..32], msg_v.view_of(), sig[0..64]) == false
+    let short: Vec<u8> = Vec.filled(63, 0u8)
+    assert curve_verify(zero_u[0..32], msg_v.view_of(), short.view_of()) == false
+    let badkey: Vec<u8> = Vec.filled(34, 0u8)
+    assert curve_verify(badkey.view_of(), msg_v.view_of(), sig[0..64]) == false
+    let p_u = curve_t_hex32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+    assert curve_verify(p_u[0..32], msg_v.view_of(), sig[0..64]) == false
+}
+
+test "wire form: 0x05 prefix, raw keys accepted, bad lengths and type bytes refused" {
+    let raw = curve_t_hex32("0900000000000000000000000000000000000000000000000000000000000000")
+    let wire = curve_public_to_wire(raw)
+    assert wire[0] == 5u8
+    let back = try { curve_public_from_wire(wire[0..33])? } catch {
+        CurveError.InvalidKey => [0u8; 32],
+        CurveError.Crypto => [0u8; 32],
+    }
+    assert std.enc.hex_str(back) == std.enc.hex_str(raw)
+    let raw_back = try { curve_public_from_wire(raw[0..32])? } catch {
+        CurveError.InvalidKey => [0u8; 32],
+        CurveError.Crypto => [0u8; 32],
+    }
+    assert std.enc.hex_str(raw_back) == std.enc.hex_str(raw)
+    let bad_type: [u8; 33] = wire
+    bad_type[0] = 6u8
+    let refused_type = try { curve_public_from_wire(bad_type[0..33])?; false } catch {
+        CurveError.InvalidKey => true,
+        CurveError.Crypto => false,
+    }
+    assert refused_type
+    let odd: Vec<u8> = Vec.filled(31, 5u8)
+    let refused_len = try { curve_public_from_wire(odd.view_of())?; false } catch {
+        CurveError.InvalidKey => true,
+        CurveError.Crypto => false,
+    }
+    assert refused_len
+}
+
+test "agreement is symmetric and refuses the all-zero secret" {
+    let a = curve_keypair_from_random([0x31u8; 32])
+    let b = curve_keypair_from_random([0x32u8; 32])
+    let ab = curve_agreement(a.private, b.public)?
+    let ba = curve_agreement(b.private, a.public)?
+    assert std.enc.hex_str(ab) == std.enc.hex_str(ba)
+    let zero_u: [u8; 32] = [0u8; 32]
+    let refused = try { curve_agreement(a.private, zero_u)?; false } catch {
+        CurveError.Crypto => true,
+        CurveError.InvalidKey => false,
+    }
+    assert refused
+}

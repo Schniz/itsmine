@@ -1,0 +1,128 @@
+/// Edwards25519 points in extended coordinates (X:Y:Z:T), following TweetNaCl's formulas.
+///
+/// `curve_ed_add` is the complete unified addition for a = -1, so it also doubles. The scalar
+/// multiplication runs a fixed 256-step ladder with masked swaps and no secret-dependent branch,
+/// which is what the signing path needs. Verification reuses it on public inputs.
+namespace wa_signal;
+
+pub struct CurveEdPoint {
+    pub x: [i64; 16],
+    pub y: [i64; 16],
+    pub z: [i64; 16],
+    pub t: [i64; 16],
+}
+
+/// The neutral element (0 : 1 : 1 : 0).
+pub fn curve_ed_identity() -> CurveEdPoint {
+    CurveEdPoint { x: curve_fe_zero(), y: curve_fe_one(), z: curve_fe_one(), t: curve_fe_zero() }
+}
+
+/// The Ed25519 base point B, with y = 4/5 and x even.
+pub fn curve_ed_base() -> CurveEdPoint {
+    let x = curve_fe_unpack([0x1a, 0xd5, 0x25, 0x8f, 0x60, 0x2d, 0x56, 0xc9, 0xb2, 0xa7, 0x25, 0x95, 0x60, 0xc7, 0x2c, 0x69, 0x5c, 0xdc, 0xd6, 0xfd, 0x31, 0xe2, 0xa4, 0xc0, 0xfe, 0x53, 0x6e, 0xcd, 0xd3, 0x36, 0x69, 0x21])
+    let y = curve_fe_unpack([0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66])
+    CurveEdPoint { x: x, y: y, z: curve_fe_one(), t: curve_fe_mul(x, y) }
+}
+
+/// p + q, unified and complete (add-2008-hwcd-3 with k = 2d).
+pub fn curve_ed_add(p: CurveEdPoint, q: CurveEdPoint) -> CurveEdPoint {
+    let a = curve_fe_mul(curve_fe_sub(p.y, p.x), curve_fe_sub(q.y, q.x))
+    let b = curve_fe_mul(curve_fe_add(p.y, p.x), curve_fe_add(q.y, q.x))
+    let c = curve_fe_mul(curve_fe_mul(p.t, q.t), curve_fe_d2())
+    let d0 = curve_fe_mul(p.z, q.z)
+    let d = curve_fe_add(d0, d0)
+    let e = curve_fe_sub(b, a)
+    let f = curve_fe_sub(d, c)
+    let g = curve_fe_add(d, c)
+    let h = curve_fe_add(b, a)
+    CurveEdPoint {
+        x: curve_fe_mul(e, f),
+        y: curve_fe_mul(h, g),
+        z: curve_fe_mul(g, f),
+        t: curve_fe_mul(e, h),
+    }
+}
+
+/// -p: negates X and T.
+pub fn curve_ed_neg(p: CurveEdPoint) -> CurveEdPoint {
+    CurveEdPoint { x: curve_fe_sub(curve_fe_zero(), p.x), y: p.y, z: p.z, t: curve_fe_sub(curve_fe_zero(), p.t) }
+}
+
+/// Swaps two points when `bit` is 1, without a branch.
+priv fn curve_ed_cswap(bit: i64, p: CurveEdPoint, q: CurveEdPoint) -> (CurveEdPoint, CurveEdPoint) {
+    let (px, qx) = curve_fe_cswap(bit, p.x, q.x)
+    let (py, qy) = curve_fe_cswap(bit, p.y, q.y)
+    let (pz, qz) = curve_fe_cswap(bit, p.z, q.z)
+    let (pt, qt) = curve_fe_cswap(bit, p.t, q.t)
+    (CurveEdPoint { x: px, y: py, z: pz, t: pt }, CurveEdPoint { x: qx, y: qy, z: qz, t: qt })
+}
+
+/// [s]q for a 256-bit little-endian scalar `s`. Fixed iteration count, no secret branches.
+pub fn curve_ed_scalarmult(q: CurveEdPoint, s: [u8; 32]) -> CurveEdPoint {
+    let p: CurveEdPoint = curve_ed_identity()
+    let r: CurveEdPoint = q
+    for k in 0..256 {
+        let i: u64 = 255 - k
+        let byte: u64 = s[i >> 3].to_u64()
+        let bit: i64 = ((byte >> (i & 7)) & 1).to_i64()
+        let (p1, q1) = curve_ed_cswap(bit, p, r)
+        let q2 = curve_ed_add(q1, p1)
+        let p2 = curve_ed_add(p1, p1)
+        let (p3, q3) = curve_ed_cswap(bit, p2, q2)
+        p = p3
+        r = q3
+    }
+    p
+}
+
+/// [s]B for the Ed25519 base point.
+pub fn curve_ed_scalarmult_base(s: [u8; 32]) -> CurveEdPoint {
+    curve_ed_scalarmult(curve_ed_base(), s)
+}
+
+/// Canonical Ed25519 encoding: y in little endian, bit 255 = parity of x.
+pub fn curve_ed_encode(p: CurveEdPoint) -> [u8; 32] {
+    let zi = curve_fe_invert(p.z)
+    let tx = curve_fe_mul(p.x, zi)
+    let ty = curve_fe_mul(p.y, zi)
+    let out = curve_fe_pack(ty)
+    out[31] = out[31] ^ (curve_fe_parity(tx) << 7)
+    out
+}
+
+/// Affine (x, y) of a point with the given Montgomery u-coordinate, choosing the even x.
+/// Returns `None` when u = -1 or when u does not lie on the Edwards curve. Public inputs only.
+pub fn curve_ed_from_montgomery(u: [u8; 32]) -> Option<CurveEdPoint> {
+    let uu = curve_fe_unpack(u)
+    let one = curve_fe_one()
+    let yn = curve_fe_sub(uu, one)
+    let yd = curve_fe_add(uu, one)
+    if curve_fe_equal(yd, curve_fe_zero()) {
+        return .None
+    }
+    let y = curve_fe_mul(yn, curve_fe_invert(yd))
+    let y2 = curve_fe_sq(y)
+    let num = curve_fe_sub(y2, one)
+    let den = curve_fe_add(curve_fe_mul(curve_fe_d(), y2), one)
+    let x = curve_fe_sqrt_ratio(num, den)?
+    .Some(CurveEdPoint { x: x, y: y, z: curve_fe_one(), t: curve_fe_mul(x, y) })
+}
+
+/// True when the point has order dividing 8, i.e. 8P is the identity.
+pub fn curve_ed_is_small_order(p: CurveEdPoint) -> bool {
+    let p2 = curve_ed_add(p, p)
+    let p4 = curve_ed_add(p2, p2)
+    let p8 = curve_ed_add(p4, p4)
+    let enc = curve_ed_encode(p8)
+    let identity = true
+    for i in 0..32 {
+        let want: u8 = 0
+        if i == 0 {
+            want = 1
+        }
+        if enc[i] != want {
+            identity = false
+        }
+    }
+    identity
+}
