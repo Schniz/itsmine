@@ -1,0 +1,49 @@
+/// Token dictionary lookups. The tables come from `tokens_generated.blood`.
+namespace wa_binary;
+
+/// FNV-1a over the token bytes. Must match `gen/gen_tokens.py`.
+priv fn fnv1a(text: str) -> u32 {
+    let h: u32 = 2166136261
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u32()).wrapping_mul(16777619)
+    }
+    h
+}
+
+/// Whether the token at `code` spells `text`. `code` must be a real code (1..=235 or 256..=1279).
+priv fn code_spells(code: u16, text: str) -> bool {
+    if code < 256 {
+        return SINGLE_TOKENS[code.to_u64()] == text
+    }
+    DOUBLE_TOKENS[(code - 256).to_u64()] == text
+}
+
+/// Code of the token that spells `text`, or 0 when it is not a token.
+/// Codes 1..=235 are single-byte tags. Codes 256.. are double-byte entries at
+/// `(code - 256) / 256` (dictionary) and `(code - 256) % 256` (index).
+/// Expected O(1): one hash, then a short probe. The probe count is bounded by the table size.
+pub fn token_code(text: str) -> u16 {
+    let slots: u64 = TOKEN_SLOT_MASK.to_u64() + 1
+    let at: u64 = fnv1a(text).to_u64() & TOKEN_SLOT_MASK.to_u64()
+    for _probe in 0..slots {
+        let code: u16 = TOKEN_SLOTS[at]
+        if code == 0 { return 0 }
+        if code_spells(code, text) { return code }
+        at = (at + 1) & TOKEN_SLOT_MASK.to_u64()
+    }
+    0
+}
+
+/// Single-byte token for `tag`, owned. Tag 0 and tags past the table are `.None`.
+pub fn single_token(tag: u8) -> Option<str> {
+    if tag == 0 || tag.to_u64() >= SINGLE_TOKEN_COUNT { return .None }
+    let t: str = SINGLE_TOKENS[tag.to_u64()]
+    .Some(t)
+}
+
+/// Double-byte token for dictionary `dict` (0..=3) and `index`, owned.
+pub fn double_token(dict: u8, index: u8) -> Option<str> {
+    if dict.to_u64() >= 4 { return .None }
+    let t: str = DOUBLE_TOKENS[dict.to_u64() * 256 + index.to_u64()]
+    .Some(t)
+}

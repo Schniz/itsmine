@@ -1,0 +1,166 @@
+/// Decoder: upstream error shapes, depth cap, frame flags, JID forms, and the zlib cap.
+/// Each rejection asserts its `DecodeError` variant, so a test fails if the wrong check fires.
+namespace wa_binary;
+
+/// The error `decode` gives for `frame`, or `.None` when it decodes.
+priv fn decode_error(frame: [u8]) -> Option<DecodeError> {
+    let r = try decode(frame)
+    if r is .Err(e) { return .Some(e) }
+    .None
+}
+
+test "truncated attribute value" {
+    assert decode_error(b"\x00\xf8\x03\x13\x11\xfc\x02\x61") == .Some(DecodeError.Truncated)
+}
+
+test "non-string attribute key" {
+    assert decode_error(b"\x00\xf8\x03\x13\x00\x00") == .Some(DecodeError.BadNode)
+}
+
+test "attribute count larger than the bytes" {
+    assert decode_error(b"\x00\xf8\x09\x13") == .Some(DecodeError.Truncated)
+}
+
+test "empty list has no tag" {
+    assert decode_error(b"\x00\x00") == .Some(DecodeError.BadNode)
+}
+
+test "binary8 length past the end" {
+    assert decode_error(b"\x00\xf8\x02\x13\xfc\x64\x01\x02\x03\x04\x05") == .Some(DecodeError.Truncated)
+}
+
+test "binary20 length past the end" {
+    assert decode_error(b"\x00\xf8\x02\x13\xfd\x00\x01\x00\x01\x02\x03") == .Some(DecodeError.Truncated)
+}
+
+test "list8 size past the end" {
+    assert decode_error(b"\x00\xf8\x0a\x01") == .Some(DecodeError.Truncated)
+}
+
+test "invalid nibble 12" {
+    assert decode_error(b"\x00\xf8\x02\x13\xff\x01\xc0") == .Some(DecodeError.BadNibble { value: 12 })
+}
+
+test "AD domain byte 2" {
+    assert decode_error(b"\x00\xf8\x03\x13\x11\xf7\x02\x01\xfc\x03\x31\x32\x33") == .Some(DecodeError.BadJid)
+}
+
+test "empty frame" {
+    assert decode_error(b"") == .Some(DecodeError.Empty)
+}
+
+test "flag byte alone" {
+    assert decode_error(b"\x00") == .Some(DecodeError.Truncated)
+}
+
+test "bytes after the root node" {
+    assert decode_error(b"\x00\xf8\x01\x13\x00") == .Some(DecodeError.Leftover { bytes: 1 })
+}
+
+test "tag 240 in string position" {
+    assert decode_error(b"\x00\xf8\x01\xf0") == .Some(DecodeError.BadTag { tag: 240 })
+}
+
+test "invalid UTF-8 in a string" {
+    assert decode_error(b"\x00\xf8\x03\x13\x11\xfc\x01\xff") == .Some(DecodeError.BadUtf8)
+}
+
+/// Nests `levels` lists around a leaf, as raw bytes. The leaf sits at depth `levels`.
+priv fn nested_frame(levels: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(levels * 5 + 8)
+    out.push_byte(0)
+    for _i in 0..levels {
+        // list of 2: tag, content list of 1
+        out.push_bytes(b"\xf8\x02\x13\xf8\x01")
+    }
+    out.push_bytes(b"\xf8\x01\x13")
+    out.into_vec()
+}
+
+test "depth 127 decodes" {
+    let frame: Vec<u8> = nested_frame(127)
+    assert decode_error(frame.view_of()) == .None
+}
+
+test "depth 128 is refused" {
+    let frame: Vec<u8> = nested_frame(128)
+    assert decode_error(frame.view_of()) == .Some(DecodeError.TooDeep)
+}
+
+test "nested far past the cap is refused, not a stack overflow" {
+    let frame: Vec<u8> = nested_frame(5000)
+    assert decode_error(frame.view_of()) == .Some(DecodeError.TooDeep)
+}
+
+test "FB JID: user, u16 device, msgr server" {
+    let want: Node = Node { tag: "message", attrs: [Attr { key: "to", value: "1:4@msgr" }], content: Content.None }
+    assert decode(b"\x00\xf8\x03\x13\x11\xf6\xfc\x01\x31\x00\x04\xcc")? == want
+}
+
+test "FB JID with another server" {
+    assert decode_error(b"\x00\xf8\x03\x13\x11\xf6\xfc\x01\x31\x00\x04\x03") == .Some(DecodeError.BadJid)
+}
+
+test "interop JID reads and drops the integrator" {
+    let want: Node = Node { tag: "message", attrs: [Attr { key: "to", value: "1:4@interop" }], content: Content.None }
+    assert decode(b"\x00\xf8\x03\x13\x11\xf5\xfc\x01\x31\x00\x04\x00\x09\xfc\x07interop")? == want
+}
+
+test "JID inside a JID" {
+    assert decode_error(b"\x00\xf8\x03\x13\x11\xf7\x00\x05\xf7\x00\x00\xfc\x01\x31") == .Some(DecodeError.BadJid)
+}
+
+test "dictionary 3 token" {
+    let want: Node = Node { tag: "message", attrs: [Attr { key: "to", value: "1724" }], content: Content.None }
+    assert decode(b"\x00\xf8\x03\x13\x11\xef\x00")? == want
+}
+
+test "BINARY_32 empty attribute value and empty content" {
+    let want: Node = Node { tag: "message", attrs: [Attr { key: "to", value: "" }], content: Content.Bytes(Vec.with_capacity(0)) }
+    assert decode(b"\x00\xf8\x04\x13\x11\xfe\x00\x00\x00\x00\xfe\x00\x00\x00\x00")? == want
+}
+
+/// A zlib stream of `n` zero bytes, as stored (uncompressed) deflate blocks.
+priv fn stored_zlib(n: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0..n { data.push(0) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 64)
+    out.push_bytes(b"\x78\x01")
+    let at: u64 = 0
+    while n - at > 65535 {
+        out.push_byte(0)
+        out.push_u16_le(65535)
+        out.push_u16_le(0)
+        out.push_bytes(data[at..at + 65535])
+        at = at + 65535
+    }
+    let rest: u64 = n - at
+    out.push_byte(1)
+    out.push_u16_le(rest.to_u16())
+    out.push_u16_le(rest.to_u16() ^ 65535)
+    out.push_bytes(data[at..n])
+    let sum: u32 = std.compress.deflate.adler32(data.view_of())
+    out.push_u32_be(sum)
+    out.into_vec()
+}
+
+test "zlib body inflating past 16 MiB" {
+    let zlib: Vec<u8> = stored_zlib(16777217)
+    let frame: Vec<u8> = Vec.with_capacity(zlib.len() + 1)
+    frame.push(2)
+    frame.push_bytes(zlib.view_of())
+    assert decode_error(frame.view_of()) == .Some(DecodeError.TooLarge)
+}
+
+test "garbage zlib body" {
+    assert decode_error(b"\x02\xff\xff\xff") == .Some(DecodeError.Zlib)
+}
+
+test "zlib body that inflates to zeros fails as an empty node" {
+    let zlib: Vec<u8> = stored_zlib(3)
+    let frame: Vec<u8> = Vec.with_capacity(zlib.len() + 1)
+    frame.push(2)
+    frame.push_bytes(zlib.view_of())
+    // Three zero bytes: a zero-size list, which is BadNode.
+    assert decode_error(frame.view_of()) == .Some(DecodeError.BadNode)
+}

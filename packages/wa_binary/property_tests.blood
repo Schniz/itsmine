@@ -1,0 +1,98 @@
+/// Properties: round trips, and random or mutated input that only fails cleanly.
+/// Seeded: `blood test --seeds 0:N` sweeps N seeds.
+namespace wa_binary;
+
+/// Random valid nodes encode and decode back to the same tree.
+test "round trip of random nodes" (seed: u64) {
+    let state: u64 = seed
+    for _i in 0..150 {
+        let node: Node = rand_node(mut state, 0)
+        let frame: Vec<u8> = encode(node)?
+        let back: Node = decode(frame.view_of())?
+        assert back == node
+    }
+}
+
+/// Random frames never trap. Any frame that decodes re-encodes to a frame that decodes to the same tree.
+/// A third of the frames are random bytes, a third are valid frames, and a third are valid frames with one
+/// byte changed. The last two decode often enough to exercise the round-trip check.
+test "random frames fail cleanly or decode to a stable tree" (seed: u64) {
+    let state: u64 = seed ^ 0x5DEECE66D
+    for _i in 0..800 {
+        let kind: u64 = rng_below(mut state, 3)
+        if kind == 0 {
+            let len: u64 = rng_below(mut state, 48)
+            check_frame(rand_bytes(mut state, len))?
+        } else {
+            let node: Node = rand_node(mut state, 0)
+            let valid: Vec<u8> = encode(node)?
+            if kind == 1 {
+                check_frame(valid)?
+            } else {
+                flip_one(mut state, mut valid)
+                check_frame(valid)?
+            }
+        }
+    }
+}
+
+/// Changes one byte of a non-empty frame to a random value.
+priv fn flip_one(mut state: u64, mut frame: Vec<u8>) {
+    if frame.len() == 0 { return }
+    let at: u64 = rng_below(mut state, frame.len())
+    frame[at] = rng_below(mut state, 256).to_u8()
+}
+
+/// The property checked for each frame: it either fails, or it re-encodes to the same tree.
+priv fn check_frame(frame: Vec<u8>) fails { EncodeError, DecodeError } {
+    let r = try decode(frame.view_of())
+    if r.is_err() { return }
+    let node: Node = r?
+    let again: Vec<u8> = encode(node)?
+    let back: Node = decode(again.view_of())?
+    assert back == node
+}
+
+/// Every upstream vector cut at every length either fails cleanly or decodes.
+test "every prefix of a valid frame fails cleanly" {
+    let node: Node = Node {
+        tag: "message",
+        attrs: [Attr { key: "to", value: "5511999999999:12@s.whatsapp.net" }, Attr { key: "type", value: "text" }],
+        content: Content.Bytes(b"hello world".to_vec()),
+    }
+    let frame: Vec<u8> = encode(node)?
+    for cut in 0..frame.len() {
+        assert decode_fails(frame[0..cut])
+    }
+    assert decode_ok(frame.view_of())
+}
+
+/// A 2^20-byte payload is written with BINARY_32, and decodes back.
+test "payload of 2^20 bytes uses BINARY_32 and round-trips" {
+    let data: Vec<u8> = Vec.with_capacity(1048576)
+    for i in 0..1048576 {
+        data.push((i % 7).to_u8())
+    }
+    let node: Node = Node { tag: "x", attrs: [], content: Content.Bytes(data) }
+    let frame: Vec<u8> = encode(node)?
+    assert frame.len() == 1 + 2 + 3 + 5 + 1048576
+    assert frame[6] == 0xfe
+    assert frame[8] == 0x10
+    assert decode(frame.view_of())? == node
+}
+
+/// A list that needs more than 65535 items cannot be encoded.
+test "list over 65535 items is refused" {
+    let attrs: Vec<Attr> = Vec.with_capacity(32768)
+    for _i in 0..32768 {
+        attrs.push(Attr { key: "k", value: "v" })
+    }
+    let node: Node = Node { tag: "x", attrs: attrs, content: Content.None }
+    let r = try encode(node)
+    assert r.is_err()
+}
+
+test "empty tag is refused by the encoder" {
+    let r = try encode(Node { tag: "", attrs: [], content: Content.None })
+    assert r.is_err()
+}

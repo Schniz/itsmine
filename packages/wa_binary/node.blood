@@ -1,0 +1,56 @@
+/// The decoded tree. Strings are text, byte payloads are bytes.
+namespace wa_binary;
+
+@derive(Eq, Show)
+pub struct Attr {
+    pub key: str,
+    pub value: str,
+}
+
+/// What follows a node's attributes.
+/// `None`: nothing (no content element). `Children` may be empty.
+/// `Bytes` holds a byte payload. Decoding also puts string content here, as its UTF-8 bytes, because
+/// the wire does not keep the difference. Encoding writes `Bytes` raw, so string content is not tokenized.
+@derive(Eq, Show)
+pub enum Content {
+    None,
+    Bytes(Vec<u8>),
+    Children(Vec<Node>),
+}
+
+@derive(Eq, Show)
+pub struct Node {
+    pub tag: str,
+    pub attrs: Vec<Attr>,
+    pub content: Content,
+}
+
+/// Value of the first attribute named `key`. Borrows from the node.
+pub fn Node.attr(n: Node, key: str) -> Option<view str> {
+    for a in n.attrs {
+        if a.key == key { return .Some(a.value) }
+    }
+    .None
+}
+
+/// First child whose tag is `tag`. Borrows from the node.
+pub fn Node.child(n: Node, tag: str) -> Option<view Node> {
+    if n.content is .Children(kids) {
+        for i in 0..kids.len() {
+            if kids[i].tag == tag { return kids.get_view(i) }
+        }
+    }
+    .None
+}
+
+/// Number of children; 0 when the content is not a list.
+pub fn Node.child_count(n: Node) -> u64 {
+    if n.content is .Children(kids) { return kids.len() }
+    0
+}
+
+/// The `i`th child, or `.None` past the end. Borrows from the node.
+pub fn Node.child_at(n: Node, i: u64) -> Option<view Node> {
+    if n.content is .Children(kids) { return kids.get_view(i) }
+    .None
+}

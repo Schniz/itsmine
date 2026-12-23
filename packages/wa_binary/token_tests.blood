@@ -1,0 +1,31 @@
+/// Token table: every entry round-trips through the encode-side hash and the decode-side index.
+namespace wa_binary;
+
+test "every single-byte tag round-trips" {
+    for tag in 1..SINGLE_TOKEN_COUNT {
+        let t: str = single_token(tag.to_u8()) ?? ""
+        assert token_code(t) == tag.to_u16()
+    }
+}
+
+test "every double-byte entry round-trips" {
+    for dict in 0..4 {
+        for index in 0..256 {
+            let t: str = double_token(dict.to_u8(), index.to_u8()) ?? ""
+            assert t.len() > 0
+            assert token_code(t) == (256 + dict * 256 + index).to_u16()
+        }
+    }
+}
+
+test "non-tokens have code 0" {
+    assert token_code("") == 0
+    assert token_code("not-a-token-anywhere") == 0
+    assert token_code("message ") == 0
+}
+
+test "tags outside the table are not tokens" {
+    assert single_token(0).is_none()
+    assert single_token(236).is_none()
+    assert double_token(4, 0).is_none()
+}
