@@ -1,0 +1,205 @@
+namespace qr;
+
+// Matrix as text: one line per row, '1' dark, '0' light, no quiet zone.
+priv fn matrix_text(m: Matrix) -> str {
+    let out: str = ""
+    for r in 0..m.width {
+        for c in 0..m.width {
+            if m.dark(r, c) {
+                out.push("1")
+            } else {
+                out.push("0")
+            }
+        }
+        if r + 1 < m.width {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn same_words(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push(0)
+    }
+    out
+}
+
+// Modules in the reference's order: matrix vectors use the reference's own encoder output.
+
+test "v1 M mask 2 matches the reference" {
+    let m = encode_symbol(std.bytes.of_str(input_v1_m2()), Level.M, 1, 2)
+    assert matrix_text(m) == vector_v1_m2()
+}
+
+test "v2 M mask 3 matches the reference" {
+    let m = encode_symbol(std.bytes.of_str(input_v2_m3()), Level.M, 2, 3)
+    assert matrix_text(m) == vector_v2_m3()
+}
+
+test "v5 L mask 5 matches the reference" {
+    let m = encode_symbol(std.bytes.of_str(input_v5_m5()), Level.L, 5, 5)
+    assert matrix_text(m) == vector_v5_m5()
+}
+
+test "v7 M mask 6 matches the reference (version information)" {
+    let m = encode_symbol(std.bytes.of_str(input_v7_m6()), Level.M, 7, 6)
+    assert matrix_text(m) == vector_v7_m6()
+}
+
+test "v10 L mask 1 matches the reference (16-bit count, UTF-8 payload)" {
+    let m = encode_symbol(std.bytes.of_str(input_v10_m1()), Level.L, 10, 1)
+    assert matrix_text(m) == vector_v10_m1()
+}
+
+test "v20 L mask 4 matches the reference (largest version)" {
+    let m = encode_symbol(std.bytes.of_str(input_v20_m4()), Level.L, 20, 4)
+    assert matrix_text(m) == vector_v20_m4()
+}
+
+test "automatic version and mask match the reference" {
+    let m = encode(std.bytes.of_str(input_auto_v1_m()), Level.M)?
+    assert matrix_text(m) == vector_auto_v1_m()
+}
+
+test "automatic version 10 L matches the reference" {
+    let m = encode(std.bytes.of_str(input_auto_v10_l()), Level.L)?
+    assert matrix_text(m) == vector_auto_v10_l()
+}
+
+test "format information matches the reference for all 16 level and mask pairs" {
+    for k in 0..16 {
+        let level = if k < 8 { Level.L } else { Level.M }
+        assert format_bits(level, k % 8) == FORMAT_REFERENCE[k]
+    }
+}
+
+test "version information matches the reference for versions 7 to 20" {
+    for k in 0..14 {
+        assert version_bits(k + 7) == VERSION_REFERENCE[k]
+    }
+}
+
+test "reed-solomon codewords match the reference" {
+    assert same_words(rs_ecc(rs_data_19(), 7), rs_ecc_19_7())
+    assert same_words(rs_ecc(rs_data_16(), 10), rs_ecc_16_10())
+    assert same_words(rs_ecc(rs_data_68(), 18), rs_ecc_68_18())
+    assert same_words(rs_ecc(rs_data_55(), 15), rs_ecc_55_15())
+    assert same_words(rs_ecc(rs_data_86(), 24), rs_ecc_86_24())
+    assert same_words(rs_ecc(rs_data_115(), 30), rs_ecc_115_30())
+}
+
+test "gf(256) multiplication: x times x^7 reduces by 0x11D" {
+    assert gf_mul(2, 2) == 4
+    assert gf_mul(0x80, 2) == 0x1D
+    assert gf_mul(0, 0x53) == 0
+    assert gf_mul(1, 0xCA) == 0xCA
+}
+
+test "block table: data codewords match ISO/IEC 18004 counts" {
+    assert data_codewords(1, Level.L) == 19
+    assert data_codewords(1, Level.M) == 16
+    assert data_codewords(5, Level.L) == 108
+    assert data_codewords(10, Level.L) == 274
+    assert data_codewords(10, Level.M) == 216
+    assert data_codewords(20, Level.L) == 861
+}
+
+test "free modules hold every codeword plus the remainder bits" {
+    let total: Vec<u64> = [26, 44, 70, 100, 134, 172, 196, 242, 292, 346, 404, 466, 532, 581, 655, 733, 815, 901, 991, 1085]
+    for v in 1..21 {
+        let remainder: u64 = 0
+        if v >= 2 && v <= 6 {
+            remainder = 7
+        }
+        if v >= 14 {
+            remainder = 3
+        }
+        let c = canvas_new(v)
+        let free: u64 = 0
+        for i in 0..c.reserved.len() {
+            if !c.reserved[i] {
+                free = free + 1
+            }
+        }
+        assert free == 8 * total[v - 1] + remainder
+    }
+}
+
+test "block layout adds up to the codeword total at every level" {
+    let total: Vec<u64> = [26, 44, 70, 100, 134, 172, 196, 242, 292, 346, 404, 466, 532, 581, 655, 733, 815, 901, 991, 1085]
+    for v in 1..21 {
+        for lvl in 0..2 {
+            let level = if lvl == 0 { Level.L } else { Level.M }
+            let b = blocks_of(v, level)
+            let blocks = b.g1 + b.g2
+            assert blocks * b.ecc + data_codewords(v, level) == total[v - 1]
+        }
+    }
+}
+
+test "alignment centres" {
+    assert alignment_centres(1).len() == 0
+    assert alignment_centres(2)[1] == 18
+    let v7 = alignment_centres(7)
+    assert v7.len() == 3
+    assert v7[2] == 38
+    assert alignment_centres(14).len() == 4
+    assert alignment_centres(20)[3] == 90
+}
+
+test "payload limits per level" {
+    assert max_payload(1, Level.L) == 17
+    assert max_payload(1, Level.M) == 14
+    assert max_payload(20, Level.L) == 858
+    assert max_payload(20, Level.M) == 666
+}
+
+test "smallest version that fits is chosen" {
+    assert encode(zeros(0), Level.M)?.width == 21
+    assert encode(zeros(14), Level.M)?.width == 21
+    assert encode(zeros(15), Level.M)?.width == 25
+    assert encode(zeros(858), Level.L)?.width == 97
+}
+
+test "payload over the largest version fails with TooLong" {
+    let big = zeros(859)
+    let reported: u64 = try {
+        let m = encode(big, Level.L)?
+        m.width
+    } catch {
+        TooLong { bytes, max_bytes } => max_bytes
+    }
+    assert reported == 858
+}
+
+test "finder patterns, timing and dark module in version 1" {
+    let m = encode(zeros(0), Level.L)?
+    assert m.dark(0, 0)
+    assert !m.dark(1, 1)
+    assert m.dark(3, 3)
+    assert m.dark(0, 6)
+    assert m.dark(6, 0)
+    assert m.dark(6, 8)
+    assert !m.dark(6, 9)
+    assert m.dark(13, 8)
+}
+
+test "dark() reads light outside the symbol" {
+    let m = encode(zeros(0), Level.L)?
+    assert !m.dark(21, 0)
+    assert !m.dark(0, 99)
+}

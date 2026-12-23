@@ -1,0 +1,119 @@
+namespace qr;
+
+/// How `render_half_blocks_with` colours the symbol.
+@derive(Copy, Eq)
+pub enum Colors {
+    /// Default foreground and background of the terminal. Dark modules are drawn as ink, so
+    /// the code scans on light backgrounds only.
+    Terminal,
+    /// Black ink on white paper, set per cell with 256-colour palette entries 16 (black) and
+    /// 231 (white). Those entries do not change with the terminal theme, so the code scans
+    /// on dark and light backgrounds alike.
+    Explicit,
+}
+
+@derive(Copy)
+pub struct RenderOptions {
+    pub colors: Colors,
+}
+
+/// Quiet zone around the symbol, in modules, on every side.
+priv fn quiet_zone() -> u64 {
+    4
+}
+
+/// Module at padded coordinates: the symbol sits inside the quiet zone.
+priv fn padded_dark(m: Matrix, row: u64, col: u64) -> bool {
+    let q = quiet_zone()
+    if row < q || col < q {
+        return false
+    }
+    m.dark(row - q, col - q)
+}
+
+priv fn half_char(top: bool, bottom: bool) -> str {
+    if top {
+        if bottom {
+            "█"
+        } else {
+            "▀"
+        }
+    } else {
+        if bottom {
+            "▄"
+        } else {
+            " "
+        }
+    }
+}
+
+priv fn ansi_ink(dark: bool) -> str {
+    if dark {
+        "\x1b[38;5;16m"
+    } else {
+        "\x1b[38;5;231m"
+    }
+}
+
+priv fn ansi_paper(dark: bool) -> str {
+    if dark {
+        "\x1b[48;5;16m"
+    } else {
+        "\x1b[48;5;231m"
+    }
+}
+
+/// Unicode half blocks with the default terminal colours, one text row per two modules,
+/// four-module quiet zone, each row ends with a newline.
+pub fn render_half_blocks(m: Matrix) -> str {
+    render_plain(m)
+}
+
+/// Half blocks with the colouring chosen in `opts`.
+pub fn render_half_blocks_with(m: Matrix, opts: RenderOptions) -> str {
+    if opts.colors == .Explicit {
+        render_explicit(m)
+    } else {
+        render_plain(m)
+    }
+}
+
+priv fn render_plain(m: Matrix) -> str {
+    let total = m.width + 2 * quiet_zone()
+    let out: str = ""
+    for y in 0..((total + 1) / 2) {
+        for x in 0..total {
+            out.push(half_char(padded_dark(m, 2 * y, x), padded_dark(m, 2 * y + 1, x)))
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Each cell is U+2580 (upper half block) with ink in the foreground for the top module and
+/// paper in the background for the bottom one. Colour codes are emitted only when they change.
+priv fn render_explicit(m: Matrix) -> str {
+    let total = m.width + 2 * quiet_zone()
+    let out: str = ""
+    for y in 0..((total + 1) / 2) {
+        let fg: u64 = 0
+        let bg: u64 = 0
+        for x in 0..total {
+            let top = padded_dark(m, 2 * y, x)
+            let bottom = padded_dark(m, 2 * y + 1, x)
+            let want_fg: u64 = if top { 1 } else { 2 }
+            let want_bg: u64 = if bottom { 1 } else { 2 }
+            if want_fg != fg {
+                out.push(ansi_ink(top))
+                fg = want_fg
+            }
+            if want_bg != bg {
+                out.push(ansi_paper(bottom))
+                bg = want_bg
+            }
+            out.push("▀")
+        }
+        out.push("\x1b[0m\n")
+    }
+    out
+}
