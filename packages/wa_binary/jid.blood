@@ -1,0 +1,212 @@
+/// WhatsApp JIDs: `user[.agent][:device]@server`. Text form follows whatsapp-rust `jid.rs`.
+namespace wa_binary;
+
+/// Known servers. `c.us` is read as `Pn`, the same as whatsapp-rust.
+@derive(Copy, Eq, Show)
+pub enum Server {
+    Pn,
+    Lid,
+    Group,
+    Broadcast,
+    Newsletter,
+    Hosted,
+    HostedLid,
+    Messenger,
+    Interop,
+    Bot,
+    Call,
+}
+
+pub fn Server.as_str(s: Server) -> str {
+    if s == Server.Pn { return "s.whatsapp.net" }
+    if s == Server.Lid { return "lid" }
+    if s == Server.Group { return "g.us" }
+    if s == Server.Broadcast { return "broadcast" }
+    if s == Server.Newsletter { return "newsletter" }
+    if s == Server.Hosted { return "hosted" }
+    if s == Server.HostedLid { return "hosted.lid" }
+    if s == Server.Messenger { return "msgr" }
+    if s == Server.Interop { return "interop" }
+    if s == Server.Bot { return "bot" }
+    "call"
+}
+
+/// The server a text suffix names, or `.None`.
+pub fn Server.parse(text: str) -> Option<Server> {
+    if text == "s.whatsapp.net" || text == "c.us" { return .Some(Server.Pn) }
+    if text == "lid" { return .Some(Server.Lid) }
+    if text == "g.us" { return .Some(Server.Group) }
+    if text == "broadcast" { return .Some(Server.Broadcast) }
+    if text == "newsletter" { return .Some(Server.Newsletter) }
+    if text == "hosted" { return .Some(Server.Hosted) }
+    if text == "hosted.lid" { return .Some(Server.HostedLid) }
+    if text == "msgr" { return .Some(Server.Messenger) }
+    if text == "interop" { return .Some(Server.Interop) }
+    if text == "bot" { return .Some(Server.Bot) }
+    if text == "call" { return .Some(Server.Call) }
+    .None
+}
+
+/// Whether the wire spells this server as an AD domain byte.
+pub fn Server.is_ad_capable(s: Server) -> bool {
+    s == Server.Pn || s == Server.Lid || s == Server.Hosted || s == Server.HostedLid
+}
+
+/// AD domain byte for `s` (whatsapp-rust `server_to_domain_type`), or `.None` when `s` has none.
+pub fn Server.domain(s: Server) -> Option<u8> {
+    if s == Server.Pn { return .Some(0) }
+    if s == Server.Lid { return .Some(1) }
+    if s == Server.Hosted { return .Some(128) }
+    if s == Server.HostedLid { return .Some(129) }
+    .None
+}
+
+/// Server for an AD domain byte. Matches whatsapp-rust `read_ad_jid`: 0, 1, 128, 129, and any other even byte with bit 7 set (hosted).
+pub fn Server.from_domain(t: u8) -> Option<Server> {
+    if t == 0 { return .Some(Server.Pn) }
+    if t == 1 { return .Some(Server.Lid) }
+    if t == 128 { return .Some(Server.Hosted) }
+    if t == 129 { return .Some(Server.HostedLid) }
+    if t >= 128 && t % 2 == 0 { return .Some(Server.Hosted) }
+    .None
+}
+
+/// Whether the `agent` is part of the text form for this server.
+pub fn Server.renders_agent(s: Server) -> bool {
+    !Server.is_ad_capable(s)
+}
+
+/// A JID. `user` is the text before `.agent` and `:device`. Interop integrators are not kept.
+@derive(Eq, Show)
+pub struct Jid {
+    pub user: str,
+    pub server: Server,
+    pub agent: u8,
+    pub device: u16,
+}
+
+/// Index of the first `b` in `text`, or `text.len()` when there is none.
+priv fn index_of_byte(text: str, b: u8) -> u64 {
+    for i in 0..text.len() {
+        if text.byte(i) == b { return i }
+    }
+    text.len()
+}
+
+/// Parses decimal digits only, up to `max`. `.None` for anything else.
+priv fn parse_decimal(text: str, max: u64) -> Option<u64> {
+    if text.len() == 0 || text.len() > 5 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let d: u8 = text.byte(i)
+        if d < 48 || d > 57 { return .None }
+        value = value * 10 + (d - 48).to_u64()
+    }
+    if value > max { return .None }
+    .Some(value)
+}
+
+/// Parses `user[.agent][:device]@server`. An empty user is allowed (`@s.whatsapp.net`). `.None` when there is no
+/// `@`, the server is unknown, or the device or agent is not decimal in range. The result need not render back to
+/// `text`: an agent on a phone or hosted server, and a `:0` device, do not survive `to_text`.
+pub fn Jid.parse(text: str) -> Option<Jid> {
+    let at: u64 = index_of_byte(text, 64)
+    if at == text.len() { return .None }
+    let server_text: view str = text[at + 1..text.len()]
+    let server: Server = Server.parse(server_text)?
+    let combined: view str = text[0..at]
+    let colon: u64 = last_byte_index(combined, 58)
+    let device: u64 = 0
+    let user_part: view str = combined
+    if colon < combined.len() {
+        device = parse_decimal(combined[colon + 1..combined.len()], 65535)?
+        user_part = combined[0..colon]
+    }
+    if server == Server.Lid {
+        let u: str = user_part.to_owned()
+        return .Some(Jid { user: u, server: server, agent: 0, device: device.to_u16() })
+    }
+    let dot: u64 = last_byte_index(user_part, 46)
+    let agent: u64 = 0
+    let user_end: u64 = user_part.len()
+    if dot < user_part.len() {
+        let parsed = parse_decimal(user_part[dot + 1..user_part.len()], 255)
+        if parsed is .Some(a) {
+            agent = a
+            user_end = dot
+        }
+    }
+    let u: str = user_part[0..user_end].clone()
+    .Some(Jid { user: u, server: server, agent: agent.to_u8(), device: device.to_u16() })
+}
+
+/// Index of the last `b` in `text`, or `text.len()` when there is none.
+priv fn last_byte_index(text: str, b: u8) -> u64 {
+    let found: u64 = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == b { found = i }
+    }
+    found
+}
+
+/// Text form: `user[.agent][:device]@server`. An empty user gives `@server`, as the Baileys oracle does.
+pub fn Jid.to_text(j: Jid) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(j.user.len() + 24)
+    out.push_str(j.user)
+    if j.agent > 0 && j.server.renders_agent() {
+        out.push_byte(46)
+        out.push_u64(j.agent.to_u64())
+    }
+    if j.device > 0 {
+        out.push_byte(58)
+        out.push_u64(j.device.to_u64())
+    }
+    out.push_byte(64)
+    out.push_str(j.server.as_str())
+    out.into_str_lossy()
+}
+
+pub fn Jid.is_group(j: Jid) -> bool { j.server == Server.Group }
+pub fn Jid.is_lid(j: Jid) -> bool { j.server == Server.Lid }
+pub fn Jid.is_pn(j: Jid) -> bool { j.server == Server.Pn }
+pub fn Jid.is_newsletter(j: Jid) -> bool { j.server == Server.Newsletter }
+pub fn Jid.is_broadcast_list(j: Jid) -> bool { j.server == Server.Broadcast && j.user != "status" }
+pub fn Jid.is_status_broadcast(j: Jid) -> bool { j.server == Server.Broadcast && j.user == "status" }
+pub fn Jid.is_bot(j: Jid) -> bool { j.server == Server.Bot }
+pub fn Jid.is_hosted(j: Jid) -> bool { j.device == 99 || j.server == Server.Hosted || j.server == Server.HostedLid }
+
+/// A user account: phone-number or LID namespace, hosted or not.
+pub fn Jid.is_user(j: Jid) -> bool {
+    j.server == Server.Pn || j.server == Server.Lid || j.server == Server.Hosted || j.server == Server.HostedLid
+}
+
+/// A device JID on a server with an AD form (`device > 0`).
+pub fn Jid.is_ad(j: Jid) -> bool { j.device > 0 && j.server.is_ad_capable() }
+
+/// The account this JID belongs to: device and agent dropped, hosted servers mapped to their ordinary account.
+/// Matches whatsapp-rust `to_user_jid`.
+pub fn Jid.to_user(j: Jid) -> Jid {
+    let server: Server = if j.server == Server.Hosted { Server.Pn } else if j.server == Server.HostedLid { Server.Lid } else { j.server }
+    let u: str = j.user.clone()
+    Jid { user: u, server: server, agent: 0, device: 0 }
+}
+
+/// Same JID without its agent and device.
+pub fn Jid.to_non_ad(j: Jid) -> Jid {
+    let u: str = j.user.clone()
+    Jid { user: u, server: j.server, agent: 0, device: 0 }
+}
+
+/// Signal address name: `user[:device]@server`. `s.whatsapp.net` is written as `c.us`.
+/// Matches whatsapp-rust `push_signal_address_to`.
+pub fn Jid.signal_address(j: Jid) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(j.user.len() + 16)
+    out.push_str(j.user)
+    if j.device > 0 {
+        out.push_byte(58)
+        out.push_u64(j.device.to_u64())
+    }
+    out.push_byte(64)
+    if j.server == Server.Pn { out.push_str("c.us") } else { out.push_str(j.server.as_str()) }
+    out.into_str_lossy()
+}

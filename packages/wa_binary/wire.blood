@@ -1,0 +1,30 @@
+/// Wire constants. Values match whatsapp-rust `wacore/binary/src/token.rs` and `util.rs`.
+namespace wa_binary;
+
+/// Frame flag bit: the node bytes after the flag are zlib-compressed.
+pub const FORMAT_PLAIN: u8 = 0
+pub const FORMAT_COMPRESSED: u8 = 2
+
+/// Decompressed frame cap (`util.rs` MAX_DECOMPRESSED_SIZE).
+pub const MAX_DECOMPRESSED: u64 = 16777216
+
+/// Node nesting cap (`decoder.rs` MAX_NODE_DEPTH). The root is depth 0; a node at depth `MAX_DEPTH` is refused.
+pub const MAX_DEPTH: u64 = 128
+
+/// Longest string that is packed as nibbles or hex (Baileys PACKED_MAX).
+pub const PACKED_MAX: u64 = 127
+
+pub const TAG_LIST_EMPTY: u8 = 0
+pub const TAG_DICT_0: u8 = 236
+pub const TAG_DICT_3: u8 = 239
+pub const TAG_INTEROP_JID: u8 = 245
+pub const TAG_FB_JID: u8 = 246
+pub const TAG_AD_JID: u8 = 247
+pub const TAG_LIST_8: u8 = 248
+pub const TAG_LIST_16: u8 = 249
+pub const TAG_JID_PAIR: u8 = 250
+pub const TAG_HEX_8: u8 = 251
+pub const TAG_BINARY_8: u8 = 252
+pub const TAG_BINARY_20: u8 = 253
+pub const TAG_BINARY_32: u8 = 254
+pub const TAG_NIBBLE_8: u8 = 255

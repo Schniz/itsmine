@@ -1,0 +1,107 @@
+/// JID text form, parsing, predicates, and the Signal address name.
+namespace wa_binary;
+
+test "phone JID parses and renders back" {
+    let j: Jid = Jid.parse("1234567890@s.whatsapp.net") ?? Jid { user: "", server: Server.Bot, agent: 0, device: 0 }
+    assert j.user == "1234567890"
+    assert j.server == Server.Pn
+    assert j.device == 0
+    assert j.to_text() == "1234567890@s.whatsapp.net"
+}
+
+test "device after a colon" {
+    let j: Jid = Jid.parse("5511999999999:12@s.whatsapp.net") ?? Jid { user: "", server: Server.Bot, agent: 0, device: 0 }
+    assert j.user == "5511999999999"
+    assert j.device == 12
+    assert j.to_text() == "5511999999999:12@s.whatsapp.net"
+}
+
+test "LID keeps dots in the user, and has no agent" {
+    let j: Jid = Jid.parse("abc.def:7@lid") ?? Jid { user: "", server: Server.Bot, agent: 0, device: 0 }
+    assert j.user == "abc.def"
+    assert j.agent == 0
+    assert j.device == 7
+    assert j.server == Server.Lid
+}
+
+test "agent on a phone server is parsed and then dropped from text" {
+    let j: Jid = Jid.parse("abc.5@s.whatsapp.net") ?? Jid { user: "", server: Server.Bot, agent: 0, device: 0 }
+    assert j.agent == 5
+    assert j.user == "abc"
+    assert j.to_text() == "abc@s.whatsapp.net"
+}
+
+test "agent on bot is kept in text" {
+    let j: Jid = Jid.parse("u.3:7@bot") ?? Jid { user: "", server: Server.Pn, agent: 0, device: 0 }
+    assert j.agent == 3
+    assert j.device == 7
+    assert j.to_text() == "u.3:7@bot"
+}
+
+test "agent above 255 stays in the user" {
+    let j: Jid = Jid.parse("u.300@bot") ?? Jid { user: "", server: Server.Pn, agent: 0, device: 0 }
+    assert j.user == "u.300"
+    assert j.agent == 0
+}
+
+/// An empty user is a JID with no user, rendered as `@server`, as the Baileys oracle does.
+test "empty user parses and renders as @server" {
+    let j: Jid = Jid.parse("@s.whatsapp.net") ?? Jid { user: "x", server: Server.Lid, agent: 0, device: 0 }
+    assert j.user == ""
+    assert j.server == Server.Pn
+    assert j.to_text() == "@s.whatsapp.net"
+}
+
+test "malformed JIDs are refused" {
+    assert Jid.parse("no-at-sign").is_none()
+    assert Jid.parse("u@unknown.server").is_none()
+    assert Jid.parse("u:abc@s.whatsapp.net").is_none()
+    assert Jid.parse("u:70000@lid").is_none()
+    assert Jid.parse("u@s.whatsapp.net@lid").is_none()
+}
+
+test "c.us is the phone server" {
+    let j: Jid = Jid.parse("12@c.us") ?? Jid { user: "", server: Server.Bot, agent: 0, device: 0 }
+    assert j.server == Server.Pn
+    assert j.to_text() == "12@s.whatsapp.net"
+}
+
+test "signal address writes s.whatsapp.net as c.us" {
+    let dev: Jid = Jid.parse("1234:5@s.whatsapp.net") ?? Jid { user: "", server: Server.Bot, agent: 0, device: 0 }
+    assert dev.signal_address() == "1234:5@c.us"
+    let plain: Jid = Jid.parse("1234@s.whatsapp.net") ?? Jid { user: "", server: Server.Bot, agent: 0, device: 0 }
+    assert plain.signal_address() == "1234@c.us"
+    let lid: Jid = Jid.parse("x:2@lid") ?? Jid { user: "", server: Server.Bot, agent: 0, device: 0 }
+    assert lid.signal_address() == "x:2@lid"
+}
+
+test "to_user maps hosted servers to their account and drops the device" {
+    let h: Jid = Jid.parse("12:3@hosted") ?? Jid { user: "", server: Server.Bot, agent: 0, device: 0 }
+    assert h.to_user().to_text() == "12@s.whatsapp.net"
+    let hl: Jid = Jid.parse("9:3@hosted.lid") ?? Jid { user: "", server: Server.Bot, agent: 0, device: 0 }
+    assert hl.to_user().to_text() == "9@lid"
+}
+
+test "predicates" {
+    let g: Jid = Jid.parse("120363@g.us") ?? Jid { user: "", server: Server.Pn, agent: 0, device: 0 }
+    assert g.is_group()
+    let s: Jid = Jid.parse("status@broadcast") ?? Jid { user: "", server: Server.Pn, agent: 0, device: 0 }
+    assert s.is_status_broadcast()
+    assert !s.is_broadcast_list()
+    let l: Jid = Jid.parse("77@broadcast") ?? Jid { user: "", server: Server.Pn, agent: 0, device: 0 }
+    assert l.is_broadcast_list()
+    let d: Jid = Jid.parse("1:2@lid") ?? Jid { user: "", server: Server.Pn, agent: 0, device: 0 }
+    assert d.is_lid()
+    assert d.is_ad()
+    assert d.is_user()
+}
+
+test "AD domain bytes" {
+    assert Server.from_domain(0) == .Some(Server.Pn)
+    assert Server.from_domain(1) == .Some(Server.Lid)
+    assert Server.from_domain(128) == .Some(Server.Hosted)
+    assert Server.from_domain(129) == .Some(Server.HostedLid)
+    assert Server.from_domain(130) == .Some(Server.Hosted)
+    assert Server.from_domain(131).is_none()
+    assert Server.from_domain(2).is_none()
+}

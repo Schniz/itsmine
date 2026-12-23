@@ -1,0 +1,193 @@
+/// Frame encoding. Output is a `FORMAT_PLAIN` flag byte, then the node bytes. Never compressed.
+namespace wa_binary;
+
+/// Encodes one node. Fails for a node the wire cannot carry (empty tag, too deep, list or payload too long).
+pub fn encode(node: Node) -> Vec<u8> fails { EncodeError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(FORMAT_PLAIN)
+    write_node(mut out, node, 0)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// One node: list header, tag, attribute pairs, then content.
+priv fn write_node(mut out: std.bytes.Bytes, node: Node, depth: u64) fails { EncodeError } {
+    if depth >= MAX_DEPTH { fail EncodeError.TooDeep }
+    if node.tag.len() == 0 { fail EncodeError.EmptyTag }
+    let has_content: bool = !(node.content is .None)
+    let size: u64 = 2 * node.attrs.len() + 1 + (if has_content { 1 } else { 0 })
+    write_list_start(mut out, size)?
+    write_string(mut out, node.tag)?
+    for a in node.attrs {
+        write_string(mut out, a.key)?
+        write_string(mut out, a.value)?
+    }
+    match node.content {
+        .None => (),
+        .Bytes(b) => {
+            write_byte_len(mut out, b.len())?
+            out.push_bytes(b)
+        },
+        .Children(kids) => {
+            write_list_start(mut out, kids.len())?
+            for k in kids {
+                write_node(mut out, k, depth + 1)?
+            }
+        },
+    }
+}
+
+/// List header for `n` items.
+priv fn write_list_start(mut out: std.bytes.Bytes, n: u64) fails { EncodeError } {
+    if n == 0 {
+        out.push_byte(TAG_LIST_EMPTY)
+    } else if n < 256 {
+        out.push_byte(TAG_LIST_8)
+        out.push_byte(n.to_u8())
+    } else if n < 65536 {
+        out.push_byte(TAG_LIST_16)
+        out.push_u16_be(n.to_u16())
+    } else {
+        fail EncodeError.TooManyItems { count: n }
+    }
+}
+
+/// Length prefix and payload for a byte or string value (`BINARY_8`, `_20` or `_32`).
+priv fn write_byte_len(mut out: std.bytes.Bytes, n: u64) fails { EncodeError } {
+    if n < 256 {
+        out.push_byte(TAG_BINARY_8)
+        out.push_byte(n.to_u8())
+    } else if n < 1048576 {
+        out.push_byte(TAG_BINARY_20)
+        out.push_byte(((n >> 16) & 15).to_u8())
+        out.push_byte(((n >> 8) & 255).to_u8())
+        out.push_byte((n & 255).to_u8())
+    } else if n <= 4294967295 {
+        out.push_byte(TAG_BINARY_32)
+        out.push_u32_be(n.to_u32())
+    } else {
+        fail EncodeError.TooLarge
+    }
+}
+
+/// A string value. Picks the shortest form that decodes back to the same text:
+/// token, then packed nibbles or hex, then a JID form, then raw bytes.
+priv fn write_string(mut out: std.bytes.Bytes, text: str) fails { EncodeError } {
+    if text.len() == 0 {
+        out.push_byte(TAG_BINARY_8)
+        out.push_byte(0)
+        return
+    }
+    let code: u16 = token_code(text)
+    if code != 0 {
+        write_token(mut out, code)
+        return
+    }
+    if is_packable(text, true) {
+        write_packed(mut out, text, TAG_NIBBLE_8)
+        return
+    }
+    if is_packable(text, false) {
+        write_packed(mut out, text, TAG_HEX_8)
+        return
+    }
+    if text.contains("@") {
+        if wire_jid(text) is .Some(j) {
+            write_jid(mut out, j)?
+            return
+        }
+    }
+    write_raw(mut out, text)?
+}
+
+/// Single-byte token `code`, or a dictionary tag and index.
+priv fn write_token(mut out: std.bytes.Bytes, code: u16) {
+    if code < 256 {
+        out.push_byte(code.to_u8())
+        return
+    }
+    let k: u64 = (code - 256).to_u64()
+    out.push_byte(TAG_DICT_0 + (k / 256).to_u8())
+    out.push_byte((k % 256).to_u8())
+}
+
+/// Length-prefixed UTF-8 bytes.
+priv fn write_raw(mut out: std.bytes.Bytes, text: str) fails { EncodeError } {
+    write_byte_len(mut out, text.len())?
+    out.push_str(text)
+}
+
+/// Whether `text` is short enough to pack and made only of the packed alphabet.
+/// Nibbles: digits, `-`, `.`. Hex: digits and uppercase `A`..`F`.
+priv fn is_packable(text: str, nibble: bool) -> bool {
+    if text.len() == 0 || text.len() > PACKED_MAX { return false }
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let digit: bool = c >= 48 && c <= 57
+        if nibble {
+            if !(digit || c == 45 || c == 46) { return false }
+        } else {
+            if !(digit || (c >= 65 && c <= 70)) { return false }
+        }
+    }
+    true
+}
+
+/// Packed nibbles or hex. Length byte: `ceil(n / 2)`, with bit 7 set when `n` is odd. An odd string gets a padding nibble (15).
+priv fn write_packed(mut out: std.bytes.Bytes, text: str, tag: u8) {
+    let n: u64 = text.len()
+    let odd: bool = n % 2 == 1
+    let header: u64 = (n + 1) / 2
+    out.push_byte(tag)
+    out.push_byte((if odd { header | 128 } else { header }).to_u8())
+    let pairs: u64 = n / 2
+    for i in 0..pairs {
+        out.push_byte((packed_nibble(text.byte(2 * i)) << 4) | packed_nibble(text.byte(2 * i + 1)))
+    }
+    if odd {
+        out.push_byte((packed_nibble(text.byte(n - 1)) << 4) | 15)
+    }
+}
+
+/// Value of one packed character (nibble or hex). Only called on characters `is_packable` accepted.
+priv fn packed_nibble(c: u8) -> u8 {
+    if c == 45 { return 10 }
+    if c == 46 { return 11 }
+    if c >= 48 && c <= 57 { return c - 48 }
+    c - 55
+}
+
+/// The JID form for `text`, or `.None` to write it raw. Used only when the JID form decodes back to exactly `text`
+/// and the wire can carry it: no agent, and a device only on an AD server with device <= 255.
+/// So `:0` devices and agents are written raw, where upstream drops them.
+priv fn wire_jid(text: str) -> Option<Jid> {
+    let .Some(j) = Jid.parse(text) else { return .None }
+    if j.to_text() != text { return .None }
+    if j.agent != 0 { return .None }
+    if j.device != 0 && !j.server.is_ad_capable() { return .None }
+    if j.device > 255 { return .None }
+    .Some(j)
+}
+
+/// Writes an AD_JID (device set) or JID_PAIR (no device) for a JID that `wire_jid` accepted.
+priv fn write_jid(mut out: std.bytes.Bytes, j: Jid) fails { EncodeError } {
+    if j.device != 0 {
+        let domain: u8 = j.server.domain() ?? 0
+        out.push_byte(TAG_AD_JID)
+        out.push_byte(domain)
+        out.push_byte(j.device.to_u8())
+        write_user(mut out, j.user)?
+        return
+    }
+    out.push_byte(TAG_JID_PAIR)
+    write_user(mut out, j.user)?
+    write_string(mut out, j.server.as_str())?
+}
+
+/// A JID user. An empty user is the single byte 0 (no string), as the oracle writes it; otherwise a string value.
+priv fn write_user(mut out: std.bytes.Bytes, user: str) fails { EncodeError } {
+    if user.len() == 0 {
+        out.push_byte(0)
+        return
+    }
+    write_string(mut out, user)?
+}

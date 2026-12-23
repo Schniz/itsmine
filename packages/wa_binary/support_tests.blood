@@ -1,0 +1,101 @@
+/// Shared test helpers: deterministic randomness, random nodes, and decode outcomes. No services.
+namespace wa_binary;
+
+/// True when `frame` fails to decode.
+priv fn decode_fails(frame: [u8]) -> bool {
+    let r = try decode(frame)
+    r.is_err()
+}
+
+/// True when `frame` decodes.
+priv fn decode_ok(frame: [u8]) -> bool {
+    let r = try decode(frame)
+    r.is_ok()
+}
+
+/// One splitmix64 step. Advances `state` and returns the next value.
+priv fn rng_next(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E3779B97F4A7C15)
+    let z: u64 = state
+    let a: u64 = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    let b: u64 = (a ^ (a >> 27)).wrapping_mul(0x94D049BB133111EB)
+    b ^ (b >> 31)
+}
+
+/// Uniform-ish value in `0..n` (n > 0).
+priv fn rng_below(mut state: u64, n: u64) -> u64 {
+    rng_next(mut state) % n
+}
+
+/// Strings the generator draws from: tokens, packable values, JIDs of every shape, and text the wire packs badly.
+priv fn sample_strings() -> [str; 26] {
+    [
+        "message", "iq", "receipt", "ack", "s.whatsapp.net", "read-self",
+        "1234567890", "12-345.6", "DEADBEEF", "ABC", "1-",
+        "1234:5@s.whatsapp.net", "1234:0@s.whatsapp.net", "abc.def@lid", "100:7@lid",
+        "120363000@g.us", "1.2:3@bot", "12:4@msgr", "status@broadcast", "99:1@hosted.lid",
+        "h\u{e9}llo \u{2713}", "", "a", "x@y:z@w", "5.300@bot", "c.us",
+    ]
+}
+
+/// A random ASCII word of `0..max_len` characters.
+priv fn rand_word(mut state: u64, max_len: u64) -> str {
+    let alphabet: [str; 8] = ["a", "b", "0", "7", ".", ":", "@", "-"]
+    let n: u64 = rng_below(mut state, max_len + 1)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _i in 0..n {
+        let k: u64 = rng_below(mut state, 8)
+        out.push_str(alphabet[k])
+    }
+    out.into_str_lossy()
+}
+
+/// A random string: from the sample list half the time, otherwise a random word.
+priv fn rand_text(mut state: u64) -> str {
+    let samples: [str; 26] = sample_strings()
+    if rng_below(mut state, 2) == 0 {
+        let i: u64 = rng_below(mut state, 26)
+        let picked: str = samples[i].clone()
+        return picked
+    }
+    rand_word(mut state, 40)
+}
+
+/// Random payload bytes, `0..max_len` long.
+priv fn rand_bytes(mut state: u64, max_len: u64) -> Vec<u8> {
+    let n: u64 = rng_below(mut state, max_len + 1)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0..n {
+        out.push(rng_below(mut state, 256).to_u8())
+    }
+    out
+}
+
+/// A random valid node. `depth` bounds nesting so the tree stays small.
+priv fn rand_node(mut state: u64, depth: u64) -> Node {
+    let tag_word: str = rand_word(mut state, 12)
+    let tag: str = if tag_word.len() == 0 { "n" } else { tag_word }
+    let attr_count: u64 = rng_below(mut state, 4)
+    let attrs: Vec<Attr> = Vec.with_capacity(attr_count)
+    for _i in 0..attr_count {
+        let key: str = rand_text(mut state)
+        let value: str = rand_text(mut state)
+        attrs.push(Attr { key: key, value: value })
+    }
+    let kind: u64 = rng_below(mut state, 3)
+    let content: Content = if kind == 0 {
+        Content.None
+    } else if kind == 1 {
+        Content.Bytes(rand_bytes(mut state, 24))
+    } else if depth >= 3 {
+        Content.Children(Vec.with_capacity(0))
+    } else {
+        let count: u64 = rng_below(mut state, 4)
+        let kids: Vec<Node> = Vec.with_capacity(count)
+        for _i in 0..count {
+            kids.push(rand_node(mut state, depth + 1))
+        }
+        Content.Children(kids)
+    }
+    Node { tag: tag, attrs: attrs, content: content }
+}

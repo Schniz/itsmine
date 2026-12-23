@@ -1,0 +1,33 @@
+/// Borrowing accessors on `Node`.
+namespace wa_binary;
+
+test "attribute lookup returns the first match and borrows" {
+    let n: Node = Node {
+        tag: "iq",
+        attrs: [Attr { key: "id", value: "A" }, Attr { key: "id", value: "B" }, Attr { key: "type", value: "get" }],
+        content: Content.None,
+    }
+    assert n.attr("id") == .Some("A")
+    assert n.attr("type") == .Some("get")
+    assert n.attr("missing").is_none()
+}
+
+test "child lookup and count" {
+    let kids: Vec<Node> = [
+        Node { tag: "ping", attrs: [], content: Content.None },
+        Node { tag: "item", attrs: [Attr { key: "n", value: "2" }], content: Content.None },
+    ]
+    let n: Node = Node { tag: "iq", attrs: [], content: Content.Children(kids) }
+    assert n.child_count() == 2
+    assert n.child_at(1).is_some()
+    assert n.child_at(2).is_none()
+    let item: view Node = n.child("item") ?? Node { tag: "", attrs: [], content: Content.None }
+    assert item.attr("n") == .Some("2")
+    assert n.child("missing").is_none()
+}
+
+test "child accessors on a node without a list" {
+    let n: Node = Node { tag: "x", attrs: [], content: Content.Bytes(b"abc".to_vec()) }
+    assert n.child_count() == 0
+    assert n.child_at(0).is_none()
+}

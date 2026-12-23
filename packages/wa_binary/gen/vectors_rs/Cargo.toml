@@ -1,0 +1,14 @@
+# Emits upstream WABinary bytes for gen/vectors.py. Not part of the Blood workspace.
+# Build from a scratch copy of this directory, with the upstream Cargo.lock copied in (see vectors.py).
+[package]
+name = "wabin-vectors"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Read-only upstream checkout (not in git). See AGENTS.md.
+wacore-binary = { path = "/Users/schniz/Code/Schniz/itsmine/.tmp.dontcommit/whatsapp-rust/wacore/binary" }
+serde_json = "1"
+
+[workspace]

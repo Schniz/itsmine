@@ -1,0 +1,62 @@
+/// Throughput benchmarks. Run: `blood bench packages/wa_binary`.
+/// Each bench reports time per iteration. Bytes per iteration are in each bench's doc; MB/s = bytes / ns * 1000.
+namespace wa_binary;
+
+/// A stanza-shaped node: one message with 200 receipts, each with three attributes.
+priv fn bench_stanza() -> Node {
+    let kids: Vec<Node> = Vec.with_capacity(200)
+    for i in 0..200 {
+        let attrs: Vec<Attr> = Vec.with_capacity(3)
+        attrs.push(Attr { key: "id", value: "3EB0$i" })
+        attrs.push(Attr { key: "to", value: "5511999999999:12@s.whatsapp.net" })
+        attrs.push(Attr { key: "t", value: "1700000000" })
+        kids.push(Node { tag: "receipt", attrs: attrs, content: Content.None })
+    }
+    Node { tag: "message", attrs: [Attr { key: "type", value: "text" }], content: Content.Children(kids) }
+}
+
+/// One 64 KiB byte payload in a single node.
+priv fn bench_payload() -> Node {
+    let data: Vec<u8> = Vec.with_capacity(65536)
+    for i in 0..65536 {
+        data.push((i % 251).to_u8())
+    }
+    Node { tag: "enc", attrs: [Attr { key: "v", value: "2" }], content: Content.Bytes(data) }
+}
+
+priv fn bench_empty() -> Node {
+    Node { tag: "x", attrs: [], content: Content.None }
+}
+
+/// Frame bytes per iteration: 6108 (the stanza frame).
+pub fn bench_decode_stanza(mut b: std.perf.Bencher) -> u64 {
+    let frame: Vec<u8> = encode(bench_stanza()) ?? Vec.with_capacity(0)
+    let acc: u64 = 0
+    while b.step() {
+        let n: Node = decode(frame.view_of()) ?? bench_empty()
+        acc = acc + n.child_count()
+    }
+    acc
+}
+
+/// Frame bytes per iteration: 65546 (the 64 KiB payload frame).
+pub fn bench_decode_payload(mut b: std.perf.Bencher) -> u64 {
+    let frame: Vec<u8> = encode(bench_payload()) ?? Vec.with_capacity(0)
+    let acc: u64 = 0
+    while b.step() {
+        let n: Node = decode(frame.view_of()) ?? bench_empty()
+        acc = acc + n.child_count()
+    }
+    acc
+}
+
+/// Frame bytes produced per iteration: 6108 (the same frame as `bench_decode_stanza`).
+pub fn bench_encode_stanza(mut b: std.perf.Bencher) -> u64 {
+    let node: Node = bench_stanza()
+    let acc: u64 = 0
+    while b.step() {
+        let frame: Vec<u8> = encode(node) ?? Vec.with_capacity(0)
+        acc = acc + frame.len()
+    }
+    acc
+}

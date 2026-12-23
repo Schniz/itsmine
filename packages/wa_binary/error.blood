@@ -1,0 +1,40 @@
+namespace wa_binary;
+
+/// Why a frame did not decode. Untrusted input only ever produces one of these.
+@derive(Copy, Eq, Show)
+pub enum DecodeError {
+    /// The frame has no flag byte.
+    Empty,
+    /// A read ran past the end of the bytes.
+    Truncated,
+    /// A tag that is not valid in its position.
+    BadTag { tag: u8 },
+    /// A packed nibble outside 0..=11 and 15.
+    BadNibble { value: u8 },
+    /// A string that is not UTF-8.
+    BadUtf8,
+    /// A JID form with a bad server, domain or shape.
+    BadJid,
+    /// A node with no tag, a zero-size list, or a non-string key.
+    BadNode,
+    /// Nesting deeper than `MAX_DEPTH`.
+    TooDeep,
+    /// Decompressed output over `MAX_DECOMPRESSED`.
+    TooLarge,
+    /// The zlib stream is malformed or its checksum fails.
+    Zlib,
+    /// Bytes are left after the root node.
+    Leftover { bytes: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum EncodeError {
+    /// `Node.tag` is empty.
+    EmptyTag,
+    /// Nesting deeper than `MAX_DEPTH`.
+    TooDeep,
+    /// A list with more than 65535 items.
+    TooManyItems { count: u64 },
+    /// Content over 4 GiB.
+    TooLarge,
+}

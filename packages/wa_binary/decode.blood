@@ -1,0 +1,236 @@
+/// Frame decoding. Untrusted input: every read is bounds-checked and every failure is a `DecodeError`.
+namespace wa_binary;
+
+/// Decodes one frame: a flag byte, then the node bytes (zlib-compressed when the flag says so).
+/// Bytes after the root node are an error.
+pub fn decode(frame: [u8]) -> Node fails { DecodeError } {
+    if frame.len() == 0 { fail DecodeError.Empty }
+    if (frame[0] & FORMAT_COMPRESSED) != 0 {
+        let inflated: Vec<u8> = inflate_frame(frame[1..frame.len()])?
+        return decode_body(inflated.view_of())?
+    }
+    decode_body(frame[1..frame.len()])?
+}
+
+/// Zlib-inflates a compressed frame, capped at `MAX_DECOMPRESSED`.
+priv fn inflate_frame(body: [u8]) -> Vec<u8> fails { DecodeError } {
+    let opts = std.compress.deflate.Options { max_out: MAX_DECOMPRESSED }
+    std.compress.deflate.inflate_zlib(body, opts) catch {
+        std.compress.deflate.Error.OutputTooLarge => fail DecodeError.TooLarge,
+        _ => fail DecodeError.Zlib,
+    }
+}
+
+/// Decodes node bytes (no flag byte).
+priv fn decode_body(data: [u8]) -> Node fails { DecodeError } {
+    let at: u64 = 0
+    let node: Node = read_node(data, mut at, 0)?
+    if at != data.len() { fail DecodeError.Leftover { bytes: data.len() - at } }
+    node
+}
+
+/// Reserves `n` bytes at `at`, advances `at`, and returns where they start.
+priv fn take(data: [u8], mut at: u64, n: u64) -> u64 fails { DecodeError } {
+    if n > data.len() - at { fail DecodeError.Truncated }
+    let start: u64 = at
+    at = at + n
+    start
+}
+
+priv fn read_u8(data: [u8], mut at: u64) -> u8 fails { DecodeError } {
+    let s: u64 = take(data, mut at, 1)?
+    data[s]
+}
+
+/// Big-endian u16.
+priv fn read_u16(data: [u8], mut at: u64) -> u16 fails { DecodeError } {
+    let s: u64 = take(data, mut at, 2)?
+    (data[s].to_u16() << 8) | data[s + 1].to_u16()
+}
+
+/// Big-endian 20-bit value. The high nibble of the first byte is ignored.
+priv fn read_u20(data: [u8], mut at: u64) -> u64 fails { DecodeError } {
+    let s: u64 = take(data, mut at, 3)?
+    ((data[s] & 15).to_u64() << 16) | (data[s + 1].to_u64() << 8) | data[s + 2].to_u64()
+}
+
+/// Big-endian u32.
+priv fn read_u32(data: [u8], mut at: u64) -> u64 fails { DecodeError } {
+    let s: u64 = take(data, mut at, 4)?
+    (data[s].to_u64() << 24) | (data[s + 1].to_u64() << 16) | (data[s + 2].to_u64() << 8) | data[s + 3].to_u64()
+}
+
+/// Size of a list from its tag: `0` for empty, `u8` or `u16` after the tag.
+priv fn read_list_size(data: [u8], mut at: u64, tag: u8) -> u64 fails { DecodeError } {
+    if tag == TAG_LIST_EMPTY { return 0 }
+    if tag == TAG_LIST_8 { return read_u8(data, mut at)?.to_u64() }
+    if tag == TAG_LIST_16 { return read_u16(data, mut at)?.to_u64() }
+    fail DecodeError.BadTag { tag: tag }
+}
+
+/// Length of a byte or string payload, from a `BINARY_*` tag.
+priv fn read_blob_len(data: [u8], mut at: u64, tag: u8) -> u64 fails { DecodeError } {
+    if tag == TAG_BINARY_8 { return read_u8(data, mut at)?.to_u64() }
+    if tag == TAG_BINARY_20 { return read_u20(data, mut at)? }
+    read_u32(data, mut at)?
+}
+
+/// One node, starting at `at`. `depth` is its nesting level; the root is 0.
+priv fn read_node(data: [u8], mut at: u64, depth: u64) -> Node fails { DecodeError } {
+    if depth >= MAX_DEPTH { fail DecodeError.TooDeep }
+    let list_tag: u8 = read_u8(data, mut at)?
+    let size: u64 = read_list_size(data, mut at, list_tag)?
+    if size == 0 { fail DecodeError.BadNode }
+    let tag_opt: Option<str> = read_text(data, mut at, true)?
+    let .Some(tag) = tag_opt else { fail DecodeError.BadNode }
+    if tag.len() == 0 { fail DecodeError.BadNode }
+    let attr_count: u64 = (size - 1) / 2
+    let has_content: bool = size % 2 == 0
+    // Each attribute takes at least two bytes.
+    if attr_count * 2 > data.len() - at { fail DecodeError.Truncated }
+    let attrs: Vec<Attr> = Vec.with_capacity(attr_count)
+    for _i in 0..attr_count {
+        let key_opt: Option<str> = read_text(data, mut at, true)?
+        let .Some(key) = key_opt else { fail DecodeError.BadNode }
+        let value_opt: Option<str> = read_text(data, mut at, true)?
+        let value: str = value_opt ?? ""
+        attrs.push(Attr { key: key, value: value })
+    }
+    let content: Content = if has_content { read_content(data, mut at, depth)? } else { Content.None }
+    Node { tag: tag, attrs: attrs, content: content }
+}
+
+/// The content element after the attributes.
+priv fn read_content(data: [u8], mut at: u64, depth: u64) -> Content fails { DecodeError } {
+    let tag: u8 = read_u8(data, mut at)?
+    if tag == TAG_LIST_EMPTY { return Content.Children(Vec.with_capacity(0)) }
+    if tag == TAG_LIST_8 || tag == TAG_LIST_16 {
+        let n: u64 = read_list_size(data, mut at, tag)?
+        return Content.Children(read_children(data, mut at, n, depth)?)
+    }
+    if tag == TAG_BINARY_8 || tag == TAG_BINARY_20 || tag == TAG_BINARY_32 {
+        let n: u64 = read_blob_len(data, mut at, tag)?
+        let s: u64 = take(data, mut at, n)?
+        return Content.Bytes(data[s..s + n].to_vec())
+    }
+    let text_opt: Option<str> = text_from_tag(data, mut at, tag, true)?
+    let .Some(text) = text_opt else { return Content.Bytes(Vec.with_capacity(0)) }
+    Content.Bytes(std.bytes.of_str(text))
+}
+
+/// `n` children, each at least one byte long, so `n` cannot exceed the bytes left.
+priv fn read_children(data: [u8], mut at: u64, n: u64, depth: u64) -> Vec<Node> fails { DecodeError } {
+    if n > data.len() - at { fail DecodeError.Truncated }
+    let kids: Vec<Node> = Vec.with_capacity(n)
+    for _i in 0..n {
+        kids.push(read_node(data, mut at, depth + 1)?)
+    }
+    kids
+}
+
+/// A string value: tag, then payload. `.None` for the empty-list tag.
+/// `allow_jid` is false inside a JID, so a JID never nests in another JID.
+priv fn read_text(data: [u8], mut at: u64, allow_jid: bool) -> Option<str> fails { DecodeError } {
+    let tag: u8 = read_u8(data, mut at)?
+    text_from_tag(data, mut at, tag, allow_jid)?
+}
+
+/// The string for `tag`, with its payload read from `at`.
+priv fn text_from_tag(data: [u8], mut at: u64, tag: u8, allow_jid: bool) -> Option<str> fails { DecodeError } {
+    if tag >= 1 && tag.to_u64() < SINGLE_TOKEN_COUNT {
+        return single_token(tag)
+    }
+    if tag == TAG_LIST_EMPTY { return .None }
+    if tag >= TAG_DICT_0 && tag <= TAG_DICT_3 {
+        let index: u8 = read_u8(data, mut at)?
+        return double_token(tag - TAG_DICT_0, index)
+    }
+    if tag == TAG_BINARY_8 || tag == TAG_BINARY_20 || tag == TAG_BINARY_32 {
+        let n: u64 = read_blob_len(data, mut at, tag)?
+        let s: u64 = take(data, mut at, n)?
+        let text: str = std.bytes.to_str(data[s..s + n]) catch { _ => fail DecodeError.BadUtf8 }
+        return .Some(text)
+    }
+    if tag == TAG_NIBBLE_8 || tag == TAG_HEX_8 {
+        return .Some(read_packed(data, mut at, tag)?)
+    }
+    if tag == TAG_JID_PAIR || tag == TAG_AD_JID || tag == TAG_FB_JID || tag == TAG_INTEROP_JID {
+        if !allow_jid { fail DecodeError.BadJid }
+        return .Some(read_jid(data, mut at, tag)?)
+    }
+    fail DecodeError.BadTag { tag: tag }
+}
+
+/// Packed nibbles (`NIBBLE_8`) or hex (`HEX_8`): a length byte, then two characters per byte.
+/// The top bit of the length byte means the last character is padding.
+priv fn read_packed(data: [u8], mut at: u64, tag: u8) -> str fails { DecodeError } {
+    let header: u8 = read_u8(data, mut at)?
+    let half: bool = (header & 128) != 0
+    let n: u64 = (header & 127).to_u64()
+    if n == 0 { return "" }
+    let s: u64 = take(data, mut at, n)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 2)
+    for i in 0..n {
+        let b: u8 = data[s + i]
+        push_packed_char(mut out, tag, b >> 4)?
+        push_packed_char(mut out, tag, b & 15)?
+    }
+    if half && out.len() > 0 { out.truncate(out.len() - 1) }
+    out.into_str() catch { _ => fail DecodeError.BadUtf8 }
+}
+
+priv fn push_packed_char(mut out: std.bytes.Bytes, tag: u8, v: u8) fails { DecodeError } {
+    if tag == TAG_HEX_8 {
+        if v < 10 { out.push_byte(48 + v) } else { out.push_byte(55 + v) }
+        return
+    }
+    if v <= 9 { out.push_byte(48 + v); return }
+    if v == 10 { out.push_byte(45); return }
+    if v == 11 { out.push_byte(46); return }
+    if v == 15 { out.push_byte(0); return }
+    fail DecodeError.BadNibble { value: v }
+}
+
+/// JID forms, read from the tag that started them. Returns the text form.
+priv fn read_jid(data: [u8], mut at: u64, tag: u8) -> str fails { DecodeError } {
+    if tag == TAG_JID_PAIR {
+        let user_opt: Option<str> = read_text(data, mut at, false)?
+        let user: str = user_opt ?? ""
+        let server_opt: Option<str> = read_text(data, mut at, false)?
+        let .Some(server_text) = server_opt else { fail DecodeError.BadJid }
+        let .Some(server) = Server.parse(server_text) else { fail DecodeError.BadJid }
+        let j = Jid { user: user, server: server, agent: 0, device: 0 }
+        return j.to_text()
+    }
+    if tag == TAG_AD_JID {
+        let domain: u8 = read_u8(data, mut at)?
+        let device: u8 = read_u8(data, mut at)?
+        let user_opt: Option<str> = read_text(data, mut at, false)?
+        let user: str = user_opt ?? ""
+        let .Some(server) = Server.from_domain(domain) else { fail DecodeError.BadJid }
+        let j = Jid { user: user, server: server, agent: 0, device: device.to_u16() }
+        return j.to_text()
+    }
+    if tag == TAG_FB_JID {
+        let user_opt: Option<str> = read_text(data, mut at, false)?
+        let user: str = user_opt ?? ""
+        let device: u16 = read_u16(data, mut at)?
+        let server_opt: Option<str> = read_text(data, mut at, false)?
+        let .Some(server_text) = server_opt else { fail DecodeError.BadJid }
+        let .Some(server) = Server.parse(server_text) else { fail DecodeError.BadJid }
+        if server != Server.Messenger { fail DecodeError.BadJid }
+        let j = Jid { user: user, server: Server.Messenger, agent: 0, device: device }
+        return j.to_text()
+    }
+    // INTEROP_JID: user, device, integrator, server. The integrator is read and dropped.
+    let user_opt: Option<str> = read_text(data, mut at, false)?
+    let user: str = user_opt ?? ""
+    let device: u16 = read_u16(data, mut at)?
+    let _integrator: u16 = read_u16(data, mut at)?
+    let server_opt: Option<str> = read_text(data, mut at, false)?
+    let .Some(server_text) = server_opt else { fail DecodeError.BadJid }
+    let .Some(server) = Server.parse(server_text) else { fail DecodeError.BadJid }
+    if server != Server.Interop { fail DecodeError.BadJid }
+    let j = Jid { user: user, server: Server.Interop, agent: 0, device: device }
+    j.to_text()
+}
