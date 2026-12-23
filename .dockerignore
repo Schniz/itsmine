@@ -1,0 +1,36 @@
+# Keep local state, secrets and build output out of the build context and the image.
+
+# Git and editor state
+.git
+**/.DS_Store
+
+# Archives, WhatsApp sessions, media: never ship data
+*.db
+**/*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.media
+**/*.media
+*.session.db
+**/*.session.db
+
+# Config: the token and paths belong to the host, not the image
+itsmine.toml
+**/itsmine.toml
+
+# Blood's store and scratch space, and the host build output
+.blood
+**/.blood
+.tmp.dontcommit
+**/.tmp.dontcommit
+/build
+
+# Not needed to build the binary
+fixtures
+tools
+.agents
+docker
+Dockerfile
+compose.yaml
+.dockerignore
