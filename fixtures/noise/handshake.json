@@ -1,0 +1,187 @@
+{
+  "format": "blood-oracle/noise/handshake/v1",
+  "notes": [
+    "Noise_XX_25519_AESGCM_SHA256, prologue = WA header 57 41 06 03 (also the first 4 bytes on the wire).",
+    "All public keys in this transcript are 32 bytes (Baileys' Curve strips the 0x05 type byte). DH uses 0x05 || key internally.",
+    "Frames: 3-byte big-endian length, then body. The first frame on the wire is prefixed by the 4-byte WA header.",
+    "AES-256-GCM. Nonce = 4 zero bytes + 8-byte big-endian counter. Handshake AEAD uses the running hash h as AAD. Transport uses empty AAD.",
+    "Split: (c1, c2) = HKDF(ck, empty). c1 = client->server, c2 = server->client. Counters start at 0 for each key.",
+    "ServerHello and ClientFinish bodies are protobuf HandshakeMessage (protococktail proto). Their frames are plain (not AEAD-wrapped); their fields are AEAD-sealed.",
+    "The first transport frame from the server is decrypted with c2, nonce 0."
+  ],
+  "oracle": {
+    "baileys": "7.3.0",
+    "baileys-core": "0.6.1",
+    "protococktail": "3.1058448691.0"
+  },
+  "prologue": "57410603",
+  "protocol_name_padded": "4e6f6973655f58585f32353531395f41455347434d5f53484132353600000000",
+  "keys": {
+    "client_ephemeral": {
+      "private": "508f75e800bb586f3a0fcc66cf567bedcaaa7164f770a2e45bf1947bdb127678",
+      "public": "3ec5fcb1cf718b1e383d9089a3ceb8b46db90e155f3746490cdeca6a7fdc313c"
+    },
+    "client_static": {
+      "private": "b096fbd44168baee324aac0ba882e1c644b3f4534fd591a962c133d932a86f64",
+      "public": "557d2c252591814131b518d0ab25a0f8c75e25bfc78be1aaa8a71f44ec4f3b54"
+    },
+    "server_ephemeral": {
+      "private": "e8666fc267db6340e89129fb0bbdfcfb336598fb7659104a87f0df1512f6a761",
+      "public": "17f382a690b57341f8a3a225baad6374478bac38c9fea341f9cc21c45cd57e66"
+    },
+    "server_static": {
+      "private": "c8248566a308ef01c4f6c136e510e20915f8905510905c1ba5aaf132dc82ac49",
+      "public": "faca8603cda73505154eff61243be46391276340f0f0b262aad89d66e5691b5b"
+    }
+  },
+  "test_certificate_authority": {
+    "note": "Test root only. Baileys uses WhatsApp's root by default. This fixture passes this root through the certificateRoot option.",
+    "root": {
+      "private": "d0b0271fc6d844f429b9a04e3c8951041e8b6642ee2dd00c931c173c9336885c",
+      "public": "954b282d1c7004bb3e6e7ca69faf9eda0269722e6613c6c1cf1aa4a2ddbe8b04",
+      "serial": 1
+    },
+    "intermediate": {
+      "private": "f80d1cb6e52145185dd3e312d60ca9510c647466049543fbccd3026ed45dc74c",
+      "public": "e872d284da7733c29043583703e312f158428210f9efe86b4367d0efaefa7e4c",
+      "serial": 2
+    },
+    "leaf_serial": 3
+  },
+  "cert_chain": "0a6a0a26080310021a20faca8603cda73505154eff61243be46391276340f0f0b262aad89d66e5691b5b12403691edc01bcd13683cd053503d20471e4d96edf999de074a06dd7c6d936a62629c30b38d6220237ae8c3720191208d8e881b004b32fa3447a371cd57c7868f01126a0a26080210011a20e872d284da7733c29043583703e312f158428210f9efe86b4367d0efaefa7e4c124049e2403ca632b33e75918ecd67e22bf2b26d6e2143431d773184420bc8bc73c7d30eb3f8b6fdaca54adeb365f1a80ce387cc83452d9cd1dce3419c149c083f03",
+  "wire": {
+    "client_hello_frame": "5741060300002412220a203ec5fcb1cf718b1e383d9089a3ceb8b46db90e155f3746490cdeca6a7fdc313c",
+    "client_hello_handshake_message": "12220a203ec5fcb1cf718b1e383d9089a3ceb8b46db90e155f3746490cdeca6a7fdc313c",
+    "server_hello_frame": "0001421abf020a2017f382a690b57341f8a3a225baad6374478bac38c9fea341f9cc21c45cd57e6612303f9545468bf67fcfc384b17212f3337181bfa655019d740acff9f39fb5320b94dbc26635f4ec4f06f90d365d3e79cbb91ae801e266e230dd4484908b4d9ff7d845f8309d90200f627a1cc5871c59a91f655dbf291b50aef8161cb4dc7bb75e79ce5c0909d12e902f96febccc087cb7f2ff2d0b89082275dffd73539cf94ce073b90ec9a185da343f8d0ac4fe15e3831a4d916d9c740a1d5f230fff796fbf7019a1f489d661e03007da118f09c77d5d629b226ea0ce79691140c4cb4530391ff84e758486e453ed4c834f3bb46142f341a50c2f6b54e0b55b94cdb5b44ad8483d5f54b77faf10b4004ea0d156015bc06fb0362a10a1affc507f16ce2cc83fc250a4718b828af9691ab78a615730c4db4fbf3c9e444dddc475789935",
+    "server_hello_handshake_message": "1abf020a2017f382a690b57341f8a3a225baad6374478bac38c9fea341f9cc21c45cd57e6612303f9545468bf67fcfc384b17212f3337181bfa655019d740acff9f39fb5320b94dbc26635f4ec4f06f90d365d3e79cbb91ae801e266e230dd4484908b4d9ff7d845f8309d90200f627a1cc5871c59a91f655dbf291b50aef8161cb4dc7bb75e79ce5c0909d12e902f96febccc087cb7f2ff2d0b89082275dffd73539cf94ce073b90ec9a185da343f8d0ac4fe15e3831a4d916d9c740a1d5f230fff796fbf7019a1f489d661e03007da118f09c77d5d629b226ea0ce79691140c4cb4530391ff84e758486e453ed4c834f3bb46142f341a50c2f6b54e0b55b94cdb5b44ad8483d5f54b77faf10b4004ea0d156015bc06fb0362a10a1affc507f16ce2cc83fc250a4718b828af9691ab78a615730c4db4fbf3c9e444dddc475789935",
+    "client_finish_frame": "000051224f0a30bf4f96ed00bb6f52a0a6f07b9f3b66ca07e6dabd810aae7047567b797e440d250d1fbe461472e93266a94d13c65a7d4a121b337d47737cc2930b3a2d1dc7ef2a562187a3f5db2f1b5faadee9fe",
+    "client_finish_handshake_message": "224f0a30bf4f96ed00bb6f52a0a6f07b9f3b66ca07e6dabd810aae7047567b797e440d250d1fbe461472e93266a94d13c65a7d4a121b337d47737cc2930b3a2d1dc7ef2a562187a3f5db2f1b5faadee9fe",
+    "client_static_encrypted": "bf4f96ed00bb6f52a0a6f07b9f3b66ca07e6dabd810aae7047567b797e440d250d1fbe461472e93266a94d13c65a7d4a",
+    "client_payload_plaintext": "08d7dfe8f6391800900100",
+    "client_payload_encrypted": "337d47737cc2930b3a2d1dc7ef2a562187a3f5db2f1b5faadee9fe"
+  },
+  "handshake_hashes": {
+    "after_client_hello": "04b2abf942bf3b6d70519037f58d9b8921ca06d7d0a12aaaf5d641deb22f9bc4",
+    "after_server_ephemeral": "420759e8ac9b76bb717426c01eb9284d5eaffa72ca43306fac26fcec6ed0b0b6",
+    "after_server_hello": "db5bd03998245aeb9f045763d8819e708aa0beca5028c8acba145e9de00d2db6",
+    "final": "15e656233b6a7fa29ba57bb8e5acd2db47f34bb7f0ea342c7ec528b82050e1b3"
+  },
+  "transport": {
+    "server_to_client": {
+      "key": "c2",
+      "frames": [
+        {
+          "node": {
+            "tag": "success",
+            "attrs": {
+              "t": "1767000000"
+            }
+          },
+          "plaintext": "00f8034c1aff051767000000",
+          "frame": "00001c1ebf8362d44203b4878b804c185218f7691cd7b6eb250ae500ea3a8e"
+        },
+        {
+          "node": {
+            "tag": "iq",
+            "attrs": {
+              "id": "1",
+              "type": "result",
+              "xmlns": "urn:xmpp:ping"
+            }
+          },
+          "plaintext": "00f8071908550414162b",
+          "frame": "00001a0efa5f92263a61c18d285cdf3a113658bbc29d93d40f0f532827"
+        },
+        {
+          "node": {
+            "tag": "message",
+            "attrs": {
+              "id": "3EB0C0FFEE",
+              "from": "15550001111@s.whatsapp.net",
+              "type": "text"
+            },
+            "content": [
+              {
+                "tag": "enc",
+                "attrs": {
+                  "v": "2",
+                  "type": "pkmsg"
+                },
+                "content": {
+                  "bytes": "01020304"
+                }
+              }
+            ]
+          },
+          "plaintext": "00f8081308fb053eb0c0ffee06faff8615550001111f030438f801f8061d51450453fc0401020304",
+          "frame": "000038aa7261935b795127494ffb600df9bd14458436f109ea50d14839dbabb61ad3203964bd1a81939a1d0f4fd5b4b56152de5e30876c682d6e98"
+        }
+      ],
+      "client_decodes_to": [
+        {
+          "tag": "success",
+          "attrs": {
+            "t": "1767000000"
+          }
+        },
+        {
+          "tag": "iq",
+          "attrs": {
+            "id": "1",
+            "type": "result",
+            "xmlns": "urn:xmpp:ping"
+          }
+        },
+        {
+          "tag": "message",
+          "attrs": {
+            "id": "3EB0C0FFEE",
+            "from": "15550001111@s.whatsapp.net",
+            "type": "text"
+          },
+          "content": [
+            {
+              "tag": "enc",
+              "attrs": {
+                "v": "2",
+                "type": "pkmsg"
+              },
+              "content": {
+                "bytes": "01020304"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "client_to_server": {
+      "key": "c1",
+      "frames": [
+        {
+          "node": {
+            "tag": "ack",
+            "attrs": {
+              "id": "3EB0C0FFEE",
+              "class": "message",
+              "to": "15550001111@s.whatsapp.net"
+            }
+          },
+          "plaintext": "00f8071b08fb053eb0c0ffee151311faff8615550001111f03",
+          "frame": "0000292fba35236de88ac515039a020bc02c45c72b3628e151c5280da8909f46f77fe89d30e0a6378f56bd93"
+        },
+        {
+          "node": {
+            "tag": "receipt",
+            "attrs": {
+              "id": "3EB0C0FFEF",
+              "to": "15550001111@s.whatsapp.net",
+              "type": "read"
+            }
+          },
+          "plaintext": "00f8070708fb053eb0c0ffef11faff8615550001111f03042a",
+          "frame": "00002953e557113d2715de08462bcdc6e03f0b7d1793cd2ad981b9fa807016876a4e4f8e423b7d7230f1e44c"
+        }
+      ]
+    }
+  }
+}

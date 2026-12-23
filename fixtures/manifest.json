@@ -1,0 +1,72 @@
+{
+  "format": "blood-oracle/manifest/v1",
+  "seed": "5261de4914cd539e053a7fbabb5e593fba3331675fae8d51535c0db4a245a8bc",
+  "seed_note": "Test-only randomness. Every key in these fixtures is fresh from this seed. Do not reuse outside tests.",
+  "generators": [
+    "gen-wabinary.mjs",
+    "gen-curve.mjs",
+    "gen-signal.mjs",
+    "gen-noise.mjs"
+  ],
+  "oracle": {
+    "baileys": "7.3.0",
+    "baileys-core": "0.6.1",
+    "libsignal": "7.0.1",
+    "protococktail": "3.1058448691.0",
+    "node": "v26.13.1"
+  },
+  "upstream_sources": {
+    "baileys": "packages/baileys (TS), packages/core (Rust -> WASM), packages/libsignal",
+    "whatsapp_rust": "wacore/binary/src/tokens.json (copied to fixtures/wabinary/tokens.json)"
+  },
+  "files": {
+    "curve/x25519.json": {
+      "sha256": "2468b921e8c9d51775396c96d426a42c04810d9c98b4f1d5f8b72b25449643a1",
+      "bytes": 5718
+    },
+    "curve/xeddsa.json": {
+      "sha256": "316af0fa86c4b76c00c6d554212da301133e65f62f39b8b0d58dfb7221942d07",
+      "bytes": 12546
+    },
+    "noise/handshake.json": {
+      "sha256": "5d62bedd763d40c2641a1c7652742b89620a28db954929f19c97d9b8fb00e717",
+      "bytes": 8941
+    },
+    "signal/group.json": {
+      "sha256": "ebc8b80c4a6d1f37b38a63ab8e0097ee1e9d1e1438171ea52391ff3e0d30dd9e",
+      "bytes": 6504
+    },
+    "signal/keys.json": {
+      "sha256": "56882d6fa615a3c3137bda6767f8893b5883fddc50528f990e679eb55544900f",
+      "bytes": 3073
+    },
+    "signal/sessions.json": {
+      "sha256": "09db9e7bb2a4bac9d24b10b126fceebd37f55dc7492a132cb564067d4ef56688",
+      "bytes": 229266
+    },
+    "wabinary/binary32-1mib.hex": {
+      "sha256": "09e8d730d2fb42c55c54e700d7ab33bd2cdfd00aac8b179e34d4d2e190843f8f",
+      "bytes": 2097179
+    },
+    "wabinary/cases.json": {
+      "sha256": "ff527170e8586743575ad04ec6db445d038f403641bfb3905cbc196b094c388c",
+      "bytes": 1242161
+    },
+    "wabinary/divergence-summary.json": {
+      "sha256": "e695bd68906748dd4b0a8071ec01cd193344477813694de71780f91d942cf322",
+      "bytes": 360
+    },
+    "wabinary/tokens-protococktail-check.json": {
+      "sha256": "3bd5504b5a8da0fc18be349d72b4fbcfd458d0c539858309556d339cec5cf339",
+      "bytes": 222
+    },
+    "wabinary/tokens-ts-layout.json": {
+      "sha256": "a6b522b42e42f8ff01daad75c22b1bd5bac2ba21dacf8c93ebfcc39587f72a29",
+      "bytes": 22888
+    },
+    "wabinary/tokens.json": {
+      "sha256": "a6b522b42e42f8ff01daad75c22b1bd5bac2ba21dacf8c93ebfcc39587f72a29",
+      "bytes": 22888
+    }
+  }
+}

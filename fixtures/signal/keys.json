@@ -1,0 +1,77 @@
+{
+  "format": "blood-oracle/signal/keys/v1",
+  "notes": [
+    "All keys are fresh test keys generated from the run seed. Do not reuse outside tests.",
+    "public keys are 33 bytes: 0x05 || 32-byte X25519 u-coordinate (Signal DJB form).",
+    "private keys are 32 bytes exactly as generated (X25519 clamps internally).",
+    "Blood side = bob. Its private keys are needed to replay the transcript."
+  ],
+  "oracle": {
+    "libsignal": "7.0.1",
+    "baileys-core": "0.6.1"
+  },
+  "bob": {
+    "address": {
+      "name": "15550002222",
+      "device_id": 0,
+      "string": "15550002222.0"
+    },
+    "registration_id": 12978,
+    "identity": {
+      "public": "05a00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b",
+      "private": "b0270bb6339941852771467091439c0e1237b02e15174aced6fcf6d0cff72655"
+    },
+    "signed_prekey": {
+      "id": 1,
+      "public": "05f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d459",
+      "private": "f0d0b6cd9001cb3da29da53d795691b5204bf7d0d392466dd3fea9acaaced144",
+      "signature": "0bb3a229cc796f390eeae267a943d68bb8c3aa8295d9beddff03ff752b79ea3cce33f2dc3ba51eb207e154573af26e3bcdc9164988cf96ed0d69d22e70a8040f",
+      "signature_over": "public (33 bytes), signed by bob identity"
+    },
+    "one_time_prekeys": [
+      {
+        "id": 100,
+        "public": "05cb070c5d466a7d51fa038af9ec1c21ac6ccd122a057a6dffe2c17d307951196b",
+        "private": "c00ae298b172ebf393d5904eeb02f613e3aaba87606b0cd18a56b80af24a2c5d",
+        "consumed_by_transcript": true
+      },
+      {
+        "id": 101,
+        "public": "059faa8dfaddba2bd4dd0e14d47f738f2d22e851d3c268623323ebc00ac32a4668",
+        "private": "f8c88d5987a3f55e90d2756b48cd6bf1364ebe3e1473a67931c68bf7c7746067",
+        "consumed_by_transcript": false
+      }
+    ]
+  },
+  "alice": {
+    "address": {
+      "name": "15550001111",
+      "device_id": 0,
+      "string": "15550001111.0"
+    },
+    "registration_id": 8783,
+    "identity": {
+      "public": "052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a",
+      "private": "c81a7ba69c3e2ebbc9e55e3a84200ce2ae6d7dd2627339b736cf148458813e74"
+    },
+    "signed_prekey": {
+      "id": 1,
+      "public": "05da3c351c83750a526f5084261760bd1a6a30352ee8530970df4e07b3a621b31b",
+      "private": "e885b568dbe2992a97a71fa37bc3149ebc7d05954047a6ea0ce4353dd816ea6f",
+      "signature": "04cd151befaed02212c9c13f675df5a401312587217995f4b5cb49960d0440f6df9e3bfc12fc452a4dc553f4ed805edcdd68411081c59094918d4ed0762b8f04"
+    }
+  },
+  "bundle_sent_to_alice": {
+    "registration_id": 12978,
+    "identity_key": "05a00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b",
+    "signed_prekey": {
+      "key_id": 1,
+      "public": "05f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d459",
+      "signature": "0bb3a229cc796f390eeae267a943d68bb8c3aa8295d9beddff03ff752b79ea3cce33f2dc3ba51eb207e154573af26e3bcdc9164988cf96ed0d69d22e70a8040f"
+    },
+    "prekey": {
+      "key_id": 100,
+      "public": "05cb070c5d466a7d51fa038af9ec1c21ac6ccd122a057a6dffe2c17d307951196b"
+    }
+  }
+}

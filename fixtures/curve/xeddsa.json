@@ -1,0 +1,282 @@
+{
+  "format": "blood-oracle/curve/xeddsa/v1",
+  "notes": [
+    "Signatures are 64 bytes (R || S), XEdDSA over curve25519. calculateSignature is randomized; verify is deterministic.",
+    "verify(publicKey33, message, signature) returns a boolean. Malformed input throws in the core.",
+    "ts_curve_returns is Baileys Curve.verify: false when the core throws.",
+    "expect_valid is false for every invalid entry. Blood must reject all of them."
+  ],
+  "oracle": {
+    "baileys-core": "0.6.1",
+    "libsignal": "7.0.1"
+  },
+  "valid": [
+    {
+      "name": "sig_empty_message",
+      "private": "70a2dc6ed5ac3c9fd17efa88de2822d9c9020e95b1dc912950d8cd57c977085e",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "",
+      "signature": "8d1fef287e54df56544c49f77a58a1e7acb157f46747ed300f01f1f743cc18caa08bd337857334593c32447af581d7659eb10479004a7e449c6d9afce34fa105",
+      "verify": {
+        "core": true,
+        "libsignal": true,
+        "ts_curve": true
+      }
+    },
+    {
+      "name": "sig_short_ascii",
+      "private": "70a2dc6ed5ac3c9fd17efa88de2822d9c9020e95b1dc912950d8cd57c977085e",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c6f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b10b",
+      "verify": {
+        "core": true,
+        "libsignal": true,
+        "ts_curve": true
+      }
+    },
+    {
+      "name": "sig_one_byte_ff",
+      "private": "70a2dc6ed5ac3c9fd17efa88de2822d9c9020e95b1dc912950d8cd57c977085e",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "ff",
+      "signature": "c1938396a1bda7f2af001d122344a332f5d9ee085b38e069a44cd59484d253cccac11ab536e1b84657116cffe221c4f131ec4169e6ac055b987df2128be11d05",
+      "verify": {
+        "core": true,
+        "libsignal": true,
+        "ts_curve": true
+      }
+    },
+    {
+      "name": "sig_sixty_four_bytes",
+      "private": "70a2dc6ed5ac3c9fd17efa88de2822d9c9020e95b1dc912950d8cd57c977085e",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "e0d9352aaf10d381eeee95c8eeb318133b2de906d1c11088dc6f3218862e1882c4d086da28402cf3c2e47b69a083bba629dfc2322c503adf76543701c356c8dd",
+      "signature": "f27f3301db5e89655319e6c9a028c86f55b8c166e73c4cda0e27289f1a4566013a1a2d40e99d615424f135423e60431c68af5b8b1785663148a37f6a6fb0290f",
+      "verify": {
+        "core": true,
+        "libsignal": true,
+        "ts_curve": true
+      }
+    },
+    {
+      "name": "sig_identity_pre_key_1024",
+      "private": "70a2dc6ed5ac3c9fd17efa88de2822d9c9020e95b1dc912950d8cd57c977085e",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "822993f10cccc51ca860d795f4d1a4edbe075ad385dad9e51cbe0309ee11864877ed6bca56dea72e178bcade7481d986b43592e7356137ae77de3893cebd6ebe7382ad76dc83983090fdaa544d768593971878cecb278f79510cb34eae6401fffe5d8912f9563f50739d9a007a0085cb9c4430bece46e7a55392aa170d392fa6e0bba00e29bb57be4b16c08dd5f5ed8038b93300b97d7a84bdd63f187e1f585468b54a630c52958573864313efc5ac6861c4ab35fe52ce80986beb6c10700b8759270c96cc10ef1e3761eeeca031de26d52b7be88b8af7fdd4ddb6e2f49853ab4ad1cb214635b6c3c58350579c5148d127ce3fe6c4e1131d38e4ada39ab80fb7a334c8f268666dfab3af6669e92b50b475a69b9544f45f6d1fe055a551f235af8ea2254da8425e8bb4e5b6fe5e3299966d675deeff7735b1c7126e5da15b24c672980f46486a90658b4a03c2e0fb26ece9cdb40019c0aabcb7c3d69cd3f59ea05e8ceab21cd38e6ce3a5e0d98a7ab5d07a16a6dfe5b0e2392985a4342172c16c68d4c6dd0954bc535738bd395eb472aa062fdb8b1938af11420c01e4afdbd9bb9453d112af79ea39919b0b9f612b5bfde6312f8ee8dcb3ac53465f00871dc613837d80a8f8a4fa479b91833203f4260badf27057887dcfa96a931e1811c3a22e0d2c5873a2640f037f630daa9f896c86c638a09b98237b0e1da71b1aee57da458358c110292de1022fdaeedefdf77c93d6f9207547af722f072600acfbae128d67d5dc2bfa992dd56105de11f7155b869db13d7d284fa94b1031c6dae4516571a0fd4f5c08a4474a5246effa227e8c0dc654a02738e1b4fd0ceac2e4801ad72ddf439c68a06a9044809b3d479ae549dff3ed24b188da310fe92b3101410fee29d458a0542d6552d926d13ede0a88f36a548139e7aea608fb3bd211a4044f3bef7e570e521946991ef329bc584a9034e63a964e396673155bead301a220769d027fe75af2d9731dec3b4a8a90ae6f12bbffa3d29d610c30ee3d51002b1ae3f165cc2db4af61760ca9e13c04dc442a72ccb9b7d2010108d6318a533eb2b2cd54c51b99000c3460ed52e82e2bf93557015fb4db9a159c6d9151f39444bfef7a40c26066ac4839150206d6543bf72a084a7383d1bf48c48e76c0c575877e82a60299e9d1928d0c74068e5e7be1091f8c818fd9ade1d00e4512b7f7fdf01c4e90ca8f25e57dfa8b8b281538ea26c68dc53ec7031d8fd6ad3f6c9f50c5968395432a6cd67531ca94a1275f9c29c3c10f8b42edd0250898c96c4f65623ff8160d1b393b0bed9a1e6fbfe6d70e35e86fa8b083a3cf27a3c848277158139099585e7e8166da0c9ad95d37844aaca1d4a76163be43755f83c316e4ec4a6da52a20a9ffdd6060d342f4e6c9a308f35aae64ba91b0e96bb7a918c1a8e309cbfaedf6e5c8d3ba",
+      "signature": "d6a6e27dad530f3d89f288b71468db848a345aff0c818bbdc89bc7162770a528aa2671d98ddbbd03d5d49a4a8108e1810080184852fff264580c9a8a3278490c",
+      "verify": {
+        "core": true,
+        "libsignal": true,
+        "ts_curve": true
+      }
+    },
+    {
+      "name": "sig_signed_prekey_public_key",
+      "private": "60a56f5284966d19f497882b8c55025df692810f03a610122dad076a40fd6643",
+      "public": "05c02be9e054a3a4747ed8b8a6a3613b09472d4c0043290d9d3e013fb83843967a",
+      "message": "050a5b1cd418fbfb84c7f1ddeb16ed76f5696e7c28fbcf3de2ce5c3995b5ff6e2f",
+      "signature": "af84df477fb8cb31b956f142fd2c1c9a3cf4f1915e2cbdf6b3222e314ca0e6e542688c2ae7647fcf4a65f4696fa9308c58cb578e5b9e04a5873620117438b805",
+      "verify": {
+        "core": true,
+        "libsignal": true,
+        "ts_curve": true
+      }
+    },
+    {
+      "name": "sig_public_key_32_byte_form",
+      "private": "70a2dc6ed5ac3c9fd17efa88de2822d9c9020e95b1dc912950d8cd57c977085e",
+      "public": "c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "public_form": "32",
+      "message": "68656c6c6f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b10b",
+      "verify": {
+        "core": true,
+        "libsignal": true,
+        "ts_curve": true
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "flip_bit_R_byte0",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c6f",
+      "signature": "2bc716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b10b",
+      "expect_valid": false,
+      "core": {
+        "returns": false
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    },
+    {
+      "name": "flip_bit_R_last_byte_sign",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c6f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad92397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b10b",
+      "expect_valid": false,
+      "core": {
+        "returns": false
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    },
+    {
+      "name": "flip_bit_S_byte0",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c6f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12387779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b10b",
+      "expect_valid": false,
+      "core": {
+        "returns": false
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    },
+    {
+      "name": "flip_bit_S_last_byte",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c6f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b14b",
+      "expect_valid": false,
+      "core": {
+        "returns": false
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    },
+    {
+      "name": "zero_signature",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c6f",
+      "signature": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expect_valid": false,
+      "core": {
+        "returns": false
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    },
+    {
+      "name": "wrong_message",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c4f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b10b",
+      "expect_valid": false,
+      "core": {
+        "returns": false
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    },
+    {
+      "name": "message_extended_by_zero",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c6f00",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b10b",
+      "expect_valid": false,
+      "core": {
+        "returns": false
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    },
+    {
+      "name": "wrong_public_key",
+      "public": "051159f4f2993c4b6be58bff2d744a57a4fc534661bb85bad97334316a80bd3f05",
+      "message": "68656c6c6f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b10b",
+      "expect_valid": false,
+      "core": {
+        "returns": false
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    },
+    {
+      "name": "signature_truncated_63",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c6f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b1",
+      "expect_valid": false,
+      "core": {
+        "throws": "Invalid signature"
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    },
+    {
+      "name": "signature_extended_65",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c6f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b10b00",
+      "expect_valid": false,
+      "core": {
+        "throws": "Invalid signature"
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    },
+    {
+      "name": "non_canonical_S_plus_L",
+      "public": "05c86a08c3505e1836bf953c301640ecb8247a77734cc41b2025b5ee0b98745c39",
+      "message": "68656c6c6f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12264b6f2557b8ad8734ae0d5f0ac8a901fd4e9834682a1ed7a19a57821d48b11b",
+      "expect_valid": false,
+      "core": {
+        "returns": true
+      },
+      "libsignal": {
+        "returns": true
+      },
+      "ts_curve_returns": true,
+      "spec_note": "S >= L is not a canonical XEdDSA/Ed25519 scalar. The spec requires rejection (RFC 8032 5.1.7 style). The oracle accepts it: parity vs. spec decision is left to the principal."
+    },
+    {
+      "name": "public_key_all_zero_u",
+      "public": "050000000000000000000000000000000000000000000000000000000000000000",
+      "message": "68656c6c6f",
+      "signature": "2ac716f20000554893efc9f60737e5236dc9535c481efabf52ae5b04410bad12397779c83c559b2f5e1116bc2bcecaecfc4e9834682a1ed7a19a57821d48b10b",
+      "expect_valid": false,
+      "core": {
+        "returns": false
+      },
+      "libsignal": {
+        "returns": false
+      },
+      "ts_curve_returns": false
+    }
+  ],
+  "oracle_accepts_invalid": {
+    "core": [
+      "non_canonical_S_plus_L"
+    ],
+    "libsignal": [
+      "non_canonical_S_plus_L"
+    ],
+    "ts_curve": [
+      "non_canonical_S_plus_L"
+    ]
+  }
+}

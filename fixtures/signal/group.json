@@ -1,0 +1,138 @@
+{
+  "format": "blood-oracle/signal/group/v1",
+  "notes": [
+    "skdm = SenderKeyDistributionMessage serialized bytes (libsignal 7 createSenderKeyDistribution).",
+    "ciphertext = SenderKeyMessage (skmsg) bytes, signature trailer included.",
+    "bob_encrypts ciphertexts carry a randomized XEdDSA signature. The port must match everything before the 64-byte trailer, then verify the trailer with the signing public key.",
+    "replay and unknown-sender cases must fail. The error codes come from libsignal."
+  ],
+  "oracle": {
+    "libsignal": "7.0.1"
+  },
+  "group_id": "120363000000000001@g.us",
+  "alice_address": "15550001111.0",
+  "bob_address": "15550002222.0",
+  "events": [
+    {
+      "seq": 0,
+      "op": "alice_creates_distribution",
+      "skdm": "330880edabcd0410001a206509148cc8c4b7c6d881de45393c064115ef861ba5dab74d51c69c830c73adb9222105ac64f8d8799f822c48fbd6a258a32edba5201b83d6b38f31c553a7710607b30a"
+    },
+    {
+      "seq": 1,
+      "op": "bob_processes_distribution",
+      "from": "15550001111.0",
+      "group": "120363000000000001@g.us"
+    },
+    {
+      "seq": 2,
+      "op": "alice_encrypts",
+      "plaintext": "67726f7570206f6e65",
+      "ciphertext": "330880edabcd0410001a10991145166694ea7cd46d477ce9208b9335f8eb04e781b2b98b82dda4cfde139cf035caf0d269a014ea1425587d5461ef452b894570069b1a2d3853f04d79bee3c44ed2d8ec843a78ee3637eb7ae3bd03",
+      "skdm_attached": true
+    },
+    {
+      "seq": 3,
+      "op": "alice_encrypts",
+      "plaintext": "67726f75702074776f",
+      "ciphertext": "330880edabcd0410011a1075b45459f3bc7ed9c4f9f6e7593868d1213f80ed7ae33bf02abeaf6bdde3475a0252f30987643031f46f6a794863dbb201d8fae19b680b4c25b705ed4dcc195ca7c4708d338b84590d854278ff141900",
+      "skdm_attached": false
+    },
+    {
+      "seq": 4,
+      "op": "alice_encrypts",
+      "plaintext": "67726f7570207468726565",
+      "ciphertext": "330880edabcd0410021a10785509ef422ded621e0c9d1e096c6681493992e4a783a7c223106457fb8fdd8eca30017e79f7111f463710f9458e9542940e2e64a67f63b0631bf7f9d8a77ddedd4c8d9289546d3234b6c4c9ff198808",
+      "skdm_attached": false
+    },
+    {
+      "seq": 5,
+      "op": "alice_encrypts",
+      "plaintext": "67726f757020666f7572",
+      "ciphertext": "330880edabcd0410031a10a63258baaefabeef59c3ac759e1e07c64f0547d1f1e4f2ccab7d29045a4ff9742c4176b64538e51dea208aafd7544cf14d93e7b0c0cbceb44a8bffaa064f393195da947ded0cdd6b7a49b13dcc3aab07",
+      "skdm_attached": false
+    },
+    {
+      "seq": 6,
+      "op": "bob_decrypts",
+      "from_seq": 4,
+      "ciphertext": "330880edabcd0410021a10785509ef422ded621e0c9d1e096c6681493992e4a783a7c223106457fb8fdd8eca30017e79f7111f463710f9458e9542940e2e64a67f63b0631bf7f9d8a77ddedd4c8d9289546d3234b6c4c9ff198808",
+      "plaintext": "67726f7570207468726565"
+    },
+    {
+      "seq": 7,
+      "op": "bob_decrypts",
+      "from_seq": 2,
+      "ciphertext": "330880edabcd0410001a10991145166694ea7cd46d477ce9208b9335f8eb04e781b2b98b82dda4cfde139cf035caf0d269a014ea1425587d5461ef452b894570069b1a2d3853f04d79bee3c44ed2d8ec843a78ee3637eb7ae3bd03",
+      "plaintext": "67726f7570206f6e65"
+    },
+    {
+      "seq": 8,
+      "op": "bob_decrypts",
+      "from_seq": 3,
+      "ciphertext": "330880edabcd0410011a1075b45459f3bc7ed9c4f9f6e7593868d1213f80ed7ae33bf02abeaf6bdde3475a0252f30987643031f46f6a794863dbb201d8fae19b680b4c25b705ed4dcc195ca7c4708d338b84590d854278ff141900",
+      "plaintext": "67726f75702074776f"
+    },
+    {
+      "seq": 9,
+      "op": "bob_decrypts",
+      "from_seq": 5,
+      "ciphertext": "330880edabcd0410031a10a63258baaefabeef59c3ac759e1e07c64f0547d1f1e4f2ccab7d29045a4ff9742c4176b64538e51dea208aafd7544cf14d93e7b0c0cbceb44a8bffaa064f393195da947ded0cdd6b7a49b13dcc3aab07",
+      "plaintext": "67726f757020666f7572"
+    },
+    {
+      "seq": 10,
+      "op": "bob_creates_distribution",
+      "skdm": "3308b595a5de0710001a2001d26380eff3f4ab12cd554213e72b304c788676e44f5e947fa7982c9f6f1792222105be84dfede8776f019a47e510e0c9a4261494425648a2c2126bd4ba25d533db52"
+    },
+    {
+      "seq": 11,
+      "op": "alice_processes_distribution",
+      "from": "15550002222.0",
+      "group": "120363000000000001@g.us"
+    },
+    {
+      "seq": 12,
+      "op": "bob_encrypts",
+      "plaintext": "66726f6d20626c6f6f64206f6e65",
+      "ciphertext": "3308b595a5de0710001a10285d7c5f8f8019ae0f1df6dfd58507721aff87ed960214478ed0d87757570605b882030b093c449689101e2043f8bd3c3b190905257570625af51ab388ae96fe281926e59602bda8da6710336f022202",
+      "skdm_attached": true
+    },
+    {
+      "seq": 13,
+      "op": "alice_decrypts",
+      "from_seq": 12,
+      "plaintext": "66726f6d20626c6f6f64206f6e65"
+    },
+    {
+      "seq": 14,
+      "op": "bob_encrypts",
+      "plaintext": "66726f6d20626c6f6f642074776f",
+      "ciphertext": "3308b595a5de0710011a105ae9644f6f5141e1a5d463c40097785dea3c401f078b3f6ab2465935a0f48907b5a557b3194300b9c19d1534213b6ef51a7a2b3a4b35267addc3c6c59863bef72e2f2f39a2ef88fb19946dd7631a3901",
+      "skdm_attached": false
+    },
+    {
+      "seq": 15,
+      "op": "alice_decrypts",
+      "from_seq": 14,
+      "plaintext": "66726f6d20626c6f6f642074776f"
+    },
+    {
+      "seq": 16,
+      "op": "bob_decrypts_replay",
+      "from_seq": 2,
+      "ciphertext": "330880edabcd0410001a10991145166694ea7cd46d477ce9208b9335f8eb04e781b2b98b82dda4cfde139cf035caf0d269a014ea1425587d5461ef452b894570069b1a2d3853f04d79bee3c44ed2d8ec843a78ee3637eb7ae3bd03",
+      "error": "DUPLICATE_MESSAGE"
+    },
+    {
+      "seq": 17,
+      "op": "bob_decrypts_unknown_sender",
+      "from": "15550004444.0",
+      "ciphertext": "330890c2fe5710001a10cc80a8e2bdaae7834d733bc36ad5fad12da193c246a9b017b3e56d64a5a0f1330553f5083a92d23ad31c3c9a042c32ad58ab2a19f0bcab6e9096c032f6723840db34f7c351190c16d06e8a60a8ab850c",
+      "error": "NO_SESSION"
+    }
+  ],
+  "sender_key_id_alice": "120363000000000001@g.us::15550001111::0",
+  "sender_key_id_bob": "120363000000000001@g.us::15550002222::0",
+  "alice_stores_bob_record_bytes": "5b7b2273656e6465724b65794964223a323037363738393432392c2273656e646572436861696e4b6579223a7b22697465726174696f6e223a322c2273656564223a7b2274797065223a22427566666572222c2264617461223a22754f4f75556e4a4d73524e54636d567578594d4b70563839714b4c63453050474434593249415731794c343d227d7d2c2273656e6465725369676e696e674b6579223a7b227075626c6963223a7b2274797065223a22427566666572222c2264617461223a2242623645332b336f643238426d6b666c454f444a704359556c454a57534b4c43456d7655756958564d397453227d2c2270726976617465223a7b2274797065223a22427566666572222c2264617461223a22227d7d2c2273656e6465724d6573736167654b657973223a5b5d7d5d"
+}

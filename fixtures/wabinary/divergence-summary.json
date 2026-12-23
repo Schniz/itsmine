@@ -1,0 +1,16 @@
+{
+  "encoder_divergence": [
+    "legacy_c_us_spelling",
+    "attr_empty_string",
+    "attr_whitespace_only_value"
+  ],
+  "decoder_divergence": [
+    "empty_child_list",
+    "empty_user_pair",
+    "legacy_c_us_spelling",
+    "unknown_server_kept_verbatim",
+    "interop_jid_with_server",
+    "interop_jid_without_server"
+  ],
+  "token_tables_identical": true
+}
