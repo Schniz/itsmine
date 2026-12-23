@@ -1,0 +1,95 @@
+/// Credentials for a device that has never paired, drawn as Baileys' `initAuthCreds` draws them: a
+/// noise key pair, an identity key pair, a signed pre-key with ID 1 signed by the identity, a
+/// registration ID, and the ADV secret that keys the pairing HMAC.
+namespace whatsapp;
+
+/// Why credentials could not be made.
+@derive(Eq, Show)
+pub enum IdentityError {
+    /// The random source gave fewer bytes than it was asked for.
+    ShortRandom,
+}
+
+/// The random bytes one new device needs. The caller draws them, so `credentials_from` is pure.
+pub struct Draws {
+    pub noise: [u8; 32],
+    pub identity: [u8; 32],
+    pub signed_pre_key: [u8; 32],
+    pub signed_pre_key_nonce: [u8; 64],
+    pub adv_secret: [u8; 32],
+    pub registration: [u8; 2],
+}
+
+/// The first 32 bytes of `v`, or `ShortRandom` when `v` is shorter.
+pub fn arr32(v: [u8]) -> [u8; 32] fails { IdentityError } {
+    if v.len() < 32 {
+        fail IdentityError.ShortRandom
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// The first 64 bytes of `v`, or `ShortRandom` when `v` is shorter.
+pub fn arr64(v: [u8]) -> [u8; 64] fails { IdentityError } {
+    if v.len() < 64 {
+        fail IdentityError.ShortRandom
+    }
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Draws the random bytes for one new device from the system's random source.
+pub fn draw() -> Draws needs { std.sys.Random } fails { std.os.Errno, IdentityError } {
+    let noise_bytes: Vec<u8> = std.sys.Random.bytes(32)?
+    let identity_bytes: Vec<u8> = std.sys.Random.bytes(32)?
+    let spk_bytes: Vec<u8> = std.sys.Random.bytes(32)?
+    let nonce_bytes: Vec<u8> = std.sys.Random.bytes(64)?
+    let adv_bytes: Vec<u8> = std.sys.Random.bytes(32)?
+    let reg_bytes: Vec<u8> = std.sys.Random.bytes(2)?
+    if reg_bytes.len() < 2 {
+        fail IdentityError.ShortRandom
+    }
+    Draws {
+        noise: arr32(noise_bytes.view_of())?,
+        identity: arr32(identity_bytes.view_of())?,
+        signed_pre_key: arr32(spk_bytes.view_of())?,
+        signed_pre_key_nonce: arr64(nonce_bytes.view_of())?,
+        adv_secret: arr32(adv_bytes.view_of())?,
+        registration: [reg_bytes[0], reg_bytes[1]],
+    }
+}
+
+/// The credentials a new device starts with, from `d`. Pure: all randomness is in `d`.
+pub fn credentials_from(d: Draws) -> wa_store.Credentials {
+    let noise: wa_signal.CurveKeyPair = wa_signal.curve_keypair_from_random(d.noise)
+    let identity: wa_signal.CurveKeyPair = wa_signal.signal_identity_from_random(d.identity)
+    let (spk, sig) = wa_signal.signal_signed_pre_key_from_random(identity.clone(), d.signed_pre_key, d.signed_pre_key_nonce)
+    let hi: u32 = d.registration[0].to_u32()
+    let lo: u32 = d.registration[1].to_u32()
+    let registration: u32 = (hi * 256u32 + lo) % 16384u32
+    wa_store.Credentials {
+        noise_public: copy_bytes(noise.public),
+        noise_private: copy_bytes(noise.private),
+        identity_public: copy_bytes(identity.public),
+        identity_private: copy_bytes(identity.private),
+        signed_prekey_id: 1u32,
+        signed_prekey_public: copy_bytes(spk.public),
+        signed_prekey_private: copy_bytes(spk.private),
+        signed_prekey_signature: copy_bytes(sig),
+        registration_id: registration,
+        adv_secret: copy_bytes(d.adv_secret),
+        next_prekey_id: 1u32,
+        first_unuploaded_prekey_id: 1u32,
+        platform: "",
+        account_identity: [],
+        routing_info: [],
+        own_jid: "",
+        own_lid: "",
+    }
+}

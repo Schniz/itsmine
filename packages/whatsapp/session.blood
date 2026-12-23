@@ -1,0 +1,459 @@
+/// The protocol state of one link, as a pure machine. The link feeds it stanzas, clock readings and
+/// random bytes, and performs the actions it returns, in order. Nothing here touches the network,
+/// the store or the clock, so a test can drive it with scripted stanzas.
+///
+/// The handling follows Baileys' `Socket/socket.ts` and `Socket/messages-recv.ts`: the same
+/// stanzas are answered in the same way, and the same status codes end the link.
+namespace whatsapp;
+
+/// An `iq` the client sent and waits on, and what its answer is for.
+@derive(Eq, Show)
+pub enum PendingKind {
+    /// The number of one-time pre-keys the server holds.
+    PreKeyCount,
+    /// The upload of `count` pre-keys from ID `first`.
+    PreKeyUpload { first: u32, count: u64 },
+    /// The media hosts that downloads use.
+    MediaConn,
+}
+
+/// An `iq` the client is waiting on, by its ID.
+pub struct Pending {
+    pub id: str,
+    pub kind: PendingKind,
+}
+
+/// What the link does next. The link performs them in the order given.
+pub enum Action {
+    /// Write this stanza to the server.
+    Send(wa_binary.Node),
+    /// Draw this pairing QR text. The text holds keys, so the link never logs it.
+    ShowQr(str),
+    /// Store these changes. The link applies them before the actions after this one.
+    Save(wa_store.Commit),
+    /// Run this inbound message through `wa_inbound`, then apply its outcome.
+    Message(wa_binary.Node),
+    /// Make `count` one-time pre-keys from ID `first`, then pass them to `Session.begin_upload`.
+    MakePreKeys { first: u32, count: u64 },
+    /// End the link. The code is the status the reconnect policy reads.
+    Stop(u64),
+    /// A line for the operator. It never holds a secret.
+    Log(str),
+}
+
+/// The state of one link. Fields are public so the link can read the media hosts and the
+/// credentials; the session changes them only through its functions.
+pub struct Session {
+    pub creds: wa_store.Credentials,
+    /// The last time anything arrived, in ms.
+    pub last_received_ms: u64,
+    /// When the next keepalive ping is due, in ms.
+    pub next_ping_ms: u64,
+    /// The next `iq` ID to use.
+    pub next_id: u64,
+    pub pending: Vec<Pending>,
+    /// The ref on screen, the refs still to come, and when the one on screen expires (0 when no
+    /// QR is up).
+    pub qr_current: str,
+    pub qr_rest: Vec<str>,
+    pub qr_due_ms: u64,
+    /// Offline catch-up: whether it runs, how many stanzas came since the last batch request, and
+    /// when the quiet time after them ends (0 when no request is due).
+    pub offline_active: bool,
+    pub offline_seen: u64,
+    pub offline_quiet_ms: u64,
+    /// Server clock minus ours, in ms. It sets the unified-session ID.
+    pub server_offset_ms: i64,
+    /// Media hosts from the last `media_conn` answer, with the token and when they expire.
+    pub media_hosts: Vec<str>,
+    pub media_auth: str,
+    pub media_expires_ms: u64,
+}
+
+/// A session at the start of a link.
+pub fn Session.start(move creds: wa_store.Credentials, now_ms: u64) -> Session {
+    Session {
+        creds: creds,
+        last_received_ms: now_ms,
+        next_ping_ms: now_ms + KEEPALIVE_MS,
+        next_id: 1u64,
+        pending: [],
+        qr_current: "",
+        qr_rest: [],
+        qr_due_ms: 0u64,
+        offline_active: false,
+        offline_seen: 0u64,
+        offline_quiet_ms: 0u64,
+        server_offset_ms: 0i64,
+        media_hosts: [],
+        media_auth: "",
+        media_expires_ms: 0u64,
+    }
+}
+
+/// A fresh `iq` ID.
+pub fn Session.new_id(mut s: Session) -> str {
+    let n: u64 = s.next_id
+    s.next_id = n + 1u64
+    "${n}"
+}
+
+/// Runs what is due at `now_ms`: the keepalive, the QR refs, and the offline batch request.
+pub fn Session.on_tick(mut s: Session, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if now_ms >= s.last_received_ms + KEEPALIVE_DEAD_MS {
+        out.push(Action.Log("no data from the server for 35 s"))
+        out.push(Action.Stop(STATUS_CONNECTION_LOST))
+        return out
+    }
+    if now_ms >= s.next_ping_ms {
+        s.next_ping_ms = now_ms + KEEPALIVE_MS
+        let id: str = Session.new_id(mut s)
+        out.push(Action.Send(ping(id)))
+    }
+    if s.qr_due_ms != 0u64 && now_ms >= s.qr_due_ms {
+        if s.qr_rest.len() > 0 {
+            let next: str = s.qr_rest[0].clone()
+            let rest: Vec<str> = []
+            for i in 1..s.qr_rest.len() {
+                rest.push(s.qr_rest[i].clone())
+            }
+            s.qr_rest = rest
+            s.qr_current = next
+            s.qr_due_ms = now_ms + QR_NEXT_MS
+            out.push(Action.ShowQr(qr_text(s.qr_current.clone(), s.creds.noise_public.view_of(), s.creds.identity_public.view_of(), s.creds.adv_secret.view_of())))
+        } else {
+            s.qr_due_ms = 0u64
+            out.push(Action.Log("the QR refs ran out before a phone scanned one"))
+            out.push(Action.Stop(STATUS_TIMED_OUT))
+            return out
+        }
+    }
+    if s.offline_active && s.offline_quiet_ms != 0u64 && now_ms >= s.offline_quiet_ms {
+        s.offline_quiet_ms = 0u64
+        if s.offline_seen > 0u64 {
+            s.offline_seen = 0u64
+            out.push(Action.Send(offline_batch(OFFLINE_BATCH_SIZE)))
+        }
+    }
+    out
+}
+
+/// Handles one stanza the server sent. `random` is 64 fresh random bytes: the first 32 may become
+/// a new ADV secret, and all 64 seed a signature if the stanza is a pair-success.
+pub fn Session.on_stanza(mut s: Session, move node: wa_binary.Node, now_ms: u64, random: [u8; 64]) -> Vec<Action> {
+    s.last_received_ms = now_ms
+    if s.offline_active && node.attr("offline").is_some() {
+        s.offline_seen += 1u64
+        s.offline_quiet_ms = now_ms + OFFLINE_DEBOUNCE_MS
+    }
+    let tag: str = node.tag.clone()
+    if tag == "ib" {
+        return session_on_ib(mut s, node)
+    }
+    if tag == "message" {
+        return [Action.Message(node)]
+    }
+    if tag == "receipt" || tag == "call" {
+        return [Action.Send(ack_for(node, Option.None))]
+    }
+    if tag == "notification" {
+        let out: Vec<Action> = session_on_notification(mut s, node.clone(), random)
+        out.push(Action.Send(ack_for(node, Option.None)))
+        return out
+    }
+    if tag == "iq" {
+        return session_on_iq(mut s, node, now_ms, random)
+    }
+    if tag == "success" {
+        return session_on_success(mut s, node, now_ms)
+    }
+    if tag == "failure" {
+        let code: u64 = session_parse_or(get(node, "reason"), STATUS_UNHANDLED)
+        return [Action.Log("connection failure ${code}"), Action.Stop(code)]
+    }
+    if tag == "stream:error" {
+        let code: u64 = stream_status(node)
+        return [Action.Log("stream error ${code}"), Action.Stop(code)]
+    }
+    []
+}
+
+/// The status a `stream:error` stands for, as Baileys' `getErrorCodeFromStreamError` reads it. A
+/// `conflict` child is 440 when the device was replaced and 401 otherwise. A `code` attribute is
+/// the code itself, with 516 read as 401. Anything else is 428.
+pub fn stream_status(node: wa_binary.Node) -> u64 {
+    match child_of(node.clone(), "conflict") {
+        .Some(c) => {
+            if get(c, "type") == "replaced" {
+                STATUS_CONNECTION_REPLACED
+            } else {
+                STATUS_LOGGED_OUT
+            }
+        },
+        .None => {
+            let code: u64 = session_parse_or(get(node, "code"), 0u64)
+            if code == 0u64 {
+                STATUS_CONNECTION_LOST
+            } else if code == STREAM_ERROR_LOGOUT {
+                STATUS_LOGGED_OUT
+            } else {
+                code
+            }
+        },
+    }
+}
+
+/// The upload of `keys`, which the link made from the ID `first` after a `MakePreKeys` action. The
+/// keys are stored before the upload is sent, so a crash after the upload never loses them.
+pub fn Session.begin_upload(mut s: Session, first: u32, move keys: Vec<wa_store.PreKey>) -> Vec<Action> {
+    let count: u64 = keys.len()
+    let end: u32 = first + count.to_u32()
+    if end > s.creds.next_prekey_id {
+        s.creds.next_prekey_id = end
+    }
+    let id: str = Session.new_id(mut s)
+    s.pending.push(Pending { id: id.clone(), kind: PendingKind.PreKeyUpload { first: first, count: count } })
+    let stanza: wa_binary.Node = upload_stanza(id, s.creds.clone(), keys.view_of())
+    let commit: wa_store.Commit = wa_store.Commit { credentials: Option.Some(s.creds.clone()), prekeys: keys }
+    [Action.Save(commit), Action.Send(stanza)]
+}
+
+/// `ib` stanzas: the offline catch-up markers, the edge routing, and the downgrade notice.
+priv fn session_on_ib(mut s: Session, node: wa_binary.Node) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if has_child(node.clone(), "offline_preview") {
+        s.offline_active = true
+        s.offline_seen = 0u64
+        s.offline_quiet_ms = 0u64
+        out.push(Action.Send(offline_batch(OFFLINE_BATCH_SIZE)))
+    }
+    if has_child(node.clone(), "offline") {
+        s.offline_active = false
+        s.offline_seen = 0u64
+        s.offline_quiet_ms = 0u64
+    }
+    match child_of(node.clone(), "edge_routing") {
+        .Some(e) => {
+            let routing: Vec<u8> = child_bytes(e, "routing_info")
+            if routing.len() > 0 {
+                s.creds.routing_info = routing
+                out.push(session_save(s.creds.clone()))
+            }
+        },
+        .None => (),
+    }
+    if has_child(node.clone(), "downgrade_webclient") {
+        out.push(Action.Log("the multi-device beta is not joined"))
+        out.push(Action.Stop(STATUS_MULTIDEVICE_MISMATCH))
+    }
+    out
+}
+
+/// `notification` stanzas that change pairing. A `companion_reg_refresh` before pairing rotates the
+/// ADV secret, so the QR on screen is drawn again from the new one.
+priv fn session_on_notification(mut s: Session, node: wa_binary.Node, random: [u8; 64]) -> Vec<Action> {
+    let refresh: bool = get(node.clone(), "type") == "companion_reg_refresh"
+        && (has_child(node.clone(), "companion_reg_refresh") || has_child(node.clone(), "pair-device-rotate-qr"))
+    if !refresh || s.creds.own_jid.len() > 0 {
+        return []
+    }
+    s.creds.adv_secret = copy_bytes(random[0..32])
+    let out: Vec<Action> = [session_save(s.creds.clone())]
+    if s.qr_due_ms != 0u64 {
+        out.push(Action.ShowQr(qr_text(s.qr_current.clone(), s.creds.noise_public.view_of(), s.creds.identity_public.view_of(), s.creds.adv_secret.view_of())))
+    }
+    out
+}
+
+/// `iq` stanzas: the server's ping, the pairing requests, and the answers to our own queries.
+priv fn session_on_iq(mut s: Session, node: wa_binary.Node, now_ms: u64, random: [u8; 64]) -> Vec<Action> {
+    let kind: str = get(node.clone(), "type")
+    let id: str = get(node.clone(), "id")
+    if kind == "get" && get(node.clone(), "xmlns") == "urn:xmpp:ping" {
+        let from: str = get(node.clone(), "from")
+        let to: str = if from.len() > 0 { from } else { SERVER.clone() }
+        return [Action.Send(ping_result(to, id))]
+    }
+    if kind == "result" {
+        return session_on_result(mut s, id, node, now_ms)
+    }
+    if has_child(node.clone(), "pair-device") {
+        return session_pair_device(mut s, node, now_ms)
+    }
+    if has_child(node.clone(), "pair-success") {
+        return session_pair_done(mut s, node, now_ms, random)
+    }
+    []
+}
+
+/// The answer to one of our `iq`s, found by its ID.
+priv fn session_on_result(mut s: Session, id: str, node: wa_binary.Node, now_ms: u64) -> Vec<Action> {
+    let found: Option<PendingKind> = Option.None
+    let kept: Vec<Pending> = []
+    for p in s.pending.clone() {
+        if p.id == id && found.is_none() {
+            found = Option.Some(p.kind.clone())
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    s.pending = kept
+    match found {
+        .Some(kind) => session_answer(mut s, kind, node, now_ms),
+        .None => [],
+    }
+}
+
+/// What an answer means for the session.
+priv fn session_answer(mut s: Session, kind: PendingKind, node: wa_binary.Node, now_ms: u64) -> Vec<Action> {
+    match kind {
+        PendingKind.PreKeyCount => {
+            match prekey_count_of(node) {
+                .Some(n) => {
+                    let out: Vec<Action> = [Action.Log("${n} one-time pre-keys on the server")]
+                    if n <= MIN_PREKEY_COUNT {
+                        out.push(Action.MakePreKeys { first: s.creds.first_unuploaded_prekey_id, count: INITIAL_PREKEY_COUNT })
+                    }
+                    out
+                },
+                .None => [Action.Log("the pre-key count answer has no count")],
+            }
+        },
+        PendingKind.PreKeyUpload { first: f, count: c } => {
+            s.creds.first_unuploaded_prekey_id = f + c.to_u32()
+            [session_save(s.creds.clone()), Action.Log("one-time pre-keys uploaded")]
+        },
+        PendingKind.MediaConn => {
+            match media_conn_of(node) {
+                .Some(m) => {
+                    s.media_hosts = m.hosts
+                    s.media_auth = m.auth
+                    s.media_expires_ms = now_ms + m.ttl * 1000u64
+                    []
+                },
+                .None => [],
+            }
+        },
+    }
+}
+
+/// The QR the phone scans first. The first ref shows for 60 s, the later ones for 20 s, and the
+/// refs are the phone's to choose from.
+priv fn session_pair_device(mut s: Session, node: wa_binary.Node, now_ms: u64) -> Vec<Action> {
+    let id: str = get(node.clone(), "id")
+    let out: Vec<Action> = [Action.Send(result_to_server(id))]
+    let refs: Vec<str> = []
+    match child_of(node, "pair-device") {
+        .Some(pd) => {
+            for r in children_named(pd, "ref") {
+                refs.push(session_ref_text(bytes_of(r)))
+            }
+        },
+        .None => (),
+    }
+    if refs.len() == 0 {
+        out.push(Action.Log("pair-device had no refs"))
+        out.push(Action.Stop(STATUS_TIMED_OUT))
+        return out
+    }
+    s.qr_current = refs[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..refs.len() {
+        rest.push(refs[i].clone())
+    }
+    s.qr_rest = rest
+    s.qr_due_ms = now_ms + QR_FIRST_MS
+    out.push(Action.ShowQr(qr_text(s.qr_current.clone(), s.creds.noise_public.view_of(), s.creds.identity_public.view_of(), s.creds.adv_secret.view_of())))
+    out
+}
+
+/// A phone answered the QR. Checks it, saves the account before the reply, and sends the reply.
+/// The server then ends this link with 515, and the next link logs in.
+priv fn session_pair_done(mut s: Session, node: wa_binary.Node, now_ms: u64, random: [u8; 64]) -> Vec<Action> {
+    let keys: PairingKeys = PairingKeys {
+        adv_secret: copy_bytes(s.creds.adv_secret.view_of()),
+        identity_public: copy_bytes(s.creds.identity_public.view_of()),
+        identity_private: copy_bytes(s.creds.identity_private.view_of()),
+    }
+    let attempt: Result<Paired, PairingError> = try pair_success(node, keys, random)
+    match attempt {
+        Result.Ok(p) => {
+            s.creds.account_identity = p.account.clone()
+            s.creds.own_jid = p.jid.clone()
+            s.creds.own_lid = p.lid.clone()
+            s.creds.platform = p.platform.clone()
+            s.qr_current = ""
+            s.qr_rest = []
+            s.qr_due_ms = 0u64
+            let identities: Vec<wa_store.AddressRecord> = session_own_identity(p.lid.clone(), p.identity_key.clone())
+            let commit: wa_store.Commit = wa_store.Commit { credentials: Option.Some(s.creds.clone()), identities: identities }
+            let out: Vec<Action> = [Action.Save(commit)]
+            out.push(Action.Send(p.reply))
+            out.push(Action.Send(unified_session(session_unified_id(s.server_offset_ms, now_ms))))
+            out.push(Action.Log("paired; the server will restart the link"))
+            out
+        },
+        Result.Err(e) => [Action.Log("pairing refused: ${e}"), Action.Stop(STATUS_CONNECTION_LOST)],
+    }
+}
+
+/// The login answer: the server's time, our own LID, the queries a login makes, and the
+/// unified-session telemetry.
+priv fn session_on_success(mut s: Session, node: wa_binary.Node, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let t: u64 = session_parse_or(get(node.clone(), "t"), 0u64)
+    if t > 0u64 {
+        s.server_offset_ms = (t * 1000u64).to_i64() - now_ms.to_i64()
+    }
+    let lid: str = get(node.clone(), "lid")
+    if lid.len() > 0 && lid != s.creds.own_lid {
+        s.creds.own_lid = lid
+        out.push(session_save(s.creds.clone()))
+    }
+    let count_id: str = Session.new_id(mut s)
+    s.pending.push(Pending { id: count_id.clone(), kind: PendingKind.PreKeyCount })
+    out.push(Action.Send(prekey_count_query(count_id)))
+    let media_id: str = Session.new_id(mut s)
+    s.pending.push(Pending { id: media_id.clone(), kind: PendingKind.MediaConn })
+    out.push(Action.Send(media_conn_query(media_id)))
+    let active_id: str = Session.new_id(mut s)
+    out.push(Action.Send(passive_iq(active_id, "active")))
+    out.push(Action.Send(unified_session(session_unified_id(s.server_offset_ms, now_ms))))
+    out.push(Action.Log("logged in"))
+    out
+}
+
+/// A `Save` of the credentials alone.
+priv fn session_save(move c: wa_store.Credentials) -> Action {
+    Action.Save(wa_store.Commit { credentials: Option.Some(c) })
+}
+
+/// The ID that the unified-session telemetry sends: the week's position of the server's clock,
+/// shifted three days, as Baileys' `getUnifiedSessionId` computes it.
+priv fn session_unified_id(offset_ms: i64, now_ms: u64) -> str {
+    let week: i64 = 604800000i64
+    let three_days: i64 = 259200000i64
+    let now: i64 = now_ms.to_i64() + offset_ms
+    let id: i64 = (now + three_days) % week
+    "${id}"
+}
+
+/// The signal identity of our own LID: its address, and the 33-byte tagged account key.
+priv fn session_own_identity(lid: str, move key: Vec<u8>) -> Vec<wa_store.AddressRecord> {
+    match wa_binary.Jid.parse(lid) {
+        .Some(j) => [wa_store.AddressRecord { address: wa_binary.Jid.signal_address(j), data: key }],
+        .None => [],
+    }
+}
+
+/// A number from text, or `fallback` when the text is not one.
+priv fn session_parse_or(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text)? } catch { _ => fallback }
+}
+
+/// The text of a `ref`, which is UTF-8. Bytes that are not UTF-8 read as empty, so the ref is never
+/// shown.
+priv fn session_ref_text(data: Vec<u8>) -> str {
+    try { std.text.from_utf8_slice(data.view_of())? } catch { _ => "" }
+}

@@ -84,7 +84,7 @@ priv fn cat3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
 
 /// A 32-byte key given as raw bytes, or `BadKey` naming it.
 priv fn raw_key(v: [u8], what: str) -> [u8; 32] fails { PairingError } {
-    if v.len != 32 {
+    if v.len() != 32 {
         fail PairingError.BadKey { what: what.clone() }
     }
     let out: [u8; 32] = [0; 32]

@@ -101,6 +101,14 @@ pub fn children_named(n: wa_binary.Node, tag: str) -> Vec<wa_binary.Node> {
     out
 }
 
+/// `true` when `n` has a child `tag`.
+pub fn has_child(n: wa_binary.Node, tag: str) -> bool {
+    match child_of(n, tag) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
 /// The acknowledgement for `n`, as Baileys' `buildAckStanza` builds it: the id and the sender are
 /// echoed, the class is the stanza's tag, and an `error` code is set only for a refusal.
 /// `participant`, `recipient` and `type` are echoed when the stanza has them.
