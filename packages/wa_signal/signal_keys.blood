@@ -1,0 +1,22 @@
+/// Key generation for Signal identities and pre-keys. Randomness is an input: the caller
+/// supplies the bytes from its own RNG, so these functions have no hidden state.
+namespace wa_signal;
+
+/// An identity key pair from 32 random bytes (clamped as X25519 requires).
+pub fn signal_identity_from_random(random: [u8; 32]) -> CurveKeyPair {
+    curve_keypair_from_random(random)
+}
+
+/// A signed pre-key: a key pair from `random`, and its XEdDSA signature under the identity key
+/// over the 33-byte tagged public key. `sig_random` seeds the signing nonce.
+pub fn signal_signed_pre_key_from_random(identity: CurveKeyPair, random: [u8; 32], sig_random: [u8; 64]) -> (CurveKeyPair, [u8; 64]) {
+    let spk = curve_keypair_from_random(random)
+    let wire = curve_public_to_wire(spk.public)
+    let sig = curve_sign(identity.private, wire[0..33], sig_random)
+    (spk, sig)
+}
+
+/// A one-time pre-key from 32 random bytes.
+pub fn signal_one_time_pre_key_from_random(random: [u8; 32]) -> CurveKeyPair {
+    curve_keypair_from_random(random)
+}

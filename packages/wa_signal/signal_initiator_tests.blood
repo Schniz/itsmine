@@ -1,0 +1,119 @@
+/// Initiator side (this package is Alice) checked against libsignal.
+///
+/// The vectors below were produced by Blood, then checked with the reference: libsignal's Bob
+/// (built from `fixtures/signal/keys.json`) decrypted both pkmsgs, and Blood, restored from the
+/// stored state, decrypted libsignal's reply and produced the last message, which libsignal
+/// decrypted. The tests pin those bytes so a regression shows up.
+namespace wa_signal;
+
+priv fn sin_hex(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+priv fn sin_key(s: str) -> [u8; 32] {
+    let v: Vec<u8> = std.text.from_hex(s) ?? []
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn sin_sig(s: str) -> [u8; 64] {
+    let v: Vec<u8> = std.text.from_hex(s) ?? []
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn sin_pair(private_hex: str) -> CurveKeyPair {
+    let k = sin_key(private_hex)
+    CurveKeyPair { private: k, public: curve_keypair_from_random(k).public }
+}
+
+/// True when the session decode is rejected. Every arm is an error, so the helper says
+/// "rejected" for any failure and the test fails if the decode succeeds.
+priv fn sin_rejects(data: [u8]) -> bool {
+    let rejected: bool = try {
+        let _x = SignalSession.from_bytes(data)?
+        false
+    } catch {
+        SignalError.Malformed => true,
+        SignalError.Version => true,
+        SignalError.Authentication => true,
+        SignalError.Duplicate => true,
+        SignalError.FutureMessage => true,
+        SignalError.MissingKey => true,
+        SignalError.IdentityChanged => true,
+        SignalError.InvalidKey => true,
+        SignalError.Crypto => true,
+        SignalError.Padding => true,
+        SignalError.Exhausted => true,
+    }
+    rejected
+}
+
+/// The fixture`s signed pre-key signature verifies under Bob`s identity key.
+test "fixture: Bob`s signed pre-key signature verifies under his identity" {
+    let id = curve_public_to_wire(sin_pair("b0270bb6339941852771467091439c0e1237b02e15174aced6fcf6d0cff72655").public)
+    let spk = curve_public_to_wire(sin_key("f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d459"))
+    assert curve_verify(id[0..33], spk[0..33], sin_sig("0bb3a229cc796f390eeae267a943d68bb8c3aa8295d9beddff03ff752b79ea3cce33f2dc3ba51eb207e154573af26e3bcdc9164988cf96ed0d69d22e70a8040f"))
+}
+
+/// Blood-as-Alice initiates with the bundle from the fixture, then sends two pkmsgs.
+test "initiator: pkmsgs and session state match the reference-verified bytes" {
+    let alice_id = sin_pair("c81a7ba69c3e2ebbc9e55e3a84200ce2ae6d7dd2627339b736cf148458813e74")
+    let bundle = SignalBundle {
+        registration: 12978,
+        identity: sin_key("a00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b"),
+        signed_pre_key_id: 1,
+        signed_pre_key: sin_key("f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d459"),
+        signed_pre_key_sig: sin_sig("0bb3a229cc796f390eeae267a943d68bb8c3aa8295d9beddff03ff752b79ea3cce33f2dc3ba51eb207e154573af26e3bcdc9164988cf96ed0d69d22e70a8040f"),
+        pre_key: .Some(SignalPublicPreKey { id: 100, public: sin_key("cb070c5d466a7d51fa038af9ec1c21ac6ccd122a057a6dffe2c17d307951196b") }),
+    }
+    let base = sin_pair("1111111111111111111111111111111111111111111111111111111111111111")
+    let s0 = signal_initiate(alice_id, 8783, bundle, base, [0x22u8; 32])?
+    let (s1, p1) = signal_encrypt(move s0, sin_hex("68656c6c6f20626f622066726f6d20626c6f6f64").view_of())?
+    assert std.enc.hex_str(p1.view_of()) == "3308641221057b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f131a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2252330a21050faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20100018002220e5d5ac3b507561aafc00e924d88e6516cb505de8b5a5e893ebef02b30e7e14fc3cabc0fb68b3d19c28cf443001"
+    let (s2, p2) = signal_encrypt(move s1, sin_hex("7365636f6e642066726f6d20626c6f6f64").view_of())?
+    assert std.enc.hex_str(p2.view_of()) == "3308641221057b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f131a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2252330a21050faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20100118002220c361011a7ae73449830988e43a7cbb740a6b586ed6030de280a4acc4dd27bac1d6233b6ed71313df28cf443001"
+    assert std.enc.hex_str(SignalSession.to_bytes(s2).view_of()) == "012963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451aa00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b0000224f000032b2739926457ea08fcc96f26e1b23926604abdd056d864ec7b231e829febfdb8046000000007b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13010100000064000000017b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1320222222222222222222222222222222222222222222222222222222222222620faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f201e0c6091d33cac93072e96b5447a0a66e365ad73ab4ae84651b5cd031659b7450000000200000001f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d4597a37d3a852b8cee143725623caa9aac6f91f507ae5ba14ca41f4781fceda41150000000000000000"
+}
+
+/// The stored state restores, decrypts libsignal`s reply, and sends a message libsignal decrypts.
+test "initiator: restored state decrypts the reference reply and seals the next message" {
+    let st_bytes = sin_hex("012963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451aa00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b0000224f000032b2739926457ea08fcc96f26e1b23926604abdd056d864ec7b231e829febfdb8046000000007b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13010100000064000000017b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1320222222222222222222222222222222222222222222222222222222222222620faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f201e0c6091d33cac93072e96b5447a0a66e365ad73ab4ae84651b5cd031659b7450000000200000001f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d4597a37d3a852b8cee143725623caa9aac6f91f507ae5ba14ca41f4781fceda41150000000000000000")
+    let s = SignalSession.from_bytes(st_bytes.view_of())?
+    let (s2, pt) = signal_decrypt(move s, sin_hex("330a21052f536f5ed6b7f10d645fbd0585a62e4ebc591459886ecc3de53392a6da45a52610011800222070a7866239146c16de0728a0e94be37253b82ff793fc64c7f2613f855ef525f6ed3eac16cf82bd30").view_of(), [0x33u8; 32])?
+    assert std.enc.hex_str(pt.view_of()) == "7265706c792066726f6d207265666572656e636520626f62"
+    let (_s3, a2) = signal_encrypt(move s2, sin_hex("6166746572207265706c792066726f6d20626c6f6f64").view_of())?
+    assert std.enc.hex_str(a2.view_of()) == "330a21057b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b1410001801222095c750b0d86135d01198e901d5c4e207115e915e9faae5b8e08f8c523c7a9c91c27a393bdc7823a3"
+}
+
+/// Every truncation of a stored session is refused, and nothing traps.
+test "state: every truncated session blob is rejected" {
+    let st_bytes = sin_hex("012963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451aa00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b0000224f000032b2739926457ea08fcc96f26e1b23926604abdd056d864ec7b231e829febfdb8046000000007b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13010100000064000000017b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1320222222222222222222222222222222222222222222222222222222222222620faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f201e0c6091d33cac93072e96b5447a0a66e365ad73ab4ae84651b5cd031659b7450000000200000001f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d4597a37d3a852b8cee143725623caa9aac6f91f507ae5ba14ca41f4781fceda41150000000000000000")
+    for n in 0..st_bytes.len() {
+        let cut = sin_hex("012963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451aa00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b0000224f000032b2739926457ea08fcc96f26e1b23926604abdd056d864ec7b231e829febfdb8046000000007b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13010100000064000000017b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1320222222222222222222222222222222222222222222222222222222222222620faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f201e0c6091d33cac93072e96b5447a0a66e365ad73ab4ae84651b5cd031659b7450000000200000001f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d4597a37d3a852b8cee143725623caa9aac6f91f507ae5ba14ca41f4781fceda41150000000000000000")
+        assert sin_rejects(cut[0..n])
+    }
+}
+
+/// A session blob with trailing bytes is refused, and so is an unknown format byte.
+test "state: trailing bytes and unknown formats are rejected" {
+    let st_bytes = sin_hex("012963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451aa00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b0000224f000032b2739926457ea08fcc96f26e1b23926604abdd056d864ec7b231e829febfdb8046000000007b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13010100000064000000017b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1320222222222222222222222222222222222222222222222222222222222222620faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f201e0c6091d33cac93072e96b5447a0a66e365ad73ab4ae84651b5cd031659b7450000000200000001f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d4597a37d3a852b8cee143725623caa9aac6f91f507ae5ba14ca41f4781fceda41150000000000000000")
+    let extended: Vec<u8> = Vec.new()
+    for i in 0..st_bytes.len() {
+        extended.push(st_bytes[i])
+    }
+    extended.push(0u8)
+    assert sin_rejects(extended.view_of())
+    let wrong: Vec<u8> = Vec.new()
+    wrong.push(2u8)
+    for i in 1..st_bytes.len() {
+        wrong.push(st_bytes[i])
+    }
+    assert sin_rejects(wrong.view_of())
+}

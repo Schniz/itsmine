@@ -1,0 +1,91 @@
+/// Sender-key replay against the libsignal group transcript in `fixtures/signal/group.json`.
+/// Blood (this package) is Bob: it receives Alice`s SenderKeyMessages out of order, rejects a
+/// replay and an unknown sender, and seals its own messages from the chain key in the SKDM it
+/// published. Every body must match byte for byte, and each reference trailer must verify.
+/// Generated from `group.json` by the test generator.
+namespace wa_signal;
+
+priv fn sgt_hex(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+/// Error code of a decrypt: 0 on success, otherwise 1 + the variant`s position in SignalError.
+priv fn sgt_decrypt_code(move rec: SignalSenderKeyRecord, w: [u8]) -> u64 {
+    try {
+        let _x = signal_group_decrypt(move rec, w)?
+        0
+    } catch {
+        SignalError.Malformed => 1,
+        SignalError.Version => 2,
+        SignalError.Authentication => 3,
+        SignalError.Duplicate => 4,
+        SignalError.FutureMessage => 5,
+        SignalError.MissingKey => 6,
+        SignalError.IdentityChanged => 7,
+        SignalError.InvalidKey => 8,
+        SignalError.Crypto => 9,
+        SignalError.Padding => 10,
+        SignalError.Exhausted => 11,
+    }
+}
+
+test "fixture group: Blood receives Alice`s messages out of order and matches the plaintexts" {
+    let skdm_a = sgt_hex("330880edabcd0410001a206509148cc8c4b7c6d881de45393c064115ef861ba5dab74d51c69c830c73adb9222105ac64f8d8799f822c48fbd6a258a32edba5201b83d6b38f31c553a7710607b30a")
+    let rec0: SignalSenderKeyRecord = SignalSenderKeyRecord { states: Vec.new() }
+    let rec1 = signal_group_process_distribution(move rec0, skdm_a.view_of())?
+    let gw6 = sgt_hex("330880edabcd0410021a10785509ef422ded621e0c9d1e096c6681493992e4a783a7c223106457fb8fdd8eca30017e79f7111f463710f9458e9542940e2e64a67f63b0631bf7f9d8a77ddedd4c8d9289546d3234b6c4c9ff198808")
+    let (rec2, gp6) = signal_group_decrypt(move rec1, gw6.view_of())?
+    assert std.enc.hex_str(gp6.view_of()) == "67726f7570207468726565"
+    let gw7 = sgt_hex("330880edabcd0410001a10991145166694ea7cd46d477ce9208b9335f8eb04e781b2b98b82dda4cfde139cf035caf0d269a014ea1425587d5461ef452b894570069b1a2d3853f04d79bee3c44ed2d8ec843a78ee3637eb7ae3bd03")
+    let (rec3, gp7) = signal_group_decrypt(move rec2, gw7.view_of())?
+    assert std.enc.hex_str(gp7.view_of()) == "67726f7570206f6e65"
+    let rec4 = SignalSenderKeyRecord.from_bytes(SignalSenderKeyRecord.to_bytes(rec3).view_of())?
+    assert SignalSenderKeyRecord.to_bytes(rec4) == SignalSenderKeyRecord.to_bytes(rec3)
+    let gw8 = sgt_hex("330880edabcd0410011a1075b45459f3bc7ed9c4f9f6e7593868d1213f80ed7ae33bf02abeaf6bdde3475a0252f30987643031f46f6a794863dbb201d8fae19b680b4c25b705ed4dcc195ca7c4708d338b84590d854278ff141900")
+    let (rec5, gp8) = signal_group_decrypt(move rec4, gw8.view_of())?
+    assert std.enc.hex_str(gp8.view_of()) == "67726f75702074776f"
+    let gw9 = sgt_hex("330880edabcd0410031a10a63258baaefabeef59c3ac759e1e07c64f0547d1f1e4f2ccab7d29045a4ff9742c4176b64538e51dea208aafd7544cf14d93e7b0c0cbceb44a8bffaa064f393195da947ded0cdd6b7a49b13dcc3aab07")
+    let (rec6, gp9) = signal_group_decrypt(move rec5, gw9.view_of())?
+    assert std.enc.hex_str(gp9.view_of()) == "67726f757020666f7572"
+}
+
+test "fixture group: replays, unknown senders and tampered trailers are rejected, state unchanged" {
+    let skdm_a = sgt_hex("330880edabcd0410001a206509148cc8c4b7c6d881de45393c064115ef861ba5dab74d51c69c830c73adb9222105ac64f8d8799f822c48fbd6a258a32edba5201b83d6b38f31c553a7710607b30a")
+    let rec0: SignalSenderKeyRecord = SignalSenderKeyRecord { states: Vec.new() }
+    let recv = signal_group_process_distribution(move rec0, skdm_a.view_of())?
+    let hw6 = sgt_hex("330880edabcd0410021a10785509ef422ded621e0c9d1e096c6681493992e4a783a7c223106457fb8fdd8eca30017e79f7111f463710f9458e9542940e2e64a67f63b0631bf7f9d8a77ddedd4c8d9289546d3234b6c4c9ff198808")
+    let (h1, hp6) = signal_group_decrypt(move recv, hw6.view_of())?
+    let hw7 = sgt_hex("330880edabcd0410001a10991145166694ea7cd46d477ce9208b9335f8eb04e781b2b98b82dda4cfde139cf035caf0d269a014ea1425587d5461ef452b894570069b1a2d3853f04d79bee3c44ed2d8ec843a78ee3637eb7ae3bd03")
+    let (h2, hp7) = signal_group_decrypt(move h1, hw7.view_of())?
+    let hw8 = sgt_hex("330880edabcd0410011a1075b45459f3bc7ed9c4f9f6e7593868d1213f80ed7ae33bf02abeaf6bdde3475a0252f30987643031f46f6a794863dbb201d8fae19b680b4c25b705ed4dcc195ca7c4708d338b84590d854278ff141900")
+    let (h3, hp8) = signal_group_decrypt(move h2, hw8.view_of())?
+    let hw9 = sgt_hex("330880edabcd0410031a10a63258baaefabeef59c3ac759e1e07c64f0547d1f1e4f2ccab7d29045a4ff9742c4176b64538e51dea208aafd7544cf14d93e7b0c0cbceb44a8bffaa064f393195da947ded0cdd6b7a49b13dcc3aab07")
+    let (h4, hp9) = signal_group_decrypt(move h3, hw9.view_of())?
+    // the replay of seq 2 is the same wire as an earlier message: Duplicate
+    let rw = sgt_hex("330880edabcd0410001a10991145166694ea7cd46d477ce9208b9335f8eb04e781b2b98b82dda4cfde139cf035caf0d269a014ea1425587d5461ef452b894570069b1a2d3853f04d79bee3c44ed2d8ec843a78ee3637eb7ae3bd03")
+    let c16 = h4.clone()
+    assert sgt_decrypt_code(move c16, rw.view_of()) == 4
+    let uw = sgt_hex("330890c2fe5710001a10cc80a8e2bdaae7834d733bc36ad5fad12da193c246a9b017b3e56d64a5a0f1330553f5083a92d23ad31c3c9a042c32ad58ab2a19f0bcab6e9096c032f6723840db34f7c351190c16d06e8a60a8ab850c")
+    let c17 = h4.clone()
+    assert sgt_decrypt_code(move c17, uw.view_of()) == 6
+    let tw = sgt_hex("330880edabcd0410001a10991145166694ea7cd46d477ce9208b9335f8eb04e781b2b98b82dda4cfde139cf035caf0d269a014ea1425587d5461ef452b894570069b1a2d3853f04d79bee3c44ed2d8ec843a78ee3637eb7ae3bd02")
+    let c18 = h4.clone()
+    assert sgt_decrypt_code(move c18, tw.view_of()) == 3
+}
+
+test "fixture group: Blood seals its own messages and the reference trailers verify" {
+    let skdm_b = sgt_hex("3308b595a5de0710001a2001d26380eff3f4ab12cd554213e72b304c788676e44f5e947fa7982c9f6f1792222105be84dfede8776f019a47e510e0c9a4261494425648a2c2126bd4ba25d533db52")
+    let parsed = signal_parse_sender_key_distribution(skdm_b.view_of())?
+    let rec0: SignalSenderKeyRecord = SignalSenderKeyRecord { states: Vec.new() }
+    let send0 = signal_group_process_distribution(move rec0, skdm_b.view_of())?
+    let bp12 = sgt_hex("66726f6d20626c6f6f64206f6e65")
+    let (send1, bb12) = signal_group_seal(move send0, bp12.view_of())?
+    assert std.enc.hex_str(bb12.view_of()) == "3308b595a5de0710001a10285d7c5f8f8019ae0f1df6dfd5850772"
+    let bs12 = sgt_hex("1aff87ed960214478ed0d87757570605b882030b093c449689101e2043f8bd3c3b190905257570625af51ab388ae96fe281926e59602bda8da6710336f022202")
+    assert curve_verify(curve_public_to_wire(parsed.signing_key)[0..33], bb12.view_of(), bs12.view_of())
+    let bp14 = sgt_hex("66726f6d20626c6f6f642074776f")
+    let (send2, bb14) = signal_group_seal(move send1, bp14.view_of())?
+    assert std.enc.hex_str(bb14.view_of()) == "3308b595a5de0710011a105ae9644f6f5141e1a5d463c40097785d"
+    let bs14 = sgt_hex("ea3c401f078b3f6ab2465935a0f48907b5a557b3194300b9c19d1534213b6ef51a7a2b3a4b35267addc3c6c59863bef72e2f2f39a2ef88fb19946dd7631a3901")
+    assert curve_verify(curve_public_to_wire(parsed.signing_key)[0..33], bb14.view_of(), bs14.view_of())
+}

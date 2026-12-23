@@ -1,0 +1,46 @@
+/// Key generation and the group round trip. The reference checks live in `signal_group_tests`
+/// and `signal_initiator_tests`. The tests here check the properties the code promises: a
+/// generated signed pre-key verifies under its identity, and a sender-key message sealed by one
+/// state opens in another.
+namespace wa_signal;
+
+priv fn skt_key(s: str) -> [u8; 32] {
+    let v: Vec<u8> = std.text.from_hex(s) ?? []
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+test "keys: a generated signed pre-key verifies under the identity that signed it" {
+    let identity = signal_identity_from_random(skt_key("0101010101010101010101010101010101010101010101010101010101010101"))
+    let (spk, sig) = signal_signed_pre_key_from_random(identity, [0x02u8; 32], [0x03u8; 64])
+    let id_wire = curve_public_to_wire(identity.public)
+    let spk_wire = curve_public_to_wire(spk.public)
+    assert curve_verify(id_wire[0..33], spk_wire[0..33], sig)
+    // The same signature must not verify for another key.
+    let other = signal_one_time_pre_key_from_random([0x04u8; 32])
+    let other_wire = curve_public_to_wire(other.public)
+    assert !curve_verify(id_wire[0..33], other_wire[0..33], sig)
+}
+
+test "group: a message sealed by one sender opens in a receiver built from its SKDM" {
+    let signing = signal_identity_from_random(skt_key("0505050505050505050505050505050505050505050505050505050505050505"))
+    let sender0: SignalSenderKeyRecord = SignalSenderKeyRecord { states: Vec.new() }
+    let sender1 = signal_group_create_sender(move sender0, [0x06u8; 32], 4242, signing)
+    let skdm = signal_group_distribution(sender1)?
+    let receiver0: SignalSenderKeyRecord = SignalSenderKeyRecord { states: Vec.new() }
+    let receiver1 = signal_group_process_distribution(move receiver0, skdm.view_of())?
+    let msg = skt_plain()
+    let (_sender2, wire) = signal_group_encrypt(move sender1, msg.view_of(), [0x07u8; 64])?
+    let (_receiver2, plain) = signal_group_decrypt(move receiver1, wire.view_of())?
+    assert plain == msg
+}
+
+priv fn skt_plain() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(0x68u8)
+    out.push(0x69u8)
+    out
+}
