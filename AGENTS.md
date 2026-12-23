@@ -16,6 +16,11 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 | `packages/wa_noise` | Noise XX handshake and framing. Sans-I/O. |
 | `packages/wa_signal` | Curve25519/XEdDSA, Signal sessions, sender keys. Sans-I/O. |
 | `packages/qr` | QR code encoder and terminal renderer |
+| `packages/wa_events` | Decrypted payloads to `connector.Event`. Pure. |
+| `packages/wa_media` | Media download and decrypt |
+| `packages/wa_store` | Session state (keys, Signal sessions) in its own SQLite file |
+| `packages/wa_inbound` | `<message>` stanza to events, state changes and replies. Never writes. |
+| `packages/whatsapp` | The connector: socket loop, pairing, login, history |
 | `app` | TOML config, connector wiring, `main` |
 
 The WhatsApp connector is receive-only: it never sends user messages.

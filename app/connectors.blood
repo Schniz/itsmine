@@ -42,7 +42,7 @@ priv enum Step {
 priv fn with_archive(c: ConnectorConfig, step: Step) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
     match c {
         .WhatsApp { config } => try {
-            provide { archive.Writer(config.database) } {
+            provide { archive.Writer(config.database, config.media_dir) } {
                 match step {
                     .Migrate => (),
                     .Run => run_whatsapp(config.name, config.session)?,

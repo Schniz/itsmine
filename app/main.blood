@@ -197,7 +197,7 @@ priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () 
     let config: mcp.Config = mcp_config(settings)
     std.sys.Stdio.eprintln("itsmine: MCP on http://${addr}:${port}/mcp")
     try {
-        serve_mcp_endpoint(move config, shutdown)?
+        mcp.serve(move config, shutdown)?
     } catch {
         mcp.ConfigError.MissingToken => fail AppError { message: "mcp: the token is missing" },
         mcp.ConfigError.TokenTooShort => fail AppError { message: "mcp: the token is too short" },

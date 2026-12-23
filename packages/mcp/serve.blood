@@ -26,10 +26,13 @@ priv layer McpApp(move config: Config): http.App needs { connector.Catalog } {
     }
 }
 
-/// Serves the MCP endpoint on `config`'s address until the task scope around it is cancelled. A
-/// cancelled server stops at once; it does not drain. Refuses to start on an invalid config,
-/// including a missing or short bearer token.
-pub fn serve(move config: Config) needs { connector.Catalog, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConfigError, std.sys.IoError, http.RouteConflict } {
+/// How often an idle reactor wakes to check for shutdown, in milliseconds.
+priv const TICK_MS: u64 = 100
+
+/// Serves the MCP endpoint on `config`'s address until `shutdown` is cancelled. It does not drain.
+/// The reactor needs the tick: without it an idle server sleeps in the poller and never sees the
+/// cancellation. Refuses to start on an invalid config, including a missing or short bearer token.
+pub fn serve(move config: Config, shutdown: std.tasks.CancelToken) needs { connector.Catalog, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConfigError, std.sys.IoError, http.RouteConflict } {
     Config.validate(config)?
     let port: u16 = config.port
     let options: http.ServeOptions = http.ServeOptions {
@@ -40,8 +43,9 @@ pub fn serve(move config: Config) needs { connector.Catalog, std.sys.Net, std.sy
             write_ms: config.write_timeout_ms,
         },
         max_conns: config.max_connections,
+        tick_ms: .Some(TICK_MS),
     }
     provide { McpApp(move config) } {
-        http.serve_with(port, options, { _ => .Continue })?
+        http.serve_with(port, options, { _ => if shutdown.is_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue } })?
     }
 }
