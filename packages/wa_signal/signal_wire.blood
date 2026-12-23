@@ -1,0 +1,418 @@
+/// Signal wire formats: SignalMessage, PreKeySignalMessage, SenderKeyMessage and
+/// SenderKeyDistributionMessage. Each is a version byte and a small protobuf body. Two of them
+/// carry a trailer (an 8-byte MAC or a 64-byte signature).
+///
+/// The protobuf subset is the one Signal uses: varint fields (wire type 0) and length-delimited
+/// fields (wire type 2). Fixed-width fields are skipped, and unknown fields are ignored. Every
+/// length is checked against the input before use, so decoding untrusted bytes never traps and
+/// never allocates more than the input size.
+namespace wa_signal;
+
+/// A decoded SignalMessage (pairwise). `unsigned` is the exact input minus the MAC, which the
+/// MAC covers.
+pub struct SignalWireMessage {
+    pub ratchet: [u8; 32],
+    pub counter: u32,
+    pub previous_counter: u32,
+    pub ciphertext: Vec<u8>,
+    pub mac: [u8; 8],
+    pub unsigned: Vec<u8>,
+}
+
+/// A decoded PreKeySignalMessage: the session-establishing wrapper around a SignalMessage.
+pub struct PreKeyWireMessage {
+    pub registration: u32,
+    pub pre_key_id: Option<u32>,
+    pub signed_pre_key_id: u32,
+    pub base_key: [u8; 32],
+    pub identity: [u8; 32],
+    pub message: Vec<u8>,
+}
+
+/// A decoded SenderKeyMessage. `signed` is the exact input minus the 64-byte signature.
+pub struct SenderKeyWireMessage {
+    pub id: u32,
+    pub iteration: u32,
+    pub ciphertext: Vec<u8>,
+    pub signature: [u8; 64],
+    pub signed: Vec<u8>,
+}
+
+/// A decoded SenderKeyDistributionMessage.
+pub struct SenderKeyDistributionWire {
+    pub id: u32,
+    pub iteration: u32,
+    pub chain_key: [u8; 32],
+    pub signing_key: [u8; 32],
+}
+
+/// Appends a base-128 varint.
+priv fn signal_put_varint(mut out: Vec<u8>, value: u64) {
+    let v: u64 = value
+    while v >= 128 {
+        out.push(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+/// Appends a field with a varint value.
+priv fn signal_put_uint(mut out: Vec<u8>, field: u64, value: u64) {
+    signal_put_varint(mut out, field << 3)
+    signal_put_varint(mut out, value)
+}
+
+/// Appends a length-delimited field.
+priv fn signal_put_bytes(mut out: Vec<u8>, field: u64, value: [u8]) {
+    signal_put_varint(mut out, (field << 3) | 2)
+    signal_put_varint(mut out, value.len())
+    for i in 0..value.len() {
+        out.push(value[i])
+    }
+}
+
+/// Reads a base-128 varint at `pos`. Returns (value, next position). Rejects more than ten
+/// bytes and values beyond 64 bits.
+priv fn signal_read_varint(data: [u8], pos: u64) -> (u64, u64) fails { SignalError } {
+    let value: u64 = 0
+    let p: u64 = pos
+    for i in 0..10 {
+        if p >= data.len() {
+            fail SignalError.Malformed
+        }
+        let byte: u64 = data[p].to_u64()
+        p = p + 1
+        if i == 9 && byte > 1 {
+            fail SignalError.Malformed
+        }
+        value = value | ((byte & 127) << (7 * i))
+        if byte & 128 == 0 {
+            return (value, p)
+        }
+    }
+    fail SignalError.Malformed
+}
+
+/// One decoded protobuf field: its number, and either a varint value or a byte range.
+@derive(Copy)
+priv struct SignalField {
+    number: u64,
+    varint: u64,
+    is_bytes: bool,
+    start: u64,
+    len: u64,
+    next: u64,
+}
+
+/// Reads the field at `pos`. Fixed32 and fixed64 fields are skipped (reported as neither varint
+/// nor bytes); groups and other wire types are refused.
+priv fn signal_read_field(data: [u8], pos: u64) -> SignalField fails { SignalError } {
+    let (tag, after_tag) = signal_read_varint(data, pos)?
+    let number: u64 = tag >> 3
+    if number == 0 || number > 0x1fffffff {
+        fail SignalError.Malformed
+    }
+    let wire: u64 = tag & 7
+    if wire == 0 {
+        let (v, next) = signal_read_varint(data, after_tag)?
+        return SignalField { number: number, varint: v, is_bytes: false, start: 0, len: 0, next: next }
+    }
+    if wire == 2 {
+        let (n, body) = signal_read_varint(data, after_tag)?
+        if n > data.len() - body {
+            fail SignalError.Malformed
+        }
+        return SignalField { number: number, varint: 0, is_bytes: true, start: body, len: n, next: body + n }
+    }
+    if wire == 1 {
+        if after_tag + 8 > data.len() {
+            fail SignalError.Malformed
+        }
+        return SignalField { number: number, varint: 0, is_bytes: false, start: 0, len: 0, next: after_tag + 8 }
+    }
+    if wire == 5 {
+        if after_tag + 4 > data.len() {
+            fail SignalError.Malformed
+        }
+        return SignalField { number: number, varint: 0, is_bytes: false, start: 0, len: 0, next: after_tag + 4 }
+    }
+    fail SignalError.Malformed
+}
+
+/// A varint field that must fit in u32.
+priv fn signal_u32_of(v: u64) -> u32 fails { SignalError } {
+    if v > 4294967295 {
+        fail SignalError.Malformed
+    }
+    v.to_u32()
+}
+
+/// A 33-byte tagged key (0x05 first) or a raw 32-byte key.
+priv fn signal_key_of(data: [u8]) -> [u8; 32] fails { SignalError } {
+    try {
+        curve_public_from_wire(data)?
+    } catch {
+        CurveError.InvalidKey => fail SignalError.Malformed,
+        CurveError.Crypto => fail SignalError.Malformed,
+    }
+}
+
+/// Copies a byte range into a fresh vector.
+priv fn signal_slice_vec(data: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(data[start + i])
+    }
+    out
+}
+
+/// Parses a SignalMessage: version byte, protobuf body, 8-byte MAC.
+pub fn signal_parse_message(input: [u8]) -> SignalWireMessage fails { SignalError } {
+    if input.len() < 1 + 8 {
+        fail SignalError.Malformed
+    }
+    if (input[0] >> 4) != 3 {
+        fail SignalError.Version
+    }
+    let body_end: u64 = input.len() - 8
+    let ratchet: [u8; 32] = [0u8; 32]
+    let have_ratchet = false
+    let counter: u32 = 0
+    let have_counter = false
+    let previous: u32 = 0
+    let ciphertext: Vec<u8> = Vec.new<u8>()
+    let have_ciphertext = false
+    let pos: u64 = 1
+    while pos < body_end {
+        let f = signal_read_field(input[0..body_end], pos)?
+        if f.next > body_end {
+            fail SignalError.Malformed
+        }
+        pos = f.next
+        if f.number == 1 && f.is_bytes {
+            ratchet = signal_key_of(input[f.start..f.start + f.len])?
+            have_ratchet = true
+        } else if f.number == 2 && !f.is_bytes {
+            counter = signal_u32_of(f.varint)?
+            have_counter = true
+        } else if f.number == 3 && !f.is_bytes {
+            previous = signal_u32_of(f.varint)?
+        } else if f.number == 4 && f.is_bytes {
+            ciphertext = signal_slice_vec(input, f.start, f.len)
+            have_ciphertext = true
+        }
+    }
+    if !have_ratchet || !have_counter || !have_ciphertext {
+        fail SignalError.Malformed
+    }
+    let mac: [u8; 8] = [0u8; 8]
+    for i in 0..8 {
+        mac[i] = input[body_end + i]
+    }
+    SignalWireMessage {
+        ratchet: ratchet,
+        counter: counter,
+        previous_counter: previous,
+        ciphertext: ciphertext,
+        mac: mac,
+        unsigned: signal_slice_vec(input, 0, body_end),
+    }
+}
+
+/// The unsigned part of a SignalMessage (version byte, fields, ciphertext), ready for the MAC.
+pub fn signal_build_message_unsigned(ratchet: [u8; 32], counter: u32, previous: u32, ciphertext: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ciphertext.len() + 80)
+    out.push(SIGNAL_VERSION_BYTE)
+    let tagged = curve_public_to_wire(ratchet)
+    signal_put_bytes(mut out, 1, tagged[0..33])
+    signal_put_uint(mut out, 2, counter.to_u64())
+    signal_put_uint(mut out, 3, previous.to_u64())
+    signal_put_bytes(mut out, 4, ciphertext)
+    out
+}
+
+/// Parses a PreKeySignalMessage: version byte, then the fields. The body has no trailer.
+pub fn signal_parse_prekey(input: [u8]) -> PreKeyWireMessage fails { SignalError } {
+    if input.len() < 2 {
+        fail SignalError.Malformed
+    }
+    if (input[0] >> 4) != 3 {
+        fail SignalError.Version
+    }
+    let pre_key_id: Option<u32> = .None
+    let have_base = false
+    let base: [u8; 32] = [0u8; 32]
+    let have_identity = false
+    let identity: [u8; 32] = [0u8; 32]
+    let have_message = false
+    let message: Vec<u8> = Vec.new<u8>()
+    let registration: u32 = 0
+    let have_signed = false
+    let signed_id: u32 = 0
+    let pos: u64 = 1
+    while pos < input.len() {
+        let f = signal_read_field(input, pos)?
+        pos = f.next
+        if f.number == 1 && !f.is_bytes {
+            pre_key_id = .Some(signal_u32_of(f.varint)?)
+        } else if f.number == 2 && f.is_bytes {
+            base = signal_key_of(input[f.start..f.start + f.len])?
+            have_base = true
+        } else if f.number == 3 && f.is_bytes {
+            identity = signal_key_of(input[f.start..f.start + f.len])?
+            have_identity = true
+        } else if f.number == 4 && f.is_bytes {
+            message = signal_slice_vec(input, f.start, f.len)
+            have_message = true
+        } else if f.number == 5 && !f.is_bytes {
+            registration = signal_u32_of(f.varint)?
+        } else if f.number == 6 && !f.is_bytes {
+            signed_id = signal_u32_of(f.varint)?
+            have_signed = true
+        }
+    }
+    if !have_base || !have_identity || !have_message || !have_signed {
+        fail SignalError.Malformed
+    }
+    PreKeyWireMessage {
+        registration: registration,
+        pre_key_id: pre_key_id,
+        signed_pre_key_id: signed_id,
+        base_key: base,
+        identity: identity,
+        message: message,
+    }
+}
+
+/// Encodes a PreKeySignalMessage around an already encoded SignalMessage.
+pub fn signal_build_prekey(registration: u32, pre_key_id: Option<u32>, signed_pre_key_id: u32, base_key: [u8; 32], identity: [u8; 32], message: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(message.len() + 120)
+    out.push(SIGNAL_VERSION_BYTE)
+    if pre_key_id is .Some(id) {
+        signal_put_uint(mut out, 1, id.to_u64())
+    }
+    let base_tagged = curve_public_to_wire(base_key)
+    signal_put_bytes(mut out, 2, base_tagged[0..33])
+    let id_tagged = curve_public_to_wire(identity)
+    signal_put_bytes(mut out, 3, id_tagged[0..33])
+    signal_put_bytes(mut out, 4, message)
+    signal_put_uint(mut out, 5, registration.to_u64())
+    signal_put_uint(mut out, 6, signed_pre_key_id.to_u64())
+    out
+}
+
+/// Parses a SenderKeyMessage: version byte, protobuf body, 64-byte signature.
+pub fn signal_parse_sender_key(input: [u8]) -> SenderKeyWireMessage fails { SignalError } {
+    if input.len() < 1 + 64 {
+        fail SignalError.Malformed
+    }
+    if (input[0] >> 4) != 3 {
+        fail SignalError.Version
+    }
+    let body_end: u64 = input.len() - 64
+    let id: u32 = 0
+    let have_id = false
+    let iteration: u32 = 0
+    let have_iteration = false
+    let ciphertext: Vec<u8> = Vec.new<u8>()
+    let have_ciphertext = false
+    let pos: u64 = 1
+    while pos < body_end {
+        let f = signal_read_field(input[0..body_end], pos)?
+        if f.next > body_end {
+            fail SignalError.Malformed
+        }
+        pos = f.next
+        if f.number == 1 && !f.is_bytes {
+            id = signal_u32_of(f.varint)?
+            have_id = true
+        } else if f.number == 2 && !f.is_bytes {
+            iteration = signal_u32_of(f.varint)?
+            have_iteration = true
+        } else if f.number == 3 && f.is_bytes {
+            ciphertext = signal_slice_vec(input, f.start, f.len)
+            have_ciphertext = true
+        }
+    }
+    if !have_id || !have_iteration || !have_ciphertext {
+        fail SignalError.Malformed
+    }
+    let signature: [u8; 64] = [0u8; 64]
+    for i in 0..64 {
+        signature[i] = input[body_end + i]
+    }
+    SenderKeyWireMessage {
+        id: id,
+        iteration: iteration,
+        ciphertext: ciphertext,
+        signature: signature,
+        signed: signal_slice_vec(input, 0, body_end),
+    }
+}
+
+/// The signed part of a SenderKeyMessage (version byte, fields, ciphertext).
+pub fn signal_build_sender_key_unsigned(id: u32, iteration: u32, ciphertext: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ciphertext.len() + 32)
+    out.push(SIGNAL_VERSION_BYTE)
+    signal_put_uint(mut out, 1, id.to_u64())
+    signal_put_uint(mut out, 2, iteration.to_u64())
+    signal_put_bytes(mut out, 3, ciphertext)
+    out
+}
+
+/// Parses a SenderKeyDistributionMessage. Every field is required.
+pub fn signal_parse_sender_key_distribution(input: [u8]) -> SenderKeyDistributionWire fails { SignalError } {
+    if input.len() < 2 {
+        fail SignalError.Malformed
+    }
+    if (input[0] >> 4) != 3 {
+        fail SignalError.Version
+    }
+    let id: u32 = 0
+    let have_id = false
+    let iteration: u32 = 0
+    let have_iteration = false
+    let chain: [u8; 32] = [0u8; 32]
+    let have_chain = false
+    let signing: [u8; 32] = [0u8; 32]
+    let have_signing = false
+    let pos: u64 = 1
+    while pos < input.len() {
+        let f = signal_read_field(input, pos)?
+        pos = f.next
+        if f.number == 1 && !f.is_bytes {
+            id = signal_u32_of(f.varint)?
+            have_id = true
+        } else if f.number == 2 && !f.is_bytes {
+            iteration = signal_u32_of(f.varint)?
+            have_iteration = true
+        } else if f.number == 3 && f.is_bytes {
+            if f.len != 32 {
+                fail SignalError.Malformed
+            }
+            for i in 0..32 {
+                chain[i] = input[f.start + i]
+            }
+            have_chain = true
+        } else if f.number == 4 && f.is_bytes {
+            signing = signal_key_of(input[f.start..f.start + f.len])?
+            have_signing = true
+        }
+    }
+    if !have_id || !have_iteration || !have_chain || !have_signing {
+        fail SignalError.Malformed
+    }
+    SenderKeyDistributionWire { id: id, iteration: iteration, chain_key: chain, signing_key: signing }
+}
+
+/// Encodes a SenderKeyDistributionMessage.
+pub fn signal_build_sender_key_distribution(id: u32, iteration: u32, chain_key: [u8; 32], signing_key: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(128)
+    out.push(SIGNAL_VERSION_BYTE)
+    signal_put_uint(mut out, 1, id.to_u64())
+    signal_put_uint(mut out, 2, iteration.to_u64())
+    signal_put_bytes(mut out, 3, chain_key)
+    let tagged = curve_public_to_wire(signing_key)
+    signal_put_bytes(mut out, 4, tagged[0..33])
+    out
+}
