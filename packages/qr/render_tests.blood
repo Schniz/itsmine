@@ -1,0 +1,47 @@
+namespace qr;
+
+priv fn spaces(n: u64) -> str {
+    let out: str = ""
+    for i in 0..n {
+        out.push(" ")
+    }
+    out
+}
+
+test "plain render: one text line per two module rows, quiet zone light" {
+    let m = encode(std.bytes.of_str("HELLO WORLD"), Level.M)?
+    let text = render_half_blocks(m)
+    let lines = text.lines()
+    assert lines.len() == 15
+    assert lines[0] == spaces(29)
+    assert lines[1] == spaces(29)
+    assert lines[14] == spaces(29)
+}
+
+test "plain render: finder pattern uses half blocks" {
+    let m = encode(std.bytes.of_str("HELLO WORLD"), Level.M)?
+    let lines = render_half_blocks(m).lines()
+    // Module rows 4 and 5 are the top of the finder: 1111111 over 1000001.
+    assert lines[2].starts_with("    █▀▀▀▀▀█ ")
+}
+
+test "explicit render: black ink and white paper from fixed palette entries" {
+    let m = encode(std.bytes.of_str("HELLO WORLD"), Level.M)?
+    let text = render_half_blocks_with(m, RenderOptions { colors: .Explicit })
+    let lines = text.lines()
+    assert lines.len() == 15
+    assert lines[0].starts_with("\x1b[38;5;231m\x1b[48;5;231m▀")
+    assert lines[0].ends_with("\x1b[0m")
+    assert text.contains("\x1b[38;5;16m")
+    assert text.contains("\x1b[48;5;16m")
+    assert !text.contains("\x1b[3m")
+}
+
+test "explicit render: same module geometry as the plain render" {
+    let m = encode(std.bytes.of_str("HELLO WORLD"), Level.M)?
+    let plain = render_half_blocks(m).lines()
+    let explicit = render_half_blocks_with(m, RenderOptions { colors: .Explicit }).lines()
+    assert plain.len() == explicit.len()
+    // Four light quiet-zone cells, then the finder's first cell: ink over ink.
+    assert explicit[2].starts_with("\x1b[38;5;231m\x1b[48;5;231m▀▀▀▀\x1b[38;5;16m\x1b[48;5;16m▀")
+}

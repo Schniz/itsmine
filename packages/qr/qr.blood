@@ -1,1 +1,158 @@
+/// QR Code (ISO/IEC 18004) encoder: byte mode, versions 1..=20, levels L and M.
 namespace qr;
+
+/// Error correction level. L recovers about 7% of codewords, M about 15%.
+@derive(Copy, Eq)
+pub enum Level {
+    L,
+    M,
+}
+
+/// The payload does not fit in any version at the requested level.
+@derive(Copy)
+pub struct TooLong {
+    /// Payload length in bytes.
+    pub bytes: u64,
+    /// Largest payload this level can hold in byte mode.
+    pub max_bytes: u64,
+}
+
+/// Square grid of modules, without quiet zone. `dark(row, col)` is true for a dark module.
+pub struct Matrix {
+    pub width: u64,
+    priv modules: Vec<bool>,
+}
+
+/// True for a dark module. Coordinates outside the symbol read as light.
+pub fn Matrix.dark(m: Matrix, row: u64, col: u64) -> bool {
+    if row >= m.width || col >= m.width {
+        return false
+    }
+    m.modules[row * m.width + col]
+}
+
+/// Encodes `data` as byte mode in the smallest version that fits at `level`.
+/// The mask is the lowest-penalty one.
+pub fn encode(data: [u8], level: Level) -> Matrix fails { TooLong } {
+    let version = min_version(data.len(), level)?
+    encode_symbol(data, level, version, 8)
+}
+
+/// Byte-mode payload capacity of a level at a version. Header bits count against it.
+priv fn max_payload(version: u64, level: Level) -> u64 {
+    (data_codewords(version, level) * 8 - 4 - count_bits(version)) / 8
+}
+
+priv fn count_bits(version: u64) -> u64 {
+    if version < 10 {
+        8
+    } else {
+        16
+    }
+}
+
+priv fn min_version(len: u64, level: Level) -> u64 fails { TooLong } {
+    for version in 1..21 {
+        if max_payload(version, level) >= len {
+            return version
+        }
+    }
+    fail TooLong { bytes: len, max_bytes: max_payload(20, level) }
+}
+
+/// Bit writer over a Vec<bool>, most significant bit first.
+priv fn push_bits(mut out: Vec<bool>, value: u64, count: u64) {
+    for k in 0..count {
+        out.push(bit(value, count - 1 - k))
+    }
+}
+
+/// Byte-mode data codewords padded to the symbol's data capacity (ISO/IEC 18004).
+priv fn data_codewords_of(data: [u8], level: Level, version: u64) -> Vec<u64> {
+    let capacity_bits = 8 * data_codewords(version, level)
+    let bits: Vec<bool> = []
+    push_bits(mut bits, 4, 4)
+    push_bits(mut bits, data.len(), count_bits(version))
+    for b in data {
+        push_bits(mut bits, b.to_u64(), 8)
+    }
+    let room = capacity_bits - bits.len()
+    let terminator = if room < 4 { room } else { 4 }
+    push_bits(mut bits, 0, terminator)
+    while bits.len() % 8 != 0 {
+        bits.push(false)
+    }
+    let pad_first = true
+    while bits.len() < capacity_bits {
+        if pad_first {
+            push_bits(mut bits, 236, 8)
+        } else {
+            push_bits(mut bits, 17, 8)
+        }
+        pad_first = !pad_first
+    }
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < bits.len() {
+        let v: u64 = 0
+        for k in 0..8 {
+            v = (v << 1) | bit_u64(bits[i + k])
+        }
+        out.push(v)
+        i = i + 8
+    }
+    out
+}
+
+/// Splits data codewords into blocks, adds Reed-Solomon codewords and interleaves them
+/// (ISO/IEC 18004).
+priv fn interleaved_codewords(data_cw: [u64], level: Level, version: u64) -> Vec<u64> {
+    let b = blocks_of(version, level)
+    let datas: Vec<Vec<u64>> = []
+    let eccs: Vec<Vec<u64>> = []
+    let offset: u64 = 0
+    for k in 0..(b.g1 + b.g2) {
+        let len = if k < b.g1 { b.d1 } else { b.d2 }
+        let end = offset + len
+        let block = data_cw[offset..end].to_vec()
+        eccs.push(rs_ecc(block, b.ecc))
+        datas.push(block)
+        offset = end
+    }
+    let out: Vec<u64> = []
+    let longest = if b.g2 > 0 { b.d2 } else { b.d1 }
+    for k in 0..longest {
+        for block in datas {
+            if k < block.len() {
+                out.push(block[k])
+            }
+        }
+    }
+    for k in 0..b.ecc {
+        for block in eccs {
+            out.push(block[k])
+        }
+    }
+    out
+}
+
+priv fn expand_bits(stream: [u64]) -> Vec<bool> {
+    let bits: Vec<bool> = []
+    for cw in stream {
+        for k in 0..8 {
+            bits.push(bit(cw, 7 - k))
+        }
+    }
+    bits
+}
+
+/// Encodes at a fixed version and mask. `mask` 8 selects the lowest-penalty mask.
+/// The caller guarantees `version` is valid and fits the payload.
+priv fn encode_symbol(data: [u8], level: Level, version: u64, mask: u64) -> Matrix {
+    let data_cw = data_codewords_of(data, level, version)
+    let stream = interleaved_codewords(data_cw, level, version)
+    let c = canvas_new(version)
+    place_bits(mut c, expand_bits(stream))
+    let chosen = if mask < 8 { mask } else { best_mask(c, level) }
+    masked_matrix(c, level, chosen)
+}
