@@ -20,3 +20,26 @@ pub struct Outcome {
 pub struct InboundError {
     pub message: str,
 }
+
+/// This device's identity, read from the stored credentials.
+pub struct Me {
+    /// Own phone-number JID, for example `15550002222:7@s.whatsapp.net`.
+    pub jid: str,
+    /// Own LID, for example `1234567890@lid`.
+    pub lid: str,
+    /// Encoded `ADVSignedDeviceIdentity` from pairing. Sent as `device-identity` in retry receipts.
+    pub account_identity: Vec<u8>,
+}
+
+/// Randomness from the caller's CSPRNG. It must hold at least 512 bytes.
+pub struct Fresh {
+    pub random: Vec<u8>,
+}
+
+/// Handles one `<message>` stanza.
+///
+/// Fails `InboundError` only when no reply can be built (no `id` or `from`) or when the store fails.
+/// In that case nothing is acknowledged, so the server redelivers the stanza.
+pub fn handle_message(node: wa_binary.Node, me: Me, fresh: Fresh) -> Outcome needs { wa_store.Store } fails { InboundError } {
+    fail InboundError { message: "handle_message: not implemented" }
+}
