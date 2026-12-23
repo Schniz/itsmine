@@ -22,8 +22,8 @@ priv fn query(move chat_id: str, move contains: str, since_s: i64, until_s: i64,
 
 /// Six messages in two chats, one contact with a name, one with only a push name, and chats with
 /// and without a name. The chats table holds c1 "Family", c2 unnamed and c3 "Work Team".
-priv fn seed_fixture(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
-    provide { archive.Writer(path) } {
+priv fn seed_fixture(path: str, media: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+    provide { archive.Writer(path, media) } {
         let _ = connector.Sink.append([
             connector.Event.Chat(connector.Chat { id: "c1", name: "Family", is_group: true, last_message_s: 0 }),
             connector.Event.Chat(connector.Chat { id: "c3", name: "Work Team", is_group: true, last_message_s: 50 }),
@@ -73,7 +73,8 @@ test "chats are most recent first and contains matches the name or the id" {
         let dir = std.r#test.TempDir.with_prefix("archive-chats")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        seed_fixture(path)?
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_fixture(path, media)?
         provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
             let all = connector.Catalog.chats("db", "", 10)?
             assert all.len() == 3u64
@@ -98,7 +99,8 @@ test "contacts match the name, the push name or the id" {
         let dir = std.r#test.TempDir.with_prefix("archive-contacts")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        seed_fixture(path)?
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_fixture(path, media)?
         provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
             assert connector.Catalog.contacts("db", "", 10)?.len() == 2u64
             let by_push = connector.Catalog.contacts("db", "bob", 10)?
@@ -117,7 +119,8 @@ test "messages come newest first and carry the chat and sender names" {
         let dir = std.r#test.TempDir.with_prefix("archive-messages")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        seed_fixture(path)?
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_fixture(path, media)?
         provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
             let rows = connector.Catalog.messages("db", query("", "", 0, 0, 500))?
             assert rows.len() == 6u64
@@ -142,7 +145,8 @@ test "messages filter by chat, lower bound inclusive, upper bound exclusive" {
         let dir = std.r#test.TempDir.with_prefix("archive-filters")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        seed_fixture(path)?
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_fixture(path, media)?
         provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
             let in_c2 = connector.Catalog.messages("db", query("c2", "", 0, 0, 500))?
             assert in_c2.len() == 2u64
@@ -168,7 +172,8 @@ test "contains is a case-insensitive substring match" {
         let dir = std.r#test.TempDir.with_prefix("archive-contains")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        seed_fixture(path)?
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_fixture(path, media)?
         provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
             let hellos = connector.Catalog.messages("db", query("c1", "hello", 0, 0, 500))?
             assert hellos.len() == 2u64
@@ -182,7 +187,8 @@ test "LIKE wildcards and the escape character match themselves" {
         let dir = std.r#test.TempDir.with_prefix("archive-like")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        seed_fixture(path)?
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_fixture(path, media)?
         provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
             let percent = connector.Catalog.messages("db", query("", "%", 0, 0, 500))?
             assert percent.len() == 1u64
@@ -206,7 +212,8 @@ test "input that looks like SQL is bound as data and changes nothing" {
         let dir = std.r#test.TempDir.with_prefix("archive-injection")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        seed_fixture(path)?
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_fixture(path, media)?
         provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
             assert connector.Catalog.messages("db", query("", "x' OR '1'='1", 0, 0, 500))?.len() == 0u64
             assert connector.Catalog.messages("db", query("c1' OR '1'='1", "", 0, 0, 500))?.len() == 0u64
@@ -226,14 +233,15 @@ test "limits clamp to 1 through 500" {
         let dir = std.r#test.TempDir.with_prefix("archive-limits")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        seed_fixture(path)?
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_fixture(path, media)?
         provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
             assert connector.Catalog.messages("db", query("", "", 0, 0, 0))?.len() == 1u64
             assert connector.Catalog.messages("db", query("", "", 0, 0, 2))?.len() == 2u64
             assert connector.Catalog.chats("db", "", 0)?.len() == 1u64
             assert connector.Catalog.contacts("db", "", 0)?.len() == 1u64
         }
-        let bulk = provide { archive.Writer(path) } {
+        let bulk = provide { archive.Writer(path, media) } {
             let events: Vec<connector.Event> = []
             for i in 0i64..600i64 {
                 events.push(msg("bulk-${i}", "big", "u1", 1000 + i, false, "bulk"))
@@ -252,10 +260,11 @@ test "a reader sees the writer's commits, and not an uncommitted transaction" {
         let dir = std.r#test.TempDir.with_prefix("archive-wal")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        seed_fixture(path)?
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_fixture(path, media)?
         provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
             provide { sql.sqlite.Open(path, .{}) } {
-                let committed = write_batch([msg("w1", "c1", "u1", 900, false, "committed")])?
+                let committed = write_batch([msg("w1", "c1", "u1", 900, false, "committed")], [])?
                 assert committed == 1u64
                 assert connector.Catalog.messages("db", query("c1", "", 0, 0, 500))?.len() == 5u64
 
@@ -285,7 +294,8 @@ test "Writer and Reader wire together in one provide" {
         let dir = std.r#test.TempDir.with_prefix("archive-wire")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        provide { archive.Writer(path.clone()), archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path.clone(), media.clone()), archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
             assert connector.Sink.append([msg("w1", "c1", "u1", 10, false, "hi")])? == 1u64
             assert connector.Catalog.messages("db", query("", "", 0, 0, 10))?.len() == 1u64
         }

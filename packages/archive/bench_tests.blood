@@ -15,8 +15,9 @@ test "append 100k messages in batches of 500 (ARCHIVE_BENCH=1)" {
             .Some(out) => out,
             .None => std.path.join(std.r#test.TempDir.path(dir), "archive.db"),
         }
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
         let started: u64 = std.sys.Clock.now()
-        let total: u64 = provide { archive.Writer(path) } {
+        let total: u64 = provide { archive.Writer(path, media) } {
             let added: u64 = 0
             for batch in 0i64..200i64 {
                 let events: Vec<connector.Event> = []

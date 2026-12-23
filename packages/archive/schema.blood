@@ -40,7 +40,9 @@ priv fn migrations() -> Vec<sql.Migration> {
                 message_id TEXT NOT NULL,
                 mime TEXT NOT NULL,
                 file_name TEXT NOT NULL,
-                data BLOB NOT NULL,
+                size INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                path TEXT NOT NULL,
                 PRIMARY KEY (chat_id, message_id)
             );
             """,

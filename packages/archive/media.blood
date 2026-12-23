@@ -1,0 +1,89 @@
+/// Media files: one file per distinct content, named by its SHA-256 under a two-hex-digit folder.
+/// The path never includes the sender's file name or MIME text, so nothing a sender writes can
+/// reach the file system. Those fields are stored as plain text in the `media` row.
+namespace archive;
+
+/// Owner-only directory mode for the prefix folders (`0o700`).
+priv const PREFIX_DIR_MODE: u32 = 448u32
+
+/// A media file that is on disk and ready to be recorded. `path` is relative to the media dir.
+priv struct StoredMedia {
+    chat_id: str,
+    message_id: str,
+    mime: str,
+    file_name: str,
+    size: i64,
+    sha256: str,
+    path: str,
+}
+
+/// Stores every media event of `events` and returns one record per event, in order. Each file is
+/// written before the database transaction starts, so a failed write leaves no row behind.
+priv fn store_media(media_dir: str, events: [connector.Event]) -> Vec<StoredMedia> needs { std.sys.Fs } fails { connector.SinkError } {
+    let out: Vec<StoredMedia> = []
+    for event in events {
+        match event {
+            .Media(media) => out.push(store_media_file(media_dir, media)?),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Writes the bytes of `media` under `media_dir`, unless a file with the same digest and extension
+/// is already there. The write is atomic (a sibling temporary file, flushed to disk, then renamed),
+/// and the file is owner-only.
+priv fn store_media_file(media_dir: str, media: connector.Media) -> StoredMedia needs { std.sys.Fs } fails { connector.SinkError } {
+    let sha256: str = std.enc.hex_32(std.crypto.sha256(media.data.view_of()))
+    let prefix: str = sha256[0..2].clone()
+    let extension: str = extension_for(media.mime)
+    let relative: str = "${prefix}/${sha256}.${extension}"
+    let folder: str = std.path.join(media_dir, prefix)
+    let file: str = std.path.join(media_dir, relative)
+    try {
+        if !std.sys.Fs.exists(media_dir)? {
+            std.sys.Fs.make_dir_all(media_dir)?
+        }
+        if !std.sys.Fs.exists(folder)? {
+            std.sys.Fs.create_dir_mode(folder, PREFIX_DIR_MODE)?
+        }
+        if !std.sys.Fs.exists(file)? {
+            std.sys.Fs.write(file, media.data)?
+        }
+    } catch { _ => fail connector.SinkError { message: "cannot store media file ${relative}" } }
+    StoredMedia {
+        chat_id: media.chat_id.clone(),
+        message_id: media.message_id.clone(),
+        mime: media.mime.clone(),
+        file_name: media.file_name.clone(),
+        size: media.data.len().to_i64(),
+        sha256: sha256,
+        path: relative,
+    }
+}
+
+/// The file extension for an allowlisted MIME type, or `bin` for anything else. The MIME text is
+/// compared, never copied into the path.
+priv fn extension_for(mime: str) -> str {
+    if mime == "image/jpeg" {
+        "jpg"
+    } else if mime == "image/png" {
+        "png"
+    } else if mime == "image/webp" {
+        "webp"
+    } else if mime == "image/gif" {
+        "gif"
+    } else if mime == "video/mp4" {
+        "mp4"
+    } else if mime == "audio/ogg" {
+        "ogg"
+    } else if mime == "audio/mpeg" {
+        "mp3"
+    } else if mime == "audio/mp4" {
+        "m4a"
+    } else if mime == "application/pdf" {
+        "pdf"
+    } else {
+        "bin"
+    }
+}

@@ -28,7 +28,8 @@ test "Writer creates the file and records schema version 1" {
         let dir = std.r#test.TempDir.with_prefix("archive-schema")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        provide { archive.Writer(path) } {
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
             assert connector.Sink.append([])? == 0u64
         }
         provide { sql.sqlite.Open(path, .{}) } {
@@ -44,7 +45,8 @@ test "appending the same batch twice stores each message once and reports zero n
         let dir = std.r#test.TempDir.with_prefix("archive-idem")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        provide { archive.Writer(path) } {
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
             let batch = [text_message("m1", "c1", 100, "hello"), text_message("m2", "c1", 101, "world")]
             assert connector.Sink.append(batch)? == 2u64
             assert connector.Sink.append(batch)? == 0u64
@@ -61,7 +63,8 @@ test "message ids are unique per chat, not globally" {
         let dir = std.r#test.TempDir.with_prefix("archive-scope")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        provide { archive.Writer(path) } {
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
             assert connector.Sink.append([text_message("same", "c1", 1, "a"), text_message("same", "c2", 1, "b")])? == 2u64
         }
         provide { sql.sqlite.Open(path, .{}) } {
@@ -75,7 +78,8 @@ test "a message creates its chat and moves last_message_s forward only" {
         let dir = std.r#test.TempDir.with_prefix("archive-touch")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        provide { archive.Writer(path) } {
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
             let _ = connector.Sink.append([text_message("m1", "c1", 500, "late")])?
             let _ = connector.Sink.append([text_message("m2", "c1", 200, "early")])?
         }
@@ -91,7 +95,8 @@ test "a chat event never blanks a known name and never moves last_message_s back
         let dir = std.r#test.TempDir.with_prefix("archive-chat")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        provide { archive.Writer(path) } {
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
             let _ = connector.Sink.append([chat_event("g1", "Family", true, 900)])?
             let _ = connector.Sink.append([chat_event("g1", "", false, 300)])?
         }
@@ -108,7 +113,8 @@ test "a chat event with a new name replaces the old one" {
         let dir = std.r#test.TempDir.with_prefix("archive-rename")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        provide { archive.Writer(path) } {
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
             let _ = connector.Sink.append([chat_event("c9", "Old", false, 1)])?
             let _ = connector.Sink.append([chat_event("c9", "New", false, 2)])?
         }
@@ -123,7 +129,8 @@ test "a contact event keeps known names when the new ones are empty" {
         let dir = std.r#test.TempDir.with_prefix("archive-contact")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        provide { archive.Writer(path) } {
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
             let _ = connector.Sink.append([contact_event("u1", "Ada", "ada-push")])?
             let _ = connector.Sink.append([contact_event("u1", "", "")])?
             let _ = connector.Sink.append([contact_event("u2", "", "bob-push")])?
@@ -136,36 +143,19 @@ test "a contact event keeps known names when the new ones are empty" {
     }
 }
 
-test "media is stored once per chat and message" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("archive-media")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        let photo = connector.Media { chat_id: "c1", message_id: "m1", mime: "image/jpeg", file_name: "a.jpg", data: [1u8, 2u8, 3u8] }
-        let again = connector.Media { chat_id: "c1", message_id: "m1", mime: "image/jpeg", file_name: "a.jpg", data: [9u8] }
-        provide { archive.Writer(path) } {
-            let _ = connector.Sink.append([connector.Event.Media(photo)])?
-            let _ = connector.Sink.append([connector.Event.Media(again)])?
-        }
-        provide { sql.sqlite.Open(path, .{}) } {
-            assert sql.scalar<i64>("SELECT COUNT(*) FROM media", [])? == 1i64
-            assert sql.scalar<i64>("SELECT length(data) FROM media", [])? == 3i64
-        }
-    }
-}
-
 test "a batch that fails part way leaves no trace of its earlier events" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("archive-atomic")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        provide { archive.Writer(path) } {
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
             let _ = connector.Sink.append([text_message("seed", "c0", 1, "kept")])?
         }
         provide { sql.sqlite.Open(path, .{}) } {
             let _ = sql.exec_script("CREATE TRIGGER refuse_boom BEFORE INSERT ON messages WHEN NEW.id = 'boom' BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
         }
-        provide { archive.Writer(path) } {
+        provide { archive.Writer(path, media) } {
             let batch = [
                 chat_event("c-new", "Never", false, 10),
                 text_message("m-ok", "c-new", 10, "first"),
@@ -187,10 +177,11 @@ test "a second Writer on the same file sees the first one's commits" {
         let dir = std.r#test.TempDir.with_prefix("archive-two-writers")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
-        provide { archive.Writer(path) } {
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
             let _ = connector.Sink.append([text_message("a", "c1", 1, "one")])?
         }
-        provide { archive.Writer(path) } {
+        provide { archive.Writer(path, media) } {
             assert connector.Sink.append([text_message("a", "c1", 1, "one"), text_message("b", "c1", 2, "two")])? == 1u64
         }
     }

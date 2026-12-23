@@ -1,0 +1,223 @@
+/// Media file tests: dedupe, hostile names, write and commit failures, and a round trip through a
+/// real temporary directory.
+namespace archive;
+
+priv fn media_event(move chat_id: str, move message_id: str, move mime: str, move file_name: str, move data: Vec<u8>) -> connector.Event {
+    connector.Event.Media(connector.Media { chat_id: chat_id, message_id: message_id, mime: mime, file_name: file_name, data: data })
+}
+
+priv fn digest_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// The folder a relative media path lives in, under `media`.
+priv fn prefix_dir(media: str, relative: str) -> str {
+    std.path.join(media, relative[0..2].clone())
+}
+
+/// The path a stored file must have: `<2 hex digits>/<sha256>.<extension>`.
+priv fn expected_relative(data: [u8], extension: str) -> str {
+    let sha256 = digest_hex(data)
+    "${sha256[0..2]}/${sha256}.${extension}"
+}
+
+test "the same bytes in two messages share one file and keep two rows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-dedupe")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
+            let written = connector.Sink.append([
+                media_event("c1", "m1", "image/jpeg", "a.jpg", [1u8, 2u8, 3u8]),
+                media_event("c2", "m9", "image/jpeg", "b.jpg", [1u8, 2u8, 3u8]),
+            ])?
+            assert written == 0u64
+        }
+        let relative = expected_relative([1u8, 2u8, 3u8], "jpg")
+        let folder = prefix_dir(media, relative)
+        assert std.sys.Fs.list(folder)?.len() == 1u64
+        assert std.sys.Fs.exists(std.path.join(media, relative))?
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM media", [])? == 2i64
+            assert sql.scalar<i64>("SELECT COUNT(DISTINCT path) FROM media", [])? == 1i64
+        }
+    }
+}
+
+test "appending the same media again adds no file and no row" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-redeliver")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
+            let _ = connector.Sink.append([media_event("c1", "m1", "video/mp4", "clip.mp4", [7u8, 8u8])])?
+            let _ = connector.Sink.append([media_event("c1", "m1", "video/mp4", "clip.mp4", [7u8, 8u8])])?
+        }
+        let folder = prefix_dir(media, expected_relative([7u8, 8u8], "mp4"))
+        assert std.sys.Fs.list(folder)?.len() == 1u64
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM media", [])? == 1i64
+        }
+    }
+}
+
+test "a hostile file name or MIME type never reaches the path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-hostile")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        let hostile_name = "../../../escape.sh"
+        let hostile_mime = "image/png/../../../x\n\"; rm -rf /"
+        provide { archive.Writer(path, media) } {
+            let _ = connector.Sink.append([media_event("c1", "m1", hostile_mime.clone(), hostile_name.clone(), [5u8, 6u8])])?
+        }
+        let relative = expected_relative([5u8, 6u8], "bin")
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql.scalar<str>("SELECT path FROM media", [])? == relative
+            assert sql.scalar<str>("SELECT file_name FROM media", [])? == hostile_name
+            assert sql.scalar<str>("SELECT mime FROM media", [])? == hostile_mime
+        }
+        assert !relative.contains("..")
+        assert !relative.contains("escape")
+        assert !std.sys.Fs.exists(std.path.join(std.r#test.TempDir.path(dir), "escape.sh"))?
+        assert std.sys.Fs.exists(std.path.join(media, relative))?
+    }
+}
+
+test "an allowlisted MIME type sets the extension and anything else is bin" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-ext")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
+            let _ = connector.Sink.append([
+                media_event("c1", "m1", "image/png", "x", [1u8]),
+                media_event("c1", "m2", "application/x-unknown", "x", [2u8]),
+                media_event("c1", "m3", "image/PNG", "x", [3u8]),
+                media_event("c1", "m4", "", "x", [4u8]),
+                media_event("c1", "m5", "audio/mpeg", "x", [5u8]),
+            ])?
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql.scalar<str>("SELECT path FROM media WHERE message_id = 'm1'", [])? == expected_relative([1u8], "png")
+            assert sql.scalar<str>("SELECT path FROM media WHERE message_id = 'm2'", [])? == expected_relative([2u8], "bin")
+            assert sql.scalar<str>("SELECT path FROM media WHERE message_id = 'm3'", [])? == expected_relative([3u8], "bin")
+            assert sql.scalar<str>("SELECT path FROM media WHERE message_id = 'm4'", [])? == expected_relative([4u8], "bin")
+            assert sql.scalar<str>("SELECT path FROM media WHERE message_id = 'm5'", [])? == expected_relative([5u8], "mp3")
+        }
+    }
+}
+
+test "a write failure leaves no row for the batch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-write-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        // The media dir is a regular file, so no file can be created under it.
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        std.sys.Fs.write(media, [])?
+        provide { archive.Writer(path, media) } {
+            let batch = [
+                connector.Event.Chat(connector.Chat { id: "c1", name: "Chat", is_group: false, last_message_s: 5 }),
+                connector.Event.Message(connector.Message {
+                    id: "m1", chat_id: "c1", sender_id: "u1", from_me: false, timestamp_s: 5,
+                    kind: "image", text: "", target_id: "", raw: [],
+                }),
+                media_event("c1", "m1", "image/jpeg", "a.jpg", [1u8, 2u8]),
+            ]
+            assert (try connector.Sink.append(batch)).is_err()
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages", [])? == 0i64
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM chats", [])? == 0i64
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM media", [])? == 0i64
+        }
+    }
+}
+
+test "a failed commit leaves no row, and at most an orphan file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-orphan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
+            let _ = connector.Sink.append([])?
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = sql.exec_script("CREATE TRIGGER refuse_media BEFORE INSERT ON media BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
+        }
+        provide { archive.Writer(path, media) } {
+            let batch = [
+                text_message_for_media("m1"),
+                media_event("c1", "m1", "image/jpeg", "a.jpg", [9u8, 9u8]),
+            ]
+            assert (try connector.Sink.append(batch)).is_err()
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages", [])? == 0i64
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM media", [])? == 0i64
+        }
+        // The file was written before the commit, so it can exist without a row.
+        assert std.sys.Fs.exists(std.path.join(media, expected_relative([9u8, 9u8], "jpg")))?
+    }
+}
+
+priv fn text_message_for_media(move id: str) -> connector.Event {
+    connector.Event.Message(connector.Message {
+        id: id, chat_id: "c1", sender_id: "u1", from_me: false, timestamp_s: 5,
+        kind: "image", text: "", target_id: "", raw: [],
+    })
+}
+
+test "round trip through a temporary directory returns the stored bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        let original: Vec<u8> = []
+        for i in 0u64..1000u64 {
+            original.push((i % 256).to_u8())
+        }
+        provide { archive.Writer(path, media) } {
+            let _ = connector.Sink.append([media_event("c1", "m1", "application/pdf", "report.pdf", original.clone())])?
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql.scalar<i64>("SELECT size FROM media", [])? == 1000i64
+            let relative = sql.scalar<str>("SELECT path FROM media", [])?
+            let recorded = sql.scalar<str>("SELECT sha256 FROM media", [])?
+            assert relative == expected_relative(original.view_of(), "pdf")
+            assert recorded == digest_hex(original.view_of())
+
+            let read_back = std.sys.Fs.read(std.path.join(media, relative))?
+            assert read_back.len() == 1000u64
+            assert digest_hex(read_back.view_of()) == recorded
+            for i in 0u64..1000u64 {
+                assert read_back[i] == original[i]
+            }
+        }
+    }
+}
+
+test "stored files are owner-only and their folder is owner-only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-perms")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { archive.Writer(path, media) } {
+            let _ = connector.Sink.append([media_event("c1", "m1", "image/png", "a.png", [4u8, 4u8])])?
+        }
+        let relative = expected_relative([4u8, 4u8], "png")
+        let file = std.path.join(media, relative)
+        let folder = prefix_dir(media, relative)
+        // Group and other bits must be clear. The umask can only remove bits, never add them.
+        assert (std.sys.Fs.stat(file)?.mode & 63u16) == 0u16
+        assert (std.sys.Fs.stat(folder)?.mode & 63u16) == 0u16
+    }
+}
