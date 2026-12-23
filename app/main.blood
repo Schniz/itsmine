@@ -27,7 +27,7 @@ pub fn main() -> u8 {
 }
 
 /// Parses the arguments, then runs the config they name, or prints usage.
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let command: Command = match parse_args(args) {
         .Ok(c) => c,
         .Err(message) => {
@@ -71,7 +71,7 @@ priv fn parse_args(args: Vec<str>) -> Result<Command, str> {
 }
 
 /// Runs the config at `path` and returns the exit status: 0 after a clean shutdown, 1 on an error.
-priv fn run_config(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } {
+priv fn run_config(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     try {
         serve_config(path)?
         0
@@ -84,7 +84,7 @@ priv fn run_config(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
 }
 
 /// Loads the config, creates and migrates every archive, then serves until shutdown.
-priv fn serve_config(path: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { AppError } {
+priv fn serve_config(path: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AppError } {
     let config: Config = try {
         load(path)?
     } catch {
@@ -110,7 +110,7 @@ priv fn sources_of(connectors: Vec<ConnectorConfig>) -> Vec<archive.Source> {
 }
 
 /// Makes the directories a connector writes to, then creates and migrates its archive.
-priv fn prepare_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
+priv fn prepare_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     make_dir(parent_dir(ConnectorConfig.database(c)))?
     make_dir(parent_dir(ConnectorConfig.session(c)))?
     make_dir(ConnectorConfig.media_dir(c))?
@@ -159,7 +159,7 @@ priv fn close_watcher(move watcher: std.sys.SignalWatcher) -> () needs { std.sys
 /// The services run in a forked task of one scope. The calling task waits for a signal in that
 /// scope. A failing service cancels the scope, which wakes the wait and stops the other services.
 /// The watcher stays with the calling task: it is linear, so a fork cannot hold it.
-priv fn serve_catalog(move sources: Vec<archive.Source>, move config: Config, watcher: std.sys.SignalWatcher) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { AppError } {
+priv fn serve_catalog(move sources: Vec<archive.Source>, move config: Config, watcher: std.sys.SignalWatcher) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AppError } {
     let outcome: Result<(), AppError> = provide { archive.Reader(move sources) } {
         scope {
             let tok: std.tasks.CancelToken = std.tasks.scope_token()
@@ -181,7 +181,7 @@ priv fn serve_catalog(move sources: Vec<archive.Source>, move config: Config, wa
 
 /// The MCP server and the connector supervisors. The first to fail cancels the other, and the
 /// failure is returned. Connectors never fail here: `supervise` absorbs their errors.
-priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { AppError } {
+priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AppError } {
     let _ = all {
         serve_mcp(mcp_settings, shutdown)?,
         supervise_all(connectors, 0),

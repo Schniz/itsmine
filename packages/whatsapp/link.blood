@@ -203,10 +203,23 @@ priv fn link_read(mut ws: http.WsConn, deadline: u64) -> LinkRead needs { std.sy
     }
 }
 
+/// Randomness `wa_inbound` asks for with each message.
+priv const INBOUND_RANDOM_BYTES: u64 = 512
+
 /// Runs one inbound message: `wa_inbound` decides, the outcome is stored in order, and then the link sends
 /// the replies and runs the media and history it asks for. A message that is not stored is not acknowledged.
 priv fn link_message(mut ws: http.WsConn, mut st: LinkState, node: wa_binary.Node) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let outcome: Result<wa_inbound.Outcome, wa_inbound.InboundError> = inbound_receive(node)
+    let random: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(INBOUND_RANDOM_BYTES)
+    let fresh: wa_inbound.Fresh = match move random {
+        Result.Ok(bytes) => wa_inbound.Fresh { random: bytes },
+        Result.Err(_) => return link_lost(st.name, "no randomness"),
+    }
+    let me: wa_inbound.Me = wa_inbound.Me {
+        jid: st.session.creds.own_jid.clone(),
+        lid: st.session.creds.own_lid.clone(),
+        account_identity: st.session.creds.account_identity.clone(),
+    }
+    let outcome: Result<wa_inbound.Outcome, wa_inbound.InboundError> = inbound_receive(node, me, fresh)
     match move outcome {
         Result.Err(e) => {
             std.sys.Stdio.eprintln("whatsapp ${st.name}: ${e.message}")
@@ -228,6 +241,9 @@ priv fn link_message(mut ws: http.WsConn, mut st: LinkState, node: wa_binary.Nod
 /// After an outcome is stored: its replies go out in order, then its media and history run. Those
 /// downloads hold the loop, so the liveness clock restarts after them.
 priv fn link_after_store(mut ws: http.WsConn, mut st: LinkState, move done: Applied) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if done.credentials is .Some(updated) {
+        st.session.creds = updated.clone()
+    }
     for r in done.replies {
         let flow: Flow = link_send(mut ws, mut st, r)
         match move flow {

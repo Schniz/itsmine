@@ -17,36 +17,32 @@ priv const MAX_BACKOFF_S: u64 = 60
 /// Nanoseconds in one second.
 priv const NS_PER_S: u64 = 1000000000
 
-/// The WhatsApp connector `name`, which is not implemented yet. It checks that its archive accepts
-/// writes (an empty batch), says so on stderr, and waits until its scope is cancelled.
-pub fn run_whatsapp(name: str, session: str) -> () needs { connector.Sink, std.tasks.Tasks, std.sys.Stdio } fails { connector.SinkError } {
-    let _ = connector.Sink.append([])?
-    std.sys.Stdio.eprintln("itsmine: whatsapp '${name}' (session ${session}): not implemented")
-    scope {
-        std.tasks.CancelToken.wait(std.tasks.scope_token())
+/// The WhatsApp connector `name`: runs the client until its scope is cancelled. A refusal by the server
+/// is final: dialing a banned or blocked account again only makes it worse, so the connector waits.
+pub fn run_whatsapp(name: str, session: str) -> () needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+    try {
+        whatsapp.run(whatsapp.Options { name: name.clone(), session_path: session.clone() })?
+    } catch {
+        whatsapp.Error.Refused { code } => {
+            std.sys.Stdio.eprintln("itsmine: whatsapp '${name}' was refused with status ${code}; not retrying")
+            scope {
+                std.tasks.CancelToken.wait(std.tasks.scope_token())
+            }
+        },
+        whatsapp.Error.AccountMismatch => fail ConnectorError { message: "a different account scanned the code; this database is pinned to another one" },
+        whatsapp.Error.Store { step } => fail ConnectorError { message: "the session store failed at ${step}" },
+        whatsapp.Error.Setup { what } => fail ConnectorError { message: what },
     }
 }
 
-/// What `with_archive` does once the archive is open.
-@derive(Copy)
-priv enum Step {
-    /// Only create the archive and apply its migrations.
-    Migrate,
-    /// Run the connector with the archive as its `connector.Sink`.
-    Run,
-}
-
-/// THE place that constructs `archive.Writer`. Opening the writer creates the archive file and
-/// applies its migrations. Kinds are matched here; a new kind is a new arm. A change to the
-/// writer's arguments is an edit to the `archive.Writer(...)` call below and nowhere else.
-priv fn with_archive(c: ConnectorConfig, step: Step) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+/// Creates the archive of connector `c` if needed and applies its migrations. Used at start-up,
+/// before the MCP server opens the archives. Kinds are matched here and in `run_once`; a new kind is
+/// a new arm in both.
+pub fn open_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock } fails { ConnectorError } {
     match c {
         .WhatsApp { config } => try {
             provide { archive.Writer(config.database, config.media_dir) } {
-                match step {
-                    .Migrate => (),
-                    .Run => run_whatsapp(config.name, config.session)?,
-                }
+                let _ = connector.Sink.append([])?
             }
         } catch {
             connector.SinkError { message } => fail ConnectorError { message },
@@ -54,20 +50,23 @@ priv fn with_archive(c: ConnectorConfig, step: Step) -> () needs { std.sys.Fs, s
     }
 }
 
-/// Creates the archive of connector `c` if needed and applies its migrations. Used at start-up,
-/// before the MCP server opens the archives.
-pub fn open_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
-    with_archive(c, Step.Migrate)?
-}
-
 /// One attempt at connector `c`: its archive open, then the connector run.
-priv fn run_once(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
-    with_archive(c, Step.Run)?
+priv fn run_once(c: ConnectorConfig) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+    match c {
+        .WhatsApp { config } => try {
+            provide { archive.Writer(config.database, config.media_dir) } {
+                run_whatsapp(config.name, config.session)?
+            }
+        } catch {
+            connector.SinkError { message } => fail ConnectorError { message },
+            _ => ?,
+        },
+    }
 }
 
 /// Runs connector `c` until its scope is cancelled. After each attempt that fails or returns, the
 /// reason is logged and the next attempt waits, starting at 1 s and doubling up to 60 s.
-pub fn supervise(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn supervise(c: ConnectorConfig) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let token: std.tasks.CancelToken = std.tasks.scope_token()
         let delay: u64 = FIRST_BACKOFF_S
@@ -91,7 +90,7 @@ pub fn supervise(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, st
 }
 
 /// Supervises `connectors[i..]`, one task each, and returns once every one of them has returned.
-pub fn supervise_all(connectors: Vec<ConnectorConfig>, i: u64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn supervise_all(connectors: Vec<ConnectorConfig>, i: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if i >= connectors.len() {
         return
     }

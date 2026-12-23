@@ -13,6 +13,9 @@ pub struct Applied {
     pub media: Vec<wa_events.MediaRequest>,
     /// History bundles to import.
     pub history: Vec<wa_events.HistoryNotification>,
+    /// The new credentials, when the outcome changed them. The link must replace its cached copy, or a
+    /// later save writes a stale pre-key counter back.
+    pub credentials: Option<wa_store.Credentials>,
 }
 
 /// Why an outcome was not stored. No reply is sent after either.
@@ -24,12 +27,9 @@ pub enum ApplyError {
     Store { what: str },
 }
 
-/// Turns one inbound `<message>` into an outcome.
-///
-/// The `wa_inbound` engine is not exported yet, so every message fails here. The message is then not
-/// acknowledged, and the server sends it again on a later link.
-pub fn inbound_receive(node: wa_binary.Node) -> Result<wa_inbound.Outcome, wa_inbound.InboundError> {
-    Result.Err(wa_inbound.InboundError { message: "wa_inbound is not wired yet, so a ${node.tag} is not handled" })
+/// Turns one inbound `<message>` into an outcome. It reads the store and writes nothing.
+pub fn inbound_receive(node: wa_binary.Node, me: wa_inbound.Me, fresh: wa_inbound.Fresh) -> Result<wa_inbound.Outcome, wa_inbound.InboundError> needs { wa_store.Store } {
+    try wa_inbound.handle_message(node, me, fresh)
 }
 
 /// Stores `outcome`: the events to the sink, then the state to the store. Returns what the link still
@@ -43,9 +43,10 @@ pub fn inbound_apply(move outcome: wa_inbound.Outcome) -> Result<Applied, ApplyE
             return Result.Err(ApplyError.Sink { message: e.message.clone() })
         }
     }
+    let credentials: Option<wa_store.Credentials> = changes.credentials.clone()
     let committed: Result<(), wa_store.StoreError> = try wa_store.Store.commit(changes)
     if committed is .Err(e) {
         return Result.Err(ApplyError.Store { what: "${e}" })
     }
-    Result.Ok(Applied { replies: outcome.replies.clone(), media: outcome.media.clone(), history: outcome.history.clone() })
+    Result.Ok(Applied { replies: outcome.replies.clone(), media: outcome.media.clone(), history: outcome.history.clone(), credentials: credentials })
 }

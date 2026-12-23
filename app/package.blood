@@ -5,6 +5,7 @@ Package {
         Dep { name: "connector" }
         Dep { name: "archive", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "whatsapp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "toml", source: .Blood }
     ]
 }
