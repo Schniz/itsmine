@@ -88,14 +88,16 @@ pub struct StoredMessage {
     pub target_id: str,
 }
 
+/// Also returned for an unknown source.
 pub struct CatalogError {
     pub message: str,
 }
 
-/// Read side of one connector instance.
+/// Read side of every configured connector instance. `source` is the instance name.
 pub service Catalog {
+    fn sources() -> Vec<str> fails { CatalogError }
     /// Most recently active first. `contains` matches the name or id; empty matches everything.
-    fn chats(contains: str, limit: u64) -> Vec<Chat> fails { CatalogError }
-    fn contacts(contains: str, limit: u64) -> Vec<Contact> fails { CatalogError }
-    fn messages(query: MessageQuery) -> Vec<StoredMessage> fails { CatalogError }
+    fn chats(source: str, contains: str, limit: u64) -> Vec<Chat> fails { CatalogError }
+    fn contacts(source: str, contains: str, limit: u64) -> Vec<Contact> fails { CatalogError }
+    fn messages(source: str, query: MessageQuery) -> Vec<StoredMessage> fails { CatalogError }
 }
