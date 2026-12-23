@@ -1,0 +1,40 @@
+/// Values from the official npm package `baileys` 7.3.0 (`Utils/validate-connection.ts`,
+/// `Utils/companion-reg-client-utils.ts`, `Utils/crypto.ts`), run once on the fixed inputs below.
+/// The generator script is not in this repository. Nothing in this package produced these values,
+/// so they are an independent check on what this package encodes.
+namespace whatsapp;
+
+/// The bytes a hex vector names. A malformed vector is a bug in this file.
+pub fn vector_bytes(s: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(s)?
+}
+
+priv const BAILEYS_REG_ID: str = "4242"
+priv const BAILEYS_IDENTITY_PRIVATE: str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+priv const BAILEYS_IDENTITY_PUBLIC: str = "d0cf13d4a2820e97df4726fef125a477c549c7db7393d8b05f39be372448b97c"
+priv const BAILEYS_NOISE_PRIVATE: str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"
+priv const BAILEYS_NOISE_PUBLIC: str = "576482687e0cb3b005acfb3b053b253a98766a1ec99b231dcc230f9c9717ab47"
+priv const BAILEYS_SKEY_PRIVATE: str = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+priv const BAILEYS_SKEY_PUBLIC: str = "26f2aa06c2fadba590813ad4f2a44282b1ed2f9e3cf645936f2605ccdad2d809"
+priv const BAILEYS_SKEY_SIG: str = "ca46c08206880cba11879cb41b3d2d1769bba7621e13e3a43296afe4202126d90ef85e2ac5e8f4904ec00f69e4c1f9dd9e3637ab8987bfef5c27a8ce6f29770d"
+priv const BAILEYS_ADV_SECRET: str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+priv const BAILEYS_ME: str = "15551234567:7@s.whatsapp.net"
+priv const BAILEYS_REF: str = "2@REF-FIXTURE-0001,AAAA"
+priv const BAILEYS_REG_PAYLOAD: str = "18002a36080e120b080210b8171883ecbbf9031a0330303022033030302a03302e313a074465736b746f704203302e3150005a02656e6202555332022000600168019a01d5010a04000010921201051a20d0cf13d4a2820e97df4726fef125a477c549c7db7393d8b05f39be372448b97c22030000012a2026f2aa06c2fadba590813ad4f2a44282b1ed2f9e3cf645936f2605ccdad2d8093240ca46c08206880cba11879cb41b3d2d1769bba7621e13e3a43296afe4202126d90ef85e2ac5e8f4904ec00f69e4c1f9dd9e3637ab8987bfef5c27a8ce6f29770d3a10280d40712db4e42bfbb97b997cbe9f52422d0a064d6163204f531206080a100f1807180120012a171880502001300038014001480150015801600170017801880200"
+priv const BAILEYS_LOGIN_PAYLOAD: str = "088784b4f73918012a36080e120b080210b8171883ecbbf9031a0330303022033030302a03302e313a074465736b746f704203302e3150005a02656e620255533202200060016801900107880201c80200"
+priv const BAILEYS_QR: str = "https://wa.me/settings/linked_devices#2@REF-FIXTURE-0001,AAAA,V2SCaH4Ms7AFrPs7BTslOph2ah7JmyMdzCMPnJcXq0c=,0M8T1KKCDpffRyb+8SWkd8VJx9tzk9iwXzm+NyRIuXw=,enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6eno=,1"
+priv const BAILEYS_PAIR_DEVICE_IDENTITY: str = "0a740a0e08631080f2d6ca061803200028001220a7895cf819c2b150855587c8fe131b6ab021ce74f62efac35406c115d07e92471a40952ef936d98151a51d05b9f6baa68caf92fcb1c6f5a44ffee3bd6d41d1dbf9c4aaa47721691c5b1c72d7b7326070bdd36fc018f5bd8edfcce0335f5d3039050a1220cc6e50c29d94d1ce91eaca9113e652dcb66ae145e5f880f2ad320c8ecd1851ed1800"
+priv const BAILEYS_ACCOUNT_PUBLIC: str = "a7895cf819c2b150855587c8fe131b6ab021ce74f62efac35406c115d07e9247"
+priv const BAILEYS_ACCOUNT_PRIVATE: str = "e88660d1375b57adaf08c42620b33d715d8cb37c40141f4237a135edcf01e868"
+priv const BAILEYS_DEVICE_DETAILS: str = "08631080f2d6ca06180320002800"
+priv const BAILEYS_DETAILS: str = "0a0e08631080f2d6ca061803200028001220a7895cf819c2b150855587c8fe131b6ab021ce74f62efac35406c115d07e92471a40952ef936d98151a51d05b9f6baa68caf92fcb1c6f5a44ffee3bd6d41d1dbf9c4aaa47721691c5b1c72d7b7326070bdd36fc018f5bd8edfcce0335f5d3039050a"
+priv const BAILEYS_ACCOUNT_SIG: str = "952ef936d98151a51d05b9f6baa68caf92fcb1c6f5a44ffee3bd6d41d1dbf9c4aaa47721691c5b1c72d7b7326070bdd36fc018f5bd8edfcce0335f5d3039050a"
+priv const BAILEYS_ME_ID: str = "15557654321:3@s.whatsapp.net"
+priv const BAILEYS_ME_LID: str = "123456789012345:3@lid"
+priv const BAILEYS_PLATFORM: str = "smba"
+priv const BAILEYS_KEY_INDEX: str = "3"
+priv const BAILEYS_REPLY_DEVICE_IDENTITY: str = "0a0e08631080f2d6ca061803200028001a40952ef936d98151a51d05b9f6baa68caf92fcb1c6f5a44ffee3bd6d41d1dbf9c4aaa47721691c5b1c72d7b7326070bdd36fc018f5bd8edfcce0335f5d3039050a2240a9f1c5382d3790b2e025b45fc71816ff7065906a51f28b7f73ef2fdadc7fb6c5c969f86a06ff0f3e88480e7bce97391941dfa9aafdeae3f693e032801851020b"
+priv const BAILEYS_REPLY_TO: str = "@s.whatsapp.net"
+priv const BAILEYS_REPLY_TYPE: str = "result"
+priv const BAILEYS_REPLY_ID: str = "PAIR-1"
+

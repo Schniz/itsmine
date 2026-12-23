@@ -1,0 +1,239 @@
+/// Pairing with a phone: the text of the QR code the phone scans, and the checks and signatures of
+/// the `pair-success` the phone answers with. Follows Baileys' `configureSuccessfulPairing` and
+/// `buildPairingQRData`, in the same order. Pure: the random bytes are an argument.
+namespace whatsapp;
+
+/// Where a QR code points: the linked-devices page of WhatsApp, with the reference and the keys.
+pub const QR_PREFIX: str = "https://wa.me/settings/linked_devices#"
+
+/// The platform number Baileys writes for a Chrome browser (`CompanionWebClientType.CHROME`).
+pub const QR_PLATFORM_CHROME: str = "1"
+
+/// Put in front of what the phone signs or MACs during pairing. Hosted accounts use
+/// `HOSTED_SIG_PREFIX` in place of the other two.
+pub const ACCOUNT_SIG_PREFIX: [u8; 2] = [6, 0]
+pub const DEVICE_SIG_PREFIX: [u8; 2] = [6, 1]
+pub const HOSTED_SIG_PREFIX: [u8; 2] = [6, 5]
+
+/// Why a pairing answer was refused. None of the variants carries key material.
+@derive(Eq, Show)
+pub enum PairingError {
+    /// A part of the `pair-success` is missing or does not decode. `what` names the part.
+    Malformed { what: str },
+    /// The HMAC over the device identity does not match the QR secret. Baileys reports this as
+    /// "Invalid account signature".
+    AccountHmac,
+    /// The phone's signature over the account does not verify. Baileys reports this as "Failed to
+    /// verify account signature".
+    AccountSignature,
+    /// A key has the wrong length or is not a valid public key. `what` names the key.
+    BadKey { what: str },
+}
+
+/// The QR text for one reference: `ref,noise,identity,adv,platform`, each key base64, as Baileys
+/// builds it. The phone reads the keys from it, so the adv secret must be the stored one.
+pub fn qr_text(ref: str, noise_public: [u8], identity_public: [u8], adv_secret: [u8]) -> str {
+    let noise: str = std.enc.base64_str(noise_public, std.enc.Base64.Standard)
+    let identity: str = std.enc.base64_str(identity_public, std.enc.Base64.Standard)
+    let adv: str = std.enc.base64_str(adv_secret, std.enc.Base64.Standard)
+    "${QR_PREFIX}${ref},${noise},${identity},${adv},${QR_PLATFORM_CHROME}"
+}
+
+/// The keys pairing reads from the credentials.
+pub struct PairingKeys {
+    /// The 32-byte secret that keys the HMAC of the device identity.
+    pub adv_secret: Vec<u8>,
+    /// The 32-byte identity key pair.
+    pub identity_public: Vec<u8>,
+    pub identity_private: Vec<u8>,
+}
+
+/// What a valid `pair-success` gives: the credentials to keep, and the reply to send.
+pub struct Paired {
+    /// The phone's signed device identity, with the account key and this device's signature.
+    /// Kept as the account identity for later messages.
+    pub account: Vec<u8>,
+    /// The linked device's JID, with its device number.
+    pub jid: str,
+    /// The linked device's LID. Empty when the phone did not send one.
+    pub lid: str,
+    /// The platform name the phone sent. Empty when absent.
+    pub platform: str,
+    /// The account's signal identity key: the 0x05 type byte, then the account signature key.
+    pub identity_key: Vec<u8>,
+    /// The `iq` result that completes the pairing.
+    pub reply: wa_binary.Node,
+}
+
+/// `a` followed by `b`.
+priv fn cat2(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in a {
+        out.push(x)
+    }
+    for y in b {
+        out.push(y)
+    }
+    out
+}
+
+/// `a`, `b` and `c` in order.
+priv fn cat3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    cat2(cat2(a, b).view_of(), c)
+}
+
+/// A 32-byte key given as raw bytes, or `BadKey` naming it.
+priv fn raw_key(v: [u8], what: str) -> [u8; 32] fails { PairingError } {
+    if v.len() != 32 {
+        fail PairingError.BadKey { what: what.clone() }
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// The account's public signature key: 32 raw bytes, or 33 with the 0x05 type byte.
+priv fn account_public(v: [u8]) -> [u8; 32] fails { PairingError } {
+    try {
+        wa_signal.curve_public_from_wire(v)?
+    } catch {
+        _ => fail PairingError.BadKey { what: "account signature key" },
+    }
+}
+
+/// The value of an optional protobuf field, or `Malformed` naming it.
+priv fn present(v: Option<Vec<u8>>, what: str) -> Vec<u8> fails { PairingError } {
+    match v {
+        .Some(b) => b.clone(),
+        .None => fail PairingError.Malformed { what: what.clone() },
+    }
+}
+
+/// The first child `tag` of `n`, or `Malformed` naming it.
+priv fn required_child(n: wa_binary.Node, tag: str) -> wa_binary.Node fails { PairingError } {
+    match child_of(n, tag) {
+        .Some(c) => c,
+        .None => fail PairingError.Malformed { what: "${tag} is missing" },
+    }
+}
+
+/// `true` for an account type of `Hosted`: a business account that WhatsApp hosts.
+priv fn is_hosted(kind: Option<wa_proto.ADVEncryptionType>) -> bool {
+    match kind {
+        .Some(k) => match k {
+            wa_proto.ADVEncryptionType.Hosted => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Decodes the phone's `ADVSignedDeviceIdentityHMAC`, or `Malformed`.
+priv fn decode_hmac(data: [u8]) -> wa_proto.ADVSignedDeviceIdentityHMAC fails { PairingError } {
+    try {
+        wa_proto.ADVSignedDeviceIdentityHMAC.decode(data, proto.Options.standard())?
+    } catch {
+        _ => fail PairingError.Malformed { what: "device identity does not decode" },
+    }
+}
+
+/// Decodes an `ADVSignedDeviceIdentity`, or `Malformed`.
+priv fn decode_account(data: [u8]) -> wa_proto.ADVSignedDeviceIdentity fails { PairingError } {
+    try {
+        wa_proto.ADVSignedDeviceIdentity.decode(data, proto.Options.standard())?
+    } catch {
+        _ => fail PairingError.Malformed { what: "account identity does not decode" },
+    }
+}
+
+/// Decodes an `ADVDeviceIdentity`, or `Malformed`.
+priv fn decode_device(data: [u8]) -> wa_proto.ADVDeviceIdentity fails { PairingError } {
+    try {
+        wa_proto.ADVDeviceIdentity.decode(data, proto.Options.standard())?
+    } catch {
+        _ => fail PairingError.Malformed { what: "device details do not decode" },
+    }
+}
+
+/// Checks the phone's `pair-success` and signs the device, as Baileys does. The phone's HMAC must
+/// match the QR secret, its account signature must verify under the account key, and then this
+/// device signs the account with its identity key. `random` seeds that XEdDSA signature.
+pub fn pair_success(stanza: wa_binary.Node, keys: PairingKeys, random: [u8; 64]) -> Paired fails { PairingError } {
+    let pair: wa_binary.Node = required_child(stanza, "pair-success")?
+    let identity_node: wa_binary.Node = required_child(pair, "device-identity")?
+    let device: wa_binary.Node = required_child(pair, "device")?
+
+    let identity_bytes: Vec<u8> = bytes_of(identity_node)
+    let signed_hmac: wa_proto.ADVSignedDeviceIdentityHMAC = decode_hmac(identity_bytes.view_of())?
+    let details: Vec<u8> = present(signed_hmac.details, "device identity has no details")?
+    let hmac: Vec<u8> = present(signed_hmac.hmac, "device identity has no HMAC")?
+
+    let hmac_prefix: Vec<u8> = if is_hosted(signed_hmac.account_type) { copy_bytes(HOSTED_SIG_PREFIX) } else { [] }
+    let hmac_input: Vec<u8> = cat2(hmac_prefix.view_of(), details.view_of())
+    if !std.crypto.hmac_sha256_verify(keys.adv_secret.view_of(), hmac_input.view_of(), hmac.view_of()) {
+        fail PairingError.AccountHmac
+    }
+
+    let signed: wa_proto.ADVSignedDeviceIdentity = decode_account(details.view_of())?
+    let device_details: Vec<u8> = present(signed.details, "account has no device details")?
+    let account_key: Vec<u8> = present(signed.account_signature_key, "account has no signature key")?
+    let account_sig: Vec<u8> = present(signed.account_signature, "account has no signature")?
+    let device_identity: wa_proto.ADVDeviceIdentity = decode_device(device_details.view_of())?
+
+    let account_prefix: Vec<u8> = if is_hosted(device_identity.device_type) { copy_bytes(HOSTED_SIG_PREFIX) } else { copy_bytes(ACCOUNT_SIG_PREFIX) }
+    let account_msg: Vec<u8> = cat3(account_prefix.view_of(), device_details.view_of(), keys.identity_public.view_of())
+    let account32: [u8; 32] = account_public(account_key.view_of())?
+    if !wa_signal.curve_verify(account32, account_msg.view_of(), account_sig.view_of()) {
+        fail PairingError.AccountSignature
+    }
+
+    let identity_private: [u8; 32] = raw_key(keys.identity_private.view_of(), "identity private key")?
+    let device_msg: Vec<u8> = cat3(DEVICE_SIG_PREFIX, device_details.view_of(), cat2(keys.identity_public.view_of(), account_key.view_of()).view_of())
+    let device_sig: [u8; 64] = wa_signal.curve_sign(identity_private, device_msg.view_of(), random)
+    let device_sig_bytes: Vec<u8> = copy_bytes(device_sig)
+
+    let key_index: u32 = match device_identity.key_index {
+        .Some(k) => k,
+        .None => fail PairingError.Malformed { what: "device identity has no key index" },
+    }
+
+    let full: wa_proto.ADVSignedDeviceIdentity = wa_proto.ADVSignedDeviceIdentity {
+        details: Option.Some(device_details.clone()),
+        account_signature_key: Option.Some(account_key.clone()),
+        account_signature: Option.Some(account_sig.clone()),
+        device_signature: Option.Some(device_sig_bytes.clone()),
+    }
+    let kept: Vec<u8> = wa_proto.ADVSignedDeviceIdentity.encode(full)
+
+    // Baileys sends the identity without the account key: the phone already has it.
+    let sent: wa_proto.ADVSignedDeviceIdentity = wa_proto.ADVSignedDeviceIdentity {
+        details: Option.Some(device_details.clone()),
+        account_signature_key: Option.None,
+        account_signature: Option.Some(account_sig),
+        device_signature: Option.Some(device_sig_bytes),
+    }
+    let reply_identity: Vec<u8> = wa_proto.ADVSignedDeviceIdentity.encode(sent)
+
+    let jid: str = get(device, "jid")
+    if jid.len() == 0 {
+        fail PairingError.Malformed { what: "device has no JID" }
+    }
+
+    let identity_key: Vec<u8> = copy_bytes(wa_signal.curve_public_to_wire(account32))
+    let reply: wa_binary.Node = element(
+        "iq",
+        [attr("to", SERVER), attr("type", "result"), attr("id", get(stanza, "id"))],
+        [element("pair-device-sign", [], [with_bytes("device-identity", [attr("key-index", "${key_index}")], reply_identity)])],
+    )
+
+    Paired {
+        account: kept,
+        jid: jid,
+        lid: get(device, "lid"),
+        platform: child_attr(pair, "platform", "name"),
+        identity_key: identity_key,
+        reply: reply,
+    }
+}

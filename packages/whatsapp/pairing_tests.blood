@@ -1,0 +1,204 @@
+/// Pairing against the values Baileys 7.3.0 gives for the same inputs (`baileys_vectors_tests.blood`).
+/// Baileys draws the XEdDSA nonce at random, so its device signature is checked by verification,
+/// never by bytes. Our own signature is checked the same way.
+namespace whatsapp;
+
+/// The pairing keys of the Baileys fixture.
+priv fn pairing_tests_keys() -> PairingKeys fails { std.Malformed } {
+    PairingKeys {
+        adv_secret: vector_bytes(BAILEYS_ADV_SECRET)?,
+        identity_public: vector_bytes(BAILEYS_IDENTITY_PUBLIC)?,
+        identity_private: vector_bytes(BAILEYS_IDENTITY_PRIVATE)?,
+    }
+}
+
+/// `n` copies of `b`.
+priv fn pairing_tests_fill(n: u64, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push(b)
+    }
+    out
+}
+
+/// An owned copy of `a`.
+priv fn pairing_tests_vec(a: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in a {
+        out.push(x)
+    }
+    out
+}
+
+/// `a` followed by `b`.
+priv fn pairing_tests_join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = pairing_tests_vec(a)
+    for x in b {
+        out.push(x)
+    }
+    out
+}
+
+/// The signal identity key the account record stores: the 0x05 type byte, then the key.
+priv fn pairing_tests_tagged(account: [u8]) -> Vec<u8> {
+    pairing_tests_join([5], account)
+}
+
+/// The message the device signs: `6, 1`, the account details, the identity key, the account key.
+priv fn pairing_tests_device_message(details: [u8], identity: [u8], account: [u8]) -> Vec<u8> {
+    pairing_tests_join(pairing_tests_join([6, 1], details).view_of(), pairing_tests_join(identity, account).view_of())
+}
+
+/// Whether `sig` is a valid signature by `identity` over the device message for `details`.
+priv fn pairing_tests_device_signed(details: [u8], identity: [u8], account: [u8], sig: [u8]) -> bool {
+    let msg: Vec<u8> = pairing_tests_device_message(details, identity, account)
+    wa_signal.curve_verify(identity, msg.view_of(), sig)
+}
+
+/// The `pair-success` the fixture phone sends, with `hmac` as its device identity.
+priv fn pairing_tests_stanza(hmac: Vec<u8>) -> wa_binary.Node {
+    element("iq", [attr("from", "s.whatsapp.net"), attr("type", "set"), attr("id", "PAIR-1")], [
+        element("pair-success", [], [
+            with_bytes("device-identity", [], hmac.clone()),
+            element("platform", [attr("name", BAILEYS_PLATFORM)], []),
+            element("device", [attr("jid", BAILEYS_ME_ID), attr("lid", BAILEYS_ME_LID)], []),
+        ]),
+    ])
+}
+
+/// The encoded `ADVSignedDeviceIdentityHMAC` for `details`, tagged with `tag`.
+priv fn pairing_tests_hmac_bytes(details: Vec<u8>, tag: Vec<u8>) -> Vec<u8> {
+    wa_proto.ADVSignedDeviceIdentityHMAC.encode(wa_proto.ADVSignedDeviceIdentityHMAC {
+        details: Option.Some(details.clone()),
+        hmac: Option.Some(tag.clone()),
+        account_type: Option.None,
+    })
+}
+
+test "QR text is the text Baileys builds for the same keys" {
+    let keys = pairing_tests_keys()?
+    let noise: Vec<u8> = vector_bytes(BAILEYS_NOISE_PUBLIC)?
+    let got: str = qr_text(BAILEYS_REF, noise.view_of(), keys.identity_public.view_of(), keys.adv_secret.view_of())
+    assert got == BAILEYS_QR
+}
+
+test "pair-success from the Baileys fixture phone is accepted" {
+    let hmac: Vec<u8> = vector_bytes(BAILEYS_PAIR_DEVICE_IDENTITY)?
+    let paired: Paired = pair_success(pairing_tests_stanza(hmac), pairing_tests_keys()?, [7; 64])?
+    assert paired.jid == BAILEYS_ME_ID
+    assert paired.lid == BAILEYS_ME_LID
+    assert paired.platform == BAILEYS_PLATFORM
+
+    let account: Vec<u8> = vector_bytes(BAILEYS_ACCOUNT_PUBLIC)?
+    assert std.bytes.eq(paired.identity_key.view_of(), pairing_tests_tagged(account.view_of()).view_of())
+}
+
+test "the account record keeps the phone's account and a device signature that verifies" {
+    let hmac: Vec<u8> = vector_bytes(BAILEYS_PAIR_DEVICE_IDENTITY)?
+    let keys = pairing_tests_keys()?
+    let paired: Paired = pair_success(pairing_tests_stanza(hmac), keys, [7; 64])?
+
+    // The inner details (`ADVDeviceIdentity`) are what the account and device signatures cover. The
+    // outer `BAILEYS_DETAILS` is the HMAC's payload, which only the HMAC covers.
+    let details: Vec<u8> = vector_bytes(BAILEYS_DEVICE_DETAILS)?
+    let account: Vec<u8> = vector_bytes(BAILEYS_ACCOUNT_PUBLIC)?
+    let account_sig: Vec<u8> = vector_bytes(BAILEYS_ACCOUNT_SIG)?
+    let kept: wa_proto.ADVSignedDeviceIdentity = wa_proto.ADVSignedDeviceIdentity.decode(paired.account.view_of(), proto.Options.standard())?
+    assert kept.details == .Some(details.clone())
+    assert kept.account_signature_key == .Some(account.clone())
+    assert kept.account_signature == .Some(account_sig.clone())
+    let own_sig: Vec<u8> = match kept.device_signature {
+        .Some(s) => s.clone(),
+        .None => [],
+    }
+    assert pairing_tests_device_signed(details.view_of(), keys.identity_public.view_of(), account.view_of(), own_sig.view_of())
+}
+
+test "the reply signs the device the way Baileys does, and its device signature verifies" {
+    let hmac: Vec<u8> = vector_bytes(BAILEYS_PAIR_DEVICE_IDENTITY)?
+    let keys = pairing_tests_keys()?
+    let paired: Paired = pair_success(pairing_tests_stanza(hmac), keys, [7; 64])?
+    let reply: wa_binary.Node = paired.reply
+
+    assert get(reply, "to") == BAILEYS_REPLY_TO
+    assert get(reply, "type") == BAILEYS_REPLY_TYPE
+    assert get(reply, "id") == BAILEYS_REPLY_ID
+
+    let signing: wa_binary.Node = required_child(reply, "pair-device-sign")?
+    let device: wa_binary.Node = required_child(signing, "device-identity")?
+    assert get(device, "key-index") == BAILEYS_KEY_INDEX
+    let sent_bytes: Vec<u8> = bytes_of(device)
+    let baileys_bytes: Vec<u8> = vector_bytes(BAILEYS_REPLY_DEVICE_IDENTITY)?
+    assert sent_bytes.len() == baileys_bytes.len()
+
+    let sent: wa_proto.ADVSignedDeviceIdentity = wa_proto.ADVSignedDeviceIdentity.decode(sent_bytes.view_of(), proto.Options.standard())?
+    let details: Vec<u8> = vector_bytes(BAILEYS_DEVICE_DETAILS)?
+    let account: Vec<u8> = vector_bytes(BAILEYS_ACCOUNT_PUBLIC)?
+    assert sent.details == .Some(details.clone())
+    assert sent.account_signature_key == .None
+    assert sent.account_signature == .Some(vector_bytes(BAILEYS_ACCOUNT_SIG)?)
+    let own_sig: Vec<u8> = match sent.device_signature {
+        .Some(s) => s.clone(),
+        .None => [],
+    }
+    assert own_sig.len() == 64
+    assert pairing_tests_device_signed(details.view_of(), keys.identity_public.view_of(), account.view_of(), own_sig.view_of())
+
+    let baileys: wa_proto.ADVSignedDeviceIdentity = wa_proto.ADVSignedDeviceIdentity.decode(baileys_bytes.view_of(), proto.Options.standard())?
+    let baileys_sig: Vec<u8> = match baileys.device_signature {
+        .Some(s) => s.clone(),
+        .None => [],
+    }
+    assert pairing_tests_device_signed(details.view_of(), keys.identity_public.view_of(), account.view_of(), baileys_sig.view_of())
+}
+
+test "an HMAC under a different secret is refused as a bad account HMAC" {
+    let details: Vec<u8> = vector_bytes(BAILEYS_DETAILS)?
+    let wrong_secret: Vec<u8> = pairing_tests_fill(32, 0x55u8)
+    let tag = std.crypto.hmac_sha256(wrong_secret.view_of(), details.view_of())
+    let stanza = pairing_tests_stanza(pairing_tests_hmac_bytes(details, pairing_tests_vec(tag)))
+    let refused: bool = try {
+        pair_success(stanza, pairing_tests_keys()?, [7; 64])?
+        false
+    } catch {
+        PairingError.AccountHmac => true,
+        e => fail e,
+    }
+    assert refused
+}
+
+test "a valid HMAC over a bad account signature is refused as a bad account signature" {
+    let account: Vec<u8> = vector_bytes(BAILEYS_ACCOUNT_PUBLIC)?
+    let account_sig: Vec<u8> = vector_bytes(BAILEYS_ACCOUNT_SIG)?
+    let flipped: Vec<u8> = pairing_tests_vec(account_sig.view_of())
+    flipped[5] = flipped[5] ^ 1u8
+    let details: Vec<u8> = wa_proto.ADVSignedDeviceIdentity.encode(wa_proto.ADVSignedDeviceIdentity {
+        details: Option.Some(vector_bytes(BAILEYS_DEVICE_DETAILS)?),
+        account_signature_key: Option.Some(account),
+        account_signature: Option.Some(flipped),
+        device_signature: Option.None,
+    })
+    let keys: PairingKeys = pairing_tests_keys()?
+    let tag = std.crypto.hmac_sha256(keys.adv_secret.view_of(), details.view_of())
+    let stanza = pairing_tests_stanza(pairing_tests_hmac_bytes(details, pairing_tests_vec(tag)))
+    let refused: bool = try {
+        pair_success(stanza, keys, [7; 64])?
+        false
+    } catch {
+        PairingError.AccountSignature => true,
+        e => fail e,
+    }
+    assert refused
+}
+
+test "a pair-success without a device identity is refused as malformed" {
+    let stanza = element("iq", [attr("id", "PAIR-2")], [element("pair-success", [], [])])
+    let refused: bool = try {
+        pair_success(stanza, pairing_tests_keys()?, [7; 64])?
+        false
+    } catch {
+        PairingError.Malformed { .. } => true,
+        e => fail e,
+    }
+    assert refused
+}

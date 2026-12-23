@@ -1,0 +1,92 @@
+/// The apply order: events to the sink, then state to the store, then replies. Each case checks what the
+/// store holds afterwards, so a step that runs too early or is skipped shows up.
+namespace whatsapp;
+
+/// A sink that takes nothing and fails. It stands for a connector that is down.
+priv layer InboundTestsDownSink: connector.Sink {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        fail connector.SinkError { message: "the sink is down" }
+    }
+}
+
+/// A sink that takes every event.
+priv layer InboundTestsUpSink: connector.Sink {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        events.len()
+    }
+}
+
+/// The credentials of one account. The pin comes from `own_jid`.
+priv fn inbound_tests_account(move jid: str) -> wa_store.Credentials fails { std.Malformed } {
+    let creds: wa_store.Credentials = session_tests_creds()?
+    creds.own_jid = jid
+    creds
+}
+
+/// An outcome with one event, one state change that stores `creds`, and two replies.
+priv fn inbound_tests_outcome(move creds: wa_store.Credentials) -> wa_inbound.Outcome {
+    let media: connector.Media = connector.Media {
+        chat_id: "1@s.whatsapp.net",
+        message_id: "M-1",
+        mime: "text/plain",
+        file_name: "",
+        data: [],
+    }
+    let events: Vec<connector.Event> = [connector.Event.Media(media)]
+    let replies: Vec<wa_binary.Node> = [
+        element("ack", [attr("id", "A-1")], []),
+        element("ack", [attr("id", "A-2")], []),
+    ]
+    wa_inbound.Outcome {
+        events: events,
+        changes: wa_store.Commit { credentials: Option.Some(creds) },
+        replies: replies,
+        media: [],
+        history: [],
+    }
+}
+
+test "a sink that fails stores no state and returns no replies" {
+    let creds: wa_store.Credentials = inbound_tests_account("1@s.whatsapp.net")?
+    provide { wa_store.Store.Memory, InboundTestsDownSink } {
+        let applied: Result<Applied, ApplyError> = inbound_apply(inbound_tests_outcome(creds))
+        match applied {
+            Result.Ok(_) => assert false,
+            Result.Err(e) => match e {
+                ApplyError.Sink { message: _ } => (),
+                ApplyError.Store { what: _ } => assert false,
+            },
+        }
+        assert wa_store.Store.credentials()?.is_none()
+    }
+}
+
+test "a store pinned to another account refuses the state, and returns no replies" {
+    let other: wa_store.Credentials = inbound_tests_account("2@s.whatsapp.net")?
+    let mine: wa_store.Credentials = inbound_tests_account("1@s.whatsapp.net")?
+    provide { wa_store.Store.Memory, InboundTestsUpSink } {
+        wa_store.Store.commit(wa_store.Commit { credentials: Option.Some(other) })?
+        let applied: Result<Applied, ApplyError> = inbound_apply(inbound_tests_outcome(mine))
+        match applied {
+            Result.Ok(_) => assert false,
+            Result.Err(e) => match e {
+                ApplyError.Store { what: _ } => (),
+                ApplyError.Sink { message: _ } => assert false,
+            },
+        }
+    }
+}
+
+test "a stored outcome returns its replies in order and leaves the state in the store" {
+    let creds: wa_store.Credentials = inbound_tests_account("1@s.whatsapp.net")?
+    provide { wa_store.Store.Memory, InboundTestsUpSink } {
+        let applied: Result<Applied, ApplyError> = inbound_apply(inbound_tests_outcome(creds))
+        match applied {
+            Result.Ok(done) => {
+                assert done.replies.len() == 2
+                assert wa_store.Store.credentials()?.is_some()
+            },
+            Result.Err(_) => assert false,
+        }
+    }
+}

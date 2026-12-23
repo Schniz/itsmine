@@ -1,0 +1,355 @@
+/// The session core against scripted stanzas: pairing, keepalive, login, pre-keys, offline catch-up,
+/// stream errors, acknowledgements, and the order in which it returns its actions.
+namespace whatsapp;
+
+priv fn session_tests_creds() -> wa_store.Credentials fails { std.Malformed } {
+    wa_store.Credentials {
+        noise_public: vector_bytes(BAILEYS_NOISE_PUBLIC)?,
+        noise_private: vector_bytes(BAILEYS_NOISE_PRIVATE)?,
+        identity_public: vector_bytes(BAILEYS_IDENTITY_PUBLIC)?,
+        identity_private: vector_bytes(BAILEYS_IDENTITY_PRIVATE)?,
+        signed_prekey_id: 1u32,
+        signed_prekey_public: vector_bytes(BAILEYS_SKEY_PUBLIC)?,
+        signed_prekey_private: vector_bytes(BAILEYS_SKEY_PRIVATE)?,
+        signed_prekey_signature: vector_bytes(BAILEYS_SKEY_SIG)?,
+        registration_id: 4242u32,
+        adv_secret: vector_bytes(BAILEYS_ADV_SECRET)?,
+        next_prekey_id: 1u32,
+        first_unuploaded_prekey_id: 1u32,
+        platform: "",
+        account_identity: [],
+        routing_info: [],
+        own_jid: "",
+        own_lid: "",
+    }
+}
+
+priv fn session_tests_zeros() -> [u8; 64] {
+    [0; 64]
+}
+
+/// Every stanza the session sent, in order.
+priv fn session_tests_sends(acts: Vec<Action>) -> Vec<wa_binary.Node> {
+    let out: Vec<wa_binary.Node> = []
+    for a in acts {
+        match a {
+            Action.Send(n) => out.push(n.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// The status codes of every `Stop`, in order.
+priv fn session_tests_stops(acts: Vec<Action>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in acts {
+        match a {
+            Action.Stop(c) => out.push(c),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// The QR texts the session showed, in order.
+priv fn session_tests_qrs(acts: Vec<Action>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in acts {
+        match a {
+            Action.ShowQr(q) => out.push(q.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// The commits the session asked the store for, in order.
+priv fn session_tests_saves(acts: Vec<Action>) -> Vec<wa_store.Commit> {
+    let out: Vec<wa_store.Commit> = []
+    for a in acts {
+        match a {
+            Action.Save(c) => out.push(c.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// The pre-key counts of every `MakePreKeys`, in order.
+priv fn session_tests_makes(acts: Vec<Action>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in acts {
+        match a {
+            Action.MakePreKeys { first: f, count: c } => out.push(c),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// How many messages the session handed to `wa_inbound`.
+priv fn session_tests_messages(acts: Vec<Action>) -> u64 {
+    let n: u64 = 0
+    for a in acts {
+        match a {
+            Action.Message(m) => n += 1,
+            _ => (),
+        }
+    }
+    n
+}
+
+/// The tag, and the `id` and `class` attributes, of the first stanza of `acts`, joined as text.
+priv fn session_tests_first_send_text(acts: Vec<Action>) -> str {
+    let sends: Vec<wa_binary.Node> = session_tests_sends(acts)
+    if sends.len() == 0 {
+        return ""
+    }
+    let n: wa_binary.Node = sends[0].clone()
+    "${n.tag}|${get(n, "id")}|${get(n, "class")}|${get(n, "type")}"
+}
+
+/// A stanza the server sends that the session has no use for. Its only job is to show that the
+/// server is alive, which resets the keepalive clock.
+priv fn session_tests_alive(mut s: Session, now_ms: u64) -> Vec<Action> {
+    let reply: wa_binary.Node = element("iq", [attr("type", "result"), attr("id", "unknown-answer")], [])
+    Session.on_stanza(mut s, reply, now_ms, session_tests_zeros())
+}
+
+/// A pairing request that carries two refs.
+priv fn session_tests_pair_device(first: str, second: str) -> wa_binary.Node {
+    element("iq", [attr("from", "s.whatsapp.net"), attr("type", "set"), attr("id", "PD-1"), attr("xmlns", "md")], [
+        element("pair-device", [], [
+            with_bytes("ref", [], std.bytes.of_str(first)),
+            with_bytes("ref", [], std.bytes.of_str(second)),
+        ]),
+    ])
+}
+
+test "pairing answers the request, shows the first ref, rotates after 60 s, and stops when the refs run out" {
+    let s = Session.start(session_tests_creds()?, 1000)
+    let creds: wa_store.Credentials = session_tests_creds()?
+    let first: Vec<Action> = Session.on_stanza(mut s, session_tests_pair_device("ref-one", "ref-two"), 1000, session_tests_zeros())
+    let sends: Vec<wa_binary.Node> = session_tests_sends(first)
+    assert sends.len() == 1
+    assert get(sends[0].clone(), "id") == "PD-1"
+    assert get(sends[0].clone(), "type") == "result"
+    let shown: Vec<str> = session_tests_qrs(first)
+    assert shown.len() == 1
+    assert shown[0] == qr_text("ref-one", creds.noise_public.view_of(), creds.identity_public.view_of(), creds.adv_secret.view_of())
+
+    let _at_60: Vec<Action> = session_tests_alive(mut s, 60000)
+    let early: Vec<Action> = Session.on_tick(mut s, 60999)
+    assert session_tests_qrs(early).len() == 0
+    let rotated: Vec<Action> = Session.on_tick(mut s, 61000)
+    let next: Vec<str> = session_tests_qrs(rotated)
+    assert next.len() == 1
+    assert next[0] == qr_text("ref-two", creds.noise_public.view_of(), creds.identity_public.view_of(), creds.adv_secret.view_of())
+
+    let _ = session_tests_alive(mut s, 81000)
+    let spent: Vec<Action> = Session.on_tick(mut s, 81000)
+    assert session_tests_stops(spent)[0] == STATUS_TIMED_OUT
+}
+
+test "a server ping is answered with a result to its sender" {
+    let s = Session.start(session_tests_creds()?, 0)
+    let ping: wa_binary.Node = element("iq", [attr("from", "s.whatsapp.net"), attr("type", "get"), attr("id", "P-9"), attr("xmlns", "urn:xmpp:ping")], [])
+    let sends: Vec<wa_binary.Node> = session_tests_sends(Session.on_stanza(mut s, ping, 10, session_tests_zeros()))
+    assert sends.len() == 1
+    assert sends[0].tag == "iq"
+    assert get(sends[0].clone(), "type") == "result"
+    assert get(sends[0].clone(), "id") == "P-9"
+    assert get(sends[0].clone(), "to") == "s.whatsapp.net"
+}
+
+test "keepalive pings every 30 s and ends the link after 35 s of silence" {
+    let s = Session.start(session_tests_creds()?, 0)
+    let pings: Vec<wa_binary.Node> = session_tests_sends(Session.on_tick(mut s, 30000))
+    assert pings.len() == 1
+    assert get(pings[0].clone(), "xmlns") == "w:p"
+    assert session_tests_stops(Session.on_tick(mut s, 34999)).len() == 0
+    assert session_tests_stops(Session.on_tick(mut s, 35000))[0] == STATUS_CONNECTION_LOST
+}
+
+test "login asks for pre-keys and media hosts, sets the link passive and active, and sends unified session" {
+    let s = Session.start(session_tests_creds()?, 2000)
+    let success: wa_binary.Node = element("success", [attr("t", "1700000000"), attr("lid", "123456789012345:3@lid")], [])
+    let actions: Vec<Action> = Session.on_stanza(mut s, success, 2000, session_tests_zeros())
+    let saves: Vec<wa_store.Commit> = session_tests_saves(actions)
+    assert saves.len() == 1
+    let sent: Vec<wa_binary.Node> = session_tests_sends(actions)
+    assert sent.len() == 4
+    assert get(sent[0].clone(), "xmlns") == "encrypt"
+    assert get(sent[1].clone(), "xmlns") == "w:m"
+    assert get(sent[2].clone(), "xmlns") == "passive"
+    assert sent[3].tag == "ib"
+}
+
+test "a pre-key count at or below five asks for 812 keys from the first unuploaded ID" {
+    let s = Session.start(session_tests_creds()?, 2000)
+    let _ = Session.on_stanza(mut s, element("success", [attr("t", "1700000000")], []), 2000, session_tests_zeros())
+    let count_answer: wa_binary.Node = element("iq", [attr("type", "result"), attr("id", "1")], [element("count", [attr("value", "3")], [])])
+    let low: Vec<u64> = session_tests_makes(Session.on_stanza(mut s, count_answer, 2100, session_tests_zeros()))
+    assert low.len() == 1
+    assert low[0] == INITIAL_PREKEY_COUNT
+}
+
+test "a pre-key count above five asks for nothing" {
+    let s = Session.start(session_tests_creds()?, 2000)
+    let _ = Session.on_stanza(mut s, element("success", [attr("t", "1700000000")], []), 2000, session_tests_zeros())
+    let count_answer: wa_binary.Node = element("iq", [attr("type", "result"), attr("id", "1")], [element("count", [attr("value", "812")], [])])
+    assert session_tests_makes(Session.on_stanza(mut s, count_answer, 2100, session_tests_zeros())).len() == 0
+}
+
+test "an upload is saved before it is sent, and its answer advances the first unuploaded ID" {
+    let s = Session.start(session_tests_creds()?, 2000)
+    let keys: Vec<wa_store.PreKey> = prekeys_from(1u32, 2u64, [9u8; 64])?
+    let begun: Vec<Action> = Session.begin_upload(mut s, 1u32, keys)
+    assert begun.len() == 2
+    match begun[0].clone() {
+        Action.Save(c) => assert c.prekeys.len() == 2,
+        _ => assert false,
+    }
+    assert session_tests_first_send_text(begun).len() > 0
+    let answer: wa_binary.Node = element("iq", [attr("type", "result"), attr("id", "1")], [])
+    let saves: Vec<wa_store.Commit> = session_tests_saves(Session.on_stanza(mut s, answer, 2100, session_tests_zeros()))
+    assert saves.len() == 1
+    match saves[0].credentials.clone() {
+        Option.Some(c) => assert c.first_unuploaded_prekey_id == 3u32,
+        Option.None => assert false,
+    }
+}
+
+test "offline catch-up asks for a batch on the preview, again after 100 ms of quiet, and stops at the end marker" {
+    let s = Session.start(session_tests_creds()?, 0)
+    let preview: wa_binary.Node = element("ib", [], [element("offline_preview", [attr("count", "250")], [])])
+    let asked: Vec<wa_binary.Node> = session_tests_sends(Session.on_stanza(mut s, preview, 1000, session_tests_zeros()))
+    assert asked.len() == 1
+    assert asked[0].tag == "ib"
+
+    let item: wa_binary.Node = element("message", [attr("id", "M-1"), attr("from", "1@s.whatsapp.net"), attr("offline", "1")], [])
+    let handled: u64 = session_tests_messages(Session.on_stanza(mut s, item, 1100, session_tests_zeros()))
+    assert handled == 1
+    assert session_tests_sends(Session.on_tick(mut s, 1150)).len() == 0
+    assert session_tests_sends(Session.on_tick(mut s, 1200)).len() == 1
+
+    let done: wa_binary.Node = element("ib", [], [element("offline", [attr("count", "1")], [])])
+    let _ = Session.on_stanza(mut s, done, 1300, session_tests_zeros())
+    let late: wa_binary.Node = element("message", [attr("id", "M-2"), attr("from", "1@s.whatsapp.net"), attr("offline", "1")], [])
+    let _ = Session.on_stanza(mut s, late, 1400, session_tests_zeros())
+    assert session_tests_sends(Session.on_tick(mut s, 1600)).len() == 0
+}
+
+test "stream errors and failures end the link with the status Baileys gives" {
+    let s = Session.start(session_tests_creds()?, 0)
+    let restart: wa_binary.Node = element("stream:error", [attr("code", "515")], [])
+    assert session_tests_stops(Session.on_stanza(mut s, restart, 10, session_tests_zeros()))[0] == STATUS_RESTART_REQUIRED
+    let replaced: wa_binary.Node = element("stream:error", [], [element("conflict", [attr("type", "replaced")], [])])
+    assert session_tests_stops(Session.on_stanza(mut s, replaced, 10, session_tests_zeros()))[0] == STATUS_CONNECTION_REPLACED
+    let removed: wa_binary.Node = element("stream:error", [attr("code", "516")], [])
+    assert session_tests_stops(Session.on_stanza(mut s, removed, 10, session_tests_zeros()))[0] == STATUS_LOGGED_OUT
+    let bare: wa_binary.Node = element("stream:error", [], [])
+    assert session_tests_stops(Session.on_stanza(mut s, bare, 10, session_tests_zeros()))[0] == STATUS_CONNECTION_LOST
+    let forbidden: wa_binary.Node = element("failure", [attr("reason", "403")], [])
+    assert session_tests_stops(Session.on_stanza(mut s, forbidden, 10, session_tests_zeros()))[0] == STATUS_FORBIDDEN
+    let downgrade: wa_binary.Node = element("ib", [], [element("downgrade_webclient", [], [])])
+    assert session_tests_stops(Session.on_stanza(mut s, downgrade, 10, session_tests_zeros()))[0] == STATUS_MULTIDEVICE_MISMATCH
+}
+
+test "notifications, receipts and calls are acknowledged with their own class" {
+    let s = Session.start(session_tests_creds()?, 0)
+    let note: wa_binary.Node = element("notification", [attr("id", "N-1"), attr("from", "s.whatsapp.net"), attr("type", "encrypt")], [])
+    // Baileys' `buildAckStanza` echoes `type` when the stanza has one.
+    assert session_tests_first_send_text(Session.on_stanza(mut s, note, 10, session_tests_zeros())) == "ack|N-1|notification|encrypt"
+    let receipt: wa_binary.Node = element("receipt", [attr("id", "R-1"), attr("from", "1@s.whatsapp.net")], [])
+    assert session_tests_first_send_text(Session.on_stanza(mut s, receipt, 10, session_tests_zeros())) == "ack|R-1|receipt|"
+}
+
+test "a companion refresh before pairing rotates the ADV secret and draws the QR again" {
+    let s = Session.start(session_tests_creds()?, 0)
+    let before: Vec<Action> = Session.on_stanza(mut s, session_tests_pair_device("ref-one", "ref-two"), 0, session_tests_zeros())
+    let old_qr: str = session_tests_qrs(before)[0]
+    let refresh: wa_binary.Node = element("notification", [attr("id", "N-2"), attr("type", "companion_reg_refresh")], [element("companion_reg_refresh", [], [])])
+    let rnd: [u8; 64] = [0; 64]
+    rnd[0] = 77u8
+    let after: Vec<Action> = Session.on_stanza(mut s, refresh, 10, rnd)
+    let saves: Vec<wa_store.Commit> = session_tests_saves(after)
+    assert saves.len() == 1
+    let redrawn: Vec<str> = session_tests_qrs(after)
+    assert redrawn.len() == 1
+    assert redrawn[0] != old_qr
+}
+
+test "a pair-success is saved before its reply is sent, and it names the account" {
+    let s = Session.start(session_tests_creds()?, 0)
+    let hmac: Vec<u8> = vector_bytes(BAILEYS_PAIR_DEVICE_IDENTITY)?
+    let actions: Vec<Action> = Session.on_stanza(mut s, pairing_tests_stanza(hmac), 1000, [7; 64])
+    match actions[0].clone() {
+        Action.Save(c) => {
+            assert c.identities.len() == 1
+            match c.credentials.clone() {
+                Option.Some(creds) => assert creds.own_jid == BAILEYS_ME_ID,
+                Option.None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let sent: Vec<wa_binary.Node> = session_tests_sends(actions)
+    assert sent.len() >= 1
+    assert get(sent[0].clone(), "id") == "PAIR-1"
+    assert get(sent[0].clone(), "type") == "result"
+}
+
+test "edge routing is saved, so the next dial can use it" {
+    let s = Session.start(session_tests_creds()?, 0)
+    let routing: Vec<u8> = [1, 2, 3, 4]
+    let edge: wa_binary.Node = element("ib", [], [element("edge_routing", [], [with_bytes("routing_info", [], routing.clone())])])
+    let saves: Vec<wa_store.Commit> = session_tests_saves(Session.on_stanza(mut s, edge, 10, session_tests_zeros()))
+    assert saves.len() == 1
+    match saves[0].credentials.clone() {
+        Option.Some(c) => assert std.bytes.eq(c.routing_info.view_of(), routing.view_of()),
+        Option.None => assert false,
+    }
+}
+
+/// A session that has logged in. Its `media_conn` query is pending under the ID "2", because the
+/// pre-key count query took "1".
+priv fn session_tests_logged_in() -> Session fails { std.Malformed } {
+    let s = Session.start(session_tests_creds()?, 2000)
+    let _ = Session.on_stanza(mut s, element("success", [attr("t", "1700000000")], []), 2000, session_tests_zeros())
+    s
+}
+
+/// The answer to the `media_conn` query, with one host and the given `ttl`.
+priv fn session_tests_media_answer(ttl: str) -> wa_binary.Node {
+    element("iq", [attr("type", "result"), attr("id", "2")], [
+        element("media_conn", [attr("auth", "token"), attr("ttl", ttl)], [
+            element("host", [attr("hostname", "media.example")], []),
+        ]),
+    ])
+}
+
+test "a server clock within the bound sets the offset, and one past it is ignored" {
+    let s = Session.start(session_tests_creds()?, 2000)
+    let _ = Session.on_stanza(mut s, element("success", [attr("t", "1700000000")], []), 2000, session_tests_zeros())
+    assert s.server_offset_ms == 1699999998000
+    let at_u64_max = Session.start(session_tests_creds()?, 2000)
+    let _ = Session.on_stanza(mut at_u64_max, element("success", [attr("t", "18446744073709551615")], []), 2000, session_tests_zeros())
+    assert at_u64_max.server_offset_ms == 0
+    let past_bound = Session.start(session_tests_creds()?, 2000)
+    let _ = Session.on_stanza(mut past_bound, element("success", [attr("t", "99999999999999")], []), 2000, session_tests_zeros())
+    assert past_bound.server_offset_ms == 0
+}
+
+test "a media host lasts as long as its ttl" {
+    let s = session_tests_logged_in()?
+    let _ = Session.on_stanza(mut s, session_tests_media_answer("3600"), 2100, session_tests_zeros())
+    assert s.media_expires_ms == 2100 + 3600000
+}
+
+test "a media host ttl past a week is cut to a week, so the expiry cannot overflow" {
+    let s = session_tests_logged_in()?
+    let _ = Session.on_stanza(mut s, session_tests_media_answer("18446744073709551615"), 2100, session_tests_zeros())
+    assert s.media_expires_ms == 2100 + MEDIA_TTL_MAX_S * 1000u64
+}

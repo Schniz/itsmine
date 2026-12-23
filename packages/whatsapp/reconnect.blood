@@ -1,0 +1,55 @@
+/// What the client does when a link stops with a status code: dial again, pair again, or stop.
+/// Pure: the caller keeps the counts and supplies the jitter.
+namespace whatsapp;
+
+/// The decision after a link stops.
+@derive(Eq, Show, Copy)
+pub enum Next {
+    /// Dial again after `after_ms`.
+    Redial { after_ms: u64 },
+    /// The device was logged out. Its keys go, the account pin stays, and the device pairs again.
+    PairAgain,
+    /// The server refused for good, with this status.
+    Refused { code: u64 },
+}
+
+/// The wait before a redial after `failures` failed links in a row, plus `jitter_ms` (0 to 249).
+/// It starts at 1 s, doubles, and stops at 30 s.
+pub fn backoff_ms(failures: u64, jitter_ms: u64) -> u64 {
+    let base: u64 = if failures == 0 {
+        1000
+    } else if failures == 1 {
+        2000
+    } else if failures == 2 {
+        4000
+    } else if failures == 3 {
+        8000
+    } else if failures == 4 {
+        16000
+    } else {
+        30000
+    }
+    base + jitter_ms
+}
+
+/// What to do after a link stopped with `code`. `restarts` counts the 515s in a row before this
+/// one, and `failures` counts the other failed links in a row.
+pub fn decide(code: u64, restarts: u64, failures: u64, jitter_ms: u64) -> Next {
+    if code == STATUS_RESTART_REQUIRED {
+        // The server asked for a restart: at once the first time, backed off if it keeps asking.
+        if restarts == 0 {
+            return Next.Redial { after_ms: 0 }
+        }
+        return Next.Redial { after_ms: backoff_ms(restarts - 1, jitter_ms) }
+    }
+    if code == STATUS_LOGGED_OUT {
+        return Next.PairAgain
+    }
+    if code == STATUS_FORBIDDEN || code == STATUS_CONNECTION_REPLACED || code == STATUS_MULTIDEVICE_MISMATCH {
+        return Next.Refused { code: code }
+    }
+    if code == STATUS_TIMED_OUT {
+        return Next.Redial { after_ms: QR_PAUSE_MS }
+    }
+    Next.Redial { after_ms: backoff_ms(failures, jitter_ms) }
+}

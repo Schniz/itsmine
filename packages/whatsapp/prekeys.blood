@@ -1,0 +1,54 @@
+/// One-time pre-keys: making them, the `iq` that uploads them, and reading how many the server holds.
+namespace whatsapp;
+
+/// The highest pre-key ID the wire format carries (3 bytes).
+pub const PREKEY_ID_MAX: u64 = 16777215
+
+/// `count` one-time pre-keys from ID `first`, made from `random` (32 bytes per key). Pure.
+pub fn prekeys_from(first: u32, count: u64, random: [u8]) -> Vec<wa_store.PreKey> fails { IdentityError } {
+    if random.len() < count * 32 || first.to_u64() + count > PREKEY_ID_MAX {
+        fail IdentityError.ShortRandom
+    }
+    let out: Vec<wa_store.PreKey> = []
+    for i in 0..count {
+        let start: u64 = i * 32
+        let key: wa_signal.CurveKeyPair = wa_signal.signal_one_time_pre_key_from_random(arr32(random[start..start + 32])?)
+        out.push(wa_store.PreKey {
+            id: first + i.to_u32(),
+            public_key: copy_bytes(key.public),
+            private_key: copy_bytes(key.private),
+        })
+    }
+    out
+}
+
+/// The `iq` that uploads `keys` and the signed pre-key, as Baileys' `getNextPreKeysNode` builds it.
+pub fn upload_stanza(id: str, creds: wa_store.Credentials, keys: [wa_store.PreKey]) -> wa_binary.Node {
+    let list: Vec<wa_binary.Node> = []
+    for k in keys {
+        list.push(element("key", [], [
+            with_bytes("id", [], be_bytes(k.id.to_u64(), 3)),
+            with_bytes("value", [], copy_bytes(k.public_key.view_of())),
+        ]))
+    }
+    iq(SERVER, id, IqType.Set, "encrypt", [
+        with_bytes("registration", [], be_bytes(creds.registration_id.to_u64(), 4)),
+        with_bytes("type", [], copy_bytes(KEY_BUNDLE_TYPE)),
+        with_bytes("identity", [], copy_bytes(creds.identity_public.view_of())),
+        element("list", [], list),
+        element("skey", [], [
+            with_bytes("id", [], be_bytes(creds.signed_prekey_id.to_u64(), 3)),
+            with_bytes("value", [], copy_bytes(creds.signed_prekey_public.view_of())),
+            with_bytes("signature", [], copy_bytes(creds.signed_prekey_signature.view_of())),
+        ]),
+    ])
+}
+
+/// How many pre-keys the server holds, from its `count` answer. `None` when the answer has no
+/// count, or the count is not a number.
+pub fn prekey_count_of(answer: wa_binary.Node) -> Option<u64> {
+    match child_of(answer, "count") {
+        .Some(c) => try { Option.Some(std.num.parse_u64(get(c, "value"))?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None },
+        .None => Option.None,
+    }
+}

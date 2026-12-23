@@ -1,1 +1,188 @@
+/// The receive-only WhatsApp Web client. `run` links one device and keeps it linked until the scope it runs
+/// in is cancelled. Messages and media go to the connector's sink. Keys and sessions go to the store.
+///
+/// The client never sends a user message. It answers the protocol: pairing, keepalive, pre-keys,
+/// acknowledgements and receipts.
 namespace whatsapp;
+
+/// What `run` needs to start one connector.
+pub struct Options {
+    /// The connector's name, for the logs and the pairing label.
+    pub name: str,
+    /// The SQLite file that keeps this device's keys and state. Created on first use. The file pins to the
+    /// first account that pairs with it.
+    pub session_path: str,
+}
+
+/// Why `run` ended on its own. A cancelled run returns without an error.
+@derive(Eq, Show)
+pub enum Error {
+    /// The file belongs to another account. Nothing was written.
+    AccountMismatch,
+    /// The server refused for good, with this status.
+    Refused { code: u64 },
+    /// The store failed in a way that retrying does not fix. `step` names the rule or the call, never a value.
+    Store { step: str },
+    /// The device could not be set up: its keys or its randomness failed. `what` names the step.
+    Setup { what: str },
+}
+
+/// Runs the connector until the scope it runs in is cancelled, then returns without an error. It fails only
+/// for the conditions in `Error`. Connections that drop are dialed again with capped, jittered backoff.
+pub fn run(options: Options) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let name: str = options.name.clone()
+    let path: str = options.session_path.clone()
+    scope {
+        let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+        try {
+            provide { wa_store.Store.Sqlite(path), Ipv4Lookup, http.Client.Live } {
+                run_links(name, cancel)?
+            }
+        } catch {
+            wa_store.StoreError.AccountMismatch => fail Error.AccountMismatch,
+            wa_store.StoreError.Invalid { what } => fail Error.Store { step: what },
+            wa_store.StoreError.Storage { step } => fail Error.Store { step: step },
+            _ => ?,
+        }
+    }
+}
+
+/// The dial loop. Reads the device's keys, dials, and decides from how the link ended.
+priv fn run_links(name: str, cancel: std.tasks.CancelToken) -> () needs { connector.Sink, wa_store.Store, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    ensure_device()?
+    let restarts: u64 = 0
+    let failures: u64 = 0
+    loop {
+        if cancel.is_cancelled() {
+            return
+        }
+        let creds: wa_store.Credentials = current_device()?
+        let end: LinkEnd = link_once(name, creds, cancel)
+        match move end {
+            LinkEnd.Cancelled => return,
+            LinkEnd.Fatal { error } => fail error,
+            LinkEnd.Stopped { code, reached } => {
+                if cancel.is_cancelled() {
+                    return
+                }
+                let jitter: u64 = jitter_ms()
+                let next: Next = decide(code, restarts, failures, jitter)
+                restarts = if code == STATUS_RESTART_REQUIRED { restarts + 1u64 } else { 0u64 }
+                failures = if reached { 0u64 } else if code == STATUS_RESTART_REQUIRED { failures } else { failures + 1u64 }
+                match move next {
+                    Next.Redial { after_ms } => {
+                        std.sys.Stdio.eprintln("whatsapp ${name}: the link ended with status ${code}; dialing again in ${after_ms} ms")
+                        sleep_checked(after_ms, cancel)
+                    },
+                    Next.PairAgain => {
+                        std.sys.Stdio.eprintln("whatsapp ${name}: the device was logged out; pairing again")
+                        reset_device()?
+                        restarts = 0u64
+                        failures = 0u64
+                    },
+                    Next.Refused { code: refused } => fail Error.Refused { code: refused },
+                }
+            },
+        }
+    }
+}
+
+/// Makes the device's keys when the file has none, and saves them before the first dial. The keys must
+/// survive restarts: the pairing code and the pairing depend on them.
+priv fn ensure_device() -> () needs { wa_store.Store, std.sys.Random } fails { Error } {
+    let stored: Result<Option<wa_store.Credentials>, wa_store.StoreError> = try wa_store.Store.credentials()
+    let present: bool = match move stored {
+        Result.Err(e) => fail store_error(e),
+        Result.Ok(found) => found.is_some(),
+    }
+    if !present {
+        make_device()?
+    }
+}
+
+/// The device's keys. `ensure_device` made them before the loop, and a reset makes them again.
+priv fn current_device() -> wa_store.Credentials needs { wa_store.Store } fails { Error } {
+    let stored: Result<Option<wa_store.Credentials>, wa_store.StoreError> = try wa_store.Store.credentials()
+    match move stored {
+        Result.Err(e) => fail store_error(e),
+        Result.Ok(found) => match move found {
+            Option.Some(c) => c,
+            Option.None => fail Error.Setup { what: "the keys are missing" },
+        },
+    }
+}
+
+/// Draws fresh keys and saves them. Used before the first dial, and after a logout.
+priv fn make_device() -> () needs { wa_store.Store, std.sys.Random } fails { Error } {
+    let drawn: Draws = try { draw()? } catch { _ => fail Error.Setup { what: "the keys could not be drawn" } }
+    let creds: wa_store.Credentials = credentials_from(drawn)
+    let saved: Result<(), wa_store.StoreError> = try wa_store.Store.commit(wa_store.Commit { credentials: Option.Some(creds) })
+    match move saved {
+        Result.Err(e) => fail store_error(e),
+        Result.Ok(_) => (),
+    }
+}
+
+/// After a logout: the keys and the Signal state go, the account pin stays, and new keys are drawn.
+priv fn reset_device() -> () needs { wa_store.Store, std.sys.Random } fails { Error } {
+    let reset: Result<(), wa_store.StoreError> = try wa_store.Store.reset_after_logout()
+    match move reset {
+        Result.Err(e) => fail store_error(e),
+        Result.Ok(_) => (),
+    }
+    make_device()?
+}
+
+/// The run's error for a store failure. Only the account pin is a refusal of the account. The other
+/// failures name their step.
+priv fn store_error(move e: wa_store.StoreError) -> Error {
+    match move e {
+        wa_store.StoreError.AccountMismatch => Error.AccountMismatch,
+        wa_store.StoreError.Invalid { what } => Error.Store { step: what },
+        wa_store.StoreError.Storage { step } => Error.Store { step: step },
+    }
+}
+
+/// A random wait of 0 to 249 ms, added to every backoff so that many connectors do not dial at once. It is 0
+/// when the randomness fails.
+priv fn jitter_ms() -> u64 needs { std.sys.Random } {
+    let raw: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(1)
+    match move raw {
+        Result.Ok(b) => b[0].to_u64() % 250u64,
+        Result.Err(_) => 0u64,
+    }
+}
+
+/// Sleeps for `ms`, in slices, and stops early when the run is cancelled.
+priv fn sleep_checked(ms: u64, cancel: std.tasks.CancelToken) -> () needs { std.sys.Clock, std.tasks.Tasks } {
+    let left: u64 = ms
+    loop {
+        if left == 0u64 || cancel.is_cancelled() {
+            return
+        }
+        let step: u64 = if left < SLEEP_SLICE_MS { left } else { SLEEP_SLICE_MS }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left = left - step
+    }
+}
+
+/// The resolver the links use. Names resolve through `std.sys.Dns`, and only IPv4 addresses are kept, because
+/// the dialer is IPv4 only. A host with no IPv4 address fails `NoAddress`.
+priv layer Ipv4Lookup: http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if !host.contains(":") && http.parse_ip(host).is_some() {
+            return [host.clone()]
+        }
+        let all: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => fail http.FetchError.NoAddress { host: host.clone() } }
+        let v4: Vec<str> = []
+        for a in all {
+            if !a.contains(":") {
+                v4.push(a.clone())
+            }
+        }
+        if v4.len() == 0 {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+        v4
+    }
+}

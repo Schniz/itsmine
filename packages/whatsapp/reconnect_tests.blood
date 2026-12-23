@@ -1,0 +1,29 @@
+/// What the client does after a link stops with each status. These are Baileys' rules, as the module states
+/// them: a 515 restarts, a logout pairs again, a refusal ends the run, and other failures back off.
+namespace whatsapp;
+
+test "a restart is dialed at once the first time, then backs off" {
+    assert decide(STATUS_RESTART_REQUIRED, 0, 0, 0) == Next.Redial { after_ms: 0 }
+    assert decide(STATUS_RESTART_REQUIRED, 1, 0, 0) == Next.Redial { after_ms: 1000 }
+    assert decide(STATUS_RESTART_REQUIRED, 3, 0, 0) == Next.Redial { after_ms: 4000 }
+}
+
+test "a logout pairs again" {
+    assert decide(STATUS_LOGGED_OUT, 0, 0, 0) == Next.PairAgain
+}
+
+test "a refusal ends the run with its status" {
+    assert decide(STATUS_FORBIDDEN, 0, 0, 0) == Next.Refused { code: 403 }
+    assert decide(STATUS_CONNECTION_REPLACED, 0, 0, 0) == Next.Refused { code: 440 }
+    assert decide(STATUS_MULTIDEVICE_MISMATCH, 0, 0, 0) == Next.Refused { code: 411 }
+}
+
+test "a QR that nobody scanned waits the pause before dialing again" {
+    assert decide(STATUS_TIMED_OUT, 0, 0, 0) == Next.Redial { after_ms: QR_PAUSE_MS }
+}
+
+test "other failures back off, with jitter on top, and stop growing at 30 s" {
+    assert decide(STATUS_CONNECTION_LOST, 0, 0, 7) == Next.Redial { after_ms: 1007 }
+    assert decide(STATUS_CONNECTION_LOST, 0, 1, 0) == Next.Redial { after_ms: 2000 }
+    assert decide(STATUS_CONNECTION_LOST, 0, 9, 249) == Next.Redial { after_ms: 30249 }
+}

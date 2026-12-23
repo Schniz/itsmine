@@ -1,0 +1,40 @@
+/// The pieces of the link that do not touch the socket: the URL it dials and the bytes it sends first.
+namespace whatsapp;
+
+test "without routing the link dials the default endpoint" {
+    assert link_url([]) == WS_URL
+}
+
+test "routing goes in the ED query, as unpadded base64url" {
+    assert link_url([255u8, 254u8]) == "wss://web.whatsapp.com/ws/chat?ED=__4"
+}
+
+test "without routing the link starts with the connection header alone" {
+    let intro: Vec<u8> = link_intro([])?
+    let plain: Vec<u8> = wa_noise.intro_plain()
+    assert std.bytes.eq(intro.view_of(), plain.view_of())
+}
+
+test "with routing the link starts with the ED pre-intro" {
+    let intro: Vec<u8> = link_intro([1u8, 2u8, 3u8])?
+    assert intro[0] == 69u8
+    assert intro[1] == 68u8
+}
+
+test "a stop during a cancelled run ends as cancelled, and a fatal end stays fatal" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+            let before: LinkEnd = link_end_or_cancel(LinkEnd.Stopped { code: STATUS_CONNECTION_LOST, reached: true }, cancel)
+            match before {
+                LinkEnd.Stopped { code, reached } => assert code == STATUS_CONNECTION_LOST && reached,
+                _ => assert false,
+            }
+            std.tasks.CancelToken.cancel(cancel)
+            let after: LinkEnd = link_end_or_cancel(LinkEnd.Stopped { code: STATUS_CONNECTION_LOST, reached: true }, cancel)
+            assert after is LinkEnd.Cancelled
+            let fatal: LinkEnd = link_end_or_cancel(LinkEnd.Fatal { error: Error.AccountMismatch }, cancel)
+            assert fatal is LinkEnd.Fatal { error: Error.AccountMismatch }
+        }
+    }
+}

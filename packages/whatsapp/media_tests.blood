@@ -1,0 +1,12 @@
+/// The media kinds map to the key types `wa_media` derives for them.
+namespace whatsapp;
+
+test "each media kind takes the key type its message names" {
+    assert media_type_of(wa_events.MediaKind.Image) == wa_media.MediaType.Image
+    assert media_type_of(wa_events.MediaKind.Video) == wa_media.MediaType.Video
+    assert media_type_of(wa_events.MediaKind.Sticker) == wa_media.MediaType.Sticker
+}
+
+test "a history bundle takes the message-history key type" {
+    assert media_type_of(wa_events.MediaKind.History) == wa_media.MediaType.MdMsgHist
+}

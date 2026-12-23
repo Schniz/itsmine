@@ -1,0 +1,63 @@
+/// Numbers and addresses the client uses. Each is named after Baileys' `Defaults` so it can be
+/// checked against that package.
+namespace whatsapp;
+
+/// The WebSocket the client dials, and the origin it sends with the upgrade.
+pub const WS_URL: str = "wss://web.whatsapp.com/ws/chat"
+pub const WS_ORIGIN: str = "https://web.whatsapp.com"
+
+/// A keepalive ping every 30 s. The link is dead after 35 s with nothing received (Baileys adds 5 s
+/// to its 30 s interval).
+pub const KEEPALIVE_MS: u64 = 30000
+pub const KEEPALIVE_DEAD_MS: u64 = 35000
+
+/// Pairing QR: the first ref shows for 60 s, each later ref for 20 s. When the refs run out, the
+/// client waits this long before it dials again.
+pub const QR_FIRST_MS: u64 = 60000
+pub const QR_NEXT_MS: u64 = 20000
+pub const QR_PAUSE_MS: u64 = 30000
+
+/// Pre-keys: upload when the server holds this many or fewer, and upload this many.
+pub const MIN_PREKEY_COUNT: u64 = 5
+pub const INITIAL_PREKEY_COUNT: u64 = 812
+
+/// Offline catch-up: each batch asks for this many. The next batch is asked for after this much
+/// quiet time.
+pub const OFFLINE_BATCH_SIZE: u64 = 100
+pub const OFFLINE_DEBOUNCE_MS: u64 = 100
+
+/// The key-bundle type byte: Curve25519.
+pub const KEY_BUNDLE_TYPE: [u8; 1] = [5]
+
+/// How long one socket read waits before the loop checks its timers again.
+pub const READ_SLICE_NS: u64 = 250000000
+/// Connect, TLS and upgrade timeout for one dial, in ms. Baileys' `connectTimeoutMs`.
+pub const CONNECT_TIMEOUT_MS: u64 = 20000
+/// The Noise handshake, from the first frame to the client finish, in ns.
+pub const HANDSHAKE_TIMEOUT_NS: u64 = 20000000000
+/// One socket write, in ns.
+pub const SEND_TIMEOUT_NS: u64 = 10000000000
+/// How long the close frame may take, in ms.
+pub const CLOSE_TIMEOUT_MS: u64 = 1000
+/// Sleeps are cut into slices this long, so a cancelled run stops within one slice, in ms.
+pub const SLEEP_SLICE_MS: u64 = 250
+/// Nanoseconds in one millisecond.
+pub const NS_PER_MS: u64 = 1000000
+/// The largest server clock the client trusts, in seconds. A larger one is ignored, so the offset to our
+/// clock cannot overflow.
+pub const SERVER_TIME_MAX_S: u64 = 9000000000000
+/// The longest a media host is kept, in seconds. A longer `ttl` from the server is cut to this.
+pub const MEDIA_TTL_MAX_S: u64 = 604800
+
+/// Status codes the client acts on. They are Baileys' `DisconnectReason` values.
+pub const STATUS_LOGGED_OUT: u64 = 401
+pub const STATUS_FORBIDDEN: u64 = 403
+pub const STATUS_TIMED_OUT: u64 = 408
+pub const STATUS_CONNECTION_LOST: u64 = 428
+pub const STATUS_CONNECTION_REPLACED: u64 = 440
+pub const STATUS_MULTIDEVICE_MISMATCH: u64 = 411
+pub const STATUS_UNHANDLED: u64 = 500
+pub const STATUS_RESTART_REQUIRED: u64 = 515
+
+/// The stream error code that means "logged out", which Baileys maps to 401.
+pub const STREAM_ERROR_LOGOUT: u64 = 516
