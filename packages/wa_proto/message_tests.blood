@@ -1,0 +1,303 @@
+namespace wa_proto;
+
+fn decode_message(hex: str) -> Message fails { proto.Error } {
+    let data: Vec<u8> = unhex(hex)
+    Message.decode(data.view_of(), proto.Options.standard())?
+}
+
+/// The `conversation` of a boxed `Message`, or `.None` when the box is empty.
+fn boxed_conversation(o: Option<std.Box<Message>>) -> Option<str> {
+    match o {
+        .Some(b) => {
+            let m = b.view()
+            m.conversation
+        },
+        .None => .None,
+    }
+}
+
+/// The `image_message.url` of a boxed `Message`, or `.None`.
+fn boxed_image_url(o: Option<std.Box<Message>>) -> Option<str> {
+    match o {
+        .Some(b) => {
+            let m = b.view()
+            match m.image_message {
+                .Some(i) => i.url,
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// The `image_message.view_once` of a boxed `Message`, or `.None`.
+fn boxed_view_once(o: Option<std.Box<Message>>) -> Option<bool> {
+    match o {
+        .Some(b) => {
+            let m = b.view()
+            match m.image_message {
+                .Some(i) => i.view_once,
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+test "conversation is the text of the message" {
+    let m = decode_message(vector_message_conversation())?
+    assert m.conversation == .Some("hello 👋")
+    assert m.image_message == .None
+}
+
+test "extended text reply carries quoted id, quoted text and mentions" {
+    let m = decode_message(vector_message_extended_text_reply())?
+    let t = m.extended_text_message ?? ExtendedTextMessage {}
+    assert t.text == .Some("yes")
+    let ci = t.context_info ?? ContextInfo {}
+    assert ci.stanza_id == .Some("3EB0QUOTED")
+    assert ci.participant == .Some("15557654321@s.whatsapp.net")
+    assert ci.remote_jid == .Some("15551234567@s.whatsapp.net")
+    assert boxed_conversation(ci.quoted_message) == .Some("original")
+    assert ci.mentioned_jid.len() == 2
+    assert ci.mentioned_jid[1] == "100000012345678@lid"
+    assert ci.forwarding_score == .Some(2)
+    assert ci.is_forwarded == .Some(true)
+    assert ci.expiration == .Some(604800)
+}
+
+test "image message keeps every media field, including a 5 GB file length" {
+    let m = decode_message(vector_message_image())?
+    let i = m.image_message ?? ImageMessage {}
+    assert i.url == .Some("https://mmg.whatsapp.net/v/t62.7118-24/abc.enc")
+    assert i.mimetype == .Some("image/jpeg")
+    assert i.caption == .Some("sunset")
+    assert i.file_sha256 == .Some(pattern(32, 30))
+    assert i.file_length == .Some(5000000000)
+    assert i.height == .Some(1080)
+    assert i.width == .Some(1920)
+    assert i.media_key == .Some(pattern(32, 31))
+    assert i.file_enc_sha256 == .Some(pattern(32, 32))
+    assert i.direct_path == .Some("/v/t62.7118-24/abc.enc?ccb=11-4")
+    assert i.media_key_timestamp == .Some(1700000000)
+    assert i.jpeg_thumbnail == .Some(pattern(20, 33))
+    assert i.view_once == .Some(true)
+    let ci = i.context_info ?? ContextInfo {}
+    assert ci.stanza_id == .Some("STANZA-IMG")
+}
+
+test "video message keeps media fields and its flags" {
+    let m = decode_message(vector_message_video())?
+    let v = m.video_message ?? VideoMessage {}
+    assert v.url == .Some("https://mmg.whatsapp.net/v/t62.7161-24/vid.enc")
+    assert v.mimetype == .Some("video/mp4")
+    assert v.file_sha256 == .Some(pattern(32, 40))
+    assert v.file_length == .Some(12345678)
+    assert v.seconds == .Some(14)
+    assert v.media_key == .Some(pattern(32, 41))
+    assert v.caption == .Some("clip")
+    assert v.gif_playback == .Some(false)
+    assert v.height == .Some(720)
+    assert v.width == .Some(1280)
+    assert v.file_enc_sha256 == .Some(pattern(32, 42))
+    assert v.direct_path == .Some("/v/t62.7161-24/vid.enc")
+    assert v.media_key_timestamp == .Some(1700000001)
+}
+
+test "audio message keeps the push-to-talk flag and waveform" {
+    let m = decode_message(vector_message_audio())?
+    let a = m.audio_message ?? AudioMessage {}
+    assert a.mimetype == .Some("audio/ogg; codecs=opus")
+    assert a.file_length == .Some(4242)
+    assert a.seconds == .Some(9)
+    assert a.ptt == .Some(true)
+    assert a.media_key == .Some(pattern(32, 51))
+    assert a.file_enc_sha256 == .Some(pattern(32, 52))
+    assert a.direct_path == .Some("/v/t62.7117-24/aud.enc")
+    assert a.media_key_timestamp == .Some(1700000002)
+    assert a.waveform == .Some(pattern(64, 53))
+    assert a.view_once == .Some(false)
+}
+
+test "document message keeps the file name and page count" {
+    let m = decode_message(vector_message_document())?
+    let d = m.document_message ?? DocumentMessage {}
+    assert d.title == .Some("Invoice")
+    assert d.file_sha256 == .Some(pattern(32, 60))
+    assert d.file_length == .Some(98765)
+    assert d.page_count == .Some(3)
+    assert d.media_key == .Some(pattern(32, 61))
+    assert d.file_name == .Some("invoice-2026.pdf")
+    assert d.file_enc_sha256 == .Some(pattern(32, 62))
+    assert d.direct_path == .Some("/v/t62.7119-24/doc.enc")
+    assert d.media_key_timestamp == .Some(1700000003)
+    assert d.caption == .Some("see attached")
+}
+
+test "sticker message keeps its dimensions and animation flag" {
+    let m = decode_message(vector_message_sticker())?
+    let s = m.sticker_message ?? StickerMessage {}
+    assert s.mimetype == .Some("image/webp")
+    assert s.file_sha256 == .Some(pattern(32, 70))
+    assert s.file_enc_sha256 == .Some(pattern(32, 71))
+    assert s.media_key == .Some(pattern(32, 72))
+    assert s.height == .Some(512)
+    assert s.width == .Some(512)
+    assert s.file_length == .Some(2048)
+    assert s.media_key_timestamp == .Some(1700000004)
+    assert s.is_animated == .Some(true)
+}
+
+test "reaction carries its target key, emoji and timestamp" {
+    let m = decode_message(vector_message_reaction())?
+    let r = m.reaction_message ?? ReactionMessage {}
+    assert r.text == .Some("👍")
+    assert r.sender_timestamp_ms == .Some(1700000000123)
+    let k = r.key ?? MessageKey {}
+    assert k.remote_jid == .Some("15551234567@s.whatsapp.net")
+    assert k.from_me == .Some(false)
+    assert k.id == .Some("3EB0C767D0D0A4E3B1C2")
+    assert k.participant == .Some("15557654321@s.whatsapp.net")
+}
+
+test "protocol revoke has type 0, which is still present" {
+    let m = decode_message(vector_message_protocol_revoke())?
+    let p = m.protocol_message ?? ProtocolMessage {}
+    assert p.message_type == .Some(ProtocolMessageType.Revoke)
+    let k = p.key ?? MessageKey {}
+    assert k.id == .Some("3EB0C767D0D0A4E3B1C2")
+}
+
+test "protocol edit carries the edited message and its timestamp" {
+    let m = decode_message(vector_message_protocol_edit())?
+    let p = m.protocol_message ?? ProtocolMessage {}
+    assert p.message_type == .Some(ProtocolMessageType.MessageEdit)
+    assert p.timestamp_ms == .Some(1700000005000)
+    assert boxed_conversation(p.edited_message) == .Some("edited text")
+}
+
+test "history sync notification carries the blob the client downloads" {
+    let m = decode_message(vector_message_protocol_history_sync())?
+    let p = m.protocol_message ?? ProtocolMessage {}
+    assert p.message_type == .Some(ProtocolMessageType.HistorySyncNotification)
+    let h = p.history_sync_notification ?? HistorySyncNotification {}
+    assert h.file_sha256 == .Some(pattern(32, 80))
+    assert h.file_length == .Some(777777)
+    assert h.media_key == .Some(pattern(32, 81))
+    assert h.file_enc_sha256 == .Some(pattern(32, 82))
+    assert h.direct_path == .Some("/v/t62.7119-24/hist.enc")
+    assert h.sync_type == .Some(MessageHistorySyncType.Recent)
+    assert h.chunk_order == .Some(2)
+    assert h.progress == .Some(40)
+    assert h.oldest_msg_in_chunk_timestamp_sec == .Some(1690000000)
+    assert h.initial_hist_bootstrap_inline_payload == .Some(pattern(12, 83))
+    assert h.peer_data_request_session_id == .Some("peer-session-1")
+}
+
+test "app state key share keeps every key, its fingerprint and absent fingerprints" {
+    let m = decode_message(vector_message_protocol_app_state_key_share())?
+    let p = m.protocol_message ?? ProtocolMessage {}
+    let share = p.app_state_sync_key_share ?? AppStateSyncKeyShare {}
+    assert share.keys.len() == 2
+    let first = share.keys[0]
+    let first_id = first.key_id ?? AppStateSyncKeyId {}
+    assert first_id.key_id == .Some(pattern(6, 90))
+    let first_data = first.key_data ?? AppStateSyncKeyData {}
+    assert first_data.key_data == .Some(pattern(32, 91))
+    assert first_data.timestamp == .Some(1700000006)
+    let fp = first_data.fingerprint ?? AppStateSyncKeyFingerprint {}
+    assert fp.raw_id == .Some(3)
+    assert fp.current_index == .Some(4)
+    assert fp.device_indexes == [0u32, 1u32, 2u32]
+    let second_data = share.keys[1].key_data ?? AppStateSyncKeyData {}
+    assert second_data.fingerprint == .None
+    assert second_data.timestamp == .Some(1700000007)
+}
+
+test "sender key distribution is the Message-level wrapper, not the Signal message" {
+    let m = decode_message(vector_message_sender_key_distribution())?
+    let s = m.sender_key_distribution_message ?? MessageSenderKeyDistribution {}
+    assert s.group_id == .Some("15551234567@s.whatsapp.net")
+    assert s.axolotl_sender_key_distribution_message == .Some(pattern(40, 100))
+}
+
+test "device-sent wrapper carries the inner message and the phash" {
+    let m = decode_message(vector_message_device_sent())?
+    let d = m.device_sent_message ?? DeviceSentMessage {}
+    assert d.destination_jid == .Some("15551234567@s.whatsapp.net")
+    assert d.phash == .Some("2:abc==")
+    assert boxed_conversation(d.message) == .Some("sent from my phone")
+}
+
+test "ephemeral wrapper carries the inner message" {
+    let m = decode_message(vector_message_ephemeral())?
+    let e = m.ephemeral_message ?? FutureProofMessage {}
+    assert boxed_conversation(e.message) == .Some("disappears")
+}
+
+test "view-once v2 wrapper keeps the image and its view-once flag" {
+    let m = decode_message(vector_message_view_once_v2())?
+    let w = m.view_once_message_v2 ?? FutureProofMessage {}
+    assert boxed_image_url(w.message) == .Some("https://mmg.whatsapp.net/v/x")
+    assert boxed_view_once(w.message) == .Some(true)
+}
+
+test "contact message keeps name, vCard and the self-contact flag" {
+    let m = decode_message(vector_message_contact())?
+    let c = m.contact_message ?? ContactMessage {}
+    assert c.display_name == .Some("Ada")
+    assert c.vcard == .Some("BEGIN:VCARD\nVERSION:3.0\nEND:VCARD")
+    assert c.is_self_contact == .Some(false)
+}
+
+test "contacts array keeps every contact in order" {
+    let m = decode_message(vector_message_contacts_array())?
+    let a = m.contacts_array_message ?? ContactsArrayMessage {}
+    assert a.display_name == .Some("Two people")
+    assert a.contacts.len() == 2
+    assert a.contacts[0].display_name == .Some("Ada")
+    assert a.contacts[1].vcard == .Some("BEGIN:VCARD 2")
+}
+
+test "location message keeps coordinates exactly" {
+    let m = decode_message(vector_message_location())?
+    let l = m.location_message ?? LocationMessage {}
+    assert l.degrees_latitude == .Some(37.7749)
+    assert l.degrees_longitude == .Some(-122.4194)
+    assert l.name == .Some("Ferry Building")
+    assert l.speed_in_mps == .Some(1.5)
+    assert l.accuracy_in_meters == .Some(5)
+    assert l.degrees_clockwise_from_magnetic_north == .Some(270)
+    assert l.is_live == .Some(false)
+    assert l.comment == .Some("meet here")
+}
+
+test "live location keeps its sequence number and offset" {
+    let m = decode_message(vector_message_live_location())?
+    let l = m.live_location_message ?? LiveLocationMessage {}
+    assert l.degrees_latitude == .Some(-33.8688)
+    assert l.speed_in_mps == .Some(0.25)
+    assert l.caption == .Some("on my way")
+    assert l.sequence_number == .Some(42)
+    assert l.time_offset == .Some(60)
+}
+
+test "poll creation keeps its options, presence of zero values and quiz type" {
+    let m = decode_message(vector_message_poll_creation())?
+    let p = m.poll_creation_message ?? PollCreationMessage {}
+    assert p.enc_key == .Some(pattern(32, 110))
+    assert p.name == .Some("Lunch?")
+    assert p.options.len() == 2
+    assert p.options[0].option_name == .Some("pizza")
+    assert p.options[0].option_datetime == .None
+    assert p.options[1].option_datetime == .Some(5)
+    assert p.selectable_options_count == .Some(1)
+    assert p.poll_type == .Some(PollType.Quiz)
+    assert p.end_time == .Some(1700086400)
+    assert p.hide_participant_name == .Some(true)
+}
+
+test "fields with numbers the codec does not know are skipped, not rejected" {
+    let m = decode_message(vector_message_unknown_fields())?
+    assert m.conversation == .Some("with unknown fields")
+}

@@ -1,0 +1,178 @@
+/// Account-device-verification (ADV) messages: the signed device identity the phone returns in
+/// `pair-success`, and its HMAC envelope. Field numbers follow WAProto.proto.
+namespace wa_proto;
+
+@derive(Copy, Eq, Show, std.Default)
+pub struct ADVDeviceIdentity {
+    pub raw_id: Option<u32> = .None,
+    pub timestamp: Option<u64> = .None,
+    pub key_index: Option<u32> = .None,
+    pub account_type: Option<ADVEncryptionType> = .None,
+    pub device_type: Option<ADVEncryptionType> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ADVKeyIndexList {
+    pub raw_id: Option<u32> = .None,
+    pub timestamp: Option<u64> = .None,
+    pub current_index: Option<u32> = .None,
+    pub valid_indexes: Vec<u32> = [],
+    pub account_type: Option<ADVEncryptionType> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ADVSignedDeviceIdentity {
+    pub details: Option<Vec<u8>> = .None,
+    pub account_signature_key: Option<Vec<u8>> = .None,
+    pub account_signature: Option<Vec<u8>> = .None,
+    pub device_signature: Option<Vec<u8>> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ADVSignedDeviceIdentityHMAC {
+    pub details: Option<Vec<u8>> = .None,
+    pub hmac: Option<Vec<u8>> = .None,
+    pub account_type: Option<ADVEncryptionType> = .None,
+}
+
+// ---- ADVDeviceIdentity ----------------------------------------------------------------------
+
+pub fn ADVDeviceIdentity.write(msg: ADVDeviceIdentity, mut w: proto.Writer) {
+    if msg.raw_id is .Some(v) { w.present_uint32(1, v) }
+    if msg.timestamp is .Some(v) { w.present_uint64(2, v) }
+    if msg.key_index is .Some(v) { w.present_uint32(3, v) }
+    if msg.account_type is .Some(v) { w.present_enum_i32(4, ADVEncryptionType.to_i32(v)) }
+    if msg.device_type is .Some(v) { w.present_enum_i32(5, ADVEncryptionType.to_i32(v)) }
+}
+
+pub fn ADVDeviceIdentity.encode(msg: ADVDeviceIdentity) -> Vec<u8> {
+    let w = proto.Writer.new()
+    ADVDeviceIdentity.write(msg, mut w)
+    w.finish()
+}
+
+pub fn ADVDeviceIdentity.decode(data: [u8], opts: proto.Options) -> ADVDeviceIdentity fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ADVDeviceIdentity.merge_reader(ADVDeviceIdentity {}, mut r, data)?
+}
+
+pub fn ADVDeviceIdentity.merge_reader(move msg: ADVDeviceIdentity, mut r: proto.Reader, data: [u8])
+    -> ADVDeviceIdentity fails { proto.Error } {
+    let out: ADVDeviceIdentity = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.raw_id = .Some(r.uint32(data, f)?),
+            2 => out.timestamp = .Some(r.uint64(data, f)?),
+            3 => out.key_index = .Some(r.uint32(data, f)?),
+            4 => out.account_type = .Some(ADVEncryptionType.from_i32(r.enum_i32(data, f)?)),
+            5 => out.device_type = .Some(ADVEncryptionType.from_i32(r.enum_i32(data, f)?)),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- ADVKeyIndexList ------------------------------------------------------------------------
+
+pub fn ADVKeyIndexList.write(msg: ADVKeyIndexList, mut w: proto.Writer) {
+    if msg.raw_id is .Some(v) { w.present_uint32(1, v) }
+    if msg.timestamp is .Some(v) { w.present_uint64(2, v) }
+    if msg.current_index is .Some(v) { w.present_uint32(3, v) }
+    w.packed_uint32(4, msg.valid_indexes.view_of())
+    if msg.account_type is .Some(v) { w.present_enum_i32(5, ADVEncryptionType.to_i32(v)) }
+}
+
+pub fn ADVKeyIndexList.encode(msg: ADVKeyIndexList) -> Vec<u8> {
+    let w = proto.Writer.new()
+    ADVKeyIndexList.write(msg, mut w)
+    w.finish()
+}
+
+pub fn ADVKeyIndexList.decode(data: [u8], opts: proto.Options) -> ADVKeyIndexList fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ADVKeyIndexList.merge_reader(ADVKeyIndexList {}, mut r, data)?
+}
+
+pub fn ADVKeyIndexList.merge_reader(move msg: ADVKeyIndexList, mut r: proto.Reader, data: [u8])
+    -> ADVKeyIndexList fails { proto.Error } {
+    let out: ADVKeyIndexList = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.raw_id = .Some(r.uint32(data, f)?),
+            2 => out.timestamp = .Some(r.uint64(data, f)?),
+            3 => out.current_index = .Some(r.uint32(data, f)?),
+            4 => r.read_repeated_uint32(data, f, mut out.valid_indexes)?,
+            5 => out.account_type = .Some(ADVEncryptionType.from_i32(r.enum_i32(data, f)?)),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- ADVSignedDeviceIdentity ----------------------------------------------------------------
+
+pub fn ADVSignedDeviceIdentity.write(msg: ADVSignedDeviceIdentity, mut w: proto.Writer) {
+    if msg.details is .Some(v) { w.present_bytes(1, v.view_of()) }
+    if msg.account_signature_key is .Some(v) { w.present_bytes(2, v.view_of()) }
+    if msg.account_signature is .Some(v) { w.present_bytes(3, v.view_of()) }
+    if msg.device_signature is .Some(v) { w.present_bytes(4, v.view_of()) }
+}
+
+pub fn ADVSignedDeviceIdentity.encode(msg: ADVSignedDeviceIdentity) -> Vec<u8> {
+    let w = proto.Writer.new()
+    ADVSignedDeviceIdentity.write(msg, mut w)
+    w.finish()
+}
+
+pub fn ADVSignedDeviceIdentity.decode(data: [u8], opts: proto.Options) -> ADVSignedDeviceIdentity fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ADVSignedDeviceIdentity.merge_reader(ADVSignedDeviceIdentity {}, mut r, data)?
+}
+
+pub fn ADVSignedDeviceIdentity.merge_reader(move msg: ADVSignedDeviceIdentity, mut r: proto.Reader, data: [u8])
+    -> ADVSignedDeviceIdentity fails { proto.Error } {
+    let out: ADVSignedDeviceIdentity = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.details = .Some(r.bytes(data, f)?),
+            2 => out.account_signature_key = .Some(r.bytes(data, f)?),
+            3 => out.account_signature = .Some(r.bytes(data, f)?),
+            4 => out.device_signature = .Some(r.bytes(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- ADVSignedDeviceIdentityHMAC ------------------------------------------------------------
+
+pub fn ADVSignedDeviceIdentityHMAC.write(msg: ADVSignedDeviceIdentityHMAC, mut w: proto.Writer) {
+    if msg.details is .Some(v) { w.present_bytes(1, v.view_of()) }
+    if msg.hmac is .Some(v) { w.present_bytes(2, v.view_of()) }
+    if msg.account_type is .Some(v) { w.present_enum_i32(3, ADVEncryptionType.to_i32(v)) }
+}
+
+pub fn ADVSignedDeviceIdentityHMAC.encode(msg: ADVSignedDeviceIdentityHMAC) -> Vec<u8> {
+    let w = proto.Writer.new()
+    ADVSignedDeviceIdentityHMAC.write(msg, mut w)
+    w.finish()
+}
+
+pub fn ADVSignedDeviceIdentityHMAC.decode(data: [u8], opts: proto.Options) -> ADVSignedDeviceIdentityHMAC fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ADVSignedDeviceIdentityHMAC.merge_reader(ADVSignedDeviceIdentityHMAC {}, mut r, data)?
+}
+
+pub fn ADVSignedDeviceIdentityHMAC.merge_reader(move msg: ADVSignedDeviceIdentityHMAC, mut r: proto.Reader, data: [u8])
+    -> ADVSignedDeviceIdentityHMAC fails { proto.Error } {
+    let out: ADVSignedDeviceIdentityHMAC = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.details = .Some(r.bytes(data, f)?),
+            2 => out.hmac = .Some(r.bytes(data, f)?),
+            3 => out.account_type = .Some(ADVEncryptionType.from_i32(r.enum_i32(data, f)?)),
+            _ => {},
+        }
+    }
+    out
+}

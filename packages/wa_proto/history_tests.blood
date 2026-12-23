@@ -1,0 +1,77 @@
+namespace wa_proto;
+
+test "push-name history bundle decodes the sync type and every push name" {
+    let data: Vec<u8> = unhex(vector_history_sync_push_names())
+    let h = HistorySync.decode(data.view_of(), proto.Options.standard())?
+    assert h.sync_type == HistorySyncType.PushName
+    assert h.pushnames.len() == 2
+    assert h.pushnames[0].id == .Some("15551234567@s.whatsapp.net")
+    assert h.pushnames[0].pushname == .Some("Gal")
+    assert h.pushnames[1].id == .Some("100000012345678@lid")
+    assert h.pushnames[1].pushname == .Some("Ada")
+    assert h.conversations.len() == 0
+}
+
+test "bootstrap bundle decodes conversations, their messages and chat metadata" {
+    let data: Vec<u8> = unhex(vector_history_sync_bootstrap())
+    let h = HistorySync.decode(data.view_of(), proto.Options.standard())?
+    // protobufjs omits the zero enum value; the default is the same variant.
+    assert h.sync_type == HistorySyncType.InitialBootstrap
+    assert h.chunk_order == .Some(1)
+    assert h.progress == .Some(50)
+    assert h.conversations.len() == 2
+
+    let c = h.conversations[0]
+    assert c.id == "15551234567@s.whatsapp.net"
+    assert c.unread_count == .Some(3)
+    assert c.conversation_timestamp == .Some(1700000012)
+    assert c.name == .Some("Family")
+    assert c.p_hash == .Some("2:hash")
+    assert c.archived == .Some(true)
+    assert c.pinned == .Some(1)
+    assert c.mute_end_time == .Some(1800000000)
+    assert c.display_name == .Some("Family group")
+    assert c.pn_jid == .Some("15551234567@s.whatsapp.net")
+    assert c.lid_jid == .Some("100000012345678@lid")
+    assert c.username == .Some("family")
+    assert c.end_of_history_transfer == .Some(false)
+    assert c.ephemeral_expiration == .Some(604800)
+    assert c.new_jid == .None
+
+    assert c.messages.len() == 1
+    let entry = c.messages[0]
+    assert entry.msg_order_id == .Some(1)
+    let wmi = entry.message ?? WebMessageInfo {}
+    assert wmi.message_timestamp == .Some(1700000010)
+    assert wmi.status == .Some(WebMessageStatus.Read)
+    assert wmi.participant == .Some("15557654321@s.whatsapp.net")
+    assert wmi.push_name == .Some("Ada")
+    assert wmi.message_c2s_timestamp == .Some(1700000011)
+    assert wmi.ephemeral_duration == .Some(86400)
+    assert wmi.labels == ["work"]
+    let key = wmi.key ?? MessageKey {}
+    assert key.id == .Some("3EB0C767D0D0A4E3B1C2")
+    assert key.from_me == .Some(false)
+    let body = wmi.message ?? Message {}
+    assert body.conversation == .Some("from history")
+
+    let second = h.conversations[1]
+    assert second.id == "100000012345678@lid"
+    assert second.read_only == .Some(true)
+    assert second.last_msg_timestamp == .Some(1700000013)
+    assert second.messages.len() == 0
+}
+
+test "status bundle entries and standalone pushnames decode" {
+    let data: Vec<u8> = unhex(vector_history_sync_bootstrap())
+    let h = HistorySync.decode(data.view_of(), proto.Options.standard())?
+    assert h.status_v3_messages.len() == 1
+    let st = h.status_v3_messages[0]
+    assert st.status == .Some(WebMessageStatus.ServerAck)
+    let key = st.key ?? MessageKey {}
+    assert key.remote_jid == .Some("status@broadcast")
+    assert key.from_me == .Some(true)
+    assert key.id == .Some("STATUS1")
+    assert h.pushnames.len() == 1
+    assert h.pushnames[0].pushname == .Some("Gal")
+}

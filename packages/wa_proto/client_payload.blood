@@ -1,0 +1,287 @@
+/// Login and new-device registration payload the client sends inside the Noise handshake
+/// (WAProto `ClientPayload` and the messages it nests). The client only encodes these, so there
+/// are no decoders. Fields are the ones Baileys sets, plus the rest of the small nested messages,
+/// so the encoded bytes match protobufjs for the same field values.
+namespace wa_proto;
+
+@derive(Eq, Show, std.Default)
+pub struct ClientPayload {
+    pub username: Option<u64> = .None,
+    pub passive: Option<bool> = .None,
+    pub user_agent: Option<UserAgent> = .None,
+    pub web_info: Option<WebInfo> = .None,
+    pub push_name: Option<str> = .None,
+    pub connect_type: Option<ConnectType> = .None,
+    pub connect_reason: Option<ConnectReason> = .None,
+    pub device: Option<u32> = .None,
+    pub device_pairing_data: Option<DevicePairingRegistrationData> = .None,
+    pub pull: Option<bool> = .None,
+    pub lid_db_migrated: Option<bool> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct UserAgent {
+    pub platform: Option<UserAgentPlatform> = .None,
+    pub app_version: Option<UserAgentAppVersion> = .None,
+    pub mcc: Option<str> = .None,
+    pub mnc: Option<str> = .None,
+    pub os_version: Option<str> = .None,
+    pub manufacturer: Option<str> = .None,
+    pub device: Option<str> = .None,
+    pub os_build_number: Option<str> = .None,
+    pub phone_id: Option<str> = .None,
+    pub release_channel: Option<UserAgentReleaseChannel> = .None,
+    pub locale_language_iso6391: Option<str> = .None,
+    pub locale_country_iso31661_alpha2: Option<str> = .None,
+    pub device_board: Option<str> = .None,
+    pub device_exp_id: Option<str> = .None,
+    pub device_type: Option<UserAgentDeviceType> = .None,
+    pub device_model_type: Option<str> = .None,
+    pub distribution_channel: Option<UserAgentDistributionChannel> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Default)
+pub struct UserAgentAppVersion {
+    pub primary: Option<u32> = .None,
+    pub secondary: Option<u32> = .None,
+    pub tertiary: Option<u32> = .None,
+    pub quaternary: Option<u32> = .None,
+    pub quinary: Option<u32> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct WebInfo {
+    pub ref_token: Option<str> = .None,
+    pub version: Option<str> = .None,
+    pub web_sub_platform: Option<WebSubPlatform> = .None,
+    pub browser: Option<str> = .None,
+    pub browser_version: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct DevicePairingRegistrationData {
+    pub e_regid: Option<Vec<u8>> = .None,
+    pub e_keytype: Option<Vec<u8>> = .None,
+    pub e_ident: Option<Vec<u8>> = .None,
+    pub e_skey_id: Option<Vec<u8>> = .None,
+    pub e_skey_val: Option<Vec<u8>> = .None,
+    pub e_skey_sig: Option<Vec<u8>> = .None,
+    pub build_hash: Option<Vec<u8>> = .None,
+    pub device_props: Option<Vec<u8>> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct DeviceProps {
+    pub os: Option<str> = .None,
+    pub version: Option<DevicePropsAppVersion> = .None,
+    pub platform_type: Option<DevicePlatformType> = .None,
+    pub require_full_sync: Option<bool> = .None,
+    pub history_sync_config: Option<DevicePropsHistorySyncConfig> = .None,
+    pub device_name: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Default)
+pub struct DevicePropsAppVersion {
+    pub primary: Option<u32> = .None,
+    pub secondary: Option<u32> = .None,
+    pub tertiary: Option<u32> = .None,
+    pub quaternary: Option<u32> = .None,
+    pub quinary: Option<u32> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct DevicePropsHistorySyncConfig {
+    pub full_sync_days_limit: Option<u32> = .None,
+    pub full_sync_size_mb_limit: Option<u32> = .None,
+    pub storage_quota_mb: Option<u32> = .None,
+    pub inline_initial_payload_in_e2ee_msg: Option<bool> = .None,
+    pub recent_sync_days_limit: Option<u32> = .None,
+    pub support_call_log_history: Option<bool> = .None,
+    pub support_bot_user_agent_chat_history: Option<bool> = .None,
+    pub support_cag_reactions_and_polls: Option<bool> = .None,
+    pub support_biz_hosted_msg: Option<bool> = .None,
+    pub support_recent_sync_chunk_message_count_tuning: Option<bool> = .None,
+    pub support_hosted_group_msg: Option<bool> = .None,
+    pub support_fbid_bot_chat_history: Option<bool> = .None,
+    pub support_add_on_history_sync_migration: Option<bool> = .None,
+    pub support_message_association: Option<bool> = .None,
+    pub support_group_history: Option<bool> = .None,
+    pub on_demand_ready: Option<bool> = .None,
+    pub support_guest_chat: Option<bool> = .None,
+    pub complete_on_demand_ready: Option<bool> = .None,
+    pub thumbnail_sync_days_limit: Option<u32> = .None,
+    pub initial_sync_max_messages_per_chat: Option<u32> = .None,
+    pub support_manus_history: Option<bool> = .None,
+    pub support_hatch_history: Option<bool> = .None,
+    pub support_inline_contacts: Option<bool> = .None,
+    pub support_newsletter: Option<bool> = .None,
+    pub support_universal_reach_chat: Option<bool> = .None,
+    pub support_omitted_conversation_metadata: Option<bool> = .None,
+    pub support_draft_sync: Option<bool> = .None,
+}
+
+// ---- ClientPayload --------------------------------------------------------------------------
+
+pub fn ClientPayload.write(msg: ClientPayload, mut w: proto.Writer) {
+    if msg.username is .Some(v) { w.present_uint64(1, v) }
+    if msg.passive is .Some(v) { w.present_bool(3, v) }
+    if msg.user_agent is .Some(v) {
+        let at = w.begin_message(5)
+        UserAgent.write(v, mut w)
+        w.end_message(5, at)
+    }
+    if msg.web_info is .Some(v) {
+        let at = w.begin_message(6)
+        WebInfo.write(v, mut w)
+        w.end_message(6, at)
+    }
+    if msg.push_name is .Some(v) { w.present_string(7, v) }
+    if msg.connect_type is .Some(v) { w.present_enum_i32(12, ConnectType.to_i32(v)) }
+    if msg.connect_reason is .Some(v) { w.present_enum_i32(13, ConnectReason.to_i32(v)) }
+    if msg.device is .Some(v) { w.present_uint32(18, v) }
+    if msg.device_pairing_data is .Some(v) {
+        let at = w.begin_message(19)
+        DevicePairingRegistrationData.write(v, mut w)
+        w.end_message(19, at)
+    }
+    if msg.pull is .Some(v) { w.present_bool(33, v) }
+    if msg.lid_db_migrated is .Some(v) { w.present_bool(41, v) }
+}
+
+pub fn ClientPayload.encode(msg: ClientPayload) -> Vec<u8> {
+    let w = proto.Writer.new()
+    ClientPayload.write(msg, mut w)
+    w.finish()
+}
+
+// ---- UserAgent ------------------------------------------------------------------------------
+
+pub fn UserAgent.write(msg: UserAgent, mut w: proto.Writer) {
+    if msg.platform is .Some(v) { w.present_enum_i32(1, UserAgentPlatform.to_i32(v)) }
+    if msg.app_version is .Some(v) {
+        let at = w.begin_message(2)
+        UserAgentAppVersion.write(v, mut w)
+        w.end_message(2, at)
+    }
+    if msg.mcc is .Some(v) { w.present_string(3, v) }
+    if msg.mnc is .Some(v) { w.present_string(4, v) }
+    if msg.os_version is .Some(v) { w.present_string(5, v) }
+    if msg.manufacturer is .Some(v) { w.present_string(6, v) }
+    if msg.device is .Some(v) { w.present_string(7, v) }
+    if msg.os_build_number is .Some(v) { w.present_string(8, v) }
+    if msg.phone_id is .Some(v) { w.present_string(9, v) }
+    if msg.release_channel is .Some(v) { w.present_enum_i32(10, UserAgentReleaseChannel.to_i32(v)) }
+    if msg.locale_language_iso6391 is .Some(v) { w.present_string(11, v) }
+    if msg.locale_country_iso31661_alpha2 is .Some(v) { w.present_string(12, v) }
+    if msg.device_board is .Some(v) { w.present_string(13, v) }
+    if msg.device_exp_id is .Some(v) { w.present_string(14, v) }
+    if msg.device_type is .Some(v) { w.present_enum_i32(15, UserAgentDeviceType.to_i32(v)) }
+    if msg.device_model_type is .Some(v) { w.present_string(16, v) }
+    if msg.distribution_channel is .Some(v) { w.present_enum_i32(17, UserAgentDistributionChannel.to_i32(v)) }
+}
+
+// ---- UserAgentAppVersion --------------------------------------------------------------------
+
+pub fn UserAgentAppVersion.write(msg: UserAgentAppVersion, mut w: proto.Writer) {
+    if msg.primary is .Some(v) { w.present_uint32(1, v) }
+    if msg.secondary is .Some(v) { w.present_uint32(2, v) }
+    if msg.tertiary is .Some(v) { w.present_uint32(3, v) }
+    if msg.quaternary is .Some(v) { w.present_uint32(4, v) }
+    if msg.quinary is .Some(v) { w.present_uint32(5, v) }
+}
+
+// ---- WebInfo --------------------------------------------------------------------------------
+
+pub fn WebInfo.write(msg: WebInfo, mut w: proto.Writer) {
+    if msg.ref_token is .Some(v) { w.present_string(1, v) }
+    if msg.version is .Some(v) { w.present_string(2, v) }
+    if msg.web_sub_platform is .Some(v) { w.present_enum_i32(4, WebSubPlatform.to_i32(v)) }
+    if msg.browser is .Some(v) { w.present_string(5, v) }
+    if msg.browser_version is .Some(v) { w.present_string(6, v) }
+}
+
+// ---- DevicePairingRegistrationData ----------------------------------------------------------
+
+pub fn DevicePairingRegistrationData.write(msg: DevicePairingRegistrationData, mut w: proto.Writer) {
+    if msg.e_regid is .Some(v) { w.present_bytes(1, v.view_of()) }
+    if msg.e_keytype is .Some(v) { w.present_bytes(2, v.view_of()) }
+    if msg.e_ident is .Some(v) { w.present_bytes(3, v.view_of()) }
+    if msg.e_skey_id is .Some(v) { w.present_bytes(4, v.view_of()) }
+    if msg.e_skey_val is .Some(v) { w.present_bytes(5, v.view_of()) }
+    if msg.e_skey_sig is .Some(v) { w.present_bytes(6, v.view_of()) }
+    if msg.build_hash is .Some(v) { w.present_bytes(7, v.view_of()) }
+    if msg.device_props is .Some(v) { w.present_bytes(8, v.view_of()) }
+}
+
+pub fn DevicePairingRegistrationData.encode(msg: DevicePairingRegistrationData) -> Vec<u8> {
+    let w = proto.Writer.new()
+    DevicePairingRegistrationData.write(msg, mut w)
+    w.finish()
+}
+
+// ---- DeviceProps ----------------------------------------------------------------------------
+
+pub fn DeviceProps.write(msg: DeviceProps, mut w: proto.Writer) {
+    if msg.os is .Some(v) { w.present_string(1, v) }
+    if msg.version is .Some(v) {
+        let at = w.begin_message(2)
+        DevicePropsAppVersion.write(v, mut w)
+        w.end_message(2, at)
+    }
+    if msg.platform_type is .Some(v) { w.present_enum_i32(3, DevicePlatformType.to_i32(v)) }
+    if msg.require_full_sync is .Some(v) { w.present_bool(4, v) }
+    if msg.history_sync_config is .Some(v) {
+        let at = w.begin_message(5)
+        DevicePropsHistorySyncConfig.write(v, mut w)
+        w.end_message(5, at)
+    }
+    if msg.device_name is .Some(v) { w.present_string(6, v) }
+}
+
+pub fn DeviceProps.encode(msg: DeviceProps) -> Vec<u8> {
+    let w = proto.Writer.new()
+    DeviceProps.write(msg, mut w)
+    w.finish()
+}
+
+// ---- DevicePropsAppVersion ------------------------------------------------------------------
+
+pub fn DevicePropsAppVersion.write(msg: DevicePropsAppVersion, mut w: proto.Writer) {
+    if msg.primary is .Some(v) { w.present_uint32(1, v) }
+    if msg.secondary is .Some(v) { w.present_uint32(2, v) }
+    if msg.tertiary is .Some(v) { w.present_uint32(3, v) }
+    if msg.quaternary is .Some(v) { w.present_uint32(4, v) }
+    if msg.quinary is .Some(v) { w.present_uint32(5, v) }
+}
+
+// ---- DevicePropsHistorySyncConfig -----------------------------------------------------------
+
+pub fn DevicePropsHistorySyncConfig.write(msg: DevicePropsHistorySyncConfig, mut w: proto.Writer) {
+    if msg.full_sync_days_limit is .Some(v) { w.present_uint32(1, v) }
+    if msg.full_sync_size_mb_limit is .Some(v) { w.present_uint32(2, v) }
+    if msg.storage_quota_mb is .Some(v) { w.present_uint32(3, v) }
+    if msg.inline_initial_payload_in_e2ee_msg is .Some(v) { w.present_bool(4, v) }
+    if msg.recent_sync_days_limit is .Some(v) { w.present_uint32(5, v) }
+    if msg.support_call_log_history is .Some(v) { w.present_bool(6, v) }
+    if msg.support_bot_user_agent_chat_history is .Some(v) { w.present_bool(7, v) }
+    if msg.support_cag_reactions_and_polls is .Some(v) { w.present_bool(8, v) }
+    if msg.support_biz_hosted_msg is .Some(v) { w.present_bool(9, v) }
+    if msg.support_recent_sync_chunk_message_count_tuning is .Some(v) { w.present_bool(10, v) }
+    if msg.support_hosted_group_msg is .Some(v) { w.present_bool(11, v) }
+    if msg.support_fbid_bot_chat_history is .Some(v) { w.present_bool(12, v) }
+    if msg.support_add_on_history_sync_migration is .Some(v) { w.present_bool(13, v) }
+    if msg.support_message_association is .Some(v) { w.present_bool(14, v) }
+    if msg.support_group_history is .Some(v) { w.present_bool(15, v) }
+    if msg.on_demand_ready is .Some(v) { w.present_bool(16, v) }
+    if msg.support_guest_chat is .Some(v) { w.present_bool(17, v) }
+    if msg.complete_on_demand_ready is .Some(v) { w.present_bool(18, v) }
+    if msg.thumbnail_sync_days_limit is .Some(v) { w.present_uint32(19, v) }
+    if msg.initial_sync_max_messages_per_chat is .Some(v) { w.present_uint32(20, v) }
+    if msg.support_manus_history is .Some(v) { w.present_bool(21, v) }
+    if msg.support_hatch_history is .Some(v) { w.present_bool(22, v) }
+    if msg.support_inline_contacts is .Some(v) { w.present_bool(24, v) }
+    if msg.support_newsletter is .Some(v) { w.present_bool(25, v) }
+    if msg.support_universal_reach_chat is .Some(v) { w.present_bool(26, v) }
+    if msg.support_omitted_conversation_metadata is .Some(v) { w.present_bool(28, v) }
+    if msg.support_draft_sync is .Some(v) { w.present_bool(29, v) }
+}

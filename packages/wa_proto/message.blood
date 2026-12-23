@@ -1,0 +1,1335 @@
+/// `Message`, the content envelope of a WhatsApp chat message, and the submessages a receive-only
+/// client reads: media, text, contacts, locations, reactions, protocol messages (revoke, edit,
+/// history-sync notification, app-state key share), sender-key distribution and device-sent
+/// wrappers. Decode only: the client never sends user messages.
+///
+/// Recursion goes through `std.Box`: `ContextInfo.quoted_message`, `DeviceSentMessage.message`,
+/// `FutureProofMessage.message` and `ProtocolMessage.edited_message` hold a boxed `Message`. The
+/// reader's `max_depth` bounds how deep an untrusted message can nest.
+namespace wa_proto;
+
+@derive(Eq, Show, std.Default)
+pub struct MessageKey {
+    pub remote_jid: Option<str> = .None,
+    pub from_me: Option<bool> = .None,
+    pub id: Option<str> = .None,
+    pub participant: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct MessageContextInfo {
+    pub device_list_metadata_version: Option<i32> = .None,
+    pub message_secret: Option<Vec<u8>> = .None,
+    pub message_add_on_duration_in_secs: Option<u32> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ContextInfo {
+    pub stanza_id: Option<str> = .None,
+    pub participant: Option<str> = .None,
+    pub quoted_message: Option<std.Box<Message>> = .None,
+    pub remote_jid: Option<str> = .None,
+    pub mentioned_jid: Vec<str> = [],
+    pub forwarding_score: Option<u32> = .None,
+    pub is_forwarded: Option<bool> = .None,
+    pub expiration: Option<u32> = .None,
+    pub ephemeral_setting_timestamp: Option<i64> = .None,
+    pub group_subject: Option<str> = .None,
+    pub parent_group_jid: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ExtendedTextMessage {
+    pub text: Option<str> = .None,
+    pub matched_text: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub jpeg_thumbnail: Option<Vec<u8>> = .None,
+    pub context_info: Option<ContextInfo> = .None,
+    pub do_not_play_inline: Option<bool> = .None,
+    pub thumbnail_direct_path: Option<str> = .None,
+    pub thumbnail_sha256: Option<Vec<u8>> = .None,
+    pub thumbnail_enc_sha256: Option<Vec<u8>> = .None,
+    pub media_key: Option<Vec<u8>> = .None,
+    pub media_key_timestamp: Option<i64> = .None,
+    pub thumbnail_height: Option<u32> = .None,
+    pub thumbnail_width: Option<u32> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ImageMessage {
+    pub url: Option<str> = .None,
+    pub mimetype: Option<str> = .None,
+    pub caption: Option<str> = .None,
+    pub file_sha256: Option<Vec<u8>> = .None,
+    pub file_length: Option<u64> = .None,
+    pub height: Option<u32> = .None,
+    pub width: Option<u32> = .None,
+    pub media_key: Option<Vec<u8>> = .None,
+    pub file_enc_sha256: Option<Vec<u8>> = .None,
+    pub direct_path: Option<str> = .None,
+    pub media_key_timestamp: Option<i64> = .None,
+    pub jpeg_thumbnail: Option<Vec<u8>> = .None,
+    pub context_info: Option<ContextInfo> = .None,
+    pub view_once: Option<bool> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct VideoMessage {
+    pub url: Option<str> = .None,
+    pub mimetype: Option<str> = .None,
+    pub file_sha256: Option<Vec<u8>> = .None,
+    pub file_length: Option<u64> = .None,
+    pub seconds: Option<u32> = .None,
+    pub media_key: Option<Vec<u8>> = .None,
+    pub caption: Option<str> = .None,
+    pub gif_playback: Option<bool> = .None,
+    pub height: Option<u32> = .None,
+    pub width: Option<u32> = .None,
+    pub file_enc_sha256: Option<Vec<u8>> = .None,
+    pub direct_path: Option<str> = .None,
+    pub media_key_timestamp: Option<i64> = .None,
+    pub jpeg_thumbnail: Option<Vec<u8>> = .None,
+    pub context_info: Option<ContextInfo> = .None,
+    pub view_once: Option<bool> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct AudioMessage {
+    pub url: Option<str> = .None,
+    pub mimetype: Option<str> = .None,
+    pub file_sha256: Option<Vec<u8>> = .None,
+    pub file_length: Option<u64> = .None,
+    pub seconds: Option<u32> = .None,
+    pub ptt: Option<bool> = .None,
+    pub media_key: Option<Vec<u8>> = .None,
+    pub file_enc_sha256: Option<Vec<u8>> = .None,
+    pub direct_path: Option<str> = .None,
+    pub media_key_timestamp: Option<i64> = .None,
+    pub context_info: Option<ContextInfo> = .None,
+    pub waveform: Option<Vec<u8>> = .None,
+    pub view_once: Option<bool> = .None,
+    pub caption: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct DocumentMessage {
+    pub url: Option<str> = .None,
+    pub mimetype: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub file_sha256: Option<Vec<u8>> = .None,
+    pub file_length: Option<u64> = .None,
+    pub page_count: Option<u32> = .None,
+    pub media_key: Option<Vec<u8>> = .None,
+    pub file_name: Option<str> = .None,
+    pub file_enc_sha256: Option<Vec<u8>> = .None,
+    pub direct_path: Option<str> = .None,
+    pub media_key_timestamp: Option<i64> = .None,
+    pub contact_vcard: Option<bool> = .None,
+    pub jpeg_thumbnail: Option<Vec<u8>> = .None,
+    pub context_info: Option<ContextInfo> = .None,
+    pub caption: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct StickerMessage {
+    pub url: Option<str> = .None,
+    pub file_sha256: Option<Vec<u8>> = .None,
+    pub file_enc_sha256: Option<Vec<u8>> = .None,
+    pub media_key: Option<Vec<u8>> = .None,
+    pub mimetype: Option<str> = .None,
+    pub height: Option<u32> = .None,
+    pub width: Option<u32> = .None,
+    pub direct_path: Option<str> = .None,
+    pub file_length: Option<u64> = .None,
+    pub media_key_timestamp: Option<i64> = .None,
+    pub is_animated: Option<bool> = .None,
+    pub png_thumbnail: Option<Vec<u8>> = .None,
+    pub context_info: Option<ContextInfo> = .None,
+    pub is_avatar: Option<bool> = .None,
+    pub is_ai_sticker: Option<bool> = .None,
+    pub is_lottie: Option<bool> = .None,
+    pub accessibility_label: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ContactMessage {
+    pub display_name: Option<str> = .None,
+    pub vcard: Option<str> = .None,
+    pub context_info: Option<ContextInfo> = .None,
+    pub is_self_contact: Option<bool> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ContactsArrayMessage {
+    pub display_name: Option<str> = .None,
+    pub contacts: Vec<ContactMessage> = [],
+    pub context_info: Option<ContextInfo> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct LocationMessage {
+    pub degrees_latitude: Option<f64> = .None,
+    pub degrees_longitude: Option<f64> = .None,
+    pub name: Option<str> = .None,
+    pub address: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub is_live: Option<bool> = .None,
+    pub accuracy_in_meters: Option<u32> = .None,
+    pub speed_in_mps: Option<f32> = .None,
+    pub degrees_clockwise_from_magnetic_north: Option<u32> = .None,
+    pub comment: Option<str> = .None,
+    pub jpeg_thumbnail: Option<Vec<u8>> = .None,
+    pub context_info: Option<ContextInfo> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct LiveLocationMessage {
+    pub degrees_latitude: Option<f64> = .None,
+    pub degrees_longitude: Option<f64> = .None,
+    pub accuracy_in_meters: Option<u32> = .None,
+    pub speed_in_mps: Option<f32> = .None,
+    pub degrees_clockwise_from_magnetic_north: Option<u32> = .None,
+    pub caption: Option<str> = .None,
+    pub sequence_number: Option<i64> = .None,
+    pub time_offset: Option<u32> = .None,
+    pub jpeg_thumbnail: Option<Vec<u8>> = .None,
+    pub context_info: Option<ContextInfo> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ReactionMessage {
+    pub key: Option<MessageKey> = .None,
+    pub text: Option<str> = .None,
+    pub grouping_key: Option<str> = .None,
+    pub sender_timestamp_ms: Option<i64> = .None,
+}
+
+/// `Message.SenderKeyDistributionMessage`, carried in `Message` fields 2 and 15. The payload is
+/// an opaque Signal blob (`axolotl_sender_key_distribution_message`), which the Signal package
+/// parses. Not to be confused with the top-level `SenderKeyDistributionMessage` in WAProto.
+@derive(Eq, Show, std.Default)
+pub struct MessageSenderKeyDistribution {
+    pub group_id: Option<str> = .None,
+    pub axolotl_sender_key_distribution_message: Option<Vec<u8>> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct DeviceSentMessage {
+    pub destination_jid: Option<str> = .None,
+    pub message: Option<std.Box<Message>> = .None,
+    pub phash: Option<str> = .None,
+}
+
+/// Wrapper for `viewOnceMessage`, `ephemeralMessage`, `documentWithCaptionMessage`,
+/// `editedMessage` and the other envelopes whose only field is a `Message`.
+@derive(Eq, Show, std.Default)
+pub struct FutureProofMessage {
+    pub message: Option<std.Box<Message>> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct PollCreationMessageOption {
+    pub option_name: Option<str> = .None,
+    pub option_hash: Option<str> = .None,
+    pub option_datetime: Option<i64> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct PollCreationMessage {
+    pub enc_key: Option<Vec<u8>> = .None,
+    pub name: Option<str> = .None,
+    pub options: Vec<PollCreationMessageOption> = [],
+    pub selectable_options_count: Option<u32> = .None,
+    pub context_info: Option<ContextInfo> = .None,
+    pub poll_type: Option<PollType> = .None,
+    pub end_time: Option<i64> = .None,
+    pub hide_participant_name: Option<bool> = .None,
+    pub allow_add_option: Option<bool> = .None,
+    pub shuffle_options: Option<bool> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct AppStateSyncKeyId {
+    pub key_id: Option<Vec<u8>> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct AppStateSyncKeyFingerprint {
+    pub raw_id: Option<u32> = .None,
+    pub current_index: Option<u32> = .None,
+    pub device_indexes: Vec<u32> = [],
+}
+
+@derive(Eq, Show, std.Default)
+pub struct AppStateSyncKeyData {
+    pub key_data: Option<Vec<u8>> = .None,
+    pub fingerprint: Option<AppStateSyncKeyFingerprint> = .None,
+    pub timestamp: Option<i64> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct AppStateSyncKey {
+    pub key_id: Option<AppStateSyncKeyId> = .None,
+    pub key_data: Option<AppStateSyncKeyData> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct AppStateSyncKeyShare {
+    pub keys: Vec<AppStateSyncKey> = [],
+}
+
+@derive(Eq, Show, std.Default)
+pub struct HistorySyncNotification {
+    pub file_sha256: Option<Vec<u8>> = .None,
+    pub file_length: Option<u64> = .None,
+    pub media_key: Option<Vec<u8>> = .None,
+    pub file_enc_sha256: Option<Vec<u8>> = .None,
+    pub direct_path: Option<str> = .None,
+    pub sync_type: Option<MessageHistorySyncType> = .None,
+    pub chunk_order: Option<u32> = .None,
+    pub original_message_id: Option<str> = .None,
+    pub progress: Option<u32> = .None,
+    pub oldest_msg_in_chunk_timestamp_sec: Option<i64> = .None,
+    pub initial_hist_bootstrap_inline_payload: Option<Vec<u8>> = .None,
+    pub peer_data_request_session_id: Option<str> = .None,
+    pub enc_handle: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ProtocolMessage {
+    pub key: Option<MessageKey> = .None,
+    pub message_type: Option<ProtocolMessageType> = .None,
+    pub ephemeral_expiration: Option<u32> = .None,
+    pub ephemeral_setting_timestamp: Option<i64> = .None,
+    pub history_sync_notification: Option<HistorySyncNotification> = .None,
+    pub app_state_sync_key_share: Option<AppStateSyncKeyShare> = .None,
+    pub edited_message: Option<std.Box<Message>> = .None,
+    pub timestamp_ms: Option<i64> = .None,
+}
+
+/// The message envelope. Only the fields a receive-only client reads are modeled; any other
+/// field number is skipped by the reader.
+@derive(Eq, Show, std.Default)
+pub struct Message {
+    pub conversation: Option<str> = .None,
+    pub sender_key_distribution_message: Option<MessageSenderKeyDistribution> = .None,
+    pub image_message: Option<ImageMessage> = .None,
+    pub contact_message: Option<ContactMessage> = .None,
+    pub location_message: Option<LocationMessage> = .None,
+    pub extended_text_message: Option<ExtendedTextMessage> = .None,
+    pub document_message: Option<DocumentMessage> = .None,
+    pub audio_message: Option<AudioMessage> = .None,
+    pub video_message: Option<VideoMessage> = .None,
+    pub protocol_message: Option<ProtocolMessage> = .None,
+    pub contacts_array_message: Option<ContactsArrayMessage> = .None,
+    pub fast_ratchet_key_sender_key_distribution_message: Option<MessageSenderKeyDistribution> = .None,
+    pub live_location_message: Option<LiveLocationMessage> = .None,
+    pub sticker_message: Option<StickerMessage> = .None,
+    pub device_sent_message: Option<DeviceSentMessage> = .None,
+    pub message_context_info: Option<MessageContextInfo> = .None,
+    pub view_once_message: Option<FutureProofMessage> = .None,
+    pub ephemeral_message: Option<FutureProofMessage> = .None,
+    pub reaction_message: Option<ReactionMessage> = .None,
+    pub poll_creation_message: Option<PollCreationMessage> = .None,
+    pub document_with_caption_message: Option<FutureProofMessage> = .None,
+    pub view_once_message_v2: Option<FutureProofMessage> = .None,
+    pub edited_message: Option<FutureProofMessage> = .None,
+    pub view_once_message_v2_extension: Option<FutureProofMessage> = .None,
+    pub poll_creation_message_v2: Option<PollCreationMessage> = .None,
+    pub poll_creation_message_v3: Option<PollCreationMessage> = .None,
+    pub ptv_message: Option<VideoMessage> = .None,
+}
+
+// ---- Decoding: each `X.decode` reads a whole slice, `X.merge_reader` folds one more slice in ----
+
+pub fn MessageKey.decode(data: [u8], opts: proto.Options) -> MessageKey fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    MessageKey.merge_reader(MessageKey {}, mut r, data)?
+}
+
+pub fn MessageKey.merge_reader(move msg: MessageKey, mut r: proto.Reader, data: [u8]) -> MessageKey fails { proto.Error } {
+    let out: MessageKey = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.remote_jid = .Some(r.string(data, f)?),
+            2 => out.from_me = .Some(r.bool(data, f)?),
+            3 => out.id = .Some(r.string(data, f)?),
+            4 => out.participant = .Some(r.string(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn MessageContextInfo.decode(data: [u8], opts: proto.Options) -> MessageContextInfo fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    MessageContextInfo.merge_reader(MessageContextInfo {}, mut r, data)?
+}
+
+pub fn MessageContextInfo.merge_reader(move msg: MessageContextInfo, mut r: proto.Reader, data: [u8])
+    -> MessageContextInfo fails { proto.Error } {
+    let out: MessageContextInfo = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 => out.device_list_metadata_version = .Some(r.int32(data, f)?),
+            3 => out.message_secret = .Some(r.bytes(data, f)?),
+            5 => out.message_add_on_duration_in_secs = .Some(r.uint32(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn ContextInfo.decode(data: [u8], opts: proto.Options) -> ContextInfo fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ContextInfo.merge_reader(ContextInfo {}, mut r, data)?
+}
+
+pub fn ContextInfo.merge_reader(move msg: ContextInfo, mut r: proto.Reader, data: [u8]) -> ContextInfo fails { proto.Error } {
+    let out: ContextInfo = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.stanza_id = .Some(r.string(data, f)?),
+            2 => out.participant = .Some(r.string(data, f)?),
+            3 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.quoted_message {
+                    .Some(base) => {
+                        let inner = base.take()
+                        Message.merge_reader(move inner, mut sub, data)?
+                    },
+                    .None => Message.merge_reader(Message {}, mut sub, data)?,
+                }
+                out.quoted_message = .Some(std.Box.new(move merged))
+            },
+            4 => out.remote_jid = .Some(r.string(data, f)?),
+            15 => out.mentioned_jid.push(r.string(data, f)?),
+            21 => out.forwarding_score = .Some(r.uint32(data, f)?),
+            22 => out.is_forwarded = .Some(r.bool(data, f)?),
+            25 => out.expiration = .Some(r.uint32(data, f)?),
+            26 => out.ephemeral_setting_timestamp = .Some(r.int64(data, f)?),
+            34 => out.group_subject = .Some(r.string(data, f)?),
+            35 => out.parent_group_jid = .Some(r.string(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn ExtendedTextMessage.decode(data: [u8], opts: proto.Options) -> ExtendedTextMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ExtendedTextMessage.merge_reader(ExtendedTextMessage {}, mut r, data)?
+}
+
+pub fn ExtendedTextMessage.merge_reader(move msg: ExtendedTextMessage, mut r: proto.Reader, data: [u8])
+    -> ExtendedTextMessage fails { proto.Error } {
+    let out: ExtendedTextMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.text = .Some(r.string(data, f)?),
+            2 => out.matched_text = .Some(r.string(data, f)?),
+            5 => out.description = .Some(r.string(data, f)?),
+            6 => out.title = .Some(r.string(data, f)?),
+            16 => out.jpeg_thumbnail = .Some(r.bytes(data, f)?),
+            17 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            18 => out.do_not_play_inline = .Some(r.bool(data, f)?),
+            19 => out.thumbnail_direct_path = .Some(r.string(data, f)?),
+            20 => out.thumbnail_sha256 = .Some(r.bytes(data, f)?),
+            21 => out.thumbnail_enc_sha256 = .Some(r.bytes(data, f)?),
+            22 => out.media_key = .Some(r.bytes(data, f)?),
+            23 => out.media_key_timestamp = .Some(r.int64(data, f)?),
+            24 => out.thumbnail_height = .Some(r.uint32(data, f)?),
+            25 => out.thumbnail_width = .Some(r.uint32(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn ImageMessage.decode(data: [u8], opts: proto.Options) -> ImageMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ImageMessage.merge_reader(ImageMessage {}, mut r, data)?
+}
+
+pub fn ImageMessage.merge_reader(move msg: ImageMessage, mut r: proto.Reader, data: [u8]) -> ImageMessage fails { proto.Error } {
+    let out: ImageMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.url = .Some(r.string(data, f)?),
+            2 => out.mimetype = .Some(r.string(data, f)?),
+            3 => out.caption = .Some(r.string(data, f)?),
+            4 => out.file_sha256 = .Some(r.bytes(data, f)?),
+            5 => out.file_length = .Some(r.uint64(data, f)?),
+            6 => out.height = .Some(r.uint32(data, f)?),
+            7 => out.width = .Some(r.uint32(data, f)?),
+            8 => out.media_key = .Some(r.bytes(data, f)?),
+            9 => out.file_enc_sha256 = .Some(r.bytes(data, f)?),
+            11 => out.direct_path = .Some(r.string(data, f)?),
+            12 => out.media_key_timestamp = .Some(r.int64(data, f)?),
+            16 => out.jpeg_thumbnail = .Some(r.bytes(data, f)?),
+            17 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            25 => out.view_once = .Some(r.bool(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn VideoMessage.decode(data: [u8], opts: proto.Options) -> VideoMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    VideoMessage.merge_reader(VideoMessage {}, mut r, data)?
+}
+
+pub fn VideoMessage.merge_reader(move msg: VideoMessage, mut r: proto.Reader, data: [u8]) -> VideoMessage fails { proto.Error } {
+    let out: VideoMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.url = .Some(r.string(data, f)?),
+            2 => out.mimetype = .Some(r.string(data, f)?),
+            3 => out.file_sha256 = .Some(r.bytes(data, f)?),
+            4 => out.file_length = .Some(r.uint64(data, f)?),
+            5 => out.seconds = .Some(r.uint32(data, f)?),
+            6 => out.media_key = .Some(r.bytes(data, f)?),
+            7 => out.caption = .Some(r.string(data, f)?),
+            8 => out.gif_playback = .Some(r.bool(data, f)?),
+            9 => out.height = .Some(r.uint32(data, f)?),
+            10 => out.width = .Some(r.uint32(data, f)?),
+            11 => out.file_enc_sha256 = .Some(r.bytes(data, f)?),
+            13 => out.direct_path = .Some(r.string(data, f)?),
+            14 => out.media_key_timestamp = .Some(r.int64(data, f)?),
+            16 => out.jpeg_thumbnail = .Some(r.bytes(data, f)?),
+            17 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            20 => out.view_once = .Some(r.bool(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn AudioMessage.decode(data: [u8], opts: proto.Options) -> AudioMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    AudioMessage.merge_reader(AudioMessage {}, mut r, data)?
+}
+
+pub fn AudioMessage.merge_reader(move msg: AudioMessage, mut r: proto.Reader, data: [u8]) -> AudioMessage fails { proto.Error } {
+    let out: AudioMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.url = .Some(r.string(data, f)?),
+            2 => out.mimetype = .Some(r.string(data, f)?),
+            3 => out.file_sha256 = .Some(r.bytes(data, f)?),
+            4 => out.file_length = .Some(r.uint64(data, f)?),
+            5 => out.seconds = .Some(r.uint32(data, f)?),
+            6 => out.ptt = .Some(r.bool(data, f)?),
+            7 => out.media_key = .Some(r.bytes(data, f)?),
+            8 => out.file_enc_sha256 = .Some(r.bytes(data, f)?),
+            9 => out.direct_path = .Some(r.string(data, f)?),
+            10 => out.media_key_timestamp = .Some(r.int64(data, f)?),
+            17 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            19 => out.waveform = .Some(r.bytes(data, f)?),
+            21 => out.view_once = .Some(r.bool(data, f)?),
+            24 => out.caption = .Some(r.string(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn DocumentMessage.decode(data: [u8], opts: proto.Options) -> DocumentMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    DocumentMessage.merge_reader(DocumentMessage {}, mut r, data)?
+}
+
+pub fn DocumentMessage.merge_reader(move msg: DocumentMessage, mut r: proto.Reader, data: [u8]) -> DocumentMessage fails { proto.Error } {
+    let out: DocumentMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.url = .Some(r.string(data, f)?),
+            2 => out.mimetype = .Some(r.string(data, f)?),
+            3 => out.title = .Some(r.string(data, f)?),
+            4 => out.file_sha256 = .Some(r.bytes(data, f)?),
+            5 => out.file_length = .Some(r.uint64(data, f)?),
+            6 => out.page_count = .Some(r.uint32(data, f)?),
+            7 => out.media_key = .Some(r.bytes(data, f)?),
+            8 => out.file_name = .Some(r.string(data, f)?),
+            9 => out.file_enc_sha256 = .Some(r.bytes(data, f)?),
+            10 => out.direct_path = .Some(r.string(data, f)?),
+            11 => out.media_key_timestamp = .Some(r.int64(data, f)?),
+            12 => out.contact_vcard = .Some(r.bool(data, f)?),
+            16 => out.jpeg_thumbnail = .Some(r.bytes(data, f)?),
+            17 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            20 => out.caption = .Some(r.string(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn StickerMessage.decode(data: [u8], opts: proto.Options) -> StickerMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    StickerMessage.merge_reader(StickerMessage {}, mut r, data)?
+}
+
+pub fn StickerMessage.merge_reader(move msg: StickerMessage, mut r: proto.Reader, data: [u8]) -> StickerMessage fails { proto.Error } {
+    let out: StickerMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.url = .Some(r.string(data, f)?),
+            2 => out.file_sha256 = .Some(r.bytes(data, f)?),
+            3 => out.file_enc_sha256 = .Some(r.bytes(data, f)?),
+            4 => out.media_key = .Some(r.bytes(data, f)?),
+            5 => out.mimetype = .Some(r.string(data, f)?),
+            6 => out.height = .Some(r.uint32(data, f)?),
+            7 => out.width = .Some(r.uint32(data, f)?),
+            8 => out.direct_path = .Some(r.string(data, f)?),
+            9 => out.file_length = .Some(r.uint64(data, f)?),
+            10 => out.media_key_timestamp = .Some(r.int64(data, f)?),
+            13 => out.is_animated = .Some(r.bool(data, f)?),
+            16 => out.png_thumbnail = .Some(r.bytes(data, f)?),
+            17 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            19 => out.is_avatar = .Some(r.bool(data, f)?),
+            20 => out.is_ai_sticker = .Some(r.bool(data, f)?),
+            21 => out.is_lottie = .Some(r.bool(data, f)?),
+            22 => out.accessibility_label = .Some(r.string(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn ContactMessage.decode(data: [u8], opts: proto.Options) -> ContactMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ContactMessage.merge_reader(ContactMessage {}, mut r, data)?
+}
+
+pub fn ContactMessage.merge_reader(move msg: ContactMessage, mut r: proto.Reader, data: [u8]) -> ContactMessage fails { proto.Error } {
+    let out: ContactMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.display_name = .Some(r.string(data, f)?),
+            16 => out.vcard = .Some(r.string(data, f)?),
+            17 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            18 => out.is_self_contact = .Some(r.bool(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn ContactsArrayMessage.decode(data: [u8], opts: proto.Options) -> ContactsArrayMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ContactsArrayMessage.merge_reader(ContactsArrayMessage {}, mut r, data)?
+}
+
+pub fn ContactsArrayMessage.merge_reader(move msg: ContactsArrayMessage, mut r: proto.Reader, data: [u8])
+    -> ContactsArrayMessage fails { proto.Error } {
+    let out: ContactsArrayMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.display_name = .Some(r.string(data, f)?),
+            2 => {
+                let sub = r.child(data, f)?
+                out.contacts.push(ContactMessage.merge_reader(ContactMessage {}, mut sub, data)?)
+            },
+            17 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn LocationMessage.decode(data: [u8], opts: proto.Options) -> LocationMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    LocationMessage.merge_reader(LocationMessage {}, mut r, data)?
+}
+
+pub fn LocationMessage.merge_reader(move msg: LocationMessage, mut r: proto.Reader, data: [u8]) -> LocationMessage fails { proto.Error } {
+    let out: LocationMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.degrees_latitude = .Some(r.double(data, f)?),
+            2 => out.degrees_longitude = .Some(r.double(data, f)?),
+            3 => out.name = .Some(r.string(data, f)?),
+            4 => out.address = .Some(r.string(data, f)?),
+            5 => out.url = .Some(r.string(data, f)?),
+            6 => out.is_live = .Some(r.bool(data, f)?),
+            7 => out.accuracy_in_meters = .Some(r.uint32(data, f)?),
+            8 => out.speed_in_mps = .Some(r.float(data, f)?),
+            9 => out.degrees_clockwise_from_magnetic_north = .Some(r.uint32(data, f)?),
+            11 => out.comment = .Some(r.string(data, f)?),
+            16 => out.jpeg_thumbnail = .Some(r.bytes(data, f)?),
+            17 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn LiveLocationMessage.decode(data: [u8], opts: proto.Options) -> LiveLocationMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    LiveLocationMessage.merge_reader(LiveLocationMessage {}, mut r, data)?
+}
+
+pub fn LiveLocationMessage.merge_reader(move msg: LiveLocationMessage, mut r: proto.Reader, data: [u8])
+    -> LiveLocationMessage fails { proto.Error } {
+    let out: LiveLocationMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.degrees_latitude = .Some(r.double(data, f)?),
+            2 => out.degrees_longitude = .Some(r.double(data, f)?),
+            3 => out.accuracy_in_meters = .Some(r.uint32(data, f)?),
+            4 => out.speed_in_mps = .Some(r.float(data, f)?),
+            5 => out.degrees_clockwise_from_magnetic_north = .Some(r.uint32(data, f)?),
+            6 => out.caption = .Some(r.string(data, f)?),
+            7 => out.sequence_number = .Some(r.int64(data, f)?),
+            8 => out.time_offset = .Some(r.uint32(data, f)?),
+            16 => out.jpeg_thumbnail = .Some(r.bytes(data, f)?),
+            17 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn ReactionMessage.decode(data: [u8], opts: proto.Options) -> ReactionMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ReactionMessage.merge_reader(ReactionMessage {}, mut r, data)?
+}
+
+pub fn ReactionMessage.merge_reader(move msg: ReactionMessage, mut r: proto.Reader, data: [u8]) -> ReactionMessage fails { proto.Error } {
+    let out: ReactionMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.key {
+                    .Some(base) => MessageKey.merge_reader(move base, mut sub, data)?,
+                    .None => MessageKey.merge_reader(MessageKey {}, mut sub, data)?,
+                }
+                out.key = .Some(merged)
+            },
+            2 => out.text = .Some(r.string(data, f)?),
+            3 => out.grouping_key = .Some(r.string(data, f)?),
+            4 => out.sender_timestamp_ms = .Some(r.int64(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn MessageSenderKeyDistribution.decode(data: [u8], opts: proto.Options) -> MessageSenderKeyDistribution fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    MessageSenderKeyDistribution.merge_reader(MessageSenderKeyDistribution {}, mut r, data)?
+}
+
+pub fn MessageSenderKeyDistribution.merge_reader(move msg: MessageSenderKeyDistribution, mut r: proto.Reader, data: [u8])
+    -> MessageSenderKeyDistribution fails { proto.Error } {
+    let out: MessageSenderKeyDistribution = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.group_id = .Some(r.string(data, f)?),
+            2 => out.axolotl_sender_key_distribution_message = .Some(r.bytes(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn DeviceSentMessage.decode(data: [u8], opts: proto.Options) -> DeviceSentMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    DeviceSentMessage.merge_reader(DeviceSentMessage {}, mut r, data)?
+}
+
+pub fn DeviceSentMessage.merge_reader(move msg: DeviceSentMessage, mut r: proto.Reader, data: [u8]) -> DeviceSentMessage fails { proto.Error } {
+    let out: DeviceSentMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.destination_jid = .Some(r.string(data, f)?),
+            2 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.message {
+                    .Some(base) => {
+                        let inner = base.take()
+                        Message.merge_reader(move inner, mut sub, data)?
+                    },
+                    .None => Message.merge_reader(Message {}, mut sub, data)?,
+                }
+                out.message = .Some(std.Box.new(move merged))
+            },
+            3 => out.phash = .Some(r.string(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn FutureProofMessage.decode(data: [u8], opts: proto.Options) -> FutureProofMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    FutureProofMessage.merge_reader(FutureProofMessage {}, mut r, data)?
+}
+
+pub fn FutureProofMessage.merge_reader(move msg: FutureProofMessage, mut r: proto.Reader, data: [u8]) -> FutureProofMessage fails { proto.Error } {
+    let out: FutureProofMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.message {
+                    .Some(base) => {
+                        let inner = base.take()
+                        Message.merge_reader(move inner, mut sub, data)?
+                    },
+                    .None => Message.merge_reader(Message {}, mut sub, data)?,
+                }
+                out.message = .Some(std.Box.new(move merged))
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn PollCreationMessageOption.decode(data: [u8], opts: proto.Options) -> PollCreationMessageOption fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    PollCreationMessageOption.merge_reader(PollCreationMessageOption {}, mut r, data)?
+}
+
+pub fn PollCreationMessageOption.merge_reader(move msg: PollCreationMessageOption, mut r: proto.Reader, data: [u8])
+    -> PollCreationMessageOption fails { proto.Error } {
+    let out: PollCreationMessageOption = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.option_name = .Some(r.string(data, f)?),
+            2 => out.option_hash = .Some(r.string(data, f)?),
+            3 => out.option_datetime = .Some(r.int64(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn PollCreationMessage.decode(data: [u8], opts: proto.Options) -> PollCreationMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    PollCreationMessage.merge_reader(PollCreationMessage {}, mut r, data)?
+}
+
+pub fn PollCreationMessage.merge_reader(move msg: PollCreationMessage, mut r: proto.Reader, data: [u8])
+    -> PollCreationMessage fails { proto.Error } {
+    let out: PollCreationMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.enc_key = .Some(r.bytes(data, f)?),
+            2 => out.name = .Some(r.string(data, f)?),
+            3 => {
+                let sub = r.child(data, f)?
+                out.options.push(PollCreationMessageOption.merge_reader(PollCreationMessageOption {}, mut sub, data)?)
+            },
+            4 => out.selectable_options_count = .Some(r.uint32(data, f)?),
+            5 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.context_info {
+                    .Some(base) => ContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => ContextInfo.merge_reader(ContextInfo {}, mut sub, data)?,
+                }
+                out.context_info = .Some(merged)
+            },
+            7 => out.poll_type = .Some(PollType.from_i32(r.enum_i32(data, f)?)),
+            9 => out.end_time = .Some(r.int64(data, f)?),
+            10 => out.hide_participant_name = .Some(r.bool(data, f)?),
+            11 => out.allow_add_option = .Some(r.bool(data, f)?),
+            12 => out.shuffle_options = .Some(r.bool(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn AppStateSyncKeyId.decode(data: [u8], opts: proto.Options) -> AppStateSyncKeyId fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    AppStateSyncKeyId.merge_reader(AppStateSyncKeyId {}, mut r, data)?
+}
+
+pub fn AppStateSyncKeyId.merge_reader(move msg: AppStateSyncKeyId, mut r: proto.Reader, data: [u8]) -> AppStateSyncKeyId fails { proto.Error } {
+    let out: AppStateSyncKeyId = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.key_id = .Some(r.bytes(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn AppStateSyncKeyFingerprint.decode(data: [u8], opts: proto.Options) -> AppStateSyncKeyFingerprint fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    AppStateSyncKeyFingerprint.merge_reader(AppStateSyncKeyFingerprint {}, mut r, data)?
+}
+
+pub fn AppStateSyncKeyFingerprint.merge_reader(move msg: AppStateSyncKeyFingerprint, mut r: proto.Reader, data: [u8])
+    -> AppStateSyncKeyFingerprint fails { proto.Error } {
+    let out: AppStateSyncKeyFingerprint = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.raw_id = .Some(r.uint32(data, f)?),
+            2 => out.current_index = .Some(r.uint32(data, f)?),
+            3 => r.read_repeated_uint32(data, f, mut out.device_indexes)?,
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn AppStateSyncKeyData.decode(data: [u8], opts: proto.Options) -> AppStateSyncKeyData fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    AppStateSyncKeyData.merge_reader(AppStateSyncKeyData {}, mut r, data)?
+}
+
+pub fn AppStateSyncKeyData.merge_reader(move msg: AppStateSyncKeyData, mut r: proto.Reader, data: [u8])
+    -> AppStateSyncKeyData fails { proto.Error } {
+    let out: AppStateSyncKeyData = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.key_data = .Some(r.bytes(data, f)?),
+            2 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.fingerprint {
+                    .Some(base) => AppStateSyncKeyFingerprint.merge_reader(move base, mut sub, data)?,
+                    .None => AppStateSyncKeyFingerprint.merge_reader(AppStateSyncKeyFingerprint {}, mut sub, data)?,
+                }
+                out.fingerprint = .Some(merged)
+            },
+            3 => out.timestamp = .Some(r.int64(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn AppStateSyncKey.decode(data: [u8], opts: proto.Options) -> AppStateSyncKey fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    AppStateSyncKey.merge_reader(AppStateSyncKey {}, mut r, data)?
+}
+
+pub fn AppStateSyncKey.merge_reader(move msg: AppStateSyncKey, mut r: proto.Reader, data: [u8]) -> AppStateSyncKey fails { proto.Error } {
+    let out: AppStateSyncKey = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.key_id {
+                    .Some(base) => AppStateSyncKeyId.merge_reader(move base, mut sub, data)?,
+                    .None => AppStateSyncKeyId.merge_reader(AppStateSyncKeyId {}, mut sub, data)?,
+                }
+                out.key_id = .Some(merged)
+            },
+            2 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.key_data {
+                    .Some(base) => AppStateSyncKeyData.merge_reader(move base, mut sub, data)?,
+                    .None => AppStateSyncKeyData.merge_reader(AppStateSyncKeyData {}, mut sub, data)?,
+                }
+                out.key_data = .Some(merged)
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn AppStateSyncKeyShare.decode(data: [u8], opts: proto.Options) -> AppStateSyncKeyShare fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    AppStateSyncKeyShare.merge_reader(AppStateSyncKeyShare {}, mut r, data)?
+}
+
+pub fn AppStateSyncKeyShare.merge_reader(move msg: AppStateSyncKeyShare, mut r: proto.Reader, data: [u8])
+    -> AppStateSyncKeyShare fails { proto.Error } {
+    let out: AppStateSyncKeyShare = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub = r.child(data, f)?
+                out.keys.push(AppStateSyncKey.merge_reader(AppStateSyncKey {}, mut sub, data)?)
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn HistorySyncNotification.decode(data: [u8], opts: proto.Options) -> HistorySyncNotification fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    HistorySyncNotification.merge_reader(HistorySyncNotification {}, mut r, data)?
+}
+
+pub fn HistorySyncNotification.merge_reader(move msg: HistorySyncNotification, mut r: proto.Reader, data: [u8])
+    -> HistorySyncNotification fails { proto.Error } {
+    let out: HistorySyncNotification = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.file_sha256 = .Some(r.bytes(data, f)?),
+            2 => out.file_length = .Some(r.uint64(data, f)?),
+            3 => out.media_key = .Some(r.bytes(data, f)?),
+            4 => out.file_enc_sha256 = .Some(r.bytes(data, f)?),
+            5 => out.direct_path = .Some(r.string(data, f)?),
+            6 => out.sync_type = .Some(MessageHistorySyncType.from_i32(r.enum_i32(data, f)?)),
+            7 => out.chunk_order = .Some(r.uint32(data, f)?),
+            8 => out.original_message_id = .Some(r.string(data, f)?),
+            9 => out.progress = .Some(r.uint32(data, f)?),
+            10 => out.oldest_msg_in_chunk_timestamp_sec = .Some(r.int64(data, f)?),
+            11 => out.initial_hist_bootstrap_inline_payload = .Some(r.bytes(data, f)?),
+            12 => out.peer_data_request_session_id = .Some(r.string(data, f)?),
+            14 => out.enc_handle = .Some(r.string(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn ProtocolMessage.decode(data: [u8], opts: proto.Options) -> ProtocolMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ProtocolMessage.merge_reader(ProtocolMessage {}, mut r, data)?
+}
+
+pub fn ProtocolMessage.merge_reader(move msg: ProtocolMessage, mut r: proto.Reader, data: [u8]) -> ProtocolMessage fails { proto.Error } {
+    let out: ProtocolMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.key {
+                    .Some(base) => MessageKey.merge_reader(move base, mut sub, data)?,
+                    .None => MessageKey.merge_reader(MessageKey {}, mut sub, data)?,
+                }
+                out.key = .Some(merged)
+            },
+            2 => out.message_type = .Some(ProtocolMessageType.from_i32(r.enum_i32(data, f)?)),
+            4 => out.ephemeral_expiration = .Some(r.uint32(data, f)?),
+            5 => out.ephemeral_setting_timestamp = .Some(r.int64(data, f)?),
+            6 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.history_sync_notification {
+                    .Some(base) => HistorySyncNotification.merge_reader(move base, mut sub, data)?,
+                    .None => HistorySyncNotification.merge_reader(HistorySyncNotification {}, mut sub, data)?,
+                }
+                out.history_sync_notification = .Some(merged)
+            },
+            7 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.app_state_sync_key_share {
+                    .Some(base) => AppStateSyncKeyShare.merge_reader(move base, mut sub, data)?,
+                    .None => AppStateSyncKeyShare.merge_reader(AppStateSyncKeyShare {}, mut sub, data)?,
+                }
+                out.app_state_sync_key_share = .Some(merged)
+            },
+            14 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.edited_message {
+                    .Some(base) => {
+                        let inner = base.take()
+                        Message.merge_reader(move inner, mut sub, data)?
+                    },
+                    .None => Message.merge_reader(Message {}, mut sub, data)?,
+                }
+                out.edited_message = .Some(std.Box.new(move merged))
+            },
+            15 => out.timestamp_ms = .Some(r.int64(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn Message.decode(data: [u8], opts: proto.Options) -> Message fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    Message.merge_reader(Message {}, mut r, data)?
+}
+
+pub fn Message.merge_reader(move msg: Message, mut r: proto.Reader, data: [u8]) -> Message fails { proto.Error } {
+    let out: Message = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.conversation = .Some(r.string(data, f)?),
+            2 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.sender_key_distribution_message {
+                    .Some(base) => MessageSenderKeyDistribution.merge_reader(move base, mut sub, data)?,
+                    .None => MessageSenderKeyDistribution.merge_reader(MessageSenderKeyDistribution {}, mut sub, data)?,
+                }
+                out.sender_key_distribution_message = .Some(merged)
+            },
+            3 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.image_message {
+                    .Some(base) => ImageMessage.merge_reader(move base, mut sub, data)?,
+                    .None => ImageMessage.merge_reader(ImageMessage {}, mut sub, data)?,
+                }
+                out.image_message = .Some(merged)
+            },
+            4 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.contact_message {
+                    .Some(base) => ContactMessage.merge_reader(move base, mut sub, data)?,
+                    .None => ContactMessage.merge_reader(ContactMessage {}, mut sub, data)?,
+                }
+                out.contact_message = .Some(merged)
+            },
+            5 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.location_message {
+                    .Some(base) => LocationMessage.merge_reader(move base, mut sub, data)?,
+                    .None => LocationMessage.merge_reader(LocationMessage {}, mut sub, data)?,
+                }
+                out.location_message = .Some(merged)
+            },
+            6 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.extended_text_message {
+                    .Some(base) => ExtendedTextMessage.merge_reader(move base, mut sub, data)?,
+                    .None => ExtendedTextMessage.merge_reader(ExtendedTextMessage {}, mut sub, data)?,
+                }
+                out.extended_text_message = .Some(merged)
+            },
+            7 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.document_message {
+                    .Some(base) => DocumentMessage.merge_reader(move base, mut sub, data)?,
+                    .None => DocumentMessage.merge_reader(DocumentMessage {}, mut sub, data)?,
+                }
+                out.document_message = .Some(merged)
+            },
+            8 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.audio_message {
+                    .Some(base) => AudioMessage.merge_reader(move base, mut sub, data)?,
+                    .None => AudioMessage.merge_reader(AudioMessage {}, mut sub, data)?,
+                }
+                out.audio_message = .Some(merged)
+            },
+            9 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.video_message {
+                    .Some(base) => VideoMessage.merge_reader(move base, mut sub, data)?,
+                    .None => VideoMessage.merge_reader(VideoMessage {}, mut sub, data)?,
+                }
+                out.video_message = .Some(merged)
+            },
+            12 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.protocol_message {
+                    .Some(base) => ProtocolMessage.merge_reader(move base, mut sub, data)?,
+                    .None => ProtocolMessage.merge_reader(ProtocolMessage {}, mut sub, data)?,
+                }
+                out.protocol_message = .Some(merged)
+            },
+            13 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.contacts_array_message {
+                    .Some(base) => ContactsArrayMessage.merge_reader(move base, mut sub, data)?,
+                    .None => ContactsArrayMessage.merge_reader(ContactsArrayMessage {}, mut sub, data)?,
+                }
+                out.contacts_array_message = .Some(merged)
+            },
+            15 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.fast_ratchet_key_sender_key_distribution_message {
+                    .Some(base) => MessageSenderKeyDistribution.merge_reader(move base, mut sub, data)?,
+                    .None => MessageSenderKeyDistribution.merge_reader(MessageSenderKeyDistribution {}, mut sub, data)?,
+                }
+                out.fast_ratchet_key_sender_key_distribution_message = .Some(merged)
+            },
+            18 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.live_location_message {
+                    .Some(base) => LiveLocationMessage.merge_reader(move base, mut sub, data)?,
+                    .None => LiveLocationMessage.merge_reader(LiveLocationMessage {}, mut sub, data)?,
+                }
+                out.live_location_message = .Some(merged)
+            },
+            26 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.sticker_message {
+                    .Some(base) => StickerMessage.merge_reader(move base, mut sub, data)?,
+                    .None => StickerMessage.merge_reader(StickerMessage {}, mut sub, data)?,
+                }
+                out.sticker_message = .Some(merged)
+            },
+            31 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.device_sent_message {
+                    .Some(base) => DeviceSentMessage.merge_reader(move base, mut sub, data)?,
+                    .None => DeviceSentMessage.merge_reader(DeviceSentMessage {}, mut sub, data)?,
+                }
+                out.device_sent_message = .Some(merged)
+            },
+            35 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.message_context_info {
+                    .Some(base) => MessageContextInfo.merge_reader(move base, mut sub, data)?,
+                    .None => MessageContextInfo.merge_reader(MessageContextInfo {}, mut sub, data)?,
+                }
+                out.message_context_info = .Some(merged)
+            },
+            37 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.view_once_message {
+                    .Some(base) => FutureProofMessage.merge_reader(move base, mut sub, data)?,
+                    .None => FutureProofMessage.merge_reader(FutureProofMessage {}, mut sub, data)?,
+                }
+                out.view_once_message = .Some(merged)
+            },
+            40 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.ephemeral_message {
+                    .Some(base) => FutureProofMessage.merge_reader(move base, mut sub, data)?,
+                    .None => FutureProofMessage.merge_reader(FutureProofMessage {}, mut sub, data)?,
+                }
+                out.ephemeral_message = .Some(merged)
+            },
+            46 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.reaction_message {
+                    .Some(base) => ReactionMessage.merge_reader(move base, mut sub, data)?,
+                    .None => ReactionMessage.merge_reader(ReactionMessage {}, mut sub, data)?,
+                }
+                out.reaction_message = .Some(merged)
+            },
+            49 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.poll_creation_message {
+                    .Some(base) => PollCreationMessage.merge_reader(move base, mut sub, data)?,
+                    .None => PollCreationMessage.merge_reader(PollCreationMessage {}, mut sub, data)?,
+                }
+                out.poll_creation_message = .Some(merged)
+            },
+            53 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.document_with_caption_message {
+                    .Some(base) => FutureProofMessage.merge_reader(move base, mut sub, data)?,
+                    .None => FutureProofMessage.merge_reader(FutureProofMessage {}, mut sub, data)?,
+                }
+                out.document_with_caption_message = .Some(merged)
+            },
+            55 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.view_once_message_v2 {
+                    .Some(base) => FutureProofMessage.merge_reader(move base, mut sub, data)?,
+                    .None => FutureProofMessage.merge_reader(FutureProofMessage {}, mut sub, data)?,
+                }
+                out.view_once_message_v2 = .Some(merged)
+            },
+            58 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.edited_message {
+                    .Some(base) => FutureProofMessage.merge_reader(move base, mut sub, data)?,
+                    .None => FutureProofMessage.merge_reader(FutureProofMessage {}, mut sub, data)?,
+                }
+                out.edited_message = .Some(merged)
+            },
+            59 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.view_once_message_v2_extension {
+                    .Some(base) => FutureProofMessage.merge_reader(move base, mut sub, data)?,
+                    .None => FutureProofMessage.merge_reader(FutureProofMessage {}, mut sub, data)?,
+                }
+                out.view_once_message_v2_extension = .Some(merged)
+            },
+            60 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.poll_creation_message_v2 {
+                    .Some(base) => PollCreationMessage.merge_reader(move base, mut sub, data)?,
+                    .None => PollCreationMessage.merge_reader(PollCreationMessage {}, mut sub, data)?,
+                }
+                out.poll_creation_message_v2 = .Some(merged)
+            },
+            64 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.poll_creation_message_v3 {
+                    .Some(base) => PollCreationMessage.merge_reader(move base, mut sub, data)?,
+                    .None => PollCreationMessage.merge_reader(PollCreationMessage {}, mut sub, data)?,
+                }
+                out.poll_creation_message_v3 = .Some(merged)
+            },
+            66 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.ptv_message {
+                    .Some(base) => VideoMessage.merge_reader(move base, mut sub, data)?,
+                    .None => VideoMessage.merge_reader(VideoMessage {}, mut sub, data)?,
+                }
+                out.ptv_message = .Some(merged)
+            },
+            _ => {},
+        }
+    }
+    out
+}

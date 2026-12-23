@@ -1,0 +1,42 @@
+namespace wa_proto;
+
+test "cert chain decodes both certificates and their details" {
+    let data: Vec<u8> = unhex(vector_cert_chain())
+    let chain = CertChain.decode(data.view_of(), proto.Options.standard())?
+    let leaf = chain.leaf ?? CertChainNoiseCertificate {}
+    let inter = chain.intermediate ?? CertChainNoiseCertificate {}
+    assert leaf.signature == .Some(pattern(64, 9))
+    assert inter.signature == .Some(pattern(64, 11))
+
+    let leaf_details_bytes: Vec<u8> = leaf.details ?? []
+    let ld = CertChainNoiseCertificateDetails.decode(leaf_details_bytes.view_of(), proto.Options.standard())?
+    assert ld.serial == .Some(7)
+    assert ld.issuer_serial == .Some(6)
+    assert ld.key == .Some(pattern(32, 8))
+    assert ld.not_before == .Some(1700000000)
+    assert ld.not_after == .Some(4102444800)
+
+    let inter_details_bytes: Vec<u8> = inter.details ?? []
+    let id = CertChainNoiseCertificateDetails.decode(inter_details_bytes.view_of(), proto.Options.standard())?
+    assert id.serial == .Some(6)
+    // protobufjs writes an explicit 0 issuer serial; presence must survive the decode.
+    assert id.issuer_serial == .Some(0)
+    assert id.key == .Some(pattern(32, 10))
+}
+
+test "cert chain re-encodes to the protobufjs bytes it was decoded from" {
+    let data: Vec<u8> = unhex(vector_cert_chain())
+    let chain = CertChain.decode(data.view_of(), proto.Options.standard())?
+    let got: Vec<u8> = CertChain.encode(chain)
+    assert same_as_hex(got.view_of(), vector_cert_chain())
+}
+
+test "noise certificate details re-encode to the bytes inside the chain" {
+    let data: Vec<u8> = unhex(vector_cert_chain())
+    let chain = CertChain.decode(data.view_of(), proto.Options.standard())?
+    let leaf = chain.leaf ?? CertChainNoiseCertificate {}
+    let leaf_details_bytes: Vec<u8> = leaf.details ?? []
+    let ld = CertChainNoiseCertificateDetails.decode(leaf_details_bytes.view_of(), proto.Options.standard())?
+    let got: Vec<u8> = CertChainNoiseCertificateDetails.encode(ld)
+    assert got == leaf_details_bytes
+}

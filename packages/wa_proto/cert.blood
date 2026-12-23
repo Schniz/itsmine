@@ -1,0 +1,145 @@
+/// Noise certificate chain the server sends in its `ServerHello` (WAProto `CertChain`).
+/// Only the nested `CertChain.NoiseCertificate` and its `Details` are modeled: they are what the
+/// receive path verifies. The top-level `NoiseCertificate` message is not used by Baileys.
+namespace wa_proto;
+
+@derive(Eq, Show, std.Default)
+pub struct CertChainNoiseCertificate {
+    pub details: Option<Vec<u8>> = .None,
+    pub signature: Option<Vec<u8>> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct CertChainNoiseCertificateDetails {
+    pub serial: Option<u32> = .None,
+    pub issuer_serial: Option<u32> = .None,
+    pub key: Option<Vec<u8>> = .None,
+    pub not_before: Option<u64> = .None,
+    pub not_after: Option<u64> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct CertChain {
+    pub leaf: Option<CertChainNoiseCertificate> = .None,
+    pub intermediate: Option<CertChainNoiseCertificate> = .None,
+}
+
+// ---- CertChainNoiseCertificate --------------------------------------------------------------
+
+pub fn CertChainNoiseCertificate.write(msg: CertChainNoiseCertificate, mut w: proto.Writer) {
+    if msg.details is .Some(v) { w.present_bytes(1, v.view_of()) }
+    if msg.signature is .Some(v) { w.present_bytes(2, v.view_of()) }
+}
+
+pub fn CertChainNoiseCertificate.encode(msg: CertChainNoiseCertificate) -> Vec<u8> {
+    let w = proto.Writer.new()
+    CertChainNoiseCertificate.write(msg, mut w)
+    w.finish()
+}
+
+pub fn CertChainNoiseCertificate.decode(data: [u8], opts: proto.Options) -> CertChainNoiseCertificate fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    CertChainNoiseCertificate.merge_reader(CertChainNoiseCertificate {}, mut r, data)?
+}
+
+pub fn CertChainNoiseCertificate.merge_reader(move msg: CertChainNoiseCertificate, mut r: proto.Reader, data: [u8])
+    -> CertChainNoiseCertificate fails { proto.Error } {
+    let out: CertChainNoiseCertificate = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.details = .Some(r.bytes(data, f)?),
+            2 => out.signature = .Some(r.bytes(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- CertChainNoiseCertificateDetails -------------------------------------------------------
+
+pub fn CertChainNoiseCertificateDetails.write(msg: CertChainNoiseCertificateDetails, mut w: proto.Writer) {
+    if msg.serial is .Some(v) { w.present_uint32(1, v) }
+    if msg.issuer_serial is .Some(v) { w.present_uint32(2, v) }
+    if msg.key is .Some(v) { w.present_bytes(3, v.view_of()) }
+    if msg.not_before is .Some(v) { w.present_uint64(4, v) }
+    if msg.not_after is .Some(v) { w.present_uint64(5, v) }
+}
+
+pub fn CertChainNoiseCertificateDetails.encode(msg: CertChainNoiseCertificateDetails) -> Vec<u8> {
+    let w = proto.Writer.new()
+    CertChainNoiseCertificateDetails.write(msg, mut w)
+    w.finish()
+}
+
+pub fn CertChainNoiseCertificateDetails.decode(data: [u8], opts: proto.Options) -> CertChainNoiseCertificateDetails fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    CertChainNoiseCertificateDetails.merge_reader(CertChainNoiseCertificateDetails {}, mut r, data)?
+}
+
+pub fn CertChainNoiseCertificateDetails.merge_reader(move msg: CertChainNoiseCertificateDetails, mut r: proto.Reader, data: [u8])
+    -> CertChainNoiseCertificateDetails fails { proto.Error } {
+    let out: CertChainNoiseCertificateDetails = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.serial = .Some(r.uint32(data, f)?),
+            2 => out.issuer_serial = .Some(r.uint32(data, f)?),
+            3 => out.key = .Some(r.bytes(data, f)?),
+            4 => out.not_before = .Some(r.uint64(data, f)?),
+            5 => out.not_after = .Some(r.uint64(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- CertChain ------------------------------------------------------------------------------
+
+pub fn CertChain.write(msg: CertChain, mut w: proto.Writer) {
+    if msg.leaf is .Some(v) {
+        let at = w.begin_message(1)
+        CertChainNoiseCertificate.write(v, mut w)
+        w.end_message(1, at)
+    }
+    if msg.intermediate is .Some(v) {
+        let at = w.begin_message(2)
+        CertChainNoiseCertificate.write(v, mut w)
+        w.end_message(2, at)
+    }
+}
+
+pub fn CertChain.encode(msg: CertChain) -> Vec<u8> {
+    let w = proto.Writer.new()
+    CertChain.write(msg, mut w)
+    w.finish()
+}
+
+pub fn CertChain.decode(data: [u8], opts: proto.Options) -> CertChain fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    CertChain.merge_reader(CertChain {}, mut r, data)?
+}
+
+pub fn CertChain.merge_reader(move msg: CertChain, mut r: proto.Reader, data: [u8]) -> CertChain fails { proto.Error } {
+    let out: CertChain = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.leaf {
+                    .Some(base) => CertChainNoiseCertificate.merge_reader(move base, mut sub, data)?,
+                    .None => CertChainNoiseCertificate.merge_reader(CertChainNoiseCertificate {}, mut sub, data)?,
+                }
+                out.leaf = .Some(merged)
+            },
+            2 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.intermediate {
+                    .Some(base) => CertChainNoiseCertificate.merge_reader(move base, mut sub, data)?,
+                    .None => CertChainNoiseCertificate.merge_reader(CertChainNoiseCertificate {}, mut sub, data)?,
+                }
+                out.intermediate = .Some(merged)
+            },
+            _ => {},
+        }
+    }
+    out
+}

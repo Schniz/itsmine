@@ -1,0 +1,102 @@
+namespace wa_proto;
+
+fn baileys_user_agent() -> UserAgent {
+    UserAgent {
+        app_version: .Some(UserAgentAppVersion {
+            primary: .Some(2),
+            secondary: .Some(3000),
+            tertiary: .Some(1038141400),
+        }),
+        platform: .Some(UserAgentPlatform.Web),
+        release_channel: .Some(UserAgentReleaseChannel.Release),
+        os_version: .Some("0.1"),
+        device: .Some("Desktop"),
+        os_build_number: .Some("0.1"),
+        locale_language_iso6391: .Some("en"),
+        mnc: .Some("000"),
+        mcc: .Some("000"),
+        locale_country_iso31661_alpha2: .Some("US"),
+    }
+}
+
+test "login payload encodes byte-for-byte as protobufjs" {
+    let payload = ClientPayload {
+        connect_type: .Some(ConnectType.WifiUnknown),
+        connect_reason: .Some(ConnectReason.UserActivated),
+        user_agent: .Some(baileys_user_agent()),
+        web_info: .Some(WebInfo { web_sub_platform: .Some(WebSubPlatform.WebBrowser) }),
+        push_name: .Some("Gal"),
+        passive: .Some(true),
+        pull: .Some(true),
+        username: .Some(15551234567),
+        device: .Some(0),
+        lid_db_migrated: .Some(false),
+    }
+    let got: Vec<u8> = ClientPayload.encode(payload)
+    assert same_as_hex(got.view_of(), vector_client_payload_login())
+}
+
+test "registration payload encodes byte-for-byte as protobufjs" {
+    let device_props: Vec<u8> = unhex(vector_device_props_registration())
+    let payload = ClientPayload {
+        connect_type: .Some(ConnectType.WifiUnknown),
+        connect_reason: .Some(ConnectReason.UserActivated),
+        user_agent: .Some(baileys_user_agent()),
+        web_info: .Some(WebInfo { web_sub_platform: .Some(WebSubPlatform.WinHybrid) }),
+        passive: .Some(false),
+        pull: .Some(false),
+        device_pairing_data: .Some(DevicePairingRegistrationData {
+            e_regid: .Some(pattern(4, 17)),
+            e_keytype: .Some([5u8]),
+            e_ident: .Some(pattern(32, 18)),
+            e_skey_id: .Some(pattern(3, 19)),
+            e_skey_val: .Some(pattern(32, 20)),
+            e_skey_sig: .Some(pattern(64, 21)),
+            build_hash: .Some(pattern(16, 16)),
+            device_props: .Some(device_props),
+        }),
+    }
+    let got: Vec<u8> = ClientPayload.encode(payload)
+    assert same_as_hex(got.view_of(), vector_client_payload_registration())
+}
+
+test "device props encode byte-for-byte as protobufjs" {
+    let props = DeviceProps {
+        os: .Some("Chrome"),
+        version: .Some(DevicePropsAppVersion { primary: .Some(10), secondary: .Some(15), tertiary: .Some(7) }),
+        platform_type: .Some(DevicePlatformType.Desktop),
+        require_full_sync: .Some(true),
+        history_sync_config: .Some(DevicePropsHistorySyncConfig {
+            storage_quota_mb: .Some(10240),
+            recent_sync_days_limit: .Some(0),
+            support_draft_sync: .Some(true),
+        }),
+        device_name: .Some("laptop"),
+    }
+    let got: Vec<u8> = DeviceProps.encode(props)
+    assert same_as_hex(got.view_of(), vector_device_props())
+}
+
+test "registration device props encode byte-for-byte as protobufjs" {
+    let props = DeviceProps {
+        os: .Some("Chrome"),
+        version: .Some(DevicePropsAppVersion { primary: .Some(10), secondary: .Some(15), tertiary: .Some(7) }),
+        platform_type: .Some(DevicePlatformType.Desktop),
+        require_full_sync: .Some(false),
+        history_sync_config: .Some(DevicePropsHistorySyncConfig {
+            storage_quota_mb: .Some(10240),
+            inline_initial_payload_in_e2ee_msg: .Some(true),
+            support_call_log_history: .Some(false),
+            support_bot_user_agent_chat_history: .Some(true),
+            support_cag_reactions_and_polls: .Some(true),
+            support_biz_hosted_msg: .Some(true),
+            support_recent_sync_chunk_message_count_tuning: .Some(true),
+            support_hosted_group_msg: .Some(true),
+            support_fbid_bot_chat_history: .Some(true),
+            support_message_association: .Some(true),
+            support_group_history: .Some(true),
+        }),
+    }
+    let got: Vec<u8> = DeviceProps.encode(props)
+    assert same_as_hex(got.view_of(), vector_device_props_registration())
+}
