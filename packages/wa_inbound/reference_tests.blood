@@ -1,0 +1,253 @@
+/// Inbound stanzas from the reference libraries: libsignal 7.0.1 for every Signal session and sender key, and
+/// baileys 7.3.0 for the WAProto `Message` and its padding. Every sender here is libsignal, so the Blood device
+/// only receives. The vectors are pinned in this file as hex. A generator outside the repo made them, and each
+/// constant's doc names its stanza.
+///
+/// The device is Bob: device 7 of account 15550002222, with the keys in the constants below. Each stanza's
+/// randomness is the new ratchet private key that libsignal's Bob made at the same step (`RX_<STANZA>_RANDOM`),
+/// which is what the Blood device takes as fresh randomness. A stanza that makes no ratchet step gets zeros, which
+/// nothing reads. Every stanza is applied, and its commit written, before the next one.
+namespace wa_inbound;
+
+/// Keys of Bob, the Blood device (account 15550002222, device 7), made by libsignal 7.0.1 from seed 9a2612d6128014f7...
+priv const RX_BOB_REG: u32 = 2980u32
+priv const RX_BOB_IDENTITY_PUB: str = "15ece8e62a6f1dfd5ffef66a1c46648d33f8d965eb307deab432aab890f0ec5a"
+priv const RX_BOB_IDENTITY_PRIV: str = "70b859cd1b463cb90297829660da942ed864fa0d2ef43babedbc45fe80347c72"
+priv const RX_BOB_SPK_PUB: str = "3eab8d73cf8a90013a9e0f56a09c5579108dd175d782d51521d6d8c6ce044835"
+priv const RX_BOB_SPK_PRIV: str = "280a0fb1213128563af2b51726b4ad40ba0fff3d06e11b68b3bdb07717d2d748"
+priv const RX_BOB_SPK_SIG: str = "e237e297bb58586e0bdab7fe93eff10b4f60f236602eafca1278ee0e7b2f245637524de1e3cb36639f09681b918b7b3a28e87839064297c18ee043b16fe8d703"
+priv const RX_BOB_OPK100_PUB: str = "07bb1bfa7412bf357d7691521266b03e204518a0f0a9348733303a25c0d3ef3c"
+priv const RX_BOB_OPK100_PRIV: str = "78ce3ff778fc3da95a37b96eca0734491c9e2749e005cd9ba71f57cdd5b92e6f"
+priv const RX_BOB_OPK101_PUB: str = "bb540dffd76b22c2ccbc48388df4cb5275b1fcd6283d69eda8444792be9c665b"
+priv const RX_BOB_OPK101_PRIV: str = "b068eb9f6ab05c22780a555b4f32670be1ea1b08c80400a0475ded56414d8440"
+priv const RX_BOB_OPK102_PUB: str = "fc5fc37fab36b94dac761de67409848a5b11cc8e9964b58677b88bda276d802f"
+priv const RX_BOB_OPK102_PRIV: str = "d0d81dd36f23cfdb3daf6fccfd7991c2804e9d1490c1537d2df8f42ae2d0ab7d"
+/// Identity keys of the contact before and after its reinstall (raw 32 bytes).
+priv const RX_ALICE_OLD_IDENTITY_PUB: str = "7933768a2de1742e6113df167adbc6de9e9e923cadbd28852df18f8141a2b040"
+priv const RX_ALICE_NEW_IDENTITY_PUB: str = "720bc38ba01245cd25ae35ccc00a97b58c435233818f4aa247649e7dd8429a3a"
+/// P1 payload 0 (pkmsg), one payload.
+priv const RX_P1_BODY: str = "330864122105a349777f3241f25a56e4179adbaa703027df4856063bd784ea214690a56c212b1a2105262c83aff526d4fa44fdc9da038bcc6a9efe0256e2b313fea98f6defa904c9772242330a21055c02cf19a8d557ff2a7ec2b0d461496b3f02d8c3296ba9c09712992e7844ac7c100018002210b333f7a733dfdbb5b96724ecbadb150e208a03edf7ae64d228ee4b3001"
+priv const RX_P1_RANDOM: str = "58af765a45d572970cc15c5020d28fd81c252a9cfb7de2a6c3bb5c54d4711245"
+/// P2 payload 0 (pkmsg), one payload.
+priv const RX_P2_BODY: str = "330864122105a349777f3241f25a56e4179adbaa703027df4856063bd784ea214690a56c212b1a2105262c83aff526d4fa44fdc9da038bcc6a9efe0256e2b313fea98f6defa904c9772252330a21055c02cf19a8d557ff2a7ec2b0d461496b3f02d8c3296ba9c09712992e7844ac7c1001180022203fce43e42be97c2bd61f52189389b0e9d8340843433747894ff55b7378729a75faba4b0bc751211f28ee4b3001"
+priv const RX_P2_RANDOM: str = "0000000000000000000000000000000000000000000000000000000000000000"
+/// P3 payload 0 (msg), one payload.
+priv const RX_P3_BODY: str = "330a2105710cf462fd943d61e94030fab32f33c9228462f1cbc6b2b7a94144738838d81d1000180122200a25a0586d641a0ba89227fdce86cccc126f31c3702f11c4985e8a1f17912025ecdf187d9fefa376"
+priv const RX_P3_RANDOM: str = "607b6aced4c907fbf6e681845ded0f5b5e6978d632829fda19aade3b2047864a"
+/// P4 payload 0 (msg), one payload.
+priv const RX_P4_BODY: str = "330a21052b43c841650e2dfce6f3055f9e959ae9facddaa0b4bafb7956d661c193d7074c100018002220e645525bb8409312f578e3728f41fbf7011d9155dea818d5d829e2118d016fb4df1a3eea14acbf68"
+priv const RX_P4_RANDOM: str = "48ffc7ba8f3abeb6b787f8a21fa4f83783baf33113513c9016a357efb3701f4c"
+/// P5 payload 0 (msg), one payload.
+priv const RX_P5_BODY: str = "330a21052b43c841650e2dfce6f3055f9e959ae9facddaa0b4bafb7956d661c193d7074c1001180022c0025e4da1d3fde66dd4c6df3b4f97db0721af7a94e337d581a33dcbda317cd022d814099de3946795cf4a57aa3d56fb5c47e89881fb4861f26947328d10456723da90c3d8731081c1071cf2eff1ffe69d4f5afa1166dd90208b7bd127a40a9765a9fbbb6439e8b62ff1ed3f45af4f9be0edb584733cfaf761c567d6c520998a3abc1d1e8f6a4a66063168d42de7278805533468c0bab5a4eb042d318f95e317dd789fadf22b85c3e23169df015adcc59abcd35584c020384b284f847f253fbbd2207c4c85723975eb3150d6ebb9217ad792cd980d8ca0315763e96f469e07ae85e341d4a946c63afba91f66085f099588aa2042cfd900fdc05d03ad8551ecc6a7c2301b38ed05e6a115b0065cc0b353a9cac05f5f0e843ea21a5d9fe68b4f346b457c0ecfcf5f63ab0ba4b6b4d34f97e927c8336aeb7d63dd0e0868e9177cb33f19bd1c91cb65b10127"
+priv const RX_P5_RANDOM: str = "0000000000000000000000000000000000000000000000000000000000000000"
+/// G1 payload 0 (pkmsg), stanza payload 0.
+priv const RX_G1_0_BODY: str = "33086612210572e4a59bf0833d41e463981c5a1474721229753ddb3a8c6975539b2ea22e204b1a2105929944dda1caed89d0deb64433c763480bb5bf8c82be270b985a02bcfa989e3422b301330a2105d1b24b1008adb44747b60063914bf41e231d158c110a583e534c403017c9ad4910001800228001364eeb428bf3db44b506d029e9ad80ced7eb94bd9b390f37bedc345c23a9d2a9106f1215152ea9cbba1499d9001364625f112ec26da09f3a8fb6f9069d0d9e2d645290185f037bec7750cba2001ec28a8e98c62dd5b0a58df87f81b93ceabb2e76ac9c0865a64570cf77bdca30934add0f8f3e212791454279135cb87665e203481f9af892683ca628b5053001"
+/// G1 payload 1 (skmsg), stanza payload 1.
+priv const RX_G1_1_BODY: str = "3308f2a6b30810001a203fff806cb3e5115ba5b827def706c9d759e393091529d9dacec38be625dbaa60217959a52d31d435cd10edc87ae659adf51f17e059d3a8f955cf8f835fc29e4628d45c97c4d510c328306661ea01f285f4ccf463ae0183dbc0251f429fe01903"
+priv const RX_G1_RANDOM: str = "28de75358e1ab3a6b696527e000878011ae22d8bdb654758b64fe1fb5c097961"
+/// G2 payload 0 (skmsg), one payload.
+priv const RX_G2_BODY: str = "3308f2a6b30810011a208efb37a19fda5b443e62a544673b288712c4ea9b0f737bdf7bbb76de8309b8db148673157cacff5d623bf9fe5d393f7408020eb827c43288e361a470733cce826ffee8801d0761514cf78cf3538672e8a123bf2f05f48e47b54e4efc8e425808"
+priv const RX_G2_RANDOM: str = "0000000000000000000000000000000000000000000000000000000000000000"
+/// D1 payload 0 (pkmsg), one payload.
+priv const RX_D1_BODY: str = "330864122105d82532fea9edcb46d9bdbca505ad1882e0d60afbfb1ac2e0eaec1e8271d84d001a2105599200686cb1d77ffbf5c951816c25f961bb921ee5f30aa00bb45e3ad741da092262330a21057fda3f24dad667a4c3685e3f4ef83634fd7eee3766ea21b85bc953804143df23100018002230b8a8d5cdb47aec2f7e1f255f107552d3448ca3eaaa0b389f02fcb731d11965ddfac53d7ed8ee73c15c76beb24de394ab5ea98581b3f0202328fa2e3001"
+priv const RX_D1_RANDOM: str = "8894d8c549e1a63604e1ee19095d7f52cefac61eaf223f95c6915c811f136942"
+/// D2 payload 0 (pkmsg), one payload.
+priv const RX_D2_BODY: str = "330864122105d82532fea9edcb46d9bdbca505ad1882e0d60afbfb1ac2e0eaec1e8271d84d001a2105599200686cb1d77ffbf5c951816c25f961bb921ee5f30aa00bb45e3ad741da092252330a21057fda3f24dad667a4c3685e3f4ef83634fd7eee3766ea21b85bc953804143df23100118002220241cbebdb2416ec4f2419fb0e997dafa0111e19825a88ec6d306953eaa315ce7c9a075ce566901ea28fa2e3001"
+priv const RX_D2_RANDOM: str = "0000000000000000000000000000000000000000000000000000000000000000"
+/// I1 payload 0 (pkmsg), one payload.
+priv const RX_I1_BODY: str = "330864122105d953d4bc85209ef46483fe7262f66997376ab43d2992671c0692e2b65a86050f1a21057933768a2de1742e6113df167adbc6de9e9e923cadbd28852df18f8141a2b0402252330a2105c0e314755d35497fff4709441eab5f135e1386d875ec2dfc8c71dedda2891149100018002220be396d9204342d235fa7d59596fe1f5c8f76831f2e70b2056929851651b304cddb0f5adbf38cadc728fe2c3001"
+priv const RX_I1_RANDOM: str = "806cf427e54778c61d42394d682cf4fecde69a6e8273f680a0d9bf2bfb29e376"
+/// I2 payload 0 (pkmsg), one payload.
+priv const RX_I2_BODY: str = "3308651221051e35710acc47f923f829c7a1edb5713dbd9fe701202c739a8d3edd3fec7c166c1a2105720bc38ba01245cd25ae35ccc00a97b58c435233818f4aa247649e7dd8429a3a2252330a210519782ae5b6a5416558ba62520b06cd25c51e2cd77f4a411988fa780a286184231000180022203788c6bd47c8e4c4af1915137035764bd76192c71503951c42bfa00d23447d4445567be3fa03d02428f9073001"
+priv const RX_I2_RANDOM: str = "f8f8b5501ca5009e0d67a26771965c913659bd4dfdd691af534e58a94f4a815a"
+/// I3 payload 0 (pkmsg), one payload.
+priv const RX_I3_BODY: str = "3308651221051e35710acc47f923f829c7a1edb5713dbd9fe701202c739a8d3edd3fec7c166c1a2105720bc38ba01245cd25ae35ccc00a97b58c435233818f4aa247649e7dd8429a3a2252330a210519782ae5b6a5416558ba62520b06cd25c51e2cd77f4a411988fa780a286184231001180022207bbd1cefc40283fac65fda9734954e93f541d957c86522a37655853f169fff6f9aff7a84f74ee20f28f9073001"
+priv const RX_I3_RANDOM: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// ---- helpers -------------------------------------------------------------------------------------------------
+
+/// The device's credentials: its keys from the vectors, and the next one-time pre-key 103.
+priv fn rx_creds() -> wa_store.Credentials {
+    wa_store.Credentials {
+        noise_public: it_pattern(32u64, 1u8),
+        noise_private: it_pattern(32u64, 2u8),
+        identity_public: it_hex(RX_BOB_IDENTITY_PUB),
+        identity_private: it_hex(RX_BOB_IDENTITY_PRIV),
+        signed_prekey_id: 1u32,
+        signed_prekey_public: it_hex(RX_BOB_SPK_PUB),
+        signed_prekey_private: it_hex(RX_BOB_SPK_PRIV),
+        signed_prekey_signature: it_hex(RX_BOB_SPK_SIG),
+        registration_id: RX_BOB_REG,
+        adv_secret: it_pattern(32u64, 8u8),
+        next_prekey_id: 103u32,
+        first_unuploaded_prekey_id: 103u32,
+        platform: "android",
+        account_identity: it_pattern(3u64, 11u8),
+        routing_info: [],
+        own_jid: SX_OWN_JID,
+        own_lid: SX_OWN_LID,
+    }
+}
+
+/// A one-time pre-key from its hex public and private keys.
+priv fn rx_prekey(id: u32, public_hex: str, private_hex: str) -> wa_store.PreKey {
+    wa_store.PreKey { id: id, public_key: it_hex(public_hex), private_key: it_hex(private_hex) }
+}
+
+/// Pairs the device: the vector's credentials, and one-time pre-keys 100, 101 and 102.
+priv fn rx_pair() -> () needs { wa_store.Store } fails { wa_store.StoreError } {
+    wa_store.Store.commit(wa_store.Commit {
+        credentials: .Some(rx_creds()),
+        prekeys: [
+            rx_prekey(100u32, RX_BOB_OPK100_PUB, RX_BOB_OPK100_PRIV),
+            rx_prekey(101u32, RX_BOB_OPK101_PUB, RX_BOB_OPK101_PRIV),
+            rx_prekey(102u32, RX_BOB_OPK102_PUB, RX_BOB_OPK102_PRIV),
+        ],
+    })?
+}
+
+/// The randomness of one stanza: `first_hex` is the 32 bytes of its first payload, and the rest is filler.
+priv fn rx_fresh(first_hex: str) -> Fresh {
+    let first: Vec<u8> = it_hex(first_hex)
+    assert first.len() == 32u64
+    let out: Vec<u8> = []
+    for i in 0u64..512u64 {
+        if i < 32u64 {
+            out.push(first[i])
+        } else {
+            out.push(90u8)
+        }
+    }
+    Fresh { random: out }
+}
+
+// ---- cases ---------------------------------------------------------------------------------------------------
+
+/// A pairwise conversation. Alice sends two pre-key messages with no reply in between (P1, P2). Bob's reply makes
+/// Alice ratchet, so P3 is a msg with a new ratchet key, and Bob's next reply makes her ratchet again for P4. P5 is
+/// a long body on the same chain.
+priv fn check_rx_pairwise() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    rx_pair()?
+
+    let p1: Outcome = handle_message(sx_dm("P1", SX_ALICE, "1766600001", [], [sx_enc("pkmsg", it_hex(RX_P1_BODY))]), sx_me(), rx_fresh(RX_P1_RANDOM))?
+    sx_expect_text(p1, "P1", SX_ALICE, SX_ALICE, false, "hello bob")
+    sx_expect_receipt(p1, "P1", "inactive", SX_ALICE, "<none>")
+    assert p1.changes.removed_prekey_ids.len() == 1
+    assert p1.changes.removed_prekey_ids[0] == 100u32
+    wa_store.Store.commit(p1.changes)?
+
+    let p2: Outcome = handle_message(sx_dm("P2", SX_ALICE, "1766600002", [], [sx_enc("pkmsg", it_hex(RX_P2_BODY))]), sx_me(), rx_fresh(RX_P2_RANDOM))?
+    sx_expect_text(p2, "P2", SX_ALICE, SX_ALICE, false, "still no reply")
+    assert p2.changes.removed_prekey_ids.len() == 0
+    wa_store.Store.commit(p2.changes)?
+
+    let p3: Outcome = handle_message(sx_dm("P3", SX_ALICE, "1766600003", [], [sx_enc("msg", it_hex(RX_P3_BODY))]), sx_me(), rx_fresh(RX_P3_RANDOM))?
+    sx_expect_text(p3, "P3", SX_ALICE, SX_ALICE, false, "after the reply")
+    assert p3.changes.removed_prekey_ids.len() == 0
+    wa_store.Store.commit(p3.changes)?
+
+    let p4: Outcome = handle_message(sx_dm("P4", SX_ALICE, "1766600004", [], [sx_enc("msg", it_hex(RX_P4_BODY))]), sx_me(), rx_fresh(RX_P4_RANDOM))?
+    sx_expect_text(p4, "P4", SX_ALICE, SX_ALICE, false, "third round")
+    wa_store.Store.commit(p4.changes)?
+
+    let p5: Outcome = handle_message(sx_dm("P5", SX_ALICE, "1766600005", [], [sx_enc("msg", it_hex(RX_P5_BODY))]), sx_me(), rx_fresh(RX_P5_RANDOM))?
+    sx_expect_text(p5, "P5", SX_ALICE, SX_ALICE, false, sx_repeat(121u8, 300u64))
+    wa_store.Store.commit(p5.changes)?
+}
+
+/// A distribution rides in a pkmsg, with the group message as an skmsg, in one stanza (G1). The next group message
+/// comes alone and uses the distribution that G1 stored (G2).
+priv fn check_rx_group() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    rx_pair()?
+
+    let g1: Outcome = handle_message(sx_group("G1", "1766600101", SX_DANA, [sx_enc("pkmsg", it_hex(RX_G1_0_BODY)), sx_enc("skmsg", it_hex(RX_G1_1_BODY))]), sx_me(), rx_fresh(RX_G1_RANDOM))?
+    sx_expect_text(g1, "G1", SX_GROUP, SX_DANA, false, "group hello")
+    sx_expect_receipt(g1, "G1", "inactive", SX_GROUP, SX_DANA)
+    assert g1.changes.removed_prekey_ids.len() == 1
+    assert g1.changes.removed_prekey_ids[0] == 102u32
+    wa_store.Store.commit(g1.changes)?
+
+    let g2: Outcome = handle_message(sx_group("G2", "1766600102", SX_DANA, [sx_enc("skmsg", it_hex(RX_G2_BODY))]), sx_me(), rx_fresh(RX_G2_RANDOM))?
+    sx_expect_text(g2, "G2", SX_GROUP, SX_DANA, false, "group again")
+    sx_expect_receipt(g2, "G2", "inactive", SX_GROUP, SX_DANA)
+    wa_store.Store.commit(g2.changes)?
+}
+
+/// The own phone sends to two peers. The stanza's `from` is the phone, and `recipient` is the peer, so each message
+/// shows as sent by this account, in the peer's chat, with a sender receipt.
+priv fn check_rx_device_sent() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    rx_pair()?
+
+    let to_a: Vec<wa_binary.Attr> = [it_attr("recipient", SX_PEER_A)]
+    let d1: Outcome = handle_message(sx_dm("D1", SX_PHONE, "1766600201", to_a, [sx_enc("pkmsg", it_hex(RX_D1_BODY))]), sx_me(), rx_fresh(RX_D1_RANDOM))?
+    sx_expect_text(d1, "D1", SX_PEER_A, SX_PHONE, true, "sent from my phone")
+    sx_expect_sender_receipt(d1, "D1", SX_PEER_A, SX_PHONE)
+    assert d1.changes.removed_prekey_ids.len() == 1
+    assert d1.changes.removed_prekey_ids[0] == 100u32
+    wa_store.Store.commit(d1.changes)?
+
+    let to_b: Vec<wa_binary.Attr> = [it_attr("recipient", SX_PEER_B)]
+    let d2: Outcome = handle_message(sx_dm("D2", SX_PHONE, "1766600202", to_b, [sx_enc("pkmsg", it_hex(RX_D2_BODY))]), sx_me(), rx_fresh(RX_D2_RANDOM))?
+    sx_expect_text(d2, "D2", SX_PEER_B, SX_PHONE, true, "and another one")
+    sx_expect_sender_receipt(d2, "D2", SX_PEER_B, SX_PHONE)
+    assert d2.changes.removed_prekey_ids.len() == 0
+    wa_store.Store.commit(d2.changes)?
+}
+
+/// A contact reinstalls. Its new identity key is accepted on its first pre-key message (I2), which replaces the
+/// stored identity and uses pre-key 101. The message after it (I3) reads the same session and leaves the identity as
+/// it is.
+priv fn check_rx_reinstall() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    rx_pair()?
+
+    let i1: Outcome = handle_message(sx_dm("I1", SX_ALICE, "1766600301", [], [sx_enc("pkmsg", it_hex(RX_I1_BODY))]), sx_me(), rx_fresh(RX_I1_RANDOM))?
+    sx_expect_text(i1, "I1", SX_ALICE, SX_ALICE, false, "before the reinstall")
+    assert i1.changes.identities.len() == 1
+    assert std.enc.hex_str(i1.changes.identities[0].data.view_of()) == RX_ALICE_OLD_IDENTITY_PUB
+    wa_store.Store.commit(i1.changes)?
+
+    let i2: Outcome = handle_message(sx_dm("I2", SX_ALICE, "1766600302", [], [sx_enc("pkmsg", it_hex(RX_I2_BODY))]), sx_me(), rx_fresh(RX_I2_RANDOM))?
+    sx_expect_text(i2, "I2", SX_ALICE, SX_ALICE, false, "after the reinstall")
+    assert i2.changes.removed_prekey_ids.len() == 1
+    assert i2.changes.removed_prekey_ids[0] == 101u32
+    assert i2.changes.identities.len() == 1
+    assert i2.changes.identities[0].address == SX_ALICE_ADDR
+    assert std.enc.hex_str(i2.changes.identities[0].data.view_of()) == RX_ALICE_NEW_IDENTITY_PUB
+    wa_store.Store.commit(i2.changes)?
+
+    let stored: wa_store.Found = wa_store.Store.lookup(wa_store.Lookup { addresses: [SX_ALICE_ADDR] })?
+    assert stored.identities.len() == 1
+    assert std.enc.hex_str(stored.identities[0].data.view_of()) == RX_ALICE_NEW_IDENTITY_PUB
+
+    let i3: Outcome = handle_message(sx_dm("I3", SX_ALICE, "1766600303", [], [sx_enc("pkmsg", it_hex(RX_I3_BODY))]), sx_me(), rx_fresh(RX_I3_RANDOM))?
+    sx_expect_text(i3, "I3", SX_ALICE, SX_ALICE, false, "after the reinstall, again")
+    assert i3.changes.removed_prekey_ids.len() == 0
+    for r in i3.changes.identities {
+        assert std.enc.hex_str(r.data.view_of()) == RX_ALICE_NEW_IDENTITY_PUB
+    }
+    wa_store.Store.commit(i3.changes)?
+}
+
+test "libsignal: a pairwise conversation with reply-less pre-key messages, then msg after each ratchet step" {
+    provide { wa_store.Store.Memory } {
+        check_rx_pairwise()?
+    }
+}
+
+test "libsignal: a distribution in a pre-key message with the group message, then the group message alone" {
+    provide { wa_store.Store.Memory } {
+        check_rx_group()?
+    }
+}
+
+test "libsignal: a device-sent message from the own phone shows as sent by this account" {
+    provide { wa_store.Store.Memory } {
+        check_rx_device_sent()?
+    }
+}
+
+test "libsignal: a contact reinstall is accepted, and its identity replaces the old one" {
+    provide { wa_store.Store.Memory } {
+        check_rx_reinstall()?
+    }
+}

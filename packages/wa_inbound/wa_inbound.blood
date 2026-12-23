@@ -122,13 +122,20 @@ pub fn handle_message(node: wa_binary.Node, me: Me, fresh: Fresh) -> Outcome nee
     let failed: bool = false
     let applied: bool = false
     let reason: u64 = 0
+    // The highest `<enc count>` of the whole stanza, as Baileys' `getIncomingEncRetryCount` reads it: every `<enc>`
+    // child counts, including the ones after a failure, and a `<plaintext>` child never does.
     let incoming: u64 = 0
+    for i in 0u64..node.child_count() {
+        let .Some(c) = node.child_at(i) else { continue }
+        if c.tag != "enc" { continue }
+        let n: u64 = count_of(attr_or(c, "count"))
+        if n > incoming { incoming = n }
+    }
     let failed_body: Vec<u8> = []
     for pass in 0u64..2u64 {
         for i in 0u64..payloads.len() {
             if (payloads[i].kind == "skmsg") != (pass == 1u64) { continue }
             if failed { continue }
-            if payloads[i].count > incoming { incoming = payloads[i].count }
             let random: [u8; 32] = block_at(fresh.random.view_of(), 32u64 * i)
             let step: Step = apply_payload(mut w, ctx, payloads[i].kind, payloads[i].body.view_of(), creds, random)?
             match step {
@@ -151,7 +158,10 @@ pub fn handle_message(node: wa_binary.Node, me: Me, fresh: Fresh) -> Outcome nee
             return Outcome { events: stubs, changes: wa_store.Commit { lid_mappings: stanza_rows }, replies: [ack_node(node, me_id, 0)], media: [], history: [] }
         }
         let status: bool = is_status_list
-        if retry_count > 1 {
+        // Baileys' `sendRetryReceipt`: the key bundle goes out when the retry count is above 1, or when the stanza
+        // has no `<enc>` child at all (`forceIncludeKeys`). Its `shouldRecreateSession` branch only runs above 1,
+        // so it adds nothing here.
+        if retry_count > 1 || !has_enc_child(node) {
             let bundle = retry_bundle(creds, block_at(fresh.random.view_of(), 256u64), me.account_identity.clone())?
             let prekeys: Vec<wa_store.PreKey> = []
             prekeys.push(bundle.1)
@@ -211,6 +221,15 @@ priv fn timestamp_of(text: str) -> i64 {
     }
 }
 
+/// Whether a stanza has an `<enc>` child.
+priv fn has_enc_child(node: wa_binary.Node) -> bool {
+    for i in 0u64..node.child_count() {
+        let .Some(c) = node.child_at(i) else { continue }
+        if c.tag == "enc" { return true }
+    }
+    false
+}
+
 /// Whether a stanza carries an `<unavailable>` child: a placeholder for a message the server withholds.
 priv fn has_unavailable(node: wa_binary.Node) -> bool {
     node.child("unavailable").is_some()
@@ -268,7 +287,7 @@ priv fn retry_bundle(move creds: wa_store.Credentials, random: [u8; 32], move ac
     }
     let prekey_id: u32 = creds.next_prekey_id
     let prekey: wa_store.PreKey = wa_store.PreKey { id: prekey_id, public_key: vec_of(pair.public), private_key: vec_of(pair.private) }
-    let keys: wa_binary.Node = keys_node(creds.identity_public.clone(), prekey_id, vec_of(wa_signal.curve_public_to_wire(pair.public)), creds.signed_prekey_id, vec_of(wa_signal.curve_public_to_wire(signed_public)), creds.signed_prekey_signature.clone(), account)
+    let keys: wa_binary.Node = keys_node(creds.identity_public.clone(), prekey_id, vec_of(pair.public), creds.signed_prekey_id, vec_of(signed_public), creds.signed_prekey_signature.clone(), account)
     let next: wa_store.Credentials = creds
     next.next_prekey_id = prekey_id + 1
     (next, prekey, keys)
