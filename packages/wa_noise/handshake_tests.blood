@@ -1,0 +1,175 @@
+/// XX handshake against the transcript an independent node:crypto responder produced
+/// (`handshake_vectors_tests.blood`). Byte-exact where the protocol is deterministic.
+namespace wa_noise;
+
+/// A 32-byte secret from its hex vector.
+priv fn handshake_tests_secret(s: str) -> [u8; 32] fails { std.Malformed } {
+    let v = std.enc.hex_decode_vec(s)?
+    arr32_at(v, 0)
+}
+
+/// The client after `start`, with the vector's identity, ephemeral and payload.
+priv fn handshake_tests_start() -> XxClient fails { std.Malformed } {
+    let identity = KeyPair.from_secret(handshake_tests_secret(VEC_CLIENT_IDENTITY_SECRET)?)
+    let ephemeral = KeyPair.from_secret(handshake_tests_secret(VEC_CLIENT_EPHEMERAL_SECRET)?)
+    let payload = std.enc.hex_decode_vec(VEC_CLIENT_PAYLOAD)?
+    XxClient.start(move identity, move ephemeral, move payload)
+}
+
+/// The finished handshake for the vector's ServerHello, with both verdicts `Verified`.
+priv fn handshake_tests_finish() -> XxFinished fails { NoiseError, std.Malformed } {
+    let c = handshake_tests_start()?
+    let server_hello = std.enc.hex_decode_vec(VEC_SERVER_HELLO)?
+    let a = XxClient.read_server_hello(move c, server_hello)?
+    XxAwaitingCert.finish(move a, .Verified, .Verified)?
+}
+
+/// A ServerHello { ephemeral, static, payload } built from the given parts.
+priv fn handshake_tests_server_hello(eph: [u8], identity: [u8], payload: [u8]) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    pb_put_field(mut inner, 1, eph)
+    pb_put_field(mut inner, 2, identity)
+    pb_put_field(mut inner, 3, payload)
+    let outer = std.bytes.Bytes.new()
+    pb_put_field(mut outer, 3, inner.view_of())
+    outer.into_vec()
+}
+
+test "the ClientHello is the vector's ClientHello" {
+    let c = handshake_tests_start()?
+    let hello = XxClient.client_hello(c)
+    let want = std.enc.hex_decode_vec(VEC_CLIENT_HELLO)?
+    assert std.bytes.eq(hello, want)
+}
+
+test "the first frame carries the intro, then the ClientHello, as the vector has it" {
+    let c = handshake_tests_start()?
+    let hello = XxClient.client_hello(c)
+    let enc = FrameEncoder.new(move intro_plain())
+    let got = enc.encode(hello)?
+    let want = std.enc.hex_decode_vec(VEC_FIRST_FRAME_WITH_INTRO)?
+    assert std.bytes.eq(got, want)
+}
+
+test "an edge-routing intro matches the vector" {
+    let got = intro_edge(b"\x01\x02\x03")?
+    let want = std.enc.hex_decode_vec(VEC_INTRO_EDGE_123)?
+    assert std.bytes.eq(got, want)
+}
+
+test "the full handshake reproduces the responder's ClientFinish byte for byte" {
+    let f = handshake_tests_finish()?
+    let want = std.enc.hex_decode_vec(VEC_CLIENT_FINISH)?
+    assert std.bytes.eq(f.client_finish, want)
+    assert f.trust is .Verified(_)
+}
+
+test "the ClientFinish frame is its length-prefixed body" {
+    let f = handshake_tests_finish()?
+    let enc = FrameEncoder.new([])
+    let got = enc.encode(f.client_finish)?
+    let want = std.enc.hex_decode_vec(VEC_CLIENT_FINISH_FRAME)?
+    assert std.bytes.eq(got, want)
+}
+
+test "transport seals match the responder's keys, and the responder's reply opens" {
+    let f = handshake_tests_finish()?
+    let t = f.transport
+    let one = Transport.seal(mut t, b"fictitious client message one")?
+    let two = Transport.seal(mut t, b"fictitious client message two")?
+    let want_one = std.enc.hex_decode_vec(VEC_TRANSPORT_C2S_0)?
+    let want_two = std.enc.hex_decode_vec(VEC_TRANSPORT_C2S_1)?
+    assert std.bytes.eq(one, want_one)
+    assert std.bytes.eq(two, want_two)
+    assert Transport.send_counter(t) == 2
+    let reply = std.enc.hex_decode_vec(VEC_TRANSPORT_S2C_0)?
+    let back = Transport.open(mut t, reply)?
+    assert std.bytes.eq(back, b"fictitious server reply")
+    assert Transport.recv_counter(t) == 1
+}
+
+test "a frame that fails its tag is refused and leaves the receive counter alone" {
+    let f = handshake_tests_finish()?
+    let t = f.transport
+    let bad = std.enc.hex_decode_vec(VEC_TRANSPORT_TAMPERED)?
+    let r = try Transport.open(mut t, bad)
+    assert r.is_err()
+    assert Transport.recv_counter(t) == 0
+    let reply = std.enc.hex_decode_vec(VEC_TRANSPORT_S2C_0)?
+    let back = Transport.open(mut t, reply)?
+    assert std.bytes.eq(back, b"fictitious server reply")
+}
+
+test "a rejected intermediate signature stops the handshake before ClientFinish" {
+    let c = handshake_tests_start()?
+    let server_hello = std.enc.hex_decode_vec(VEC_SERVER_HELLO)?
+    let a = XxClient.read_server_hello(move c, server_hello)?
+    let r = try XxAwaitingCert.finish(move a, .Rejected, .Verified)
+    assert r.is_err()
+}
+
+test "a rejected leaf signature stops the handshake before ClientFinish" {
+    let c = handshake_tests_start()?
+    let server_hello = std.enc.hex_decode_vec(VEC_SERVER_HELLO)?
+    let a = XxClient.read_server_hello(move c, server_hello)?
+    let r = try XxAwaitingCert.finish(move a, .Verified, .Rejected)
+    assert r.is_err()
+}
+
+test "an unchecked signature still completes the session, but the chain is not trusted" {
+    let c = handshake_tests_start()?
+    let server_hello = std.enc.hex_decode_vec(VEC_SERVER_HELLO)?
+    let a = XxClient.read_server_hello(move c, server_hello)?
+    let f = XxAwaitingCert.finish(move a, .NotChecked, .Verified)?
+    assert f.trust is .Unverified
+    let want = std.enc.hex_decode_vec(VEC_CLIENT_FINISH)?
+    assert std.bytes.eq(f.client_finish, want)
+}
+
+test "the trusted chain needs both verdicts to be Verified" {
+    let c = handshake_tests_start()?
+    let server_hello = std.enc.hex_decode_vec(VEC_SERVER_HELLO)?
+    let a = XxClient.read_server_hello(move c, server_hello)?
+    let f = XxAwaitingCert.finish(move a, .Verified, .NotChecked)?
+    assert f.trust is .Unverified
+}
+
+test "the handshake exposes the claims the caller checks" {
+    let c = handshake_tests_start()?
+    let server_hello = std.enc.hex_decode_vec(VEC_SERVER_HELLO)?
+    let a = XxClient.read_server_hello(move c, server_hello)?
+    let im = a.intermediate_claim()
+    let lf = a.leaf_claim()
+    assert im.step == "intermediate"
+    assert lf.step == "leaf"
+    assert std.bytes.eq(im.issuer_key, WA_ROOT_KEY)
+    assert std.bytes.eq(lf.issuer_key, a.cert_chain().intermediate.key)
+}
+
+test "a server ephemeral of all zeros is refused as a low-order point" {
+    let c = handshake_tests_start()?
+    let zero: [u8; 32] = [0u8; 32]
+    let bad = handshake_tests_server_hello(zero, b"0123456789abcdef0123456789abcdef", b"0123456789abcdef")
+    let r = try XxClient.read_server_hello(move c, bad)
+    assert r.is_err()
+}
+
+test "a ServerHello without its static key is malformed" {
+    let c = handshake_tests_start()?
+    let inner = std.bytes.Bytes.new()
+    pb_put_field(mut inner, 1, b"0123456789abcdef0123456789abcdef")
+    pb_put_field(mut inner, 3, b"0123456789abcdef")
+    let outer = std.bytes.Bytes.new()
+    pb_put_field(mut outer, 3, inner.view_of())
+    let r = try XxClient.read_server_hello(move c, outer.into_vec())
+    assert r.is_err()
+}
+
+test "a tampered ServerHello payload fails its tag" {
+    let c = handshake_tests_start()?
+    let server_hello = std.enc.hex_decode_vec(VEC_SERVER_HELLO)?
+    let n = server_hello.len()
+    server_hello[n - 1] = server_hello[n - 1] ^ 0x01
+    let r = try XxClient.read_server_hello(move c, server_hello)
+    assert r.is_err()
+}

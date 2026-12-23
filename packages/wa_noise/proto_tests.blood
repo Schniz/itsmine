@@ -1,0 +1,67 @@
+/// Protobuf codec: field lookup, unknown-field skipping, and the malformed inputs it refuses.
+namespace wa_noise;
+
+test "last length-delimited field wins and unknown fields are skipped by wire type" {
+    // field 9 varint = 5, field 1 bytes "ok", field 2 fixed32, field 1 bytes "xy".
+    let msg = b"\x48\x05\x0a\x02ok\x15\x01\x02\x03\x04\x0a\x02xy"
+    let got = pb_last_span(msg, 1)?
+    assert got == .Some((13, 15))
+    let missing = pb_last_span(msg, 7)?
+    assert missing.is_none()
+}
+
+test "varint fields decode, including the full 64-bit range" {
+    let msg = b"\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"
+    let got = pb_last_varint(msg, 1)?
+    assert got == .Some(18446744073709551615)
+}
+
+test "a varint longer than 64 bits is malformed" {
+    let msg = b"\x08\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01"
+    let r = try pb_last_varint(msg, 1)
+    assert r.is_err()
+}
+
+test "a length that runs past the end is malformed" {
+    let msg = b"\x0a\x05ab"
+    let r = try pb_last_span(msg, 1)
+    assert r.is_err()
+}
+
+test "a varint that runs past the end is malformed" {
+    let msg = b"\x08\x80"
+    let r = try pb_last_varint(msg, 1)
+    assert r.is_err()
+}
+
+test "field number zero is malformed" {
+    let msg = b"\x00\x00"
+    let r = try pb_last_span(msg, 1)
+    assert r.is_err()
+}
+
+test "group wire types are malformed" {
+    let msg = b"\x0b\x0c"
+    let r = try pb_last_span(msg, 1)
+    assert r.is_err()
+}
+
+test "a fixed64 that runs past the end is malformed" {
+    let msg = b"\x09\x01\x02"
+    let r = try pb_last_span(msg, 1)
+    assert r.is_err()
+}
+
+test "client hello wraps the ephemeral as clientHello field 2 with ephemeral field 1" {
+    let key = b"\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11"
+    let got = pb_client_hello_bytes(key)
+    let want = std.bytes.Bytes.new()
+    want.push_bytes(b"\x12\x22\x0a\x20")
+    want.push_bytes(key)
+    assert std.bytes.eq(got, want.view_of())
+}
+
+test "client finish wraps static as field 1 and payload as field 2 under clientFinish 4" {
+    let got = pb_client_finish_bytes(b"\xaa\xbb", b"\xcc")
+    assert std.bytes.eq(got, b"\x22\x07\x0a\x02\xaa\xbb\x12\x01\xcc")
+}

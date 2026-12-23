@@ -1,0 +1,55 @@
+/// Post-handshake transport: AES-256-GCM with one counter per direction, nonce = counter.
+///
+/// A failed open leaves the receive counter where it was. The caller should drop the connection
+/// after any failure, as the peer's counter is then out of step with ours.
+namespace wa_noise;
+
+/// The two directional keys and their counters.
+pub struct Transport {
+    priv send_key: std.crypto.AesGcmKey,
+    priv recv_key: std.crypto.AesGcmKey,
+    priv send_counter: u64,
+    priv recv_counter: u64,
+}
+
+/// Builds a transport from the two keys of `Split`: `write` seals, `read` opens.
+pub fn Transport.from_keys(write: [u8; 32], read: [u8; 32]) -> Transport fails { NoiseError } {
+    let send_key = std.crypto.AesGcmKey.new(write) catch { _ => fail NoiseError.BadKey { what: "transport key" } }
+    let recv_key = std.crypto.AesGcmKey.new(read) catch { _ => fail NoiseError.BadKey { what: "transport key" } }
+    Transport { send_key: send_key, recv_key: recv_key, send_counter: 0, recv_counter: 0 }
+}
+
+/// Seals one message and advances the send counter. Fails once the counter is spent.
+pub fn Transport.seal(mut t: Transport, plain: [u8]) -> Vec<u8> fails { NoiseError } {
+    if t.send_counter >= NONCE_LIMIT {
+        fail NoiseError.CounterExhausted
+    }
+    let out = std.bytes.Bytes.with_capacity(plain.len() + 16)
+    t.send_key.seal(nonce_for(t.send_counter), b"", plain, mut out) catch { _ => fail NoiseError.Malformed { what: "aead seal" } }
+    t.send_counter += 1
+    out.into_vec()
+}
+
+/// Opens one message. The receive counter advances only when the tag verifies.
+pub fn Transport.open(mut t: Transport, sealed: [u8]) -> Vec<u8> fails { NoiseError } {
+    if sealed.len() < 16 {
+        fail NoiseError.Decrypt
+    }
+    if t.recv_counter >= NONCE_LIMIT {
+        fail NoiseError.CounterExhausted
+    }
+    let out = std.bytes.Bytes.with_capacity(sealed.len() - 16)
+    t.recv_key.open(nonce_for(t.recv_counter), b"", sealed, mut out) catch { _ => fail NoiseError.Decrypt }
+    t.recv_counter += 1
+    out.into_vec()
+}
+
+/// Messages sealed so far in this direction.
+pub fn Transport.send_counter(t: Transport) -> u64 {
+    t.send_counter
+}
+
+/// Messages opened so far in this direction.
+pub fn Transport.recv_counter(t: Transport) -> u64 {
+    t.recv_counter
+}

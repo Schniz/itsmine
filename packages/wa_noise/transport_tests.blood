@@ -1,0 +1,45 @@
+/// Transport counters and their limits.
+namespace wa_noise;
+
+/// A transport over fixed keys, for tests that do not need a real handshake.
+priv fn transport_tests_fresh() -> Transport fails { NoiseError } {
+    let write: [u8; 32] = [0x11; 32]
+    let read: [u8; 32] = [0x22; 32]
+    Transport.from_keys(write, read)?
+}
+
+test "a transport seals to plaintext length plus a 16-byte tag" {
+    let t = transport_tests_fresh()?
+    let sealed = Transport.seal(mut t, b"abc")?
+    assert sealed.len() == 19
+}
+
+test "seal refuses once the send counter is spent" {
+    let t = transport_tests_fresh()?
+    t.send_counter = NONCE_LIMIT
+    let r = try Transport.seal(mut t, b"abc")
+    assert r.is_err()
+}
+
+test "open refuses once the receive counter is spent" {
+    let t = transport_tests_fresh()?
+    t.recv_counter = NONCE_LIMIT
+    let r = try Transport.open(mut t, b"0123456789abcdef")
+    assert r.is_err()
+}
+
+test "open refuses input shorter than a tag" {
+    let t = transport_tests_fresh()?
+    let r = try Transport.open(mut t, b"short")
+    assert r.is_err()
+}
+
+test "a seal followed by an open with the matching key round-trips" {
+    let write: [u8; 32] = [0x33; 32]
+    let read: [u8; 32] = [0x33; 32]
+    let sender = Transport.from_keys(write, read)?
+    let receiver = Transport.from_keys(read, write)?
+    let sealed = Transport.seal(mut sender, b"round trip")?
+    let opened = Transport.open(mut receiver, sealed)?
+    assert std.bytes.eq(opened, b"round trip")
+}

@@ -1,0 +1,154 @@
+/// The server's Noise certificate chain: WhatsApp root, then intermediate, then leaf. The leaf
+/// binds the server static key.
+///
+/// This module does the checks that need no signature. It never verifies XEdDSA. Each signature
+/// becomes a `SignatureClaim` the caller must check, and the handshake takes the verdicts
+/// explicitly. There is no default verdict, so a check cannot be skipped by leaving it out.
+namespace wa_noise;
+
+/// One certificate as the server sent it. Decoded, not trusted.
+pub struct CertEntry {
+    /// The serialized `Details`. The signature covers exactly these bytes.
+    pub details: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub serial: u64,
+    pub issuer_serial: u64,
+    /// The Curve25519 key this certificate binds.
+    pub key: [u8; 32],
+    /// Unix seconds. 0 when the peer omitted it.
+    pub not_before: u64,
+    /// Unix seconds. 0 when the peer omitted it.
+    pub not_after: u64,
+}
+
+/// The intermediate and leaf certificates. The WhatsApp root is not sent, it is pinned.
+pub struct CertChain {
+    pub intermediate: CertEntry,
+    pub leaf: CertEntry,
+}
+
+/// One XEdDSA statement for the caller to check: `signature` is over `message`, under `issuer_key`.
+pub struct SignatureClaim {
+    /// "intermediate" or "leaf".
+    pub step: str,
+    pub issuer_key: [u8; 32],
+    pub message: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+/// What the caller found when it checked one claim.
+@derive(Copy)
+pub enum SignatureVerdict {
+    /// The signature verified.
+    Verified,
+    /// The signature did not verify. The handshake stops.
+    Rejected,
+    /// Not checked. Only for test servers that cannot produce a WhatsApp-rooted chain. The
+    /// session still works, but its chain is never trusted.
+    NotChecked,
+}
+
+/// Whether the chain may populate trusted state, such as the cache for IK resumption.
+pub enum CertTrust {
+    /// Both signatures verified.
+    Verified(CertChain),
+    /// At least one signature was not verified. The session is authenticated, the chain is not
+    /// trusted.
+    Unverified,
+}
+
+/// Decodes a `CertChain`. Checks structure only: nothing is trusted yet.
+pub fn cert_chain_parse(bytes: [u8]) -> CertChain fails { NoiseError } {
+    let leaf = pb_last_span(bytes, 1)?
+    let intermediate = pb_last_span(bytes, 2)?
+    let .Some(l) = leaf else {
+        fail NoiseError.CertInvalid { what: "leaf certificate missing" }
+    }
+    let .Some(i) = intermediate else {
+        fail NoiseError.CertInvalid { what: "intermediate certificate missing" }
+    }
+    let intermediate_entry = cert_entry_parse(bytes[i.0..i.1], "intermediate")?
+    let leaf_entry = cert_entry_parse(bytes[l.0..l.1], "leaf")?
+    CertChain { intermediate: intermediate_entry, leaf: leaf_entry }
+}
+
+/// Decodes one `NoiseCertificate` { details = 1, signature = 2 } and its `Details`.
+priv fn cert_entry_parse(cert: [u8], what: str) -> CertEntry fails { NoiseError } {
+    let det = pb_last_span(cert, 1)?
+    let sig = pb_last_span(cert, 2)?
+    let .Some(d) = det else {
+        fail NoiseError.CertInvalid { what: "$what details missing" }
+    }
+    let .Some(s) = sig else {
+        fail NoiseError.CertInvalid { what: "$what signature missing" }
+    }
+    if d.1 == d.0 || s.1 == s.0 {
+        fail NoiseError.CertInvalid { what: "$what details or signature empty" }
+    }
+    let details = pb_copy(cert, d)
+    let serial_v = pb_last_varint(details, 1)?
+    let issuer_v = pb_last_varint(details, 2)?
+    let key_span = pb_last_span(details, 3)?
+    let not_before_v = pb_last_varint(details, 4)?
+    let not_after_v = pb_last_varint(details, 5)?
+    let .Some(serial) = serial_v else {
+        fail NoiseError.CertInvalid { what: "$what serial missing" }
+    }
+    let .Some(issuer) = issuer_v else {
+        fail NoiseError.CertInvalid { what: "$what issuer serial missing" }
+    }
+    let .Some(k) = key_span else {
+        fail NoiseError.CertInvalid { what: "$what key missing" }
+    }
+    if k.1 - k.0 != 32 {
+        fail NoiseError.CertInvalid { what: "$what key is not 32 bytes" }
+    }
+    if serial > 4294967295 || issuer > 4294967295 {
+        fail NoiseError.CertInvalid { what: "$what serial does not fit 32 bits" }
+    }
+    let key = arr32_at(details, k.0)
+    let signature = pb_copy(cert, s)
+    CertEntry {
+        details: details,
+        signature: signature,
+        serial: serial,
+        issuer_serial: issuer,
+        key: key,
+        not_before: not_before_v ?? 0,
+        not_after: not_after_v ?? 0,
+    }
+}
+
+/// The pinned checks that need no signature. The intermediate names the WhatsApp root as issuer,
+/// the leaf names the intermediate, and the leaf key is this handshake's server static key.
+pub fn cert_chain_check_pinned(chain: CertChain, server_static: [u8; 32]) fails { NoiseError } {
+    if chain.intermediate.issuer_serial != WA_ROOT_SERIAL {
+        fail NoiseError.CertInvalid { what: "intermediate not issued by the WhatsApp root" }
+    }
+    if chain.leaf.issuer_serial != chain.intermediate.serial {
+        fail NoiseError.CertInvalid { what: "leaf not issued by the intermediate" }
+    }
+    if !std.bytes.eq(chain.leaf.key, server_static) {
+        fail NoiseError.CertInvalid { what: "leaf key is not the server static key" }
+    }
+}
+
+/// The intermediate's statement: signed by the pinned WhatsApp root key.
+pub fn CertChain.intermediate_claim(c: CertChain) -> SignatureClaim {
+    SignatureClaim {
+        step: "intermediate",
+        issuer_key: WA_ROOT_KEY,
+        message: c.intermediate.details.clone(),
+        signature: c.intermediate.signature.clone(),
+    }
+}
+
+/// The leaf's statement: signed by the intermediate key. Check it after the intermediate passes.
+pub fn CertChain.leaf_claim(c: CertChain) -> SignatureClaim {
+    SignatureClaim {
+        step: "leaf",
+        issuer_key: c.intermediate.key,
+        message: c.leaf.details.clone(),
+        signature: c.leaf.signature.clone(),
+    }
+}

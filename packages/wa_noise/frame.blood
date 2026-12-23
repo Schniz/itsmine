@@ -1,0 +1,109 @@
+/// Frame layer: 3-byte big-endian length prefix, and the intro header that precedes the first
+/// frame of a connection. Sans-I/O.
+namespace wa_noise;
+
+/// Largest payload the 3-byte length can name, 2^24 - 1. WA Web rejects `t >= 1 << 24`.
+pub const FRAME_MAX_LEN: u64 = 16777215
+
+/// Failures of the frame layer.
+@derive(Copy)
+pub enum FrameError {
+    /// A payload or routing blob is longer than the 3-byte length can name.
+    TooLong { max: u64, got: u64 },
+    /// A declared frame is longer than this decoder accepts. The decoder stops for good.
+    OverBudget { max: u64, got: u64 },
+    /// The decoder already failed. The stream cannot be resynchronised.
+    Desynced,
+}
+
+/// Intro for a connection without edge routing: the connection header alone.
+pub fn intro_plain() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_bytes(CONN_HEADER)
+    b.into_vec()
+}
+
+/// Intro with an edge-routing pre-intro: `ED 00 01`, a 3-byte big-endian length, the routing
+/// bytes, then the connection header. Fails when the routing blob is too long for its length.
+pub fn intro_edge(routing: [u8]) -> Vec<u8> fails { FrameError } {
+    if routing.len() > FRAME_MAX_LEN {
+        fail FrameError.TooLong { max: FRAME_MAX_LEN, got: routing.len() }
+    }
+    let b = std.bytes.Bytes.with_capacity(7 + routing.len() + 4)
+    b.push_bytes(b"ED\x00\x01")
+    b.push_u24_be(routing.len().to_u32())
+    b.push_bytes(routing)
+    b.push_bytes(CONN_HEADER)
+    b.into_vec()
+}
+
+/// Writes frames. The intro goes in front of the first frame only.
+pub struct FrameEncoder {
+    priv intro: Vec<u8>,
+    priv intro_sent: bool,
+}
+
+/// An encoder that sends `intro` with its first frame.
+pub fn FrameEncoder.new(move intro: Vec<u8>) -> FrameEncoder {
+    FrameEncoder { intro: intro, intro_sent: false }
+}
+
+/// Frames one payload as `[intro] len24 payload`.
+pub fn FrameEncoder.encode(mut e: FrameEncoder, payload: [u8]) -> Vec<u8> fails { FrameError } {
+    if payload.len() > FRAME_MAX_LEN {
+        fail FrameError.TooLong { max: FRAME_MAX_LEN, got: payload.len() }
+    }
+    let b = std.bytes.Bytes.with_capacity(e.intro.len() + 3 + payload.len())
+    if !e.intro_sent {
+        b.push_bytes(e.intro)
+        e.intro_sent = true
+    }
+    b.push_u24_be(payload.len().to_u32())
+    b.push_bytes(payload)
+    b.into_vec()
+}
+
+/// Splits a byte stream into frames. Feed it in any chunking. Memory grows with the bytes fed,
+/// never with a length the peer declares.
+pub struct FrameDecoder {
+    priv pending: std.bytes.Bytes,
+    priv max_payload: u64,
+    priv poisoned: bool,
+}
+
+/// A decoder that accepts frames up to `max_payload` bytes. The cap never exceeds FRAME_MAX_LEN.
+pub fn FrameDecoder.new(max_payload: u64) -> FrameDecoder {
+    let cap = if max_payload > FRAME_MAX_LEN { FRAME_MAX_LEN } else { max_payload }
+    FrameDecoder { pending: std.bytes.Bytes.new(), max_payload: cap, poisoned: false }
+}
+
+/// Appends received bytes. Fails once the decoder is poisoned, so a hostile peer cannot grow it.
+pub fn FrameDecoder.feed(mut d: FrameDecoder, chunk: [u8]) fails { FrameError } {
+    if d.poisoned {
+        fail FrameError.Desynced
+    }
+    d.pending.push_bytes(chunk)
+}
+
+/// The next complete frame, or None while it is still incomplete. A frame over the budget
+/// fails at its length prefix, before its payload arrives, and poisons the decoder.
+pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<Vec<u8>> fails { FrameError } {
+    if d.poisoned {
+        fail FrameError.Desynced
+    }
+    if d.pending.len() < 3 {
+        return .None
+    }
+    let n: u64 = (d.pending.byte(0).to_u64() << 16) | (d.pending.byte(1).to_u64() << 8) | d.pending.byte(2).to_u64()
+    if n > d.max_payload {
+        d.poisoned = true
+        fail FrameError.OverBudget { max: d.max_payload, got: n }
+    }
+    if d.pending.len() < 3 + n {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(d.pending.view_range(3, 3 + n))
+    d.pending.consume(3 + n)
+    .Some(out.into_vec())
+}

@@ -1,1 +1,40 @@
+/// WhatsApp's Noise XX (`Noise_XX_25519_AESGCM_SHA256`), initiator side.
+///
+/// Sans-I/O: bytes in, bytes and typed results out. The caller owns sockets, clocks and key
+/// generation. Keys are passed in, so a handshake is deterministic under test.
 namespace wa_noise;
+
+/// Connection header: "WA", magic 6, dictionary version 3. It is the Noise prologue.
+pub const CONN_HEADER: [u8; 4] = b"WA\x06\x03"
+
+/// Protocol name, zero-padded to 32 bytes. Noise §5.2 pads a name of at most 32 bytes instead of
+/// hashing it.
+pub const NOISE_NAME: [u8; 32] = b"Noise_XX_25519_AESGCM_SHA256\x00\x00\x00\x00"
+
+/// The WhatsApp certificate root key: Curve25519, verified with XEdDSA.
+pub const WA_ROOT_KEY: [u8; 32] = [
+    0x14, 0x23, 0x75, 0x57, 0x4d, 0x0a, 0x58, 0x71, 0x66, 0xaa, 0xe7, 0x1e, 0xbe, 0x51, 0x64, 0x37,
+    0xc4, 0xa2, 0x8b, 0x73, 0xe3, 0x69, 0x5c, 0x6c, 0xe1, 0xf7, 0xf9, 0x54, 0x5d, 0xa8, 0xee, 0x6b,
+]
+
+/// Serial of the WhatsApp root. The intermediate certificate must name it as issuer.
+pub const WA_ROOT_SERIAL: u64 = 0
+
+/// Largest nonce counter a key may use. WA Web never uses 2^32 - 1, so the limit is exclusive.
+pub const NONCE_LIMIT: u64 = 4294967295
+
+/// Handshake and transport failures. `what` names the part that failed.
+pub enum NoiseError {
+    /// A message is not the protobuf shape the handshake expects.
+    Malformed { what: str },
+    /// A key is not 32 bytes, or it is a low-order point.
+    BadKey { what: str },
+    /// An AEAD tag did not verify. Nothing was delivered.
+    Decrypt,
+    /// Every nonce for this key is used. Re-key before sending more.
+    CounterExhausted,
+    /// The certificate chain fails a pinned check: wrong issuer, or the leaf is not this server.
+    CertInvalid { what: str },
+    /// The caller's XEdDSA check rejected a signature. `step` is "intermediate" or "leaf".
+    SignatureRejected { step: str },
+}

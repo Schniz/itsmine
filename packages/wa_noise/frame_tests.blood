@@ -1,0 +1,92 @@
+/// Frame layer: intro header, encoder, and a decoder that takes any chunking.
+namespace wa_noise;
+
+test "intro without routing is the connection header" {
+    let got = intro_plain()
+    assert std.bytes.eq(got, b"WA\x06\x03")
+}
+
+test "edge routing intro is ED 00 01, a 3-byte length, the routing bytes, then the header" {
+    let got = intro_edge(b"\x01\x02\x03")?
+    assert std.bytes.eq(got, b"ED\x00\x01\x00\x00\x03\x01\x02\x03WA\x06\x03")
+}
+
+test "edge routing intro refuses routing bytes longer than the 3-byte length" {
+    let big = Vec.filled(16777216, 0u8)
+    let r = try intro_edge(big)
+    assert r.is_err()
+}
+
+test "encoder sends the intro once, ahead of the first frame" {
+    let enc = FrameEncoder.new(move intro_plain())
+    let first = enc.encode(b"hi")?
+    let second = enc.encode(b"hi")?
+    assert std.bytes.eq(first, b"WA\x06\x03\x00\x00\x02hi")
+    assert std.bytes.eq(second, b"\x00\x00\x02hi")
+}
+
+test "encoder refuses a payload longer than the 3-byte length" {
+    let enc = FrameEncoder.new(move intro_plain())
+    let big = Vec.filled(16777216, 0u8)
+    let r = try enc.encode(big)
+    assert r.is_err()
+}
+
+/// Pops every complete frame from `d` into `out`, in order.
+priv fn frame_tests_drain(mut d: FrameDecoder, mut out: Vec<Vec<u8>>) fails { FrameError } {
+    while (d.next_frame()?) is .Some(f) {
+        out.push(f)
+    }
+}
+
+test "decoder reassembles frames fed one byte at a time" {
+    let wire = b"\x00\x00\x02hi\x00\x00\x00\x00\x00\x03abc"
+    let d = FrameDecoder.new(64)
+    let out: Vec<Vec<u8>> = []
+    for i in 0..wire.len() {
+        d.feed(wire[i..i + 1])?
+        frame_tests_drain(mut d, mut out)?
+    }
+    assert out.len() == 3
+    assert std.bytes.eq(out[0], b"hi")
+    assert out[1].len() == 0
+    assert std.bytes.eq(out[2], b"abc")
+}
+
+test "decoder splits coalesced frames and returns a zero-length frame" {
+    let wire = b"\x00\x00\x02hi\x00\x00\x00\x00\x00\x03abc"
+    let d = FrameDecoder.new(64)
+    d.feed(wire)?
+    let out: Vec<Vec<u8>> = []
+    frame_tests_drain(mut d, mut out)?
+    assert out.len() == 3
+    assert std.bytes.eq(out[0], b"hi")
+    assert out[1].len() == 0
+    assert std.bytes.eq(out[2], b"abc")
+}
+
+test "a frame that has not fully arrived is not returned" {
+    let d = FrameDecoder.new(64)
+    d.feed(b"\x00\x00\x05ab")?
+    let got = d.next_frame()?
+    assert got.is_none()
+    d.feed(b"cde")?
+    let done = d.next_frame()?
+    assert done.is_some()
+}
+
+test "a declared length far past the bytes received allocates nothing and waits" {
+    let d = FrameDecoder.new(FRAME_MAX_LEN)
+    d.feed(b"\xff\xff\xff")?
+    let got = d.next_frame()?
+    assert got.is_none()
+}
+
+test "a frame over budget fails at its header and poisons the decoder" {
+    let d = FrameDecoder.new(4)
+    d.feed(b"\x00\x00\x05")?
+    let r = try d.next_frame()
+    assert r.is_err()
+    let again = try d.feed(b"x")
+    assert again.is_err()
+}

@@ -1,0 +1,110 @@
+/// Noise SymmetricState for `Noise_XX_25519_AESGCM_SHA256` (Noise §5.2, §5.3), over std.crypto.
+///
+/// The nonce is 8 zero bytes then the counter, big-endian. The counter restarts at every MixKey.
+namespace wa_noise;
+
+/// Transcript hash `h`, chaining key `ck`, current cipher key `k` and its counter `n`.
+priv struct SymState {
+    hash: [u8; 32],
+    chain: [u8; 32],
+    key: [u8; 32],
+    nonce: u64,
+}
+
+/// Initial state: the zero-padded protocol name, then the connection header as prologue.
+priv fn sym_start() -> SymState {
+    let s = SymState { hash: NOISE_NAME, chain: NOISE_NAME, key: [0u8; 32], nonce: 0 }
+    sym_mix_hash(mut s, CONN_HEADER)
+    s
+}
+
+/// MixHash: `h = SHA-256(h || data)`.
+priv fn sym_mix_hash(mut s: SymState, data: [u8]) {
+    let h = std.crypto.Sha256.new()
+    h.update(s.hash)
+    h.update(data)
+    s.hash = h.finish()
+}
+
+/// Copies 32 bytes of `src` from `at`. The caller guarantees the range.
+priv fn arr32_at(src: [u8], at: u64) -> [u8; 32] requires at + 32 <= src.len() {
+    let out: [u8; 32] = [0u8; 32]
+    for i: u64 in 0..32 {
+        out[i] = src[at + i]
+    }
+    out
+}
+
+/// Copies a peer-supplied key. Fails unless it is exactly 32 bytes.
+priv fn arr32_of(src: [u8], what: str) -> [u8; 32] fails { NoiseError } {
+    if src.len() != 32 {
+        fail NoiseError.BadKey { what: what.clone() }
+    }
+    arr32_at(src, 0)
+}
+
+/// The AES-GCM nonce for `counter`: eight zero bytes, then the counter as four big-endian bytes.
+priv fn nonce_for(counter: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    n[8] = ((counter >> 24) & 0xff).to_u8()
+    n[9] = ((counter >> 16) & 0xff).to_u8()
+    n[10] = ((counter >> 8) & 0xff).to_u8()
+    n[11] = (counter & 0xff).to_u8()
+    n
+}
+
+/// AES-256-GCM seal into `out`. An AEAD failure here is an internal fault, not peer input.
+priv fn aead_seal(key: [u8; 32], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) fails { NoiseError } {
+    std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out) catch { _ => fail NoiseError.Malformed { what: "aead seal" } }
+}
+
+/// AES-256-GCM open into `out`. Any tag failure is a peer error and yields `Decrypt`.
+priv fn aead_open(key: [u8; 32], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { NoiseError } {
+    std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out) catch { _ => fail NoiseError.Decrypt }
+}
+
+/// MixKey: `(ck, k) = HKDF(ck, ikm)`, and the counter restarts at 0.
+priv fn sym_mix_key(mut s: SymState, ikm: [u8]) fails { NoiseError } {
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(s.chain, ikm)
+    let okm: [u8; 64] = [0u8; 64]
+    std.crypto.hkdf_sha256_expand_into(prk, b"", mut okm) catch { _ => fail NoiseError.Malformed { what: "hkdf" } }
+    s.chain = arr32_at(okm, 0)
+    s.key = arr32_at(okm, 32)
+    s.nonce = 0
+}
+
+/// EncryptAndHash: seals `plain` under the current key, then mixes the ciphertext into `h`.
+priv fn sym_encrypt(mut s: SymState, plain: [u8]) -> Vec<u8> fails { NoiseError } {
+    if s.nonce >= NONCE_LIMIT {
+        fail NoiseError.CounterExhausted
+    }
+    let out = std.bytes.Bytes.with_capacity(plain.len() + 16)
+    aead_seal(s.key, nonce_for(s.nonce), s.hash, plain, mut out)?
+    s.nonce += 1
+    sym_mix_hash(mut s, out.view_of())
+    out.into_vec()
+}
+
+/// DecryptAndHash: opens `sealed` under the current key, then mixes the ciphertext into `h`.
+/// Nothing changes when the tag fails.
+priv fn sym_decrypt(mut s: SymState, sealed: [u8]) -> Vec<u8> fails { NoiseError } {
+    if sealed.len() < 16 {
+        fail NoiseError.Decrypt
+    }
+    if s.nonce >= NONCE_LIMIT {
+        fail NoiseError.CounterExhausted
+    }
+    let out = std.bytes.Bytes.with_capacity(sealed.len() - 16)
+    aead_open(s.key, nonce_for(s.nonce), s.hash, sealed, mut out)?
+    s.nonce += 1
+    sym_mix_hash(mut s, sealed)
+    out.into_vec()
+}
+
+/// Split: the two transport keys, initiator-to-responder first.
+priv fn sym_split(s: SymState) -> ([u8; 32], [u8; 32]) fails { NoiseError } {
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(s.chain, b"")
+    let okm: [u8; 64] = [0u8; 64]
+    std.crypto.hkdf_sha256_expand_into(prk, b"", mut okm) catch { _ => fail NoiseError.Malformed { what: "hkdf" } }
+    (arr32_at(okm, 0), arr32_at(okm, 32))
+}
