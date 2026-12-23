@@ -1,0 +1,108 @@
+namespace wa_events;
+
+/// A one-to-one message from a contact named "Ada", at 1700000100. The vector tests use it.
+priv fn contact_env(from_me: bool) -> Envelope {
+    Envelope {
+        chat_id: "15551234567@s.whatsapp.net",
+        sender_id: "15557654321@s.whatsapp.net",
+        message_id: "3EB0NEW0001",
+        from_me: from_me,
+        timestamp_s: 1700000100,
+        push_name: "Ada",
+        is_group: false,
+    }
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    wa_proto.unhex(s)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Event tags in order: "message:<kind>", "chat", "contact" or "media".
+priv fn tag(e: connector.Event) -> str {
+    match e {
+        connector.Event.Message(m) => "message:${m.kind}",
+        connector.Event.Chat(c) => "chat",
+        connector.Event.Contact(c) => "contact",
+        connector.Event.Media(m) => "media",
+    }
+}
+
+priv fn tags(out: Output) -> str {
+    let parts: Vec<str> = []
+    for e in out.events {
+        parts.push(tag(e))
+    }
+    std.text.join(parts, ",")
+}
+
+/// `data` followed by `extra`.
+priv fn with_suffix(data: [u8], extra: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = owned(data)
+    let i: u64 = 0
+    while i < extra.len() {
+        out.push(extra[i])
+        i += 1
+    }
+    out
+}
+
+/// A protobuf varint.
+priv fn varint(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let v: u64 = n
+    while v >= 128 {
+        out.push(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+    out
+}
+
+/// `Message { ephemeral_message: FutureProofMessage { message: inner } }`, one wrapper.
+priv fn wrap_ephemeral(inner: [u8]) -> Vec<u8> {
+    let fp: Vec<u8> = [0x0a]
+    fp = with_suffix(fp.view_of(), varint(inner.len()).view_of())
+    fp = with_suffix(fp.view_of(), inner)
+    let msg: Vec<u8> = [0xc2, 0x02]
+    msg = with_suffix(msg.view_of(), varint(fp.len()).view_of())
+    with_suffix(msg.view_of(), fp.view_of())
+}
+
+priv fn wrap_n(inner: [u8], n: u64) -> Vec<u8> {
+    let cur: Vec<u8> = owned(inner)
+    let i: u64 = 0
+    while i < n {
+        cur = wrap_ephemeral(cur.view_of())
+        i += 1
+    }
+    cur
+}
+
+/// A length-delimited protobuf field: `field_number`, length, payload.
+priv fn field_bytes(num: u64, payload: [u8]) -> Vec<u8> {
+    let key: Vec<u8> = varint((num << 3) | 2)
+    let out: Vec<u8> = with_suffix(key.view_of(), varint(payload.len()).view_of())
+    with_suffix(out.view_of(), payload)
+}
+
+/// A length-delimited protobuf field holding the UTF-8 bytes of `s`.
+priv fn field_str(num: u64, s: str) -> Vec<u8> {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    field_bytes(num, bytes.view_of())
+}
+
+/// A varint protobuf field: `field_number`, value.
+priv fn field_varint(num: u64, value: u64) -> Vec<u8> {
+    let out: Vec<u8> = varint(num << 3)
+    with_suffix(out.view_of(), varint(value).view_of())
+}

@@ -1,0 +1,411 @@
+/// Unwraps envelopes and turns one message into rows and side effects. Shared by live messages and
+/// history items, so both produce the same rows.
+namespace wa_events;
+
+/// Wrapper hops followed before a message is kept as kind "other". Baileys follows five future-proof
+/// hops and one device-sent hop; real envelopes never need more.
+priv const MAX_HOPS: u64 = 8
+
+priv struct Unwrapped {
+    pub msg: wa_proto.Message,
+    pub deep: bool,
+}
+
+/// One row to store, plus what it means for chat activity.
+priv struct Row {
+    pub kind: str,
+    pub text: str,
+    pub target_id: str,
+    /// False when the envelope carries only side effects (sender keys, history, key share).
+    pub store: bool,
+    /// True for content a person reads in the chat. Reactions, edits, revokes and protocol messages are not.
+    pub shows: bool,
+    /// Group name the message carries, for the chat row.
+    pub subject: str,
+}
+
+priv struct Content {
+    pub kind: str,
+    pub text: str,
+    /// Message this one replies to. Empty when none.
+    pub quoted: str,
+    pub subject: str,
+}
+
+priv fn other_row() -> Row {
+    Row { kind: "other", text: "", target_id: "", store: true, shows: true, subject: "" }
+}
+
+priv fn is_wrapper(m: wa_proto.Message) -> bool {
+    m.device_sent_message.is_some() || m.ephemeral_message.is_some() || m.view_once_message.is_some() || m.document_with_caption_message.is_some() || m.view_once_message_v2.is_some() || m.view_once_message_v2_extension.is_some() || m.edited_message.is_some()
+}
+
+/// The message inside a wrapper. A wrapper with nothing inside yields an empty message.
+priv fn from_box(move o: Option<std.Box<wa_proto.Message>>) -> wa_proto.Message {
+    match move o {
+        .Some(b) => b.take(),
+        .None => wa_proto.Message {},
+    }
+}
+
+/// The message one wrapper holds. The first wrapper that is set wins, in Baileys' order.
+priv fn inner_of(move m: wa_proto.Message) -> wa_proto.Message {
+    match move m.device_sent_message {
+        .Some(d) => return from_box(move d.message),
+        .None => {},
+    }
+    match move m.ephemeral_message {
+        .Some(f) => return from_box(move f.message),
+        .None => {},
+    }
+    match move m.view_once_message {
+        .Some(f) => return from_box(move f.message),
+        .None => {},
+    }
+    match move m.document_with_caption_message {
+        .Some(f) => return from_box(move f.message),
+        .None => {},
+    }
+    match move m.view_once_message_v2 {
+        .Some(f) => return from_box(move f.message),
+        .None => {},
+    }
+    match move m.view_once_message_v2_extension {
+        .Some(f) => return from_box(move f.message),
+        .None => {},
+    }
+    match move m.edited_message {
+        .Some(f) => return from_box(move f.message),
+        .None => {},
+    }
+    wa_proto.Message {}
+}
+
+/// Steps into the wrappers. A sender-key distribution carried by a wrapper is applied at its level:
+/// Baileys reads only the innermost message, which loses the distribution of a device-sent envelope.
+priv fn unwrap(env: Envelope, move m: wa_proto.Message, mut out: Output) -> Unwrapped {
+    let cur: wa_proto.Message = m
+    let hops: u64 = 0
+    while is_wrapper(cur) {
+        if hops == MAX_HOPS { return Unwrapped { msg: cur, deep: true } }
+        let _ = sender_keys(env, cur, mut out)
+        cur = inner_of(move cur)
+        hops += 1
+    }
+    Unwrapped { msg: cur, deep: false }
+}
+
+priv fn key_id(o: Option<wa_proto.MessageKey>) -> str {
+    match o {
+        .Some(k) => str_of(k.id),
+        .None => "",
+    }
+}
+
+priv fn quoted_of(ci: Option<wa_proto.ContextInfo>) -> str {
+    match ci {
+        .Some(c) => str_of(c.stanza_id),
+        .None => "",
+    }
+}
+
+priv fn subject_of(ci: Option<wa_proto.ContextInfo>) -> str {
+    match ci {
+        .Some(c) => str_of(c.group_subject),
+        .None => "",
+    }
+}
+
+/// The content of a message that a person reads: text, media with its caption, contacts, locations
+/// and polls. None for protocol messages, reactions and anything unknown.
+priv fn content_of(m: wa_proto.Message) -> Option<Content> {
+    match m.conversation {
+        .Some(t) => return .Some(Content { kind: "text", text: t.clone(), quoted: "", subject: "" }),
+        .None => {},
+    }
+    match m.extended_text_message {
+        .Some(e) => return .Some(Content { kind: "text", text: str_of(e.text), quoted: quoted_of(e.context_info), subject: subject_of(e.context_info) }),
+        .None => {},
+    }
+    match m.image_message {
+        .Some(i) => return .Some(Content { kind: "image", text: str_of(i.caption), quoted: quoted_of(i.context_info), subject: subject_of(i.context_info) }),
+        .None => {},
+    }
+    match m.video_message {
+        .Some(v) => return .Some(Content { kind: "video", text: str_of(v.caption), quoted: quoted_of(v.context_info), subject: subject_of(v.context_info) }),
+        .None => {},
+    }
+    match m.audio_message {
+        .Some(a) => return .Some(Content { kind: "audio", text: str_of(a.caption), quoted: quoted_of(a.context_info), subject: subject_of(a.context_info) }),
+        .None => {},
+    }
+    match m.document_message {
+        .Some(d) => return .Some(Content { kind: "document", text: str_of(d.caption), quoted: quoted_of(d.context_info), subject: subject_of(d.context_info) }),
+        .None => {},
+    }
+    match m.sticker_message {
+        .Some(s) => return .Some(Content { kind: "sticker", text: "", quoted: quoted_of(s.context_info), subject: subject_of(s.context_info) }),
+        .None => {},
+    }
+    match m.contact_message {
+        .Some(c) => return .Some(Content { kind: "contact", text: str_of(c.display_name), quoted: quoted_of(c.context_info), subject: subject_of(c.context_info) }),
+        .None => {},
+    }
+    match m.contacts_array_message {
+        .Some(c) => return .Some(Content { kind: "contacts", text: str_of(c.display_name), quoted: quoted_of(c.context_info), subject: subject_of(c.context_info) }),
+        .None => {},
+    }
+    match m.location_message {
+        .Some(l) => return .Some(Content { kind: "location", text: str_of(l.name), quoted: quoted_of(l.context_info), subject: subject_of(l.context_info) }),
+        .None => {},
+    }
+    match m.live_location_message {
+        .Some(l) => return .Some(Content { kind: "live_location", text: str_of(l.caption), quoted: quoted_of(l.context_info), subject: subject_of(l.context_info) }),
+        .None => {},
+    }
+    match m.poll_creation_message {
+        .Some(p) => return .Some(Content { kind: "poll", text: str_of(p.name), quoted: quoted_of(p.context_info), subject: subject_of(p.context_info) }),
+        .None => {},
+    }
+    match m.poll_creation_message_v2 {
+        .Some(p) => return .Some(Content { kind: "poll", text: str_of(p.name), quoted: quoted_of(p.context_info), subject: subject_of(p.context_info) }),
+        .None => {},
+    }
+    match m.poll_creation_message_v3 {
+        .Some(p) => return .Some(Content { kind: "poll", text: str_of(p.name), quoted: quoted_of(p.context_info), subject: subject_of(p.context_info) }),
+        .None => {},
+    }
+    .None
+}
+
+/// A media request when the message can be fetched and decrypted: it needs a key and a path or URL.
+priv fn media_of(kind: MediaKind, mime: Option<str>, file_name: Option<str>, url: Option<str>, direct_path: Option<str>, media_key: Option<Vec<u8>>, file_enc_sha256: Option<Vec<u8>>, file_sha256: Option<Vec<u8>>, file_length: Option<u64>, chat_id: str, message_id: str) -> Option<MediaRequest> {
+    let key = bytes_of(media_key)
+    let path = str_of(direct_path)
+    let link = str_of(url)
+    if key.len() == 0 || (path.len() == 0 && link.len() == 0) { return .None }
+    .Some(MediaRequest {
+        chat_id: chat_id.clone(),
+        message_id: message_id.clone(),
+        kind: kind,
+        mime: str_of(mime),
+        file_name: str_of(file_name),
+        url: link,
+        direct_path: path,
+        media_key: key,
+        file_enc_sha256: bytes_of(file_enc_sha256),
+        file_sha256: bytes_of(file_sha256),
+        file_length: u64_of(file_length),
+    })
+}
+
+/// The download for the media message `m` holds, if any.
+priv fn media_for(m: wa_proto.Message, chat_id: str, message_id: str) -> Option<MediaRequest> {
+    match m.image_message {
+        .Some(i) => return media_of(MediaKind.Image, i.mimetype, .None, i.url, i.direct_path, i.media_key, i.file_enc_sha256, i.file_sha256, i.file_length, chat_id, message_id),
+        .None => {},
+    }
+    match m.video_message {
+        .Some(v) => return media_of(MediaKind.Video, v.mimetype, .None, v.url, v.direct_path, v.media_key, v.file_enc_sha256, v.file_sha256, v.file_length, chat_id, message_id),
+        .None => {},
+    }
+    match m.audio_message {
+        .Some(a) => return media_of(MediaKind.Audio, a.mimetype, .None, a.url, a.direct_path, a.media_key, a.file_enc_sha256, a.file_sha256, a.file_length, chat_id, message_id),
+        .None => {},
+    }
+    match m.document_message {
+        .Some(d) => return media_of(MediaKind.Document, d.mimetype, d.file_name, d.url, d.direct_path, d.media_key, d.file_enc_sha256, d.file_sha256, d.file_length, chat_id, message_id),
+        .None => {},
+    }
+    match m.sticker_message {
+        .Some(s) => return media_of(MediaKind.Sticker, s.mimetype, .None, s.url, s.direct_path, s.media_key, s.file_enc_sha256, s.file_sha256, s.file_length, chat_id, message_id),
+        .None => {},
+    }
+    .None
+}
+
+priv fn push_sender_key(env: Envelope, s: wa_proto.MessageSenderKeyDistribution, mut out: Output) {
+    match s.group_id {
+        .Some(g) => out.sender_keys.push(SenderKeyDistribution { group_id: g.clone(), sender_id: env.sender_id.clone(), data: bytes_of(s.axolotl_sender_key_distribution_message) }),
+        .None => out.faults.push(Fault.MissingGroup),
+    }
+}
+
+/// Records the sender-key distributions in `m`. True when there was one, even if it was ignored.
+priv fn sender_keys(env: Envelope, m: wa_proto.Message, mut out: Output) -> bool {
+    let seen: bool = false
+    match m.sender_key_distribution_message {
+        .Some(s) => {
+            seen = true
+            push_sender_key(env, s, mut out)
+        },
+        .None => {},
+    }
+    match m.fast_ratchet_key_sender_key_distribution_message {
+        .Some(s) => {
+            seen = true
+            push_sender_key(env, s, mut out)
+        },
+        .None => {},
+    }
+    seen
+}
+
+/// One app-state key, or nothing when the phone sent no data for it.
+priv fn app_key(k: wa_proto.AppStateSyncKey) -> Option<AppStateKey> {
+    let kid: Vec<u8> = match k.key_id {
+        .Some(i) => bytes_of(i.key_id),
+        .None => [],
+    }
+    let d = match k.key_data {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let data: Vec<u8> = bytes_of(d.key_data)
+    if kid.len() == 0 || data.len() == 0 { return .None }
+    let raw_id: u32 = 0
+    let current: u32 = 0
+    let indexes: Vec<u32> = []
+    match d.fingerprint {
+        .Some(f) => {
+            raw_id = u32_of(f.raw_id)
+            current = u32_of(f.current_index)
+            indexes = f.device_indexes.clone()
+        },
+        .None => {},
+    }
+    .Some(AppStateKey { key_id: kid, key_data: data, raw_id: raw_id, current_index: current, device_indexes: indexes, timestamp_s: i64_of(d.timestamp) })
+}
+
+priv fn key_share(s: wa_proto.AppStateSyncKeyShare, mut out: Output) {
+    for k in s.keys {
+        match app_key(k) {
+            .Some(a) => out.app_state_keys.push(a),
+            .None => {},
+        }
+    }
+}
+
+/// A `HistorySyncNotification` from this account. Queues the download, or the inline payload.
+priv fn history_effect(env: Envelope, h: wa_proto.HistorySyncNotification, mut out: Output) {
+    let media = media_of(MediaKind.History, .None, .None, .None, h.direct_path, h.media_key, h.file_enc_sha256, h.file_sha256, h.file_length, env.chat_id, env.message_id)
+    let inline: Vec<u8> = bytes_of(h.initial_hist_bootstrap_inline_payload)
+    if media.is_none() && inline.len() == 0 {
+        out.faults.push(Fault.NoHistoryPayload)
+        return
+    }
+    out.history.push(HistoryNotification {
+        sync_type: h.sync_type,
+        chunk_order: u32_of(h.chunk_order),
+        progress: u32_of(h.progress),
+        peer_session: str_of(h.peer_data_request_session_id),
+        inline_payload: inline,
+        media: media,
+    })
+}
+
+/// A protocol message: revoke, edit, history notification, key share, or another type kept as "other".
+priv fn protocol_row(env: Envelope, p: wa_proto.ProtocolMessage, mut out: Output) -> Row {
+    match p.message_type {
+        .Some(.Revoke) => return Row { kind: "revoke", text: "", target_id: key_id(p.key), store: true, shows: false, subject: "" },
+        .Some(.MessageEdit) => {
+            let text: str = match p.edited_message {
+                .Some(b) => match content_of(b.view()) {
+                    .Some(c) => c.text,
+                    .None => "",
+                },
+                .None => "",
+            }
+            return Row { kind: "edit", text: text, target_id: key_id(p.key), store: true, shows: false, subject: "" }
+        },
+        .Some(.HistorySyncNotification) => {
+            if !env.from_me {
+                out.faults.push(Fault.Spoofed)
+                return Row { kind: "other", text: "", target_id: key_id(p.key), store: true, shows: false, subject: "" }
+            }
+            match p.history_sync_notification {
+                .Some(h) => history_effect(env, h, mut out),
+                .None => out.faults.push(Fault.NoHistoryPayload),
+            }
+            return Row { kind: "", text: "", target_id: "", store: false, shows: false, subject: "" }
+        },
+        .Some(.AppStateSyncKeyShare) => {
+            if !env.from_me {
+                out.faults.push(Fault.Spoofed)
+                return Row { kind: "other", text: "", target_id: key_id(p.key), store: true, shows: false, subject: "" }
+            }
+            match p.app_state_sync_key_share {
+                .Some(s) => key_share(s, mut out),
+                .None => {},
+            }
+            return Row { kind: "", text: "", target_id: "", store: false, shows: false, subject: "" }
+        },
+        _ => return Row { kind: "other", text: "", target_id: key_id(p.key), store: true, shows: false, subject: "" },
+    }
+}
+
+/// What one unwrapped message is. Records its side effects and media in `out`.
+priv fn describe(env: Envelope, m: wa_proto.Message, mut out: Output) -> Row {
+    let infra: bool = sender_keys(env, m, mut out)
+    match m.protocol_message {
+        .Some(p) => return protocol_row(env, p, mut out),
+        .None => {},
+    }
+    match m.reaction_message {
+        .Some(r) => return Row { kind: "reaction", text: str_of(r.text), target_id: key_id(r.key), store: true, shows: false, subject: "" },
+        .None => {},
+    }
+    match content_of(m) {
+        .Some(c) => {
+            match media_for(m, env.chat_id, env.message_id) {
+                .Some(req) => out.media.push(req),
+                .None => {},
+            }
+            return Row { kind: c.kind, text: c.text, target_id: c.quoted, store: true, shows: true, subject: c.subject }
+        },
+        .None => {},
+    }
+    if infra { return Row { kind: "", text: "", target_id: "", store: false, shows: false, subject: "" } }
+    other_row()
+}
+
+/// Appends the row for `raw` and, for live messages, the chat and contact updates it implies.
+priv fn emit_row(env: Envelope, raw: [u8], move r: Row, emit_chat: bool, mut out: Output) {
+    if r.store {
+        out.events.push(connector.Event.Message(connector.Message {
+            id: env.message_id.clone(),
+            chat_id: env.chat_id.clone(),
+            sender_id: env.sender_id.clone(),
+            from_me: env.from_me,
+            timestamp_s: env.timestamp_s,
+            kind: r.kind,
+            text: r.text,
+            target_id: r.target_id,
+            raw: owned(raw),
+        }))
+    }
+    if emit_chat && r.shows {
+        out.events.push(connector.Event.Chat(connector.Chat {
+            id: env.chat_id.clone(),
+            name: r.subject,
+            is_group: env.is_group,
+            last_message_s: env.timestamp_s,
+        }))
+    }
+    if emit_chat && !env.from_me && env.push_name.len() > 0 {
+        out.events.push(connector.Event.Contact(connector.Contact {
+            id: env.sender_id.clone(),
+            name: "",
+            push_name: env.push_name.clone(),
+        }))
+    }
+}
+
+/// One decoded message as it arrived (`raw`, unpadded). `emit_chat` is true for live messages: history
+/// emits its chats and contacts once per conversation instead.
+priv fn process(env: Envelope, raw: [u8], move m: wa_proto.Message, emit_chat: bool, mut out: Output) {
+    let u = unwrap(env, move m, mut out)
+    if u.deep { out.faults.push(Fault.TooDeep) }
+    let r = describe(env, u.msg, mut out)
+    emit_row(env, raw, move r, emit_chat, mut out)
+}

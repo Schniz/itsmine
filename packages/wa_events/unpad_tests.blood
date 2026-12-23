@@ -1,0 +1,37 @@
+namespace wa_events;
+
+test "unpad drops the count of bytes named by the last byte" {
+    let data: Vec<u8> = [1, 2, 3, 3, 3]
+    let out = unpad(data.view_of())?
+    let want: Vec<u8> = [1, 2]
+    assert bytes_eq(out, want.view_of())
+}
+
+test "a pad byte of 0 drops nothing, as Baileys does" {
+    let data: Vec<u8> = [1, 2, 0]
+    let out = unpad(data.view_of())?
+    assert out.len() == 3
+}
+
+test "a pad count past the payload is a bad padding" {
+    let data: Vec<u8> = [1, 9]
+    let r = try unpad(data.view_of())
+    match r {
+        .Ok(_) => assert false,
+        .Err(f) => assert f == Fault.BadPadding { pad: 9, len: 2 },
+    }
+}
+
+test "empty input is empty, not a panic" {
+    let data: Vec<u8> = []
+    let r = try unpad(data.view_of())
+    match r {
+        .Ok(_) => assert false,
+        .Err(f) => assert f == Fault.Empty,
+    }
+}
+
+test "secs keeps plausible unix seconds and zeroes out-of-range values" {
+    assert secs(1700000000) == 1700000000
+    assert secs(std.u64.MAX) == 0
+}

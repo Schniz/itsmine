@@ -1,0 +1,141 @@
+namespace wa_events;
+
+// ME is this account. The bootstrap bundle (zlib_bootstrap) holds two conversations, a status
+// message and one push name. Expected values are the sources in gen_vectors.mjs.
+
+priv fn me() -> str {
+    "15550000000@s.whatsapp.net"
+}
+
+test "bootstrap bundle: chats, contacts and messages in wire order" {
+    let h = History.open(hex_bytes(zlib_bootstrap()).view_of(), me(), 1_000_000)?
+    let out = History.next(mut h, 100)
+    assert out.more == false
+    assert out.faults.len() == 0
+    assert tags(out) == "chat,contact,message:text,chat,message:text,contact"
+    match out.events[0] {
+        connector.Event.Chat(c) => assert c.id == "15551234567@s.whatsapp.net" && c.name == "Family group" && c.is_group == false && c.last_message_s == 1700000012,
+        _ => assert false,
+    }
+    match out.events[2] {
+        connector.Event.Message(m) => assert m.id == "3EB0C767D0D0A4E3B1C2" && m.chat_id == "15551234567@s.whatsapp.net" && m.sender_id == "15557654321@s.whatsapp.net" && m.from_me == false && m.timestamp_s == 1700000010 && m.text == "from history",
+        _ => assert false,
+    }
+    match out.events[3] {
+        connector.Event.Chat(c) => assert c.id == "100000012345678@lid" && c.name == "" && c.last_message_s == 1700000013,
+        _ => assert false,
+    }
+    match out.events[4] {
+        connector.Event.Message(m) => assert m.id == "STATUS1" && m.chat_id == "status@broadcast" && m.sender_id == me() && m.from_me == true && m.text == "status",
+        _ => assert false,
+    }
+    match out.events[5] {
+        connector.Event.Contact(c) => assert c.id == "15551234567@s.whatsapp.net" && c.push_name == "Gal",
+        _ => assert false,
+    }
+}
+
+test "push names bundle: one contact per name" {
+    let h = History.open(hex_bytes(zlib_push_names()).view_of(), me(), 1_000_000)?
+    let out = History.next(mut h, 100)
+    assert tags(out) == "contact,contact"
+    match out.events[1] {
+        connector.Event.Contact(c) => assert c.id == "100000012345678@lid" && c.push_name == "Ada",
+        _ => assert false,
+    }
+}
+
+test "batches of one item give the same events as one batch, and each batch is bounded" {
+    let whole = History.open(hex_bytes(zlib_bootstrap()).view_of(), me(), 1_000_000)?
+    let all = History.next(mut whole, 100)
+
+    let h = History.open(hex_bytes(zlib_bootstrap()).view_of(), me(), 1_000_000)?
+    let joined: Vec<str> = []
+    let batches: u64 = 0
+    let more = true
+    while more {
+        let out = History.next(mut h, 1)
+        assert out.events.len() <= 2
+        assert out.faults.len() == 0
+        let t = tags(out)
+        if t.len() > 0 { joined.push(t) }
+        batches += 1
+        more = out.more
+    }
+    assert batches > 1
+    assert std.text.join(joined, ",") == tags(all)
+}
+
+test "a finished history yields nothing more" {
+    let h = History.open(hex_bytes(zlib_push_names()).view_of(), me(), 1_000_000)?
+    let _ = History.next(mut h, 100)
+    let again = History.next(mut h, 100)
+    assert again.events.len() == 0
+    assert again.more == false
+}
+
+test "a raw protobuf bundle is not zlib: open fails" {
+    assert (try History.open(hex_bytes(wa_proto.vector_history_sync_bootstrap()).view_of(), me(), 1_000_000)).is_err()
+}
+
+test "a bundle larger than the bound fails to open" {
+    assert (try History.open(hex_bytes(zlib_bootstrap()).view_of(), me(), 100)).is_err()
+}
+
+test "a truncated zlib bundle fails to open" {
+    let cut = hex_bytes(zlib_bootstrap())
+    cut.truncate(cut.len() / 2)
+    assert (try History.open(cut.view_of(), me(), 1_000_000)).is_err()
+}
+
+test "a bundle message that does not decode is kept as other, with its fault" {
+    let key = with_suffix(field_str(1, "15551234567@s.whatsapp.net").view_of(), field_str(3, "JUNKID").view_of())
+    let junk: Vec<u8> = [0x00]
+    let item = with_suffix(field_bytes(1, key.view_of()).view_of(), field_bytes(2, junk.view_of()).view_of())
+    let msgs = field_bytes(1, item.view_of())
+    let conv = with_suffix(field_str(1, "15551234567@s.whatsapp.net").view_of(), field_bytes(2, msgs.view_of()).view_of())
+    let bundle = field_bytes(2, conv.view_of())
+    let blob = std.compress.deflate.deflate_zlib(bundle.view_of())
+    let h = History.open(blob.view_of(), "15550000000@s.whatsapp.net", 1_000_000)?
+    let out = History.next(mut h, 100)
+    assert tags(out) == "chat,message:other"
+    assert out.faults.len() == 1
+    match out.faults[0] {
+        Fault.Decode { at, fault } => assert at == 0,
+        _ => assert false,
+    }
+    match out.events[1] {
+        connector.Event.Message(m) => assert m.id == "JUNKID" && bytes_eq(m.raw.view_of(), junk.view_of()),
+        _ => assert false,
+    }
+}
+
+test "a broken bundle ends with a decode fault, and the events before it are kept" {
+    let conv = with_suffix(field_str(1, "15551234567@s.whatsapp.net").view_of(), field_varint(12, 1700000012).view_of())
+    let tail: Vec<u8> = [0x0a]
+    let bundle = with_suffix(field_bytes(2, conv.view_of()).view_of(), tail.view_of())
+    let blob = std.compress.deflate.deflate_zlib(bundle.view_of())
+    let h = History.open(blob.view_of(), "15550000000@s.whatsapp.net", 1_000_000)?
+    let out = History.next(mut h, 100)
+    assert tags(out) == "chat"
+    assert out.more == false
+    assert out.faults.len() == 1
+    match out.faults[0] {
+        Fault.Decode { at, fault } => assert at > 0,
+        _ => assert false,
+    }
+    let again = History.next(mut h, 100)
+    assert again.events.len() == 0
+    assert again.more == false
+}
+
+test "a history item without its message is a missing-key fault, not silent" {
+    let empty: Vec<u8> = []
+    let conv = with_suffix(field_str(1, "15551234567@s.whatsapp.net").view_of(), field_bytes(2, empty.view_of()).view_of())
+    let bundle = field_bytes(2, conv.view_of())
+    let blob = std.compress.deflate.deflate_zlib(bundle.view_of())
+    let h = History.open(blob.view_of(), "15550000000@s.whatsapp.net", 1_000_000)?
+    let out = History.next(mut h, 100)
+    assert tags(out) == "chat"
+    assert out.faults[0] == Fault.MissingKey
+}
