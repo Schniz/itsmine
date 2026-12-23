@@ -29,9 +29,9 @@ pub fn media_type_of(kind: wa_events.MediaKind) -> wa_media.MediaType {
 /// returned, so a bad download never reaches the sink.
 pub fn media_fetch(request: wa_events.MediaRequest, hosts: [str], kind: wa_media.MediaType) -> Vec<u8> needs { http.Client } fails { ImportError } {
     let found: wa_media.MediaRequest = if request.direct_path.len() > 0 {
-        wa_media.MediaRequest.from_path(request.direct_path.clone(), MEDIA_MAX_BYTES)
+        wa_media.MediaRequest.from_path(request.direct_path, MEDIA_MAX_BYTES)
     } else {
-        wa_media.MediaRequest.from_url(request.url.clone(), MEDIA_MAX_BYTES)
+        wa_media.MediaRequest.from_url(request.url, MEDIA_MAX_BYTES)
     }
     let blob: Vec<u8> = try { wa_media.fetch(found, hosts)? } catch { _ => fail ImportError { what: "download" } }
     try {
@@ -42,7 +42,7 @@ pub fn media_fetch(request: wa_events.MediaRequest, hosts: [str], kind: wa_media
 /// Downloads one media item and gives the sink one `connector.Media` event with its bytes.
 pub fn media_import(request: wa_events.MediaRequest, hosts: [str]) -> () needs { http.Client, connector.Sink } fails { ImportError } {
     let kind: wa_media.MediaType = media_type_of(request.kind)
-    let data: Vec<u8> = media_fetch(request.clone(), hosts, kind)?
+    let data: Vec<u8> = media_fetch(request, hosts, kind)?
     let media: connector.Media = connector.Media {
         chat_id: request.chat_id.clone(),
         message_id: request.message_id.clone(),

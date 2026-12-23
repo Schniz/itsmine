@@ -107,7 +107,7 @@ priv fn session_tests_first_send_text(acts: Vec<Action>) -> str {
         return ""
     }
     let n: wa_binary.Node = sends[0].clone()
-    "${n.tag}|${get(n.clone(), "id")}|${get(n.clone(), "class")}|${get(n, "type")}"
+    "${n.tag}|${get(n, "id")}|${get(n, "class")}|${get(n, "type")}"
 }
 
 /// A stanza the server sends that the session has no use for. Its only job is to show that the
@@ -131,7 +131,7 @@ test "pairing answers the request, shows the first ref, rotates after 60 s, and 
     let s = Session.start(session_tests_creds()?, 1000)
     let creds: wa_store.Credentials = session_tests_creds()?
     let first: Vec<Action> = Session.on_stanza(mut s, session_tests_pair_device("ref-one", "ref-two"), 1000, session_tests_zeros())
-    let sends: Vec<wa_binary.Node> = session_tests_sends(first.clone())
+    let sends: Vec<wa_binary.Node> = session_tests_sends(first)
     assert sends.len() == 1
     assert get(sends[0].clone(), "id") == "PD-1"
     assert get(sends[0].clone(), "type") == "result"
@@ -139,7 +139,7 @@ test "pairing answers the request, shows the first ref, rotates after 60 s, and 
     assert shown.len() == 1
     assert shown[0] == qr_text("ref-one", creds.noise_public.view_of(), creds.identity_public.view_of(), creds.adv_secret.view_of())
 
-    let at_60: Vec<Action> = session_tests_alive(mut s, 60000)
+    let _at_60: Vec<Action> = session_tests_alive(mut s, 60000)
     let early: Vec<Action> = Session.on_tick(mut s, 60999)
     assert session_tests_qrs(early).len() == 0
     let rotated: Vec<Action> = Session.on_tick(mut s, 61000)
@@ -176,7 +176,7 @@ test "login asks for pre-keys and media hosts, sets the link passive and active,
     let s = Session.start(session_tests_creds()?, 2000)
     let success: wa_binary.Node = element("success", [attr("t", "1700000000"), attr("lid", "123456789012345:3@lid")], [])
     let actions: Vec<Action> = Session.on_stanza(mut s, success, 2000, session_tests_zeros())
-    let saves: Vec<wa_store.Commit> = session_tests_saves(actions.clone())
+    let saves: Vec<wa_store.Commit> = session_tests_saves(actions)
     assert saves.len() == 1
     let sent: Vec<wa_binary.Node> = session_tests_sends(actions)
     assert sent.len() == 4
@@ -211,7 +211,7 @@ test "an upload is saved before it is sent, and its answer advances the first un
         Action.Save(c) => assert c.prekeys.len() == 2,
         _ => assert false,
     }
-    assert session_tests_first_send_text(begun.clone()).len() > 0
+    assert session_tests_first_send_text(begun).len() > 0
     let answer: wa_binary.Node = element("iq", [attr("type", "result"), attr("id", "1")], [])
     let saves: Vec<wa_store.Commit> = session_tests_saves(Session.on_stanza(mut s, answer, 2100, session_tests_zeros()))
     assert saves.len() == 1
@@ -274,7 +274,7 @@ test "a companion refresh before pairing rotates the ADV secret and draws the QR
     let rnd: [u8; 64] = [0; 64]
     rnd[0] = 77u8
     let after: Vec<Action> = Session.on_stanza(mut s, refresh, 10, rnd)
-    let saves: Vec<wa_store.Commit> = session_tests_saves(after.clone())
+    let saves: Vec<wa_store.Commit> = session_tests_saves(after)
     assert saves.len() == 1
     let redrawn: Vec<str> = session_tests_qrs(after)
     assert redrawn.len() == 1

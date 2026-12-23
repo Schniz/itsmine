@@ -31,7 +31,7 @@ pub fn upload_stanza(id: str, creds: wa_store.Credentials, keys: [wa_store.PreKe
             with_bytes("value", [], copy_bytes(k.public_key.view_of())),
         ]))
     }
-    iq(SERVER, id, "set", "encrypt", [
+    iq(SERVER, id, IqType.Set, "encrypt", [
         with_bytes("registration", [], be_bytes(creds.registration_id.to_u64(), 4)),
         with_bytes("type", [], copy_bytes(KEY_BUNDLE_TYPE)),
         with_bytes("identity", [], copy_bytes(creds.identity_public.view_of())),
@@ -48,7 +48,7 @@ pub fn upload_stanza(id: str, creds: wa_store.Credentials, keys: [wa_store.PreKe
 /// count, or the count is not a number.
 pub fn prekey_count_of(answer: wa_binary.Node) -> Option<u64> {
     match child_of(answer, "count") {
-        .Some(c) => try { Option.Some(std.num.parse_u64(get(c, "value"))?) } catch { _ => Option.None },
+        .Some(c) => try { Option.Some(std.num.parse_u64(get(c, "value"))?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None },
         .None => Option.None,
     }
 }

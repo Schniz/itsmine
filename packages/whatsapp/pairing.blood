@@ -69,10 +69,10 @@ pub struct Paired {
 priv fn cat2(a: [u8], b: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     for x in a {
-        out.push(x.clone())
+        out.push(x)
     }
     for y in b {
-        out.push(y.clone())
+        out.push(y)
     }
     out
 }
@@ -161,28 +161,28 @@ priv fn decode_device(data: [u8]) -> wa_proto.ADVDeviceIdentity fails { PairingE
 /// match the QR secret, its account signature must verify under the account key, and then this
 /// device signs the account with its identity key. `random` seeds that XEdDSA signature.
 pub fn pair_success(stanza: wa_binary.Node, keys: PairingKeys, random: [u8; 64]) -> Paired fails { PairingError } {
-    let pair: wa_binary.Node = required_child(stanza.clone(), "pair-success")?
-    let identity_node: wa_binary.Node = required_child(pair.clone(), "device-identity")?
-    let device: wa_binary.Node = required_child(pair.clone(), "device")?
+    let pair: wa_binary.Node = required_child(stanza, "pair-success")?
+    let identity_node: wa_binary.Node = required_child(pair, "device-identity")?
+    let device: wa_binary.Node = required_child(pair, "device")?
 
     let identity_bytes: Vec<u8> = bytes_of(identity_node)
     let signed_hmac: wa_proto.ADVSignedDeviceIdentityHMAC = decode_hmac(identity_bytes.view_of())?
-    let details: Vec<u8> = present(signed_hmac.details.clone(), "device identity has no details")?
-    let hmac: Vec<u8> = present(signed_hmac.hmac.clone(), "device identity has no HMAC")?
+    let details: Vec<u8> = present(signed_hmac.details, "device identity has no details")?
+    let hmac: Vec<u8> = present(signed_hmac.hmac, "device identity has no HMAC")?
 
-    let hmac_prefix: Vec<u8> = if is_hosted(signed_hmac.account_type.clone()) { copy_bytes(HOSTED_SIG_PREFIX) } else { [] }
+    let hmac_prefix: Vec<u8> = if is_hosted(signed_hmac.account_type) { copy_bytes(HOSTED_SIG_PREFIX) } else { [] }
     let hmac_input: Vec<u8> = cat2(hmac_prefix.view_of(), details.view_of())
     if !std.crypto.hmac_sha256_verify(keys.adv_secret.view_of(), hmac_input.view_of(), hmac.view_of()) {
         fail PairingError.AccountHmac
     }
 
     let signed: wa_proto.ADVSignedDeviceIdentity = decode_account(details.view_of())?
-    let device_details: Vec<u8> = present(signed.details.clone(), "account has no device details")?
-    let account_key: Vec<u8> = present(signed.account_signature_key.clone(), "account has no signature key")?
-    let account_sig: Vec<u8> = present(signed.account_signature.clone(), "account has no signature")?
+    let device_details: Vec<u8> = present(signed.details, "account has no device details")?
+    let account_key: Vec<u8> = present(signed.account_signature_key, "account has no signature key")?
+    let account_sig: Vec<u8> = present(signed.account_signature, "account has no signature")?
     let device_identity: wa_proto.ADVDeviceIdentity = decode_device(device_details.view_of())?
 
-    let account_prefix: Vec<u8> = if is_hosted(device_identity.device_type.clone()) { copy_bytes(HOSTED_SIG_PREFIX) } else { copy_bytes(ACCOUNT_SIG_PREFIX) }
+    let account_prefix: Vec<u8> = if is_hosted(device_identity.device_type) { copy_bytes(HOSTED_SIG_PREFIX) } else { copy_bytes(ACCOUNT_SIG_PREFIX) }
     let account_msg: Vec<u8> = cat3(account_prefix.view_of(), device_details.view_of(), keys.identity_public.view_of())
     let account32: [u8; 32] = account_public(account_key.view_of())?
     if !wa_signal.curve_verify(account32, account_msg.view_of(), account_sig.view_of()) {
@@ -216,7 +216,7 @@ pub fn pair_success(stanza: wa_binary.Node, keys: PairingKeys, random: [u8; 64])
     }
     let reply_identity: Vec<u8> = wa_proto.ADVSignedDeviceIdentity.encode(sent)
 
-    let jid: str = get(device.clone(), "jid")
+    let jid: str = get(device, "jid")
     if jid.len() == 0 {
         fail PairingError.Malformed { what: "device has no JID" }
     }

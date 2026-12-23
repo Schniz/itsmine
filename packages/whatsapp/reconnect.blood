@@ -3,7 +3,7 @@
 namespace whatsapp;
 
 /// The decision after a link stops.
-@derive(Eq, Show)
+@derive(Eq, Show, Copy)
 pub enum Next {
     /// Dial again after `after_ms`.
     Redial { after_ms: u64 },

@@ -28,19 +28,34 @@ pub fn with_bytes(tag: str, move attrs: Vec<wa_binary.Attr>, move data: Vec<u8>)
 }
 
 /// An `iq` to `to` with the given id, type and namespace. An empty `xmlns` is left out.
-pub fn iq(to: str, id: str, typ: str, xmlns: str, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
-    let attrs: Vec<wa_binary.Attr> = [attr("to", to), attr("type", typ), attr("id", id)]
+pub fn iq(to: str, id: str, typ: IqType, xmlns: str, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
+    let attrs: Vec<wa_binary.Attr> = [attr("to", to), attr("type", IqType.as_str(typ)), attr("id", id)]
     if xmlns.len() > 0 {
         attrs.push(attr("xmlns", xmlns))
     }
     element("iq", attrs, kids)
 }
 
+/// The `type` of an `iq`: a query (`get`) or a change (`set`).
+@derive(Copy, Eq, Show)
+pub enum IqType {
+    Get,
+    Set,
+}
+
+/// The attribute value an `iq` type is sent as.
+pub fn IqType.as_str(t: IqType) -> str {
+    match t {
+        IqType.Get => "get",
+        IqType.Set => "set",
+    }
+}
+
 /// The value of attribute `key` on `n`, or "" when there is none.
 pub fn get(n: wa_binary.Node, key: str) -> str {
     match n.attr(key) {
         .Some(v) => v.to_owned(),
-        .None => "".clone(),
+        .None => "",
     }
 }
 
@@ -48,7 +63,7 @@ pub fn get(n: wa_binary.Node, key: str) -> str {
 pub fn child_attr(n: wa_binary.Node, tag: str, key: str) -> str {
     match n.child(tag) {
         .Some(c) => get(c.to_owned(), key),
-        .None => "".clone(),
+        .None => "",
     }
 }
 
@@ -113,13 +128,13 @@ pub fn has_child(n: wa_binary.Node, tag: str) -> bool {
 /// echoed, the class is the stanza's tag, and an `error` code is set only for a refusal.
 /// `participant`, `recipient` and `type` are echoed when the stanza has them.
 pub fn ack_for(n: wa_binary.Node, error: Option<u64>) -> wa_binary.Node {
-    let attrs: Vec<wa_binary.Attr> = [attr("id", get(n.clone(), "id")), attr("to", get(n.clone(), "from")), attr("class", n.tag.clone())]
+    let attrs: Vec<wa_binary.Attr> = [attr("id", get(n, "id")), attr("to", get(n, "from")), attr("class", n.tag)]
     match error {
         .Some(code) => attrs.push(attr("error", "${code}")),
         .None => (),
     }
     for key in ["participant", "recipient", "type"] {
-        let value = get(n.clone(), key)
+        let value = get(n, key)
         if value.len() > 0 {
             attrs.push(attr(key, value))
         }
@@ -129,7 +144,7 @@ pub fn ack_for(n: wa_binary.Node, error: Option<u64>) -> wa_binary.Node {
 
 /// `<ping/>` to the server: the keepalive that WhatsApp Web sends about every 30 seconds.
 pub fn ping(id: str) -> wa_binary.Node {
-    iq(SERVER, id, "get", "w:p", [leaf("ping")])
+    iq(SERVER, id, IqType.Get, "w:p", [leaf("ping")])
 }
 
 /// The empty result that answers a server ping (`urn:xmpp:ping`), addressed back to its sender.
@@ -144,7 +159,7 @@ pub fn result_to_server(id: str) -> wa_binary.Node {
 
 /// `<iq xmlns="passive"><active/></iq>`: the client is active, so the phone keeps notifying.
 pub fn passive_iq(id: str, tag: str) -> wa_binary.Node {
-    iq(SERVER, id, "set", "passive", [leaf(tag)])
+    iq(SERVER, id, IqType.Set, "passive", [leaf(tag)])
 }
 
 /// `<ib><unified_session id="..."/></ib>`: telemetry that WhatsApp Web sends after login.
@@ -159,17 +174,17 @@ pub fn offline_batch(count: u64) -> wa_binary.Node {
 
 /// `<iq xmlns="encrypt" type="get"><count/></iq>`: how many one-time pre-keys the server holds.
 pub fn prekey_count_query(id: str) -> wa_binary.Node {
-    iq(SERVER, id, "get", "encrypt", [leaf("count")])
+    iq(SERVER, id, IqType.Get, "encrypt", [leaf("count")])
 }
 
 /// `<iq xmlns="encrypt" type="get"><digest/></iq>`: checks the key bundle the server holds.
 pub fn digest_query(id: str) -> wa_binary.Node {
-    iq(SERVER, id, "get", "encrypt", [leaf("digest")])
+    iq(SERVER, id, IqType.Get, "encrypt", [leaf("digest")])
 }
 
 /// `<iq xmlns="w:m" type="set"><media_conn/></iq>`: the media hosts and their authorisation.
 pub fn media_conn_query(id: str) -> wa_binary.Node {
-    iq(SERVER, id, "set", "w:m", [leaf("media_conn")])
+    iq(SERVER, id, IqType.Set, "w:m", [leaf("media_conn")])
 }
 
 /// The hosts and token that a `media_conn` answer names.
@@ -189,7 +204,7 @@ pub fn media_conn_of(answer: wa_binary.Node) -> Option<MediaConn> {
     match child_of(answer, "media_conn") {
         .Some(conn) => {
             let hosts: Vec<str> = []
-            for host in children_named(conn.clone(), "host") {
+            for host in children_named(conn, "host") {
                 let name = get(host, "hostname")
                 if name.len() > 0 {
                     hosts.push(name)
@@ -197,7 +212,7 @@ pub fn media_conn_of(answer: wa_binary.Node) -> Option<MediaConn> {
             }
             Option.Some(MediaConn {
                 hosts: hosts,
-                auth: get(conn.clone(), "auth"),
+                auth: get(conn, "auth"),
                 ttl: parse_u64_or_zero(get(conn, "ttl")),
             })
         },
@@ -207,5 +222,5 @@ pub fn media_conn_of(answer: wa_binary.Node) -> Option<MediaConn> {
 
 /// Reads a decimal number. Anything that is not a number reads as 0.
 pub fn parse_u64_or_zero(text: str) -> u64 {
-    try { std.num.parse_u64(text)? } catch { _ => 0u64 }
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
 }

@@ -7,7 +7,7 @@
 namespace whatsapp;
 
 /// An `iq` the client sent and waits on, and what its answer is for.
-@derive(Eq, Show)
+@derive(Eq, Show, Copy)
 pub enum PendingKind {
     /// The number of one-time pre-keys the server holds.
     PreKeyCount,
@@ -121,7 +121,7 @@ pub fn Session.on_tick(mut s: Session, now_ms: u64) -> Vec<Action> {
             s.qr_rest = rest
             s.qr_current = next
             s.qr_due_ms = now_ms + QR_NEXT_MS
-            out.push(Action.ShowQr(qr_text(s.qr_current.clone(), s.creds.noise_public.view_of(), s.creds.identity_public.view_of(), s.creds.adv_secret.view_of())))
+            out.push(Action.ShowQr(qr_text(s.qr_current, s.creds.noise_public.view_of(), s.creds.identity_public.view_of(), s.creds.adv_secret.view_of())))
         } else {
             s.qr_due_ms = 0u64
             out.push(Action.Log("the QR refs ran out before a phone scanned one"))
@@ -158,7 +158,7 @@ pub fn Session.on_stanza(mut s: Session, move node: wa_binary.Node, now_ms: u64,
         return [Action.Send(ack_for(node, Option.None))]
     }
     if tag == "notification" {
-        let out: Vec<Action> = session_on_notification(mut s, node.clone(), random)
+        let out: Vec<Action> = session_on_notification(mut s, node, random)
         out.push(Action.Send(ack_for(node, Option.None)))
         return out
     }
@@ -183,7 +183,7 @@ pub fn Session.on_stanza(mut s: Session, move node: wa_binary.Node, now_ms: u64,
 /// `conflict` child is 440 when the device was replaced and 401 otherwise. A `code` attribute is
 /// the code itself, with 516 read as 401. Anything else is 428.
 pub fn stream_status(node: wa_binary.Node) -> u64 {
-    match child_of(node.clone(), "conflict") {
+    match child_of(node, "conflict") {
         .Some(c) => {
             if get(c, "type") == "replaced" {
                 STATUS_CONNECTION_REPLACED
@@ -214,7 +214,7 @@ pub fn Session.begin_upload(mut s: Session, first: u32, move keys: Vec<wa_store.
     }
     let id: str = Session.new_id(mut s)
     s.pending.push(Pending { id: id.clone(), kind: PendingKind.PreKeyUpload { first: first, count: count } })
-    let stanza: wa_binary.Node = upload_stanza(id, s.creds.clone(), keys.view_of())
+    let stanza: wa_binary.Node = upload_stanza(id, s.creds, keys.view_of())
     let commit: wa_store.Commit = wa_store.Commit { credentials: Option.Some(s.creds.clone()), prekeys: keys }
     [Action.Save(commit), Action.Send(stanza)]
 }
@@ -222,18 +222,18 @@ pub fn Session.begin_upload(mut s: Session, first: u32, move keys: Vec<wa_store.
 /// `ib` stanzas: the offline catch-up markers, the edge routing, and the downgrade notice.
 priv fn session_on_ib(mut s: Session, node: wa_binary.Node) -> Vec<Action> {
     let out: Vec<Action> = []
-    if has_child(node.clone(), "offline_preview") {
+    if has_child(node, "offline_preview") {
         s.offline_active = true
         s.offline_seen = 0u64
         s.offline_quiet_ms = 0u64
         out.push(Action.Send(offline_batch(OFFLINE_BATCH_SIZE)))
     }
-    if has_child(node.clone(), "offline") {
+    if has_child(node, "offline") {
         s.offline_active = false
         s.offline_seen = 0u64
         s.offline_quiet_ms = 0u64
     }
-    match child_of(node.clone(), "edge_routing") {
+    match child_of(node, "edge_routing") {
         .Some(e) => {
             let routing: Vec<u8> = child_bytes(e, "routing_info")
             if routing.len() > 0 {
@@ -243,7 +243,7 @@ priv fn session_on_ib(mut s: Session, node: wa_binary.Node) -> Vec<Action> {
         },
         .None => (),
     }
-    if has_child(node.clone(), "downgrade_webclient") {
+    if has_child(node, "downgrade_webclient") {
         out.push(Action.Log("the multi-device beta is not joined"))
         out.push(Action.Stop(STATUS_MULTIDEVICE_MISMATCH))
     }
@@ -253,35 +253,35 @@ priv fn session_on_ib(mut s: Session, node: wa_binary.Node) -> Vec<Action> {
 /// `notification` stanzas that change pairing. A `companion_reg_refresh` before pairing rotates the
 /// ADV secret, so the QR on screen is drawn again from the new one.
 priv fn session_on_notification(mut s: Session, node: wa_binary.Node, random: [u8; 64]) -> Vec<Action> {
-    let refresh: bool = get(node.clone(), "type") == "companion_reg_refresh"
-        && (has_child(node.clone(), "companion_reg_refresh") || has_child(node.clone(), "pair-device-rotate-qr"))
+    let refresh: bool = get(node, "type") == "companion_reg_refresh"
+        && (has_child(node, "companion_reg_refresh") || has_child(node, "pair-device-rotate-qr"))
     if !refresh || s.creds.own_jid.len() > 0 {
         return []
     }
     s.creds.adv_secret = copy_bytes(random[0..32])
     let out: Vec<Action> = [session_save(s.creds.clone())]
     if s.qr_due_ms != 0u64 {
-        out.push(Action.ShowQr(qr_text(s.qr_current.clone(), s.creds.noise_public.view_of(), s.creds.identity_public.view_of(), s.creds.adv_secret.view_of())))
+        out.push(Action.ShowQr(qr_text(s.qr_current, s.creds.noise_public.view_of(), s.creds.identity_public.view_of(), s.creds.adv_secret.view_of())))
     }
     out
 }
 
 /// `iq` stanzas: the server's ping, the pairing requests, and the answers to our own queries.
 priv fn session_on_iq(mut s: Session, node: wa_binary.Node, now_ms: u64, random: [u8; 64]) -> Vec<Action> {
-    let kind: str = get(node.clone(), "type")
-    let id: str = get(node.clone(), "id")
-    if kind == "get" && get(node.clone(), "xmlns") == "urn:xmpp:ping" {
-        let from: str = get(node.clone(), "from")
+    let kind: str = get(node, "type")
+    let id: str = get(node, "id")
+    if kind == "get" && get(node, "xmlns") == "urn:xmpp:ping" {
+        let from: str = get(node, "from")
         let to: str = if from.len() > 0 { from } else { SERVER.clone() }
         return [Action.Send(ping_result(to, id))]
     }
     if kind == "result" {
         return session_on_result(mut s, id, node, now_ms)
     }
-    if has_child(node.clone(), "pair-device") {
+    if has_child(node, "pair-device") {
         return session_pair_device(mut s, node, now_ms)
     }
-    if has_child(node.clone(), "pair-success") {
+    if has_child(node, "pair-success") {
         return session_pair_done(mut s, node, now_ms, random)
     }
     []
@@ -293,7 +293,7 @@ priv fn session_on_result(mut s: Session, id: str, node: wa_binary.Node, now_ms:
     let kept: Vec<Pending> = []
     for p in s.pending.clone() {
         if p.id == id && found.is_none() {
-            found = Option.Some(p.kind.clone())
+            found = Option.Some(p.kind)
         } else {
             kept.push(p.clone())
         }
@@ -341,13 +341,16 @@ priv fn session_answer(mut s: Session, kind: PendingKind, node: wa_binary.Node, 
 /// The QR the phone scans first. The first ref shows for 60 s, the later ones for 20 s, and the
 /// refs are the phone's to choose from.
 priv fn session_pair_device(mut s: Session, node: wa_binary.Node, now_ms: u64) -> Vec<Action> {
-    let id: str = get(node.clone(), "id")
+    let id: str = get(node, "id")
     let out: Vec<Action> = [Action.Send(result_to_server(id))]
     let refs: Vec<str> = []
     match child_of(node, "pair-device") {
         .Some(pd) => {
             for r in children_named(pd, "ref") {
-                refs.push(session_ref_text(bytes_of(r)))
+                match session_ref_text(bytes_of(r)) {
+                    Option.Some(text) => refs.push(text),
+                    Option.None => (),
+                }
             }
         },
         .None => (),
@@ -364,7 +367,7 @@ priv fn session_pair_device(mut s: Session, node: wa_binary.Node, now_ms: u64) -
     }
     s.qr_rest = rest
     s.qr_due_ms = now_ms + QR_FIRST_MS
-    out.push(Action.ShowQr(qr_text(s.qr_current.clone(), s.creds.noise_public.view_of(), s.creds.identity_public.view_of(), s.creds.adv_secret.view_of())))
+    out.push(Action.ShowQr(qr_text(s.qr_current, s.creds.noise_public.view_of(), s.creds.identity_public.view_of(), s.creds.adv_secret.view_of())))
     out
 }
 
@@ -402,11 +405,11 @@ priv fn session_pair_done(mut s: Session, node: wa_binary.Node, now_ms: u64, ran
 /// unified-session telemetry.
 priv fn session_on_success(mut s: Session, node: wa_binary.Node, now_ms: u64) -> Vec<Action> {
     let out: Vec<Action> = []
-    let t: u64 = session_parse_or(get(node.clone(), "t"), 0u64)
+    let t: u64 = session_parse_or(get(node, "t"), 0u64)
     if t > 0u64 {
         s.server_offset_ms = (t * 1000u64).to_i64() - now_ms.to_i64()
     }
-    let lid: str = get(node.clone(), "lid")
+    let lid: str = get(node, "lid")
     if lid.len() > 0 && lid != s.creds.own_lid {
         s.creds.own_lid = lid
         out.push(session_save(s.creds.clone()))
@@ -449,11 +452,10 @@ priv fn session_own_identity(lid: str, move key: Vec<u8>) -> Vec<wa_store.Addres
 
 /// A number from text, or `fallback` when the text is not one.
 priv fn session_parse_or(text: str, fallback: u64) -> u64 {
-    try { std.num.parse_u64(text)? } catch { _ => fallback }
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
 }
 
-/// The text of a `ref`, which is UTF-8. Bytes that are not UTF-8 read as empty, so the ref is never
-/// shown.
-priv fn session_ref_text(data: Vec<u8>) -> str {
-    try { std.text.from_utf8_slice(data.view_of())? } catch { _ => "" }
+/// The text of a `ref`, which is UTF-8. A `ref` that is not UTF-8 is `None`, so it is never shown.
+priv fn session_ref_text(data: Vec<u8>) -> Option<str> {
+    try { Option.Some(std.text.from_utf8_slice(data.view_of())?) } catch { std.Malformed { .. } => Option.None }
 }

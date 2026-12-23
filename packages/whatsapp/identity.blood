@@ -4,7 +4,7 @@
 namespace whatsapp;
 
 /// Why credentials could not be made.
-@derive(Eq, Show)
+@derive(Eq, Show, Copy)
 pub enum IdentityError {
     /// The random source gave fewer bytes than it was asked for.
     ShortRandom,
@@ -69,7 +69,7 @@ pub fn draw() -> Draws needs { std.sys.Random } fails { std.os.Errno, IdentityEr
 pub fn credentials_from(d: Draws) -> wa_store.Credentials {
     let noise: wa_signal.CurveKeyPair = wa_signal.curve_keypair_from_random(d.noise)
     let identity: wa_signal.CurveKeyPair = wa_signal.signal_identity_from_random(d.identity)
-    let (spk, sig) = wa_signal.signal_signed_pre_key_from_random(identity.clone(), d.signed_pre_key, d.signed_pre_key_nonce)
+    let (spk, sig) = wa_signal.signal_signed_pre_key_from_random(identity, d.signed_pre_key, d.signed_pre_key_nonce)
     let hi: u32 = d.registration[0].to_u32()
     let lo: u32 = d.registration[1].to_u32()
     let registration: u32 = (hi * 256u32 + lo) % 16384u32

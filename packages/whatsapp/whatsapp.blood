@@ -57,7 +57,7 @@ priv fn run_links(name: str, cancel: std.tasks.CancelToken) -> () needs { connec
             return
         }
         let creds: wa_store.Credentials = current_device()?
-        let end: LinkEnd = link_once(name.clone(), creds, cancel.clone())
+        let end: LinkEnd = link_once(name, creds, cancel)
         match move end {
             LinkEnd.Cancelled => return,
             LinkEnd.Fatal { error } => fail error,
@@ -69,7 +69,7 @@ priv fn run_links(name: str, cancel: std.tasks.CancelToken) -> () needs { connec
                 match move next {
                     Next.Redial { after_ms } => {
                         std.sys.Stdio.eprintln("whatsapp ${name}: the link ended with status ${code}; dialing again in ${after_ms} ms")
-                        sleep_checked(after_ms, cancel.clone())
+                        sleep_checked(after_ms, cancel)
                     },
                     Next.PairAgain => {
                         std.sys.Stdio.eprintln("whatsapp ${name}: the device was logged out; pairing again")

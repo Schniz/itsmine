@@ -1,0 +1,22 @@
+/// The pieces of the link that do not touch the socket: the URL it dials and the bytes it sends first.
+namespace whatsapp;
+
+test "without routing the link dials the default endpoint" {
+    assert link_url([]) == WS_URL
+}
+
+test "routing goes in the ED query, as unpadded base64url" {
+    assert link_url([255u8, 254u8]) == "wss://web.whatsapp.com/ws/chat?ED=__4"
+}
+
+test "without routing the link starts with the connection header alone" {
+    let intro: Vec<u8> = link_intro([])?
+    let plain: Vec<u8> = wa_noise.intro_plain()
+    assert std.bytes.eq(intro.view_of(), plain.view_of())
+}
+
+test "with routing the link starts with the ED pre-intro" {
+    let intro: Vec<u8> = link_intro([1u8, 2u8, 3u8])?
+    assert intro[0] == 69u8
+    assert intro[1] == 68u8
+}

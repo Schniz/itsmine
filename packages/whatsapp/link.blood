@@ -81,7 +81,7 @@ priv fn link_payload(creds: wa_store.Credentials) -> Vec<u8> fails { LinkFault }
     if creds.own_jid.len() == 0 {
         return registration_payload(creds)
     }
-    try { login_payload(creds.own_jid.clone())? } catch { _ => fail LinkFault { what: "the login payload does not build" } }
+    try { login_payload(creds.own_jid)? } catch { _ => fail LinkFault { what: "the login payload does not build" } }
 }
 
 /// 64 fresh random bytes, for the signatures a stanza may need.
@@ -140,7 +140,7 @@ priv fn link_send(mut ws: http.WsConn, mut st: LinkState, node: wa_binary.Node) 
     let sent: Result<(), LinkFault> = try link_transmit(mut ws, mut st, node)
     match move sent {
         Result.Ok(_) => Flow.Continue,
-        Result.Err(fault) => link_lost(st.name.clone(), fault.what.clone()),
+        Result.Err(fault) => link_lost(st.name, fault.what.clone()),
     }
 }
 
@@ -201,7 +201,7 @@ priv fn link_message(mut ws: http.WsConn, mut st: LinkState, node: wa_binary.Nod
 /// downloads hold the loop, so the liveness clock restarts after them.
 priv fn link_after_store(mut ws: http.WsConn, mut st: LinkState, move done: Applied) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     for r in done.replies {
-        let flow: Flow = link_send(mut ws, mut st, r.clone())
+        let flow: Flow = link_send(mut ws, mut st, r)
         match move flow {
             Flow.Continue => (),
             other => return other,
@@ -209,14 +209,14 @@ priv fn link_after_store(mut ws: http.WsConn, mut st: LinkState, move done: Appl
     }
     let hosts: Vec<str> = st.session.media_hosts.clone()
     for m in done.media {
-        let imported: Result<(), ImportError> = try media_import(m.clone(), hosts.view_of())
+        let imported: Result<(), ImportError> = try media_import(m, hosts.view_of())
         if imported is .Err(e) {
             std.sys.Stdio.eprintln("whatsapp ${st.name}: media was not imported: ${e.what}")
         }
     }
     let me: str = st.session.creds.own_jid.clone()
     for h in done.history {
-        let imported: Result<u64, ImportError> = try history_import(h.clone(), me.clone(), hosts.view_of())
+        let imported: Result<u64, ImportError> = try history_import(h.clone(), me, hosts.view_of())
         match move imported {
             Result.Ok(count) => std.sys.Stdio.eprintln("whatsapp ${st.name}: history imported, ${count} events"),
             Result.Err(e) => std.sys.Stdio.eprintln("whatsapp ${st.name}: history was not imported: ${e.what}"),
@@ -237,7 +237,7 @@ priv fn link_prekeys(first: u32, count: u64) -> Vec<wa_store.PreKey> needs { std
 priv fn link_make_prekeys(mut ws: http.WsConn, mut st: LinkState, first: u32, count: u64) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let made: Result<Vec<wa_store.PreKey>, LinkFault> = try link_prekeys(first, count)
     match move made {
-        Result.Err(fault) => link_lost(st.name.clone(), fault.what.clone()),
+        Result.Err(fault) => link_lost(st.name, fault.what.clone()),
         Result.Ok(keys) => {
             let acts: Vec<Action> = Session.begin_upload(mut st.session, first, keys)
             link_run(mut ws, mut st, acts)
@@ -277,7 +277,7 @@ priv fn link_show_qr(name: str, text: str) -> () needs { std.sys.Stdio } {
 
 /// Writes `bytes` to stdout. A failed write is not an error here: the log still says what happened.
 priv fn link_print(bytes: Vec<u8>) -> () needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out(bytes.view_of())? } catch { _ => () }
+    try { std.sys.Stdio.write_out(bytes.view_of())? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("the pairing code could not be written to stdout") }
 }
 
 /// Performs one action.
@@ -285,10 +285,10 @@ priv fn link_act(mut ws: http.WsConn, mut st: LinkState, move act: Action) -> Fl
     match move act {
         Action.Send(node) => link_send(mut ws, mut st, node),
         Action.ShowQr(text) => {
-            link_show_qr(st.name.clone(), text)
+            link_show_qr(st.name, text)
             Flow.Continue
         },
-        Action.Save(commit) => link_save(st.name.clone(), commit),
+        Action.Save(commit) => link_save(st.name, commit),
         Action.Message(node) => link_message(mut ws, mut st, node),
         Action.MakePreKeys { first: first, count: count } => link_make_prekeys(mut ws, mut st, first, count),
         Action.Stop(code) => Flow.Stop { code: code },
@@ -316,17 +316,17 @@ priv fn link_stanza(mut ws: http.WsConn, mut st: LinkState, sealed: Vec<u8>) -> 
     let opened: Result<Vec<u8>, wa_noise.NoiseError> = try st.transport.open(sealed.view_of())
     let plain: Vec<u8> = match move opened {
         Result.Ok(p) => p,
-        Result.Err(_) => return link_lost(st.name.clone(), "a frame does not open"),
+        Result.Err(_) => return link_lost(st.name, "a frame does not open"),
     }
     let decoded: Result<wa_binary.Node, wa_binary.DecodeError> = try wa_binary.decode(plain.view_of())
     let node: wa_binary.Node = match move decoded {
         Result.Ok(n) => n,
-        Result.Err(_) => return link_lost(st.name.clone(), "a stanza does not decode"),
+        Result.Err(_) => return link_lost(st.name, "a stanza does not decode"),
     }
     let rnd: Result<[u8; 64], LinkFault> = try link_random64()
     let random: [u8; 64] = match move rnd {
         Result.Ok(r) => r,
-        Result.Err(fault) => return link_lost(st.name.clone(), fault.what.clone()),
+        Result.Err(fault) => return link_lost(st.name, fault.what.clone()),
     }
     let acts: Vec<Action> = Session.on_stanza(mut st.session, node, link_now_ms(), random)
     link_run(mut ws, mut st, acts)
@@ -336,13 +336,13 @@ priv fn link_stanza(mut ws: http.WsConn, mut st: LinkState, sealed: Vec<u8>) -> 
 priv fn link_bytes(mut ws: http.WsConn, mut st: LinkState, bytes: Vec<u8>) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let fed: Result<(), wa_noise.FrameError> = try st.inbound.feed(bytes.view_of())
     if fed is .Err(_) {
-        return link_lost(st.name.clone(), "a frame does not decode")
+        return link_lost(st.name, "a frame does not decode")
     }
     loop {
         let next: Result<Option<Vec<u8>>, wa_noise.FrameError> = try st.inbound.next_frame()
         let frame: Option<Vec<u8>> = match move next {
             Result.Ok(f) => f,
-            Result.Err(_) => return link_lost(st.name.clone(), "a frame does not decode"),
+            Result.Err(_) => return link_lost(st.name, "a frame does not decode"),
         }
         match move frame {
             Option.None => break,
@@ -392,7 +392,7 @@ priv fn link_handshake(mut ws: http.WsConn, mut out: wa_noise.FrameEncoder, mut 
     let secret: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail LinkFault { what: "no randomness" } }
     let ephemeral: wa_noise.KeyPair = wa_noise.KeyPair.from_secret(link_arr32(secret.view_of(), "the ephemeral key is not 32 bytes")?)
     let identity: wa_noise.KeyPair = wa_noise.KeyPair.from_secret(link_arr32(creds.noise_private.view_of(), "the noise key is not 32 bytes")?)
-    let payload: Vec<u8> = link_payload(creds.clone())?
+    let payload: Vec<u8> = link_payload(creds)?
     let client: wa_noise.XxClient = wa_noise.XxClient.start(identity, ephemeral, payload)
     let hello: Vec<u8> = wa_noise.XxClient.client_hello(client)
     let hello_framed: Vec<u8> = try { out.encode(hello.view_of())? } catch { _ => fail LinkFault { what: "the hello does not frame" } }
@@ -441,18 +441,18 @@ priv fn link_loop(mut ws: http.WsConn, mut st: LinkState, cancel: std.tasks.Canc
 }
 
 /// The handshake, then the loop. The caller owns the socket and closes it.
-priv fn link_session(mut ws: http.WsConn, name: str, move creds: wa_store.Credentials, cancel: std.tasks.CancelToken) -> LinkEnd needs { connector.Sink, wa_store.Store, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+priv fn link_session(mut ws: http.WsConn, name: str, move creds: wa_store.Credentials, cancel: std.tasks.CancelToken) -> LinkEnd needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let intro_res: Result<Vec<u8>, LinkFault> = try link_intro(creds.routing_info.view_of())
     let intro: Vec<u8> = match move intro_res {
         Result.Ok(v) => v,
-        Result.Err(fault) => return link_ended(name.clone(), fault.what.clone(), STATUS_CONNECTION_LOST),
+        Result.Err(fault) => return link_ended(name, fault.what.clone(), STATUS_CONNECTION_LOST),
     }
     let out: wa_noise.FrameEncoder = wa_noise.FrameEncoder.new(intro)
     let dec: wa_noise.FrameDecoder = wa_noise.FrameDecoder.new(wa_noise.FRAME_MAX_LEN)
-    let shook: Result<wa_noise.Transport, LinkFault> = try link_handshake(mut ws, mut out, mut dec, creds.clone())
+    let shook: Result<wa_noise.Transport, LinkFault> = try link_handshake(mut ws, mut out, mut dec, creds)
     let transport: wa_noise.Transport = match move shook {
         Result.Ok(t) => t,
-        Result.Err(fault) => return link_ended(name.clone(), fault.what.clone(), STATUS_CONNECTION_LOST),
+        Result.Err(fault) => return link_ended(name, fault.what.clone(), STATUS_CONNECTION_LOST),
     }
     let st: LinkState = LinkState {
         name: name.clone(),
@@ -471,7 +471,7 @@ pub fn link_once(name: str, move creds: wa_store.Credentials, cancel: std.tasks.
     let dialed: Result<http.WsConn, http.WsConnError> = try http.WsConn.connect(url, [("Origin", WS_ORIGIN)], Option.None, http.WsDialConfig { connect_timeout_ms: CONNECT_TIMEOUT_MS })
     let ws: http.WsConn = match move dialed {
         Result.Ok(c) => c,
-        Result.Err(e) => return link_ended(name.clone(), "the dial failed: ${e}", STATUS_CONNECTION_LOST),
+        Result.Err(e) => return link_ended(name, "the dial failed: ${e}", STATUS_CONNECTION_LOST),
     }
     let end: LinkEnd = link_session(mut ws, name.clone(), move creds, cancel)
     http.WsConn.close(move ws, http.WsClose.normal(), CLOSE_TIMEOUT_MS)

@@ -35,7 +35,7 @@ pub fn be_bytes(value: u64, width: u64) -> Vec<u8> {
 pub fn copy_bytes(data: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     for b in data {
-        out.push(b.clone())
+        out.push(b)
     }
     out
 }
@@ -140,7 +140,7 @@ pub fn login_payload(own_jid: str) -> Vec<u8> fails { PayloadError } {
         .Some(j) => j,
         .None => fail PayloadError.BadJid { what: "own JID does not parse" },
     }
-    let user: u64 = try { std.num.parse_u64(jid.user.clone())? } catch {
+    let user: u64 = try { std.num.parse_u64(jid.user)? } catch {
         _ => fail PayloadError.BadJid { what: "own JID user is not a number" },
     }
     let payload = base_payload()

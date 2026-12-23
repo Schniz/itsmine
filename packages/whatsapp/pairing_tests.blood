@@ -25,7 +25,7 @@ priv fn pairing_tests_fill(n: u64, b: u8) -> Vec<u8> {
 priv fn pairing_tests_vec(a: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     for x in a {
-        out.push(x.clone())
+        out.push(x)
     }
     out
 }
@@ -34,7 +34,7 @@ priv fn pairing_tests_vec(a: [u8]) -> Vec<u8> {
 priv fn pairing_tests_join(a: [u8], b: [u8]) -> Vec<u8> {
     let out: Vec<u8> = pairing_tests_vec(a)
     for x in b {
-        out.push(x.clone())
+        out.push(x)
     }
     out
 }
@@ -96,7 +96,7 @@ test "pair-success from the Baileys fixture phone is accepted" {
 test "the account record keeps the phone's account and a device signature that verifies" {
     let hmac: Vec<u8> = vector_bytes(BAILEYS_PAIR_DEVICE_IDENTITY)?
     let keys = pairing_tests_keys()?
-    let paired: Paired = pair_success(pairing_tests_stanza(hmac), keys.clone(), [7; 64])?
+    let paired: Paired = pair_success(pairing_tests_stanza(hmac), keys, [7; 64])?
 
     // The inner details (`ADVDeviceIdentity`) are what the account and device signatures cover. The
     // outer `BAILEYS_DETAILS` is the HMAC's payload, which only the HMAC covers.
@@ -117,16 +117,16 @@ test "the account record keeps the phone's account and a device signature that v
 test "the reply signs the device the way Baileys does, and its device signature verifies" {
     let hmac: Vec<u8> = vector_bytes(BAILEYS_PAIR_DEVICE_IDENTITY)?
     let keys = pairing_tests_keys()?
-    let paired: Paired = pair_success(pairing_tests_stanza(hmac), keys.clone(), [7; 64])?
+    let paired: Paired = pair_success(pairing_tests_stanza(hmac), keys, [7; 64])?
     let reply: wa_binary.Node = paired.reply
 
-    assert get(reply.clone(), "to") == BAILEYS_REPLY_TO
-    assert get(reply.clone(), "type") == BAILEYS_REPLY_TYPE
-    assert get(reply.clone(), "id") == BAILEYS_REPLY_ID
+    assert get(reply, "to") == BAILEYS_REPLY_TO
+    assert get(reply, "type") == BAILEYS_REPLY_TYPE
+    assert get(reply, "id") == BAILEYS_REPLY_ID
 
     let signing: wa_binary.Node = required_child(reply, "pair-device-sign")?
     let device: wa_binary.Node = required_child(signing, "device-identity")?
-    assert get(device.clone(), "key-index") == BAILEYS_KEY_INDEX
+    assert get(device, "key-index") == BAILEYS_KEY_INDEX
     let sent_bytes: Vec<u8> = bytes_of(device)
     let baileys_bytes: Vec<u8> = vector_bytes(BAILEYS_REPLY_DEVICE_IDENTITY)?
     assert sent_bytes.len() == baileys_bytes.len()
