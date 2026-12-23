@@ -33,3 +33,8 @@ Test vectors: `/Users/schniz/Code/Schniz/itsmine/fixtures/`.
 - No `unsafe`, no FFI.
 - Do not edit `workspace.blood`, `package.lock` or another package. Ask.
 - Done means: `blood test packages/<pkg>`, `blood check` and `blood lint` are clean. Paste the output.
+
+## Product decisions
+
+- There is no required pairing step. When the server runs and a connector has no session, or WhatsApp logs it out, it prints a QR code to stdout and keeps serving (MCP and other connectors).
+- A database is pinned to the first account that pairs. A different account is refused.
