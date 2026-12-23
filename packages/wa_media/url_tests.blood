@@ -1,0 +1,60 @@
+/// The SSRF guard: which hosts and paths a message may send a download to.
+namespace wa_media;
+
+test "host: WhatsApp media hosts pass" {
+    assert media_host_ok("mmg.whatsapp.net")
+    assert media_host_ok("media-fra3-2.whatsapp.net")
+    assert media_host_ok("x.mmg.whatsapp.net")
+}
+
+test "host: anything else is refused" {
+    assert !media_host_ok("evil.example")
+    assert !media_host_ok("whatsapp.net")
+    assert !media_host_ok(".whatsapp.net")
+    assert !media_host_ok("mmg.whatsapp.net.evil.example")
+    assert !media_host_ok("evilwhatsapp.net")
+    assert !media_host_ok("a.whatsapp.net")
+    assert !media_host_ok("MMG.whatsapp.net")
+    assert !media_host_ok("mmg.whatsapp.net:443")
+    assert !media_host_ok("user@mmg.whatsapp.net")
+    assert !media_host_ok("x..whatsapp.net")
+    assert !media_host_ok("-x.whatsapp.net")
+    assert !media_host_ok("")
+}
+
+test "path: a plain directPath passes" {
+    assert media_path_ok("/v/t62.7118-24/abc_n.enc?ccb=11-4&oh=01&oe=6A")
+    assert media_path_ok("/")
+}
+
+test "path: anything that could change the host is refused" {
+    assert !media_path_ok("")
+    assert !media_path_ok("v/x")
+    assert !media_path_ok("//evil.example/x")
+    assert !media_path_ok("/a b")
+    assert !media_path_ok("/a\\b")
+    assert !media_path_ok("/x@evil.example")
+    assert !media_path_ok("/x#frag")
+}
+
+test "url: the host and path of a WhatsApp https link" {
+    assert media_url_host("https://mmg.whatsapp.net/v/t62/a.enc?x=1") == "mmg.whatsapp.net"
+    assert media_url_path("https://mmg.whatsapp.net/v/t62/a.enc?x=1") == "/v/t62/a.enc?x=1"
+    assert media_url_path("https://mmg.whatsapp.net") == "/"
+}
+
+test "url: links that go elsewhere give no host" {
+    assert media_url_host("http://mmg.whatsapp.net/v/x") == ""
+    assert media_url_host("https://evil.example/v/x") == ""
+    assert media_url_host("https://mmg.whatsapp.net:443/v/x") == ""
+    assert media_url_host("https://user@mmg.whatsapp.net/v/x") == ""
+    assert media_url_host("https://mmg.whatsapp.net.evil.example/v/x") == ""
+    assert media_url_host("https://mmg.whatsapp.net\\@evil.example/v/x") == ""
+    assert media_url_host("https://a.whatsapp.net/v/x") == ""
+    assert media_url_host("ftp://mmg.whatsapp.net/v/x") == ""
+    assert media_url_host("mmg.whatsapp.net/v/x") == ""
+}
+
+test "url: a query with no path is refused" {
+    assert media_url_path("https://mmg.whatsapp.net?x=1") == ""
+}

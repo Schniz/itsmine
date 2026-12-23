@@ -1,0 +1,96 @@
+/// Checks on where a media download may go. Pure, so the SSRF guard is tested without a network.
+///
+/// The message is untrusted: `url` and `directPath` come from the sender. A host is used only if
+/// it is a WhatsApp media host, and a path only if it cannot change the host. Parsing is strict
+/// on purpose: anything unusual is refused rather than normalized, so no parser can disagree with
+/// these checks about where the request goes.
+namespace wa_media;
+
+/// The host used when the server gave no media hosts (Baileys' `DEF_MEDIA_HOST`).
+pub const MEDIA_DEFAULT_HOST: str = "mmg.whatsapp.net"
+
+/// Longest path and query accepted from a message.
+pub const MEDIA_MAX_PATH_BYTES: u64 = 4096
+
+/// Whether `host` is a WhatsApp media host: lowercase ASCII labels, ending in `.whatsapp.net`.
+/// `a.whatsapp.net` is refused too: it is WhatsApp's placeholder host and does not resolve
+/// (Baileys' `isWhatsAppMediaHost`).
+pub fn media_host_ok(host: str) -> bool {
+    let suffix = ".whatsapp.net"
+    let n = host.len()
+    if n <= suffix.len() || !host.ends_with(suffix) || host == "a.whatsapp.net" {
+        return false
+    }
+    let prev: u8 = 0x2e
+    for i in 0..n {
+        let c: u8 = host.byte(i)
+        let is_lower = c >= 0x61 && c <= 0x7a
+        let is_digit = c >= 0x30 && c <= 0x39
+        let is_label_char = c == 0x2d || c == 0x2e
+        if !(is_lower || is_digit || is_label_char) {
+            return false
+        }
+        // No empty label and no label that starts with a hyphen.
+        if prev == 0x2e && (c == 0x2e || c == 0x2d) {
+            return false
+        }
+        prev = c
+    }
+    true
+}
+
+/// Whether `path` is a safe request path: it starts with one `/`, has no `//` at the start,
+/// is printable ASCII, and has no space, backslash, `@` or `#`. Such a path cannot move the
+/// request to another host once it is joined to `https://<host>`.
+pub fn media_path_ok(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > MEDIA_MAX_PATH_BYTES || path.byte(0) != 0x2f {
+        return false
+    }
+    if n > 1 && path.byte(1) == 0x2f {
+        return false
+    }
+    for i in 0..n {
+        let c: u8 = path.byte(i)
+        if c < 0x21 || c > 0x7e || c == 0x5c || c == 0x40 || c == 0x23 {
+            return false
+        }
+    }
+    true
+}
+
+/// Index where the authority of an `https://` URL ends: the first `/`, `?` or `#`, or the end.
+priv fn media_authority_end(url: str) -> u64 {
+    let n = url.len()
+    let i: u64 = 8
+    while i < n {
+        let c: u8 = url.byte(i)
+        if c == 0x2f || c == 0x3f || c == 0x23 {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+/// The host of a full `https://` link, or `""` when the link is not one this module accepts.
+/// No port, no userinfo, no case folding: anything else is refused.
+pub fn media_url_host(url: str) -> str {
+    if !url.starts_with("https://") {
+        return ""
+    }
+    let end = media_authority_end(url)
+    let host: str = url[8..end]
+    if media_host_ok(host) { host } else { "" }
+}
+
+/// The path and query of a full `https://` link, or `""` when the link is not accepted.
+/// An empty path is `/`.
+pub fn media_url_path(url: str) -> str {
+    if media_url_host(url).len() == 0 {
+        return ""
+    }
+    let end = media_authority_end(url)
+    let path: str = if end == url.len() { "/" } else { url[end..url.len()] }
+    if media_path_ok(path) { path } else { "" }
+}
