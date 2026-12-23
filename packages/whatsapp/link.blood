@@ -24,6 +24,9 @@ enum LinkRead {
     Bytes(Vec<u8>),
     /// Nothing arrived before the deadline, or only control frames did.
     Idle,
+    /// The run was cancelled while the socket was read. The link ends with no status, because the cancel
+    /// is what ended it.
+    Cancelled,
     /// The link is over. `what` says why, in words that hold no secret.
     Ended { what: str },
 }
@@ -107,6 +110,30 @@ priv fn link_ended(name: str, what: str, code: u64) -> LinkEnd needs { std.sys.S
     LinkEnd.Stopped { code: code, reached: false }
 }
 
+/// Ends a link that failed before its loop. A run that was cancelled ends as cancelled, and the failure is
+/// not logged, because the cancel is what caused it.
+priv fn link_failed(name: str, what: str, cancel: std.tasks.CancelToken) -> LinkEnd needs { std.sys.Stdio, std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return LinkEnd.Cancelled
+    }
+    link_ended(name, what, STATUS_CONNECTION_LOST)
+}
+
+/// A link that stopped while the run was cancelled stopped because of the cancel, so it ends as cancelled.
+/// Any other end is kept as it is.
+priv fn link_end_or_cancel(move end: LinkEnd, cancel: std.tasks.CancelToken) -> LinkEnd needs { std.tasks.Tasks } {
+    match move end {
+        LinkEnd.Stopped { code, reached } => {
+            if cancel.is_cancelled() {
+                return LinkEnd.Cancelled
+            }
+            LinkEnd.Stopped { code: code, reached: reached }
+        },
+        LinkEnd.Cancelled => LinkEnd.Cancelled,
+        LinkEnd.Fatal { error } => LinkEnd.Fatal { error: error },
+    }
+}
+
 /// The end of the link that `flow` asks for, if it asks for one.
 priv fn link_end_of(move flow: Flow, reached: bool) -> Option<LinkEnd> {
     match move flow {
@@ -169,6 +196,7 @@ priv fn link_read(mut ws: http.WsConn, deadline: u64) -> LinkRead needs { std.sy
             let text: str = "the socket failed: ${e}"
             match e {
                 http.WsConnError.Transport(http.FetchError.Timeout {}) => LinkRead.Idle,
+                http.WsConnError.Transport(http.FetchError.Cancelled {}) => LinkRead.Cancelled,
                 _ => LinkRead.Ended { what: text },
             }
         },
@@ -367,6 +395,7 @@ priv fn link_next_frame(mut ws: http.WsConn, mut dec: wa_noise.FrameDecoder, dea
         let read: LinkRead = link_read(mut ws, std.sys.Clock.now() + READ_SLICE_NS)
         match move read {
             LinkRead.Idle => (),
+            LinkRead.Cancelled => fail LinkFault { what: "the run was cancelled" },
             LinkRead.Ended { what } => fail LinkFault { what: what },
             LinkRead.Bytes(bytes) => {
                 let fed: Result<(), wa_noise.FrameError> = try dec.feed(bytes.view_of())
@@ -419,12 +448,18 @@ priv fn link_loop(mut ws: http.WsConn, mut st: LinkState, cancel: std.tasks.Canc
         let flow: Flow = link_run(mut ws, mut st, due)
         let stop: Option<LinkEnd> = link_end_of(move flow, reached)
         if stop is .Some(end) {
-            return end
+            return link_end_or_cancel(end, cancel)
         }
         let read: LinkRead = link_read(mut ws, std.sys.Clock.now() + READ_SLICE_NS)
         match move read {
             LinkRead.Idle => (),
+            LinkRead.Cancelled => {
+                return LinkEnd.Cancelled
+            },
             LinkRead.Ended { what } => {
+                if cancel.is_cancelled() {
+                    return LinkEnd.Cancelled
+                }
                 std.sys.Stdio.eprintln("whatsapp ${st.name}: ${what}")
                 return LinkEnd.Stopped { code: STATUS_CONNECTION_LOST, reached: reached }
             },
@@ -433,7 +468,7 @@ priv fn link_loop(mut ws: http.WsConn, mut st: LinkState, cancel: std.tasks.Canc
                 let got: Flow = link_bytes(mut ws, mut st, bytes)
                 let stop_after: Option<LinkEnd> = link_end_of(move got, reached)
                 if stop_after is .Some(end) {
-                    return end
+                    return link_end_or_cancel(end, cancel)
                 }
             },
         }
@@ -445,14 +480,14 @@ priv fn link_session(mut ws: http.WsConn, name: str, move creds: wa_store.Creden
     let intro_res: Result<Vec<u8>, LinkFault> = try link_intro(creds.routing_info.view_of())
     let intro: Vec<u8> = match move intro_res {
         Result.Ok(v) => v,
-        Result.Err(fault) => return link_ended(name, fault.what.clone(), STATUS_CONNECTION_LOST),
+        Result.Err(fault) => return link_failed(name, fault.what.clone(), cancel),
     }
     let out: wa_noise.FrameEncoder = wa_noise.FrameEncoder.new(intro)
     let dec: wa_noise.FrameDecoder = wa_noise.FrameDecoder.new(wa_noise.FRAME_MAX_LEN)
     let shook: Result<wa_noise.Transport, LinkFault> = try link_handshake(mut ws, mut out, mut dec, creds)
     let transport: wa_noise.Transport = match move shook {
         Result.Ok(t) => t,
-        Result.Err(fault) => return link_ended(name, fault.what.clone(), STATUS_CONNECTION_LOST),
+        Result.Err(fault) => return link_failed(name, fault.what.clone(), cancel),
     }
     let st: LinkState = LinkState {
         name: name.clone(),
@@ -471,7 +506,7 @@ pub fn link_once(name: str, move creds: wa_store.Credentials, cancel: std.tasks.
     let dialed: Result<http.WsConn, http.WsConnError> = try http.WsConn.connect(url, [("Origin", WS_ORIGIN)], Option.None, http.WsDialConfig { connect_timeout_ms: CONNECT_TIMEOUT_MS })
     let ws: http.WsConn = match move dialed {
         Result.Ok(c) => c,
-        Result.Err(e) => return link_ended(name, "the dial failed: ${e}", STATUS_CONNECTION_LOST),
+        Result.Err(e) => return link_failed(name, "the dial failed: ${e}", cancel),
     }
     let end: LinkEnd = link_session(mut ws, name.clone(), move creds, cancel)
     http.WsConn.close(move ws, http.WsClose.normal(), CLOSE_TIMEOUT_MS)

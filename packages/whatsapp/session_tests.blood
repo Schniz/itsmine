@@ -312,3 +312,44 @@ test "edge routing is saved, so the next dial can use it" {
         Option.None => assert false,
     }
 }
+
+/// A session that has logged in. Its `media_conn` query is pending under the ID "2", because the
+/// pre-key count query took "1".
+priv fn session_tests_logged_in() -> Session fails { std.Malformed } {
+    let s = Session.start(session_tests_creds()?, 2000)
+    let _ = Session.on_stanza(mut s, element("success", [attr("t", "1700000000")], []), 2000, session_tests_zeros())
+    s
+}
+
+/// The answer to the `media_conn` query, with one host and the given `ttl`.
+priv fn session_tests_media_answer(ttl: str) -> wa_binary.Node {
+    element("iq", [attr("type", "result"), attr("id", "2")], [
+        element("media_conn", [attr("auth", "token"), attr("ttl", ttl)], [
+            element("host", [attr("hostname", "media.example")], []),
+        ]),
+    ])
+}
+
+test "a server clock within the bound sets the offset, and one past it is ignored" {
+    let s = Session.start(session_tests_creds()?, 2000)
+    let _ = Session.on_stanza(mut s, element("success", [attr("t", "1700000000")], []), 2000, session_tests_zeros())
+    assert s.server_offset_ms == 1699999998000
+    let at_u64_max = Session.start(session_tests_creds()?, 2000)
+    let _ = Session.on_stanza(mut at_u64_max, element("success", [attr("t", "18446744073709551615")], []), 2000, session_tests_zeros())
+    assert at_u64_max.server_offset_ms == 0
+    let past_bound = Session.start(session_tests_creds()?, 2000)
+    let _ = Session.on_stanza(mut past_bound, element("success", [attr("t", "99999999999999")], []), 2000, session_tests_zeros())
+    assert past_bound.server_offset_ms == 0
+}
+
+test "a media host lasts as long as its ttl" {
+    let s = session_tests_logged_in()?
+    let _ = Session.on_stanza(mut s, session_tests_media_answer("3600"), 2100, session_tests_zeros())
+    assert s.media_expires_ms == 2100 + 3600000
+}
+
+test "a media host ttl past a week is cut to a week, so the expiry cannot overflow" {
+    let s = session_tests_logged_in()?
+    let _ = Session.on_stanza(mut s, session_tests_media_answer("18446744073709551615"), 2100, session_tests_zeros())
+    assert s.media_expires_ms == 2100 + MEDIA_TTL_MAX_S * 1000u64
+}

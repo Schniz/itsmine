@@ -62,6 +62,9 @@ priv fn run_links(name: str, cancel: std.tasks.CancelToken) -> () needs { connec
             LinkEnd.Cancelled => return,
             LinkEnd.Fatal { error } => fail error,
             LinkEnd.Stopped { code, reached } => {
+                if cancel.is_cancelled() {
+                    return
+                }
                 let jitter: u64 = jitter_ms()
                 let next: Next = decide(code, restarts, failures, jitter)
                 restarts = if code == STATUS_RESTART_REQUIRED { restarts + 1u64 } else { 0u64 }

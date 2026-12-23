@@ -43,6 +43,11 @@ pub const CLOSE_TIMEOUT_MS: u64 = 1000
 pub const SLEEP_SLICE_MS: u64 = 250
 /// Nanoseconds in one millisecond.
 pub const NS_PER_MS: u64 = 1000000
+/// The largest server clock the client trusts, in seconds. A larger one is ignored, so the offset to our
+/// clock cannot overflow.
+pub const SERVER_TIME_MAX_S: u64 = 9000000000000
+/// The longest a media host is kept, in seconds. A longer `ttl` from the server is cut to this.
+pub const MEDIA_TTL_MAX_S: u64 = 604800
 
 /// Status codes the client acts on. They are Baileys' `DisconnectReason` values.
 pub const STATUS_LOGGED_OUT: u64 = 401

@@ -329,7 +329,8 @@ priv fn session_answer(mut s: Session, kind: PendingKind, node: wa_binary.Node, 
                 .Some(m) => {
                     s.media_hosts = m.hosts
                     s.media_auth = m.auth
-                    s.media_expires_ms = now_ms + m.ttl * 1000u64
+                    let ttl_s: u64 = if m.ttl > MEDIA_TTL_MAX_S { MEDIA_TTL_MAX_S } else { m.ttl }
+                    s.media_expires_ms = now_ms + ttl_s * 1000u64
                     []
                 },
                 .None => [],
@@ -406,7 +407,8 @@ priv fn session_pair_done(mut s: Session, node: wa_binary.Node, now_ms: u64, ran
 priv fn session_on_success(mut s: Session, node: wa_binary.Node, now_ms: u64) -> Vec<Action> {
     let out: Vec<Action> = []
     let t: u64 = session_parse_or(get(node, "t"), 0u64)
-    if t > 0u64 {
+    // A clock past the bound is ignored, as a clock that is not a number is. The bound keeps the offset in range.
+    if t > 0u64 && t <= SERVER_TIME_MAX_S {
         s.server_offset_ms = (t * 1000u64).to_i64() - now_ms.to_i64()
     }
     let lid: str = get(node, "lid")
