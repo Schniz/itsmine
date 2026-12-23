@@ -1,0 +1,125 @@
+/// The nodes this package sends: acks, delivery and history receipts, and retry receipts.
+///
+/// Attribute order follows Baileys (`buildAckStanza`, `sendReceiptInternal`, `sendRetryReceipt`), so that the
+/// node encodes the same way.
+namespace wa_inbound;
+
+/// One attribute.
+priv fn attr(key: str, value: str) -> wa_binary.Attr {
+    wa_binary.Attr { key: key.clone(), value: value.clone() }
+}
+
+/// Copies attribute `key` of `node` onto `attrs`, when `node` has it.
+priv fn copy_attr(mut attrs: Vec<wa_binary.Attr>, node: wa_binary.Node, key: str) -> () {
+    if node.attr(key) is .Some(v) {
+        attrs.push(attr(key.clone(), v.to_owned()))
+    }
+}
+
+/// A node with byte content.
+priv fn bytes_node(tag: str, move body: Vec<u8>) -> wa_binary.Node {
+    wa_binary.Node { tag: tag.clone(), attrs: [], content: wa_binary.Content.Bytes(body) }
+}
+
+/// A node with child nodes.
+priv fn parent_node(tag: str, move attrs: Vec<wa_binary.Attr>, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
+    wa_binary.Node { tag: tag.clone(), attrs: attrs, content: wa_binary.Content.Children(kids) }
+}
+
+/// The ack for `node`. `error` is the NACK code, or 0 for none. A message ack carries this account's `from`.
+priv fn ack_node(node: wa_binary.Node, me_id: str, error: u64) -> wa_binary.Node {
+    let attrs: Vec<wa_binary.Attr> = []
+    attrs.push(attr("id", attr_or(node, "id")))
+    attrs.push(attr("to", attr_or(node, "from")))
+    attrs.push(attr("class", node.tag.clone()))
+    if error > 0 { attrs.push(attr("error", "${error}")) }
+    copy_attr(mut attrs, node, "participant")
+    copy_attr(mut attrs, node, "recipient")
+    copy_attr(mut attrs, node, "type")
+    if node.tag == "message" && me_id.len() > 0 { attrs.push(attr("from", me_id)) }
+    wa_binary.Node { tag: "ack", attrs: attrs, content: wa_binary.Content.None }
+}
+
+/// A receipt for one message. `kind` is `sender` for a message this account wrote, `peer_msg` for a peer message,
+/// `inactive` for an incoming message (Baileys' default, since active receipts are off), or `hist_sync` for a
+/// history notification. A `sender` receipt to a one-to-one chat names the chat as `recipient` and the author as
+/// `to`. Otherwise `to` is the chat, and `participant` is set when it is not "".
+priv fn receipt_node(id: str, kind: str, chat: str, chat_is_user: bool, author: str, participant: str, status: bool) -> wa_binary.Node {
+    let attrs: Vec<wa_binary.Attr> = []
+    attrs.push(attr("id", id))
+    if kind == "sender" && chat_is_user {
+        attrs.push(attr("recipient", chat))
+        attrs.push(attr("to", author))
+    } else {
+        attrs.push(attr("to", chat))
+        if participant.len() > 0 { attrs.push(attr("participant", participant)) }
+    }
+    if kind.len() > 0 { attrs.push(attr("type", kind)) }
+    if status { attrs.push(attr("class", "status")) }
+    wa_binary.Node { tag: "receipt", attrs: attrs, content: wa_binary.Content.None }
+}
+
+/// Big-endian bytes of `v`, `width` bytes wide (3 or 4).
+priv fn be_bytes(v: u32, width: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(width)
+    if width == 3 { b.push_u24_be(v) } else { b.push_u32_be(v) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A byte string from a fixed-size key.
+priv fn vec_of(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+/// The `keys` child of a retry receipt (Baileys' `keys`): the key type, the identity, one fresh one-time
+/// pre-key, the signed pre-key, and the device identity. `identity` is 32 bytes. Each pre-key `value` is the
+/// 33-byte wire form.
+priv fn keys_node(move identity: Vec<u8>, prekey_id: u32, move prekey_wire: Vec<u8>, signed_id: u32, move signed_wire: Vec<u8>, move signature: Vec<u8>, move device_identity: Vec<u8>) -> wa_binary.Node {
+    let key_type: Vec<u8> = []
+    key_type.push(5)
+    let key_kids: Vec<wa_binary.Node> = []
+    key_kids.push(bytes_node("id", be_bytes(prekey_id, 3)))
+    key_kids.push(bytes_node("value", move prekey_wire))
+    let signed_kids: Vec<wa_binary.Node> = []
+    signed_kids.push(bytes_node("id", be_bytes(signed_id, 3)))
+    signed_kids.push(bytes_node("value", move signed_wire))
+    signed_kids.push(bytes_node("signature", move signature))
+    let kids: Vec<wa_binary.Node> = []
+    kids.push(bytes_node("type", key_type))
+    kids.push(bytes_node("identity", move identity))
+    kids.push(parent_node("key", [], move key_kids))
+    kids.push(parent_node("skey", [], move signed_kids))
+    kids.push(bytes_node("device-identity", move device_identity))
+    parent_node("keys", [], move kids)
+}
+
+/// The retry receipt that asks the sender to send message `node` again (Baileys' `sendRetryReceipt`).
+/// `count` is the retry count. `reason` is the retry reason, or 0 when it is unknown, in which case the
+/// attribute is left out. `keys` is set when the receipt carries a fresh key bundle. `status` marks a status message.
+priv fn retry_node(node: wa_binary.Node, count: u64, reason: u64, registration: u32, status: bool, move keys: Option<wa_binary.Node>) -> wa_binary.Node {
+    let attrs: Vec<wa_binary.Attr> = []
+    attrs.push(attr("id", attr_or(node, "id")))
+    attrs.push(attr("type", "retry"))
+    attrs.push(attr("to", attr_or(node, "from")))
+    if status { attrs.push(attr("class", "status")) }
+    copy_attr(mut attrs, node, "recipient")
+    copy_attr(mut attrs, node, "participant")
+    let retry_attrs: Vec<wa_binary.Attr> = []
+    retry_attrs.push(attr("count", "${count}"))
+    retry_attrs.push(attr("id", attr_or(node, "id")))
+    copy_attr(mut retry_attrs, node, "t")
+    retry_attrs.push(attr("v", "1"))
+    if reason > 0 { retry_attrs.push(attr("error", "${reason}")) }
+    let kids: Vec<wa_binary.Node> = []
+    kids.push(wa_binary.Node { tag: "retry", attrs: retry_attrs, content: wa_binary.Content.None })
+    kids.push(bytes_node("registration", be_bytes(registration, 4)))
+    match move keys {
+        .Some(k) => kids.push(k),
+        .None => (),
+    }
+    parent_node("receipt", move attrs, move kids)
+}
