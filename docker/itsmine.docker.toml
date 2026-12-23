@@ -1,0 +1,16 @@
+# itsmine configuration for the container. compose.yaml mounts this file read-only at
+# /data/itsmine.toml. Relative paths resolve against /data, the directory of that file.
+
+[mcp]
+# Inside a container the server must listen on all interfaces, or the published port
+# never reaches it. compose.yaml publishes the port on host loopback only.
+listen = "0.0.0.0:8765"
+
+# The token is read from the environment. The image and this file never hold it.
+token_env = "ITSMINE_MCP_TOKEN"
+
+allowed_origins = []
+
+[[whatsapp]]
+name = "personal"
+database = "personal.db"
