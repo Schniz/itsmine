@@ -1,0 +1,17 @@
+Package {
+    name: "whatsapp"
+    deps: [
+        Dep { name: "connector" }
+        Dep { name: "qr" }
+        Dep { name: "wa_binary" }
+        Dep { name: "wa_proto" }
+        Dep { name: "wa_noise" }
+        Dep { name: "wa_signal" }
+        Dep { name: "wa_events" }
+        Dep { name: "wa_inbound", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "wa_media", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "wa_store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

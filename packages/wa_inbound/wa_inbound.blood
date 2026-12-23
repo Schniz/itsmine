@@ -1,0 +1,22 @@
+/// Turns one inbound `<message>` stanza into events, state changes and replies.
+///
+/// It never writes. The caller applies an `Outcome` in this order, so that a crash at any point
+/// only causes a redelivery:
+///   1. `connector.Sink.append(events)`
+///   2. `wa_store.Store.commit(changes)`
+///   3. send `replies`
+/// If step 1 or 2 fails, the replies are not sent.
+namespace wa_inbound;
+
+pub struct Outcome {
+    pub events: Vec<connector.Event>,
+    pub changes: wa_store.Commit,
+    /// Acks and receipts (including retry receipts) to send, in order.
+    pub replies: Vec<wa_binary.Node>,
+    pub media: Vec<wa_events.MediaRequest>,
+    pub history: Vec<wa_events.HistoryNotification>,
+}
+
+pub struct InboundError {
+    pub message: str,
+}
