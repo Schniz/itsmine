@@ -1,0 +1,765 @@
+/// Inbound stanzas end to end. Each case wraps a fixture ciphertext from `fixtures/signal/` in a `<message>`
+/// stanza and runs `handle_message` on `wa_store`'s in-memory layer. The device is the Blood side of the
+/// fixtures, Bob (`15550002222`, device 0), and its keys come from `keys.json`.
+///
+/// The fixture plaintexts are raw Signal bodies, not WAProto messages. So a decrypted fixture shows as an
+/// `other` row that keeps its bytes, and text decoding is `wa_events`' job. The sender-key distribution is a
+/// WAProto `Message` in a `<plaintext>` payload, so the group case needs no pairwise ciphertext of its own.
+///
+/// The hex constants below are copied from `fixtures/signal/` by a generator that is not in the repo:
+/// `sessions.json` seq 1, 3 and 11, `group.json` seq 0 and 2, and `keys.json`. The public keys in the JSON
+/// are 0x05 plus 32 bytes, and the constants hold the 32 bytes.
+namespace wa_inbound;
+
+/// `sessions.json` seq 1: Alice's first pre-key message, plaintext "hello bob".
+priv const IT_PKMSG_1: str = "330864122105bc0fa98e30d132d0684f826606456f6e36fce534b3e6e0a5adfe6081a5a6224c1a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2242330a2105a516796819edb034f43121a4fcb878acd7f9bb0a138979ec7a301904d05b0e4d1000180022105016714be4f5bd0086cc5695e72673fa6a8de61eaad0276b28cf443001"
+
+/// `sessions.json` seq 3: a second pre-key message on the same session, plaintext "third message".
+priv const IT_PKMSG_3: str = "330864122105bc0fa98e30d132d0684f826606456f6e36fce534b3e6e0a5adfe6081a5a6224c1a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2242330a2105a516796819edb034f43121a4fcb878acd7f9bb0a138979ec7a301904d05b0e4d100218002210232d78a5c805333ab013df0125fc268ad0b9fde0c571bf3d28cf443001"
+
+/// `sessions.json` seq 11: a `msg` on a session this device does not have, plaintext "five".
+priv const IT_MSG_11: str = "330a21057dbea77096d166f0bcaae8a33143a7cd533c986d1f07806462241b27bc57f16010001803221087cfc64c71fd8deb54e97def072c1c7799a1c93ea908bc1e"
+
+/// The group's sender-key distribution (`group.json` seq 0) as a WAProto `Message`, for a `<plaintext>` payload.
+priv const IT_SKDM_PLAINTEXT: str = "12690a1731323033363330303030303030303030303140672e7573124e330880edabcd0410001a206509148cc8c4b7c6d881de45393c064115ef861ba5dab74d51c69c830c73adb9222105ac64f8d8799f822c48fbd6a258a32edba5201b83d6b38f31c553a7710607b30a"
+
+/// `group.json` seq 2: a sender-key message from the distribution above, plaintext "group one".
+priv const IT_SKMSG_2: str = "330880edabcd0410001a10991145166694ea7cd46d477ce9208b9335f8eb04e781b2b98b82dda4cfde139cf035caf0d269a014ea1425587d5461ef452b894570069b1a2d3853f04d79bee3c44ed2d8ec843a78ee3637eb7ae3bd03"
+
+/// WAProto `Message { conversation: "hi" }`, for a newsletter's `<plaintext>` payload.
+priv const IT_NEWSLETTER_PLAINTEXT: str = "0a026869"
+
+/// The device's identity public key (`keys.json`, bob).
+priv const IT_BOB_IDENTITY_PUBLIC: str = "a00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b"
+
+/// The device's identity private key.
+priv const IT_BOB_IDENTITY_PRIVATE: str = "b0270bb6339941852771467091439c0e1237b02e15174aced6fcf6d0cff72655"
+
+/// The signed pre-key, ID 1: public key.
+priv const IT_BOB_SIGNED_PUBLIC: str = "f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d459"
+
+/// The signed pre-key, ID 1: private key.
+priv const IT_BOB_SIGNED_PRIVATE: str = "f0d0b6cd9001cb3da29da53d795691b5204bf7d0d392466dd3fea9acaaced144"
+
+/// The signed pre-key, ID 1: signature.
+priv const IT_BOB_SIGNED_SIGNATURE: str = "0bb3a229cc796f390eeae267a943d68bb8c3aa8295d9beddff03ff752b79ea3cce33f2dc3ba51eb207e154573af26e3bcdc9164988cf96ed0d69d22e70a8040f"
+
+/// One-time pre-key 100 (used by the transcript): public key.
+priv const IT_BOB_PREKEY_100_PUBLIC: str = "cb070c5d466a7d51fa038af9ec1c21ac6ccd122a057a6dffe2c17d307951196b"
+
+/// One-time pre-key 100: private key.
+priv const IT_BOB_PREKEY_100_PRIVATE: str = "c00ae298b172ebf393d5904eeb02f613e3aaba87606b0cd18a56b80af24a2c5d"
+
+/// One-time pre-key 101 (unused by the transcript): public key.
+priv const IT_BOB_PREKEY_101_PUBLIC: str = "9faa8dfaddba2bd4dd0e14d47f738f2d22e851d3c268623323ebc00ac32a4668"
+
+/// One-time pre-key 101: private key.
+priv const IT_BOB_PREKEY_101_PRIVATE: str = "f8c88d5987a3f55e90d2756b48cd6bf1364ebe3e1473a67931c68bf7c7746067"
+
+/// Alice's identity public key, 32 bytes (`keys.json`, alice).
+priv const IT_ALICE_IDENTITY_PUBLIC: str = "2963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a"
+
+// ---- helpers -------------------------------------------------------------------------------------
+
+/// Bytes of a hex string.
+priv fn it_hex(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+/// `n` copies of `b`.
+priv fn it_pattern(n: u64, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..n {
+        out.push(b)
+    }
+    out
+}
+
+/// This device's phone-number JID and LID.
+priv const IT_OWN_JID: str = "15550002222:0@s.whatsapp.net"
+priv const IT_OWN_LID: str = "200000000000002@lid"
+/// The sender of the pre-key messages, and its Signal address (`name.device`).
+priv const IT_ALICE: str = "15550001111@s.whatsapp.net"
+priv const IT_ALICE_SIGNAL: str = "15550001111.0"
+/// Alice's LID, and the Signal address of its device 0.
+priv const IT_ALICE_LID: str = "200000000001@lid"
+priv const IT_ALICE_LID_SIGNAL: str = "200000000001_1.0"
+/// The group of the sender-key fixtures, and a newsletter.
+priv const IT_GROUP: str = "120363000000000001@g.us"
+priv const IT_NEWSLETTER: str = "120363000000000002@newsletter"
+
+/// The signed device identity that pairing stored. The bytes are not decoded here.
+priv fn it_account_identity() -> Vec<u8> {
+    it_pattern(3u64, 11u8)
+}
+
+/// The credentials of the device. The next one-time pre-key is 102, because 100 and 101 are stored.
+priv fn it_credentials() -> wa_store.Credentials {
+    wa_store.Credentials {
+        noise_public: it_pattern(32u64, 1u8),
+        noise_private: it_pattern(32u64, 2u8),
+        identity_public: it_hex(IT_BOB_IDENTITY_PUBLIC),
+        identity_private: it_hex(IT_BOB_IDENTITY_PRIVATE),
+        signed_prekey_id: 1u32,
+        signed_prekey_public: it_hex(IT_BOB_SIGNED_PUBLIC),
+        signed_prekey_private: it_hex(IT_BOB_SIGNED_PRIVATE),
+        signed_prekey_signature: it_hex(IT_BOB_SIGNED_SIGNATURE),
+        registration_id: 12978u32,
+        adv_secret: it_pattern(32u64, 8u8),
+        next_prekey_id: 102u32,
+        first_unuploaded_prekey_id: 102u32,
+        platform: "android",
+        account_identity: it_account_identity(),
+        routing_info: [],
+        own_jid: IT_OWN_JID,
+        own_lid: IT_OWN_LID,
+    }
+}
+
+/// Pairs the device: its credentials, and one-time pre-keys 100 (the transcript uses it) and 101 (unused).
+priv fn it_pair() -> () needs { wa_store.Store } fails { wa_store.StoreError } {
+    wa_store.Store.commit(wa_store.Commit {
+        credentials: Option.Some(it_credentials()),
+        prekeys: [
+            wa_store.PreKey { id: 100u32, public_key: it_hex(IT_BOB_PREKEY_100_PUBLIC), private_key: it_hex(IT_BOB_PREKEY_100_PRIVATE) },
+            wa_store.PreKey { id: 101u32, public_key: it_hex(IT_BOB_PREKEY_101_PUBLIC), private_key: it_hex(IT_BOB_PREKEY_101_PRIVATE) },
+        ],
+    })?
+}
+
+priv fn it_me() -> Me {
+    Me { jid: IT_OWN_JID, lid: IT_OWN_LID, account_identity: it_account_identity() }
+}
+
+/// The caller's randomness: 512 bytes, which is what `handle_message` asks for.
+priv fn it_fresh() -> Fresh {
+    Fresh { random: it_pattern(512u64, 90u8) }
+}
+
+/// A JID whose user part is `n` bytes long: far past any real JID, and past the store's id limit.
+priv fn it_long_jid(n: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16)
+    for i in 0u64..n {
+        out.push_byte(97)
+    }
+    out.push_str("@s.whatsapp.net")
+    out.into_str_lossy()
+}
+
+/// Whether `handle_message` refuses `stanza` with an `InboundError`.
+priv fn it_refused(stanza: wa_binary.Node) -> bool needs { wa_store.Store } {
+    let refused: bool = try {
+        let _out: Outcome = handle_message(stanza, it_me(), it_fresh())?
+        false
+    } catch {
+        InboundError { .. } => true,
+    }
+    refused
+}
+
+priv fn it_attr(key: str, value: str) -> wa_binary.Attr {
+    wa_binary.Attr { key: key.clone(), value: value.clone() }
+}
+
+/// A node with child nodes.
+priv fn it_node(tag: str, move attrs: Vec<wa_binary.Attr>, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
+    wa_binary.Node { tag: tag.clone(), attrs: attrs, content: wa_binary.Content.Children(kids) }
+}
+
+/// A node with byte content, such as `<enc>` or `<plaintext>`.
+priv fn it_leaf(tag: str, move attrs: Vec<wa_binary.Attr>, move body: Vec<u8>) -> wa_binary.Node {
+    wa_binary.Node { tag: tag.clone(), attrs: attrs, content: wa_binary.Content.Bytes(body) }
+}
+
+/// An `<enc>` payload of type `kind`. A retry `count` of 0 leaves the attribute out.
+priv fn it_enc(kind: str, count: u64, move body: Vec<u8>) -> wa_binary.Node {
+    let attrs: Vec<wa_binary.Attr> = []
+    attrs.push(it_attr("v", "2"))
+    attrs.push(it_attr("type", kind))
+    if count > 0 {
+        attrs.push(it_attr("count", "${count}"))
+    }
+    it_leaf("enc", attrs, body)
+}
+
+/// An `<unavailable>` placeholder of `kind`, which the server sends for a message it withholds.
+priv fn it_unavailable(kind: str) -> wa_binary.Node {
+    let attrs: Vec<wa_binary.Attr> = []
+    attrs.push(it_attr("type", kind))
+    wa_binary.Node { tag: "unavailable", attrs: attrs, content: wa_binary.Content.None }
+}
+
+/// A one-to-one `<message>` from `from`, sent at `t` (unix seconds), with more attributes such as `sender_pn`.
+priv fn it_dm_with(id: str, from: str, t: str, move more: Vec<wa_binary.Attr>, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
+    let attrs: Vec<wa_binary.Attr> = []
+    attrs.push(it_attr("id", id))
+    attrs.push(it_attr("from", from))
+    attrs.push(it_attr("t", t))
+    attrs.append_move(more)
+    it_node("message", attrs, kids)
+}
+
+/// A one-to-one `<message>` from `from`, sent at `t` (unix seconds).
+priv fn it_dm(id: str, from: str, t: str, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
+    it_dm_with(id, from, t, [], kids)
+}
+
+/// A group `<message>` from `author` in the fixture group.
+priv fn it_group(id: str, author: str, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
+    let attrs: Vec<wa_binary.Attr> = []
+    attrs.push(it_attr("id", id))
+    attrs.push(it_attr("from", IT_GROUP))
+    attrs.push(it_attr("participant", author))
+    attrs.push(it_attr("t", "1766500100"))
+    it_node("message", attrs, kids)
+}
+
+/// The text of attribute `key` on `node`, or "<none>" when the node does not carry it.
+priv fn it_attr_text(node: wa_binary.Node, key: str) -> str {
+    match node.attr(key) {
+        .Some(v) => v.to_owned(),
+        .None => "<none>",
+    }
+}
+
+/// The first child `tag` of `node`, or an empty node (tag "") when there is none.
+priv fn it_child(node: wa_binary.Node, tag: str) -> wa_binary.Node {
+    match node.child(tag) {
+        .Some(c) => c.to_owned(),
+        .None => wa_binary.Node { tag: "", attrs: [], content: wa_binary.Content.None },
+    }
+}
+
+/// The byte content of `node`, or nothing when it has none.
+priv fn it_bytes(node: wa_binary.Node) -> Vec<u8> {
+    if node.content is wa_binary.Content.Bytes(b) {
+        return b.clone()
+    }
+    []
+}
+
+/// Whether `wire` is the 33-byte wire form of `key`: 0x05, then the 32 bytes of `key`.
+priv fn it_is_wire_of(wire: [u8], key: [u8]) -> bool {
+    if wire.len() != 33 || key.len() != 32 || wire[0] != 5u8 {
+        return false
+    }
+    for i in 0u64..32u64 {
+        if wire[i + 1] != key[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a commit writes nothing at all.
+priv fn it_writes_nothing(c: wa_store.Commit) -> bool {
+    if c.credentials is .Some(_) {
+        return false
+    }
+    c.sessions.len() == 0 && c.removed_sessions.len() == 0 && c.identities.len() == 0 && c.sender_keys.len() == 0 && c.removed_sender_keys.len() == 0 && c.prekeys.len() == 0 && c.removed_prekey_ids.len() == 0 && c.lid_mappings.len() == 0 && c.app_state_keys.len() == 0 && c.history_markers.len() == 0
+}
+
+/// Checks that `out` acks one stanza, writes nothing and shows nothing. Returns the ack's `error` attribute.
+priv fn it_ack_only(out: Outcome) -> str {
+    assert out.events.len() == 0
+    assert it_writes_nothing(out.changes)
+    assert out.replies.len() == 1
+    assert out.replies[0].tag == "ack"
+    it_attr_text(out.replies[0], "error")
+}
+
+// ---- cases ---------------------------------------------------------------------------------------
+
+/// A first pre-key message: decrypted, shown as an `other` row, its session and identity stored, pre-key 100
+/// consumed, and one delivery receipt sent.
+priv fn check_prekey_message_starts_session() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let stanza: wa_binary.Node = it_dm("M1", IT_ALICE, "1766500001", [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))])
+    let out: Outcome = handle_message(stanza, it_me(), it_fresh())?
+    assert out.events.len() == 2
+    match out.events[0] {
+        connector.Event.Message(m) => {
+            assert m.id == "M1"
+            assert m.chat_id == IT_ALICE
+            assert m.sender_id == IT_ALICE
+            assert m.from_me == false
+            assert m.timestamp_s == 1766500001
+            assert m.kind == "other"
+            assert std.enc.hex_str(m.raw.view_of()) == "68656c6c6f20626f62"
+        },
+        _ => assert false,
+    }
+    match out.events[1] {
+        connector.Event.Chat(c) => assert c.id == IT_ALICE,
+        _ => assert false,
+    }
+    assert out.changes.sessions.len() == 1
+    assert out.changes.sessions[0].address == IT_ALICE_SIGNAL
+    assert out.changes.identities.len() == 1
+    assert std.enc.hex_str(out.changes.identities[0].data.view_of()) == IT_ALICE_IDENTITY_PUBLIC
+    assert out.changes.removed_prekey_ids.len() == 1
+    assert out.changes.removed_prekey_ids[0] == 100u32
+    assert out.replies.len() == 1
+    let r: wa_binary.Node = out.replies[0].clone()
+    assert r.tag == "receipt"
+    assert it_attr_text(r, "id") == "M1"
+    assert it_attr_text(r, "to") == IT_ALICE
+    assert it_attr_text(r, "type") == "inactive"
+}
+
+/// A second pre-key message on the same session. It decrypts, and it consumes no pre-key: 101 stays on the device.
+priv fn check_second_prekey_message_keeps_the_prekeys() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let first: Outcome = handle_message(it_dm("M1", IT_ALICE, "1766500001", [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))]), it_me(), it_fresh())?
+    wa_store.Store.commit(first.changes)?
+    let second: Outcome = handle_message(it_dm("M3", IT_ALICE, "1766500003", [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_3))]), it_me(), it_fresh())?
+    assert second.events.len() == 2
+    match second.events[0] {
+        connector.Event.Message(m) => {
+            assert m.id == "M3"
+            assert std.enc.hex_str(m.raw.view_of()) == "7468697264206d657373616765"
+        },
+        _ => assert false,
+    }
+    assert second.changes.removed_prekey_ids.len() == 0
+    assert second.changes.sessions.len() == 1
+    assert second.replies.len() == 1
+    assert it_attr_text(second.replies[0].clone(), "id") == "M3"
+    let left: wa_store.Found = wa_store.Store.lookup(wa_store.Lookup { prekey_ids: [100u32, 101u32] })?
+    assert left.prekeys.len() == 1
+    assert left.prekeys[0].id == 101u32
+}
+
+/// A redelivery after its commit. The key was used already, so nothing is shown or written. The stanza is acked
+/// with 487, which is what Baileys sends for "Key used already or never filled".
+priv fn check_redelivered_message_is_a_duplicate() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let first: Outcome = handle_message(it_dm("M1", IT_ALICE, "1766500001", [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))]), it_me(), it_fresh())?
+    wa_store.Store.commit(first.changes)?
+    let again: Outcome = handle_message(it_dm("M1", IT_ALICE, "1766500001", [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))]), it_me(), it_fresh())?
+    assert it_ack_only(again) == "487"
+}
+
+/// Two deliveries before any commit give the same outcome, and the store holds nothing new.
+priv fn check_same_stanza_twice_before_commit_gives_one_outcome() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let a: Outcome = handle_message(it_dm("M1", IT_ALICE, "1766500001", [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))]), it_me(), it_fresh())?
+    let b: Outcome = handle_message(it_dm("M1", IT_ALICE, "1766500001", [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))]), it_me(), it_fresh())?
+    assert a.events.len() == b.events.len()
+    assert a.replies.len() == 1
+    assert a.replies[0] == b.replies[0]
+    assert a.changes.sessions.len() == 1
+    assert a.changes.sessions[0] == b.changes.sessions[0]
+    assert a.changes.removed_prekey_ids[0] == b.changes.removed_prekey_ids[0]
+    let found: wa_store.Found = wa_store.Store.lookup(wa_store.Lookup { addresses: [IT_ALICE_SIGNAL] })?
+    assert found.sessions.len() == 0
+}
+
+/// A message on a session that does not exist yet. It is not lost: the sender gets a retry receipt with reason 1
+/// (no session), and no retry key bundle, because this is the first retry.
+priv fn check_message_without_session_gets_a_retry_receipt() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let out: Outcome = handle_message(it_dm("M11", IT_ALICE, "1766500011", [it_enc("msg", 0u64, it_hex(IT_MSG_11))]), it_me(), it_fresh())?
+    assert out.events.len() == 0
+    assert it_writes_nothing(out.changes)
+    assert out.replies.len() == 1
+    let r: wa_binary.Node = out.replies[0].clone()
+    assert r.tag == "receipt"
+    assert it_attr_text(r, "type") == "retry"
+    assert it_attr_text(r, "to") == IT_ALICE
+    assert it_attr_text(r, "id") == "M11"
+    let retry: wa_binary.Node = it_child(r, "retry")
+    assert it_attr_text(retry, "count") == "1"
+    assert it_attr_text(retry, "error") == "1"
+    assert it_attr_text(retry, "id") == "M11"
+    assert it_attr_text(retry, "t") == "1766500011"
+    assert std.enc.hex_str(it_bytes(it_child(r, "registration")).view_of()) == "000032b2"
+    assert it_child(r, "keys").tag == ""
+}
+
+/// A second retry (the sender's count is 1, so this is count 2) carries fresh keys. The new one-time pre-key is
+/// ID 102, its wire value is the stored public key, and the stored credentials move on to 103.
+priv fn check_second_retry_carries_fresh_keys() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let out: Outcome = handle_message(it_dm("M11", IT_ALICE, "1766500011", [it_enc("msg", 1u64, it_hex(IT_MSG_11))]), it_me(), it_fresh())?
+    assert out.events.len() == 0
+    assert out.replies.len() == 1
+    let r: wa_binary.Node = out.replies[0].clone()
+    let retry: wa_binary.Node = it_child(r, "retry")
+    assert it_attr_text(retry, "count") == "2"
+    assert it_attr_text(retry, "error") == "1"
+    let keys: wa_binary.Node = it_child(r, "keys")
+    assert keys.tag == "keys"
+    assert std.enc.hex_str(it_bytes(it_child(keys, "identity")).view_of()) == IT_BOB_IDENTITY_PUBLIC
+    assert std.enc.hex_str(it_bytes(it_child(keys, "device-identity")).view_of()) == "0b0b0b"
+    let key: wa_binary.Node = it_child(keys, "key")
+    assert std.enc.hex_str(it_bytes(it_child(key, "id")).view_of()) == "000066"
+    let wire: Vec<u8> = it_bytes(it_child(key, "value"))
+    assert out.changes.prekeys.len() == 1
+    assert out.changes.prekeys[0].id == 102u32
+    assert it_is_wire_of(wire.view_of(), out.changes.prekeys[0].public_key.view_of())
+    wa_store.Store.commit(out.changes)?
+    match wa_store.Store.credentials()? {
+        Option.Some(c) => assert c.next_prekey_id == 103u32,
+        Option.None => assert false,
+    }
+    let stored: wa_store.Found = wa_store.Store.lookup(wa_store.Lookup { prekey_ids: [102u32] })?
+    assert stored.prekeys.len() == 1
+    assert it_is_wire_of(wire.view_of(), stored.prekeys[0].public_key.view_of())
+}
+
+/// A message past the retry budget (count 5 means retry 6, and the budget is 5) is kept as an `other` stub with its
+/// bytes, and acked. Nothing is retried and nothing is written.
+priv fn check_message_past_the_retry_budget_is_kept_as_a_stub() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let out: Outcome = handle_message(it_dm("M11", IT_ALICE, "1766500011", [it_enc("msg", 5u64, it_hex(IT_MSG_11))]), it_me(), it_fresh())?
+    assert out.events.len() == 1
+    match out.events[0] {
+        connector.Event.Message(m) => {
+            assert m.id == "M11"
+            assert m.chat_id == IT_ALICE
+            assert m.kind == "other"
+            assert std.enc.hex_str(m.raw.view_of()) == IT_MSG_11
+        },
+        _ => assert false,
+    }
+    assert it_writes_nothing(out.changes)
+    assert out.replies.len() == 1
+    assert out.replies[0].tag == "ack"
+    assert it_attr_text(out.replies[0], "error") == "<none>"
+}
+
+/// A placeholder whose type the device shows without asking the phone becomes a stub, and the stanza is acked.
+priv fn check_excluded_unavailable_is_shown_as_a_stub() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let out: Outcome = handle_message(it_dm("U1", IT_ALICE, "1766500020", [it_unavailable("view_once")]), it_me(), it_fresh())?
+    assert out.events.len() == 1
+    match out.events[0] {
+        connector.Event.Message(m) => {
+            assert m.id == "U1"
+            assert m.kind == "other"
+            assert m.raw.len() == 0
+        },
+        _ => assert false,
+    }
+    assert it_writes_nothing(out.changes)
+    assert out.replies.len() == 1
+    assert out.replies[0].tag == "ack"
+    assert it_attr_text(out.replies[0], "error") == "<none>"
+}
+
+/// A placeholder the device does not show is only acked.
+priv fn check_unshown_unavailable_is_only_acked() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let out: Outcome = handle_message(it_dm("U2", IT_ALICE, "1766500021", [it_unavailable("other_kind")]), it_me(), it_fresh())?
+    assert it_ack_only(out) == "<none>"
+}
+
+/// A newsletter's plaintext is shown as a text message and acked. A newsletter gets no receipt.
+priv fn check_newsletter_plaintext_is_shown_and_acked() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let stanza: wa_binary.Node = it_dm("N1", IT_NEWSLETTER, "1766500030", [it_leaf("plaintext", [], it_hex(IT_NEWSLETTER_PLAINTEXT))])
+    let out: Outcome = handle_message(stanza, it_me(), it_fresh())?
+    assert out.events.len() == 2
+    match out.events[0] {
+        connector.Event.Message(m) => {
+            assert m.id == "N1"
+            assert m.chat_id == IT_NEWSLETTER
+            assert m.kind == "text"
+            assert m.text == "hi"
+        },
+        _ => assert false,
+    }
+    assert it_writes_nothing(out.changes)
+    assert out.replies.len() == 1
+    assert out.replies[0].tag == "ack"
+    assert it_attr_text(out.replies[0], "error") == "<none>"
+}
+
+/// The sender-key distribution in a `<plaintext>` payload applies before the `skmsg` in the same stanza, so the
+/// group message decrypts. The receipt names the group and the author.
+priv fn check_group_sender_key_applies_before_the_group_message() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let skdm: wa_binary.Node = it_leaf("plaintext", [], it_hex(IT_SKDM_PLAINTEXT))
+    let skmsg: wa_binary.Node = it_enc("skmsg", 0u64, it_hex(IT_SKMSG_2))
+    let out: Outcome = handle_message(it_group("G1", IT_ALICE, [skdm, skmsg]), it_me(), it_fresh())?
+    assert out.events.len() == 2
+    match out.events[0] {
+        connector.Event.Message(m) => {
+            assert m.id == "G1"
+            assert m.chat_id == IT_GROUP
+            assert m.sender_id == IT_ALICE
+            assert std.enc.hex_str(m.raw.view_of()) == "67726f7570206f6e65"
+        },
+        _ => assert false,
+    }
+    assert out.changes.sender_keys.len() == 1
+    assert out.changes.sender_keys[0].key.group_id == IT_GROUP
+    assert out.changes.sender_keys[0].key.sender_id == IT_ALICE
+    assert out.replies.len() == 1
+    let r: wa_binary.Node = out.replies[0].clone()
+    assert r.tag == "receipt"
+    assert it_attr_text(r, "id") == "G1"
+    assert it_attr_text(r, "to") == IT_GROUP
+    assert it_attr_text(r, "participant") == IT_ALICE
+    assert it_attr_text(r, "type") == "inactive"
+}
+
+/// A group message whose sender key is unknown gets a retry receipt to the group, with the author as participant.
+priv fn check_group_message_without_a_sender_key_gets_a_retry_receipt() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let out: Outcome = handle_message(it_group("G2", IT_ALICE, [it_enc("skmsg", 0u64, it_hex(IT_SKMSG_2))]), it_me(), it_fresh())?
+    assert out.events.len() == 0
+    assert it_writes_nothing(out.changes)
+    assert out.replies.len() == 1
+    let r: wa_binary.Node = out.replies[0].clone()
+    assert it_attr_text(r, "type") == "retry"
+    assert it_attr_text(r, "to") == IT_GROUP
+    assert it_attr_text(r, "participant") == IT_ALICE
+    assert it_attr_text(it_child(r, "retry"), "count") == "1"
+    assert it_attr_text(it_child(r, "retry"), "error") == "1"
+}
+
+/// A group message delivered again after its commit is a duplicate: acked with 487, nothing shown.
+priv fn check_replayed_group_message_is_a_duplicate() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let skdm: wa_binary.Node = it_leaf("plaintext", [], it_hex(IT_SKDM_PLAINTEXT))
+    let first: Outcome = handle_message(it_group("G1", IT_ALICE, [skdm, it_enc("skmsg", 0u64, it_hex(IT_SKMSG_2))]), it_me(), it_fresh())?
+    wa_store.Store.commit(first.changes)?
+    let again: Outcome = handle_message(it_group("G1", IT_ALICE, [it_enc("skmsg", 0u64, it_hex(IT_SKMSG_2))]), it_me(), it_fresh())?
+    assert it_ack_only(again) == "487"
+}
+
+/// A pre-key message that does not parse gets a retry receipt with reason 4 (invalid message). It must not trap.
+priv fn check_malformed_prekey_message_gets_a_retry_receipt() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let out: Outcome = handle_message(it_dm("M9", IT_ALICE, "1766500040", [it_enc("pkmsg", 0u64, it_hex("330000"))]), it_me(), it_fresh())?
+    assert out.events.len() == 0
+    assert it_writes_nothing(out.changes)
+    assert out.replies.len() == 1
+    let r: wa_binary.Node = out.replies[0].clone()
+    assert it_attr_text(r, "type") == "retry"
+    assert it_attr_text(it_child(r, "retry"), "error") == "4"
+}
+
+/// Stanzas this package cannot process are acked with the code that says why, and nothing is shown or written.
+priv fn check_unsupported_stanzas_are_acked_with_their_code() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let unknown: wa_binary.Node = it_node("iq", [it_attr("id", "X1"), it_attr("from", IT_ALICE)], [])
+    assert it_ack_only(handle_message(unknown, it_me(), it_fresh())?) == "489"
+    let no_author: wa_binary.Node = it_node("message", [it_attr("id", "X2"), it_attr("from", IT_GROUP)], [it_enc("msg", 0u64, it_hex(IT_MSG_11))])
+    assert it_ack_only(handle_message(no_author, it_me(), it_fresh())?) == "500"
+    assert it_ack_only(handle_message(it_dm("X3", IT_ALICE, "1766500050", [it_enc("msmsg", 0u64, it_hex(IT_MSG_11))]), it_me(), it_fresh())?) == "495"
+    assert it_ack_only(handle_message(it_dm("X4", IT_ALICE, "1766500051", []), it_me(), it_fresh())?) == "487"
+    let nine: Vec<wa_binary.Node> = []
+    for i in 0u64..9u64 {
+        nine.push(it_enc("msg", 0u64, it_hex(IT_MSG_11)))
+    }
+    assert it_ack_only(handle_message(it_dm("X5", IT_ALICE, "1766500052", nine), it_me(), it_fresh())?) == "487"
+    // A JID past the store's id limit would make the store refuse the stanza forever, so it is acked with 500.
+    assert it_ack_only(handle_message(it_dm("X6", it_long_jid(300u64), "1766500053", [it_enc("msg", 0u64, it_hex(IT_MSG_11))]), it_me(), it_fresh())?) == "500"
+}
+
+/// A stanza with no `id`, or an empty one, cannot be acked, so it fails and the server redelivers it.
+priv fn check_stanza_without_id_is_an_error() needs { wa_store.Store } fails { wa_store.StoreError } {
+    it_pair()?
+    let missing: wa_binary.Node = it_node("message", [it_attr("from", IT_ALICE)], [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))])
+    let empty: wa_binary.Node = it_node("message", [it_attr("id", ""), it_attr("from", IT_ALICE)], [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))])
+    assert it_refused(missing)
+    assert it_refused(empty)
+}
+
+/// Before pairing there are no keys, so the stanza fails. Nothing is acked.
+priv fn check_unpaired_device_refuses_the_stanza() needs { wa_store.Store } {
+    let refused: bool = try {
+        let _out: Outcome = handle_message(it_dm("M1", IT_ALICE, "1766500001", [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))]), it_me(), it_fresh())?
+        false
+    } catch {
+        InboundError { .. } => true,
+    }
+    assert refused
+}
+
+/// Randomness under 512 bytes is refused before anything is read.
+priv fn check_short_fresh_randomness_is_refused() needs { wa_store.Store } fails { wa_store.StoreError } {
+    it_pair()?
+    let short: Fresh = Fresh { random: it_pattern(511u64, 90u8) }
+    let refused: bool = try {
+        let _out: Outcome = handle_message(it_dm("M1", IT_ALICE, "1766500001", [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))]), it_me(), short)?
+        false
+    } catch {
+        InboundError { .. } => true,
+    }
+    assert refused
+}
+
+/// A LID sender that names its phone number (`sender_pn`). The LID mapping is stored with the commit, and the
+/// session is keyed by the LID address, not the phone-number address.
+priv fn check_lid_sender_keys_the_session_by_lid() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let stanza: wa_binary.Node = it_dm_with("L1", IT_ALICE_LID, "1766500001", [it_attr("sender_pn", IT_ALICE)], [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))])
+    let out: Outcome = handle_message(stanza, it_me(), it_fresh())?
+    assert out.events.len() == 2
+    match out.events[0] {
+        connector.Event.Message(m) => {
+            assert m.chat_id == IT_ALICE_LID
+            assert m.sender_id == IT_ALICE_LID
+        },
+        _ => assert false,
+    }
+    assert out.changes.lid_mappings.len() == 1
+    assert out.changes.lid_mappings[0].pn == IT_ALICE
+    assert out.changes.lid_mappings[0].lid == IT_ALICE_LID
+    assert out.changes.sessions.len() == 1
+    assert out.changes.sessions[0].address == IT_ALICE_LID_SIGNAL
+    assert out.replies.len() == 1
+    assert it_attr_text(out.replies[0], "to") == IT_ALICE_LID
+    wa_store.Store.commit(out.changes)?
+    let found: wa_store.Found = wa_store.Store.lookup(wa_store.Lookup { phone_numbers: [IT_ALICE] })?
+    assert found.lid_mappings.len() == 1
+    assert found.lid_mappings[0].lid == IT_ALICE_LID
+}
+
+/// Once the mapping is stored, a phone-number message from the same account decrypts on its LID session. The
+/// session stays under the LID address, and no pre-key is consumed.
+priv fn check_phone_number_sender_uses_its_lid_session() needs { wa_store.Store } fails { InboundError, wa_store.StoreError } {
+    it_pair()?
+    let first: Outcome = handle_message(it_dm_with("L1", IT_ALICE_LID, "1766500001", [it_attr("sender_pn", IT_ALICE)], [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))]), it_me(), it_fresh())?
+    wa_store.Store.commit(first.changes)?
+    let second: Outcome = handle_message(it_dm("M3", IT_ALICE, "1766500003", [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_3))]), it_me(), it_fresh())?
+    assert second.events.len() == 2
+    match second.events[0] {
+        connector.Event.Message(m) => {
+            assert m.chat_id == IT_ALICE
+            assert std.enc.hex_str(m.raw.view_of()) == "7468697264206d657373616765"
+        },
+        _ => assert false,
+    }
+    assert second.changes.sessions.len() == 1
+    assert second.changes.sessions[0].address == IT_ALICE_LID_SIGNAL
+    assert second.changes.removed_prekey_ids.len() == 0
+    assert second.replies.len() == 1
+    assert it_attr_text(second.replies[0], "to") == IT_ALICE
+}
+
+// ---- tests ---------------------------------------------------------------------------------------
+
+test "a prekey message starts a session, consumes its pre-key, and gets a delivery receipt" {
+    provide { wa_store.Store.Memory } {
+        check_prekey_message_starts_session()?
+    }
+}
+
+test "a second prekey message on the session keeps every pre-key" {
+    provide { wa_store.Store.Memory } {
+        check_second_prekey_message_keeps_the_prekeys()?
+    }
+}
+
+test "a redelivered prekey message is a duplicate: acked with 487, nothing written" {
+    provide { wa_store.Store.Memory } {
+        check_redelivered_message_is_a_duplicate()?
+    }
+}
+
+test "redelivery before a commit gives the same outcome and writes nothing" {
+    provide { wa_store.Store.Memory } {
+        check_same_stanza_twice_before_commit_gives_one_outcome()?
+    }
+}
+
+test "a message without a session gets a retry receipt with reason 1 and no keys" {
+    provide { wa_store.Store.Memory } {
+        check_message_without_session_gets_a_retry_receipt()?
+    }
+}
+
+test "the second retry carries a fresh pre-key, which is stored" {
+    provide { wa_store.Store.Memory } {
+        check_second_retry_carries_fresh_keys()?
+    }
+}
+
+test "a message past the retry budget is kept as a stub and acked" {
+    provide { wa_store.Store.Memory } {
+        check_message_past_the_retry_budget_is_kept_as_a_stub()?
+    }
+}
+
+test "an excluded unavailable placeholder is shown as a stub and acked" {
+    provide { wa_store.Store.Memory } {
+        check_excluded_unavailable_is_shown_as_a_stub()?
+    }
+}
+
+test "an unavailable placeholder the device does not show is only acked" {
+    provide { wa_store.Store.Memory } {
+        check_unshown_unavailable_is_only_acked()?
+    }
+}
+
+test "a newsletter plaintext is shown as text and acked, with no receipt" {
+    provide { wa_store.Store.Memory } {
+        check_newsletter_plaintext_is_shown_and_acked()?
+    }
+}
+
+test "a LID sender names its phone number: the mapping is stored and the session is keyed by LID" {
+    provide { wa_store.Store.Memory } {
+        check_lid_sender_keys_the_session_by_lid()?
+    }
+}
+
+test "a phone-number message from a known LID decrypts on the LID session" {
+    provide { wa_store.Store.Memory } {
+        check_phone_number_sender_uses_its_lid_session()?
+    }
+}
+
+test "a sender key in a plaintext payload applies before the group message" {
+    provide { wa_store.Store.Memory } {
+        check_group_sender_key_applies_before_the_group_message()?
+    }
+}
+
+test "a group message without a sender key gets a retry receipt to the group" {
+    provide { wa_store.Store.Memory } {
+        check_group_message_without_a_sender_key_gets_a_retry_receipt()?
+    }
+}
+
+test "a replayed group message is a duplicate: acked with 487" {
+    provide { wa_store.Store.Memory } {
+        check_replayed_group_message_is_a_duplicate()?
+    }
+}
+
+test "a malformed prekey message gets a retry receipt with reason 4 and does not trap" {
+    provide { wa_store.Store.Memory } {
+        check_malformed_prekey_message_gets_a_retry_receipt()?
+    }
+}
+
+test "unsupported stanzas are acked with the code that says why" {
+    provide { wa_store.Store.Memory } {
+        check_unsupported_stanzas_are_acked_with_their_code()?
+    }
+}
+
+test "a stanza with no id, or an empty one, is refused with InboundError" {
+    provide { wa_store.Store.Memory } {
+        check_stanza_without_id_is_an_error()?
+    }
+}
+
+test "an unpaired device refuses the stanza" {
+    provide { wa_store.Store.Memory } {
+        check_unpaired_device_refuses_the_stanza()
+    }
+}
+
+test "randomness under 512 bytes is refused" {
+    provide { wa_store.Store.Memory } {
+        check_short_fresh_randomness_is_refused()?
+    }
+}

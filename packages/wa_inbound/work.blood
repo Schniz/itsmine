@@ -1,0 +1,189 @@
+/// The store access of one stanza, and what the stanza changes.
+///
+/// `Work.commit` holds every record the stanza read, with the stanza's updates applied. The caller
+/// writes it only when every payload decrypts. A record is loaded once per stanza, so an update is
+/// never overwritten by a stale read.
+namespace wa_inbound;
+
+/// The state one stanza reads and changes.
+priv struct Work {
+    /// The writes, as one `Store.commit`: sessions and identities by address, sender keys, pre-keys used,
+    /// LID mappings, app state keys.
+    commit: wa_store.Commit,
+    /// Addresses whose sessions and identities are loaded.
+    loaded_addresses: Vec<str>,
+    loaded_sender_keys: Vec<wa_store.SenderKeyId>,
+    loaded_prekeys: Vec<u32>,
+    /// One-time pre-keys read from the store. A pre-key in `commit.removed_prekey_ids` is no longer usable.
+    prekeys: Vec<wa_store.PreKey>,
+    events: Vec<connector.Event>,
+    media: Vec<wa_events.MediaRequest>,
+    history: Vec<wa_events.HistoryNotification>,
+    /// A history notification was seen, so a `hist_sync` receipt is due.
+    history_seen: bool,
+}
+
+/// Work with nothing read or changed.
+priv fn work_new() -> Work {
+    Work {
+        commit: wa_store.Commit {},
+        loaded_addresses: [],
+        loaded_sender_keys: [],
+        loaded_prekeys: [],
+        prekeys: [],
+        events: [],
+        media: [],
+        history: [],
+        history_seen: false,
+    }
+}
+
+/// The text of a store failure, for `InboundError`. It never carries key material.
+priv fn store_message(e: wa_store.StoreError) -> str {
+    match e {
+        wa_store.StoreError.AccountMismatch => "store is pinned to another account",
+        wa_store.StoreError.Invalid { what } => "store refused ${what}",
+        wa_store.StoreError.Storage { step } => "store failed in ${step}",
+    }
+}
+
+/// `Store.lookup`, with a store failure turned into `InboundError`.
+priv fn lookup(request: wa_store.Lookup) -> wa_store.Found needs { wa_store.Store } fails { InboundError } {
+    let result = try wa_store.Store.lookup(request)
+    match move result {
+        .Ok(found) => found,
+        .Err(e) => fail InboundError { message: store_message(e) },
+    }
+}
+
+/// The stored credentials. Fails when the device is not paired, because nothing decrypts without them.
+priv fn own_credentials() -> wa_store.Credentials needs { wa_store.Store } fails { InboundError } {
+    let result = try wa_store.Store.credentials()
+    let stored: Option<wa_store.Credentials> = match move result {
+        .Ok(c) => c,
+        .Err(e) => fail InboundError { message: store_message(e) },
+    }
+    match move stored {
+        .Some(c) => c,
+        .None => fail InboundError { message: "device has no credentials: it is not paired" },
+    }
+}
+
+/// Loads the sessions and identities at `address` into `w`, once per stanza.
+priv fn ensure_address(mut w: Work, address: str) -> () needs { wa_store.Store } fails { InboundError } {
+    if w.loaded_addresses.contains(address) { return }
+    let found: wa_store.Found = lookup(wa_store.Lookup { addresses: [address.clone()] })?
+    w.commit.sessions.append_move(found.sessions)
+    w.commit.identities.append_move(found.identities)
+    w.loaded_addresses.push(address.clone())
+}
+
+/// Loads the sender key of `key` into `w`, once per stanza.
+priv fn ensure_sender_key(mut w: Work, move key: wa_store.SenderKeyId) -> () needs { wa_store.Store } fails { InboundError } {
+    if w.loaded_sender_keys.contains(key) { return }
+    let found: wa_store.Found = lookup(wa_store.Lookup { sender_keys: [key.clone()] })?
+    w.commit.sender_keys.append_move(found.sender_keys)
+    w.loaded_sender_keys.push(key)
+}
+
+/// Loads the one-time pre-key `id` into `w`, once per stanza.
+priv fn ensure_prekey(mut w: Work, id: u32) -> () needs { wa_store.Store } fails { InboundError } {
+    if w.loaded_prekeys.contains(id) { return }
+    let found: wa_store.Found = lookup(wa_store.Lookup { prekey_ids: [id] })?
+    w.prekeys.append_move(found.prekeys)
+    w.loaded_prekeys.push(id)
+}
+
+/// The session at `address`, decoded. `.None` when there is none, or when the stored bytes do not decode.
+priv fn session_of(w: Work, address: str) -> Option<wa_signal.SignalSession> {
+    for r in w.commit.sessions {
+        if r.address == address { return session_from(r.data.view_of()) }
+    }
+    .None
+}
+
+/// The identity key stored at `address`, if any.
+priv fn identity_of(w: Work, address: str) -> Option<Vec<u8>> {
+    for r in w.commit.identities {
+        if r.address == address { return .Some(r.data.clone()) }
+    }
+    .None
+}
+
+/// The sender key record of `key`, decoded. `.None` when there is none, or when the stored bytes do not decode.
+priv fn sender_key_of(w: Work, key: wa_store.SenderKeyId) -> Option<wa_signal.SignalSenderKeyRecord> {
+    for r in w.commit.sender_keys {
+        if r.key == key { return record_from(r.data.view_of()) }
+    }
+    .None
+}
+
+/// The one-time pre-key `id`, unless this stanza already used it.
+priv fn prekey_of(w: Work, id: u32) -> Option<wa_store.PreKey> {
+    if w.commit.removed_prekey_ids.contains(id) { return .None }
+    for p in w.prekeys {
+        if p.id == id { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Index of the record at `address`, or the list length when there is none.
+priv fn record_index(list: Vec<wa_store.AddressRecord>, address: str) -> u64 {
+    for i in 0u64..list.len() {
+        if list[i].address == address { return i }
+    }
+    list.len()
+}
+
+/// Index of the sender key `key`, or the list length when there is none.
+priv fn sender_key_index(list: Vec<wa_store.SenderKey>, key: wa_store.SenderKeyId) -> u64 {
+    for i in 0u64..list.len() {
+        if list[i].key == key { return i }
+    }
+    list.len()
+}
+
+/// Stores `data` at `address` in `list`, replacing any earlier record.
+priv fn put_record(mut list: Vec<wa_store.AddressRecord>, move address: str, move data: Vec<u8>) -> () {
+    let at: u64 = record_index(list, address)
+    if at < list.len() {
+        list[at] = wa_store.AddressRecord { address: address, data: data }
+    } else {
+        list.push(wa_store.AddressRecord { address: address, data: data })
+    }
+}
+
+/// Stores the session bytes of `address`.
+priv fn put_session(mut w: Work, move address: str, move data: Vec<u8>) -> () {
+    put_record(mut w.commit.sessions, move address, move data)
+}
+
+/// Removes the session at `address` from this stanza's writes, and marks it removed in the store.
+priv fn remove_session(mut w: Work, move address: str) -> () {
+    let kept: Vec<wa_store.AddressRecord> = []
+    for r in w.commit.sessions {
+        if r.address != address { kept.push(r.clone()) }
+    }
+    w.commit.sessions = kept
+    w.commit.removed_sessions.push(address)
+}
+
+/// Stores the identity key of `address`.
+priv fn put_identity(mut w: Work, move address: str, move key: Vec<u8>) -> () {
+    put_record(mut w.commit.identities, move address, move key)
+}
+
+/// Stores the sender key record of `key`, replacing any earlier one.
+priv fn put_sender_key(mut w: Work, move key: wa_store.SenderKeyId, move data: Vec<u8>) -> () {
+    let at: u64 = sender_key_index(w.commit.sender_keys, key)
+    if at < w.commit.sender_keys.len() {
+        w.commit.sender_keys[at] = wa_store.SenderKey { key: key, data: data }
+    } else {
+        w.commit.sender_keys.push(wa_store.SenderKey { key: key, data: data })
+    }
+}
+
+/// Marks one-time pre-key `id` as used by this stanza. The store deletes it.
+priv fn consume_prekey(mut w: Work, id: u32) -> () {
+    w.commit.removed_prekey_ids.push(id)
+}

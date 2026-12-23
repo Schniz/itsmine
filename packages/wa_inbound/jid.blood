@@ -1,0 +1,52 @@
+/// JIDs and Signal addresses on the inbound path.
+///
+/// A Signal address is `name.device`, as Baileys' `jidToSignalProtocolAddress` writes it. The name is
+/// the user part, with `_1` for a LID, `_128` for a hosted account and `_129` for a hosted LID. The
+/// store keys sessions and identities by this text, so every caller builds it the same way.
+namespace wa_inbound;
+
+/// The suffix libsignal adds to a user part, by server. Phone numbers have none.
+priv fn name_suffix(server: wa_binary.Server) -> str {
+    if server == wa_binary.Server.Lid { return "_1" }
+    if server == wa_binary.Server.Hosted { return "_128" }
+    if server == wa_binary.Server.HostedLid { return "_129" }
+    ""
+}
+
+/// The Signal address of one device: `name.device`.
+priv fn address_of(j: wa_binary.Jid) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(j.user.len() + 8)
+    out.push_str(j.user)
+    out.push_str(name_suffix(j.server))
+    out.push_byte(46)
+    out.push_u64(j.device.to_u64())
+    out.into_str_lossy()
+}
+
+/// The text of an account with no device, `user@server`. The store keys LID mappings by it.
+priv fn account_text(user: str, server: wa_binary.Server) -> str {
+    let j: wa_binary.Jid = wa_binary.Jid { user: user.clone(), server: server, agent: 0, device: 0 }
+    j.to_text()
+}
+
+/// The same device on the LID server, under `lid_user`. The device is kept, as Baileys' `getLIDForPN` does.
+priv fn on_lid(j: wa_binary.Jid, lid_user: str) -> wa_binary.Jid {
+    wa_binary.Jid { user: lid_user.clone(), server: wa_binary.Server.Lid, agent: 0, device: j.device }
+}
+
+/// The same device on the phone-number server, under `pn_user`.
+priv fn on_pn(j: wa_binary.Jid, pn_user: str) -> wa_binary.Jid {
+    wa_binary.Jid { user: pn_user.clone(), server: wa_binary.Server.Pn, agent: 0, device: j.device }
+}
+
+/// Whether `j` is this device's own account, by phone number or by LID.
+priv fn is_own(j: wa_binary.Jid, me_pn: wa_binary.Jid, me_lid: Option<wa_binary.Jid>) -> bool {
+    if j.user == me_pn.user && j.server == me_pn.server { return true }
+    if me_lid is .Some(l) { return j.user == l.user && j.server == l.server }
+    false
+}
+
+/// A user account: a phone number or a LID, plain or hosted.
+priv fn is_user(j: wa_binary.Jid) -> bool {
+    j.server == wa_binary.Server.Pn || j.server == wa_binary.Server.Lid || j.server == wa_binary.Server.Hosted || j.server == wa_binary.Server.HostedLid
+}

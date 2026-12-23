@@ -1,0 +1,66 @@
+/// Key, record and retry-reason helpers for the decrypt path.
+namespace wa_inbound;
+
+/// Copies the 32 bytes of `data` that start at `at`. The caller checks that they are there.
+priv fn block_at(data: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = data[at + i]
+    }
+    out
+}
+
+/// A 32-byte key from a byte string of exactly 32 bytes. `.None` for any other length.
+priv fn key32(data: [u8]) -> Option<[u8; 32]> {
+    if data.len() != 32 { return .None }
+    .Some(block_at(data, 0u64))
+}
+
+/// Whether `data` is exactly the 32 bytes of `key`.
+priv fn same_key(data: [u8], key: [u8; 32]) -> bool {
+    if data.len() != 32 { return false }
+    for i in 0u64..32u64 {
+        if data[i] != key[i] { return false }
+    }
+    true
+}
+
+/// A key pair from its public and private parts. `.None` unless both are 32 bytes.
+priv fn pair_of(pk: [u8], sk: [u8]) -> Option<wa_signal.CurveKeyPair> {
+    let public: [u8; 32] = key32(pk)?
+    let private: [u8; 32] = key32(sk)?
+    .Some(wa_signal.CurveKeyPair { private: private, public: public })
+}
+
+/// This device's identity key pair.
+priv fn identity_pair(c: wa_store.Credentials) -> Option<wa_signal.CurveKeyPair> {
+    pair_of(c.identity_public.view_of(), c.identity_private.view_of())
+}
+
+/// This device's signed pre-key pair.
+priv fn signed_pair(c: wa_store.Credentials) -> Option<wa_signal.CurveKeyPair> {
+    pair_of(c.signed_prekey_public.view_of(), c.signed_prekey_private.view_of())
+}
+
+/// A session from its stored bytes. `.None` when they do not decode.
+priv fn session_from(data: [u8]) -> Option<wa_signal.SignalSession> {
+    let parsed: Option<wa_signal.SignalSession> = try wa_signal.SignalSession.from_bytes(data)
+    parsed
+}
+
+/// A sender key record from its stored bytes. `.None` when they do not decode.
+priv fn record_from(data: [u8]) -> Option<wa_signal.SignalSenderKeyRecord> {
+    let parsed: Option<wa_signal.SignalSenderKeyRecord> = try wa_signal.SignalSenderKeyRecord.from_bytes(data)
+    parsed
+}
+
+/// The retry reason of a decrypt error, as Baileys' `toRetryReason` gives it. 1 no session, 2 invalid key,
+/// 4 invalid message, 6 future message, 7 bad MAC. 0 when there is no reason, so the receipt leaves it out.
+priv fn reason_of(e: wa_signal.SignalError) -> u64 {
+    if e == wa_signal.SignalError.MissingKey { return 1 }
+    if e == wa_signal.SignalError.InvalidKey { return 2 }
+    if e == wa_signal.SignalError.FutureMessage { return 6 }
+    if e == wa_signal.SignalError.Authentication { return 7 }
+    if e == wa_signal.SignalError.IdentityChanged { return 0 }
+    4
+}

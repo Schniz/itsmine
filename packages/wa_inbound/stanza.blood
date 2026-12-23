@@ -1,0 +1,198 @@
+/// Reads one `<message>` stanza: its attributes, its payloads, who it is in and who wrote it.
+///
+/// The rules follow Baileys' `decodeMessageNode` and `extractAddressingContext`.
+namespace wa_inbound;
+
+/// Most payloads (`<enc>` and `<plaintext>` children) one stanza may carry.
+priv const MAX_PAYLOADS: u64 = 8
+
+/// Largest retry count read from an `<enc>` attribute. Larger values are clamped.
+priv const MAX_COUNT: u64 = 255
+
+/// One payload: an `<enc>` (its `type` is the kind) or a `<plaintext>` (its kind is `plaintext`).
+priv struct Payload {
+    kind: str,
+    count: u64,
+    body: Vec<u8>,
+}
+
+/// The value of attribute `key`, or "" when the node does not carry it.
+priv fn attr_or(node: wa_binary.Node, key: str) -> str {
+    match node.attr(key) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+}
+
+/// The value of attribute `key`. Fails when the stanza lacks it or leaves it empty, because such a stanza cannot
+/// be acked: an empty `id` would reach the events with no message id, and be skipped there.
+priv fn required(node: wa_binary.Node, key: str) -> str fails { InboundError } {
+    match node.attr(key) {
+        .Some(v) => {
+            if v.len() == 0 {
+                fail InboundError { message: "message stanza has an empty ${key} attribute" }
+            }
+            v.to_owned()
+        },
+        .None => fail InboundError { message: "message stanza has no ${key} attribute" },
+    }
+}
+
+/// Longest JID or address text a stanza may carry, in bytes. Real JIDs are a few dozen bytes. The store refuses ids
+/// over its own limit, and a refused store call means the stanza is never acked, so the server would redeliver it
+/// forever. A longer text is refused here with a 500 ack instead.
+priv const MAX_JID_BYTES: u64 = 256
+
+/// Whether a JID-valued attribute of the stanza is longer than `MAX_JID_BYTES`.
+priv fn has_long_jid(node: wa_binary.Node) -> bool {
+    let keys: Vec<str> = ["from", "participant", "recipient", "sender_pn", "sender_lid", "participant_pn", "participant_lid", "peer_recipient_pn", "peer_recipient_lid"]
+    for key in keys {
+        if attr_or(node, key).len() > MAX_JID_BYTES { return true }
+    }
+    false
+}
+
+/// A JID from its text. `.None` for an empty or unparsable text.
+priv fn jid_of(text: str) -> Option<wa_binary.Jid> {
+    if text.len() == 0 { return .None }
+    wa_binary.Jid.parse(text)
+}
+
+/// A retry count from an attribute: decimal and clamped to `MAX_COUNT`. Anything else is 0.
+priv fn count_of(text: str) -> u64 {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    match move parsed {
+        .Some(v) => {
+            if v > MAX_COUNT { return MAX_COUNT }
+            v
+        },
+        .None => 0,
+    }
+}
+
+/// The kind of a payload. An `<enc>` is named by its `type`, a `<plaintext>` by its tag.
+priv fn kind_of(c: wa_binary.Node) -> str {
+    if c.tag == "plaintext" { return "plaintext" }
+    attr_or(c, "type")
+}
+
+/// The payloads of `node`, in stanza order. `.None` when there are more than `MAX_PAYLOADS`, or when a
+/// payload carries no bytes: such a stanza cannot be decrypted, and a retry cannot fix it.
+priv fn payloads_of(node: wa_binary.Node) -> Option<Vec<Payload>> {
+    let out: Vec<Payload> = []
+    for i in 0u64..node.child_count() {
+        let .Some(c) = node.child_at(i) else { continue }
+        if c.tag != "enc" && c.tag != "plaintext" { continue }
+        if out.len() >= MAX_PAYLOADS { return .None }
+        if c.content is wa_binary.Content.Bytes(b) {
+            out.push(Payload { kind: kind_of(c), count: count_of(attr_or(c, "count")), body: b.clone() })
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Who a stanza is in, and who wrote it.
+priv struct Route {
+    /// The conversation: the group, the status list, the newsletter, or the other party of a one-to-one chat.
+    chat: wa_binary.Jid,
+    /// The writer: the participant in a group, the sender in a one-to-one chat.
+    author: wa_binary.Jid,
+    from_me: bool,
+}
+
+/// The route of a stanza. `.None` when it cannot be routed: a group or broadcast stanza with no participant,
+/// a one-to-one stanza with a recipient that is not from this account, or a server this package does not handle.
+priv fn route_of(move from: wa_binary.Jid, move participant: Option<wa_binary.Jid>, move recipient: Option<wa_binary.Jid>, me_pn: wa_binary.Jid, me_lid: Option<wa_binary.Jid>) -> Option<Route> {
+    if is_user(from) {
+        let mine: bool = is_own(from, me_pn, me_lid)
+        return match move recipient {
+            .Some(r) => {
+                if !mine { return .None }
+                .Some(Route { chat: r, author: from, from_me: true })
+            },
+            .None => .Some(Route { chat: from.clone(), author: from, from_me: mine }),
+        }
+    }
+    if from.server == wa_binary.Server.Group || from.server == wa_binary.Server.Broadcast {
+        return match move participant {
+            .Some(p) => {
+                let mine: bool = is_own(p, me_pn, me_lid)
+                .Some(Route { chat: from, author: p, from_me: mine })
+            },
+            .None => .None,
+        }
+    }
+    if from.server == wa_binary.Server.Newsletter {
+        let mine: bool = is_own(from, me_pn, me_lid)
+        return .Some(Route { chat: from.clone(), author: from, from_me: mine })
+    }
+    .None
+}
+
+/// The alternative form of the author, as the stanza gives it: the phone number of a LID author, or the LID of a
+/// phone-number author. "" when the stanza gives none.
+priv fn alt_attr(node: wa_binary.Node, lid_mode: bool) -> str {
+    let has_recipient: bool = attr_or(node, "recipient").len() > 0
+    if lid_mode {
+        let a: str = attr_or(node, "participant_pn")
+        if a.len() > 0 { return a }
+        let b: str = attr_or(node, "sender_pn")
+        if b.len() > 0 { return b }
+        if !has_recipient { return attr_or(node, "peer_recipient_pn") }
+        return ""
+    }
+    let a: str = attr_or(node, "participant_lid")
+    if a.len() > 0 { return a }
+    let b: str = attr_or(node, "sender_lid")
+    if b.len() > 0 { return b }
+    if !has_recipient { return attr_or(node, "peer_recipient_lid") }
+    ""
+}
+
+/// The LID mapping that this stanza proves for its author, when the stanza names the other form of the author.
+/// Only a phone-number and a LID pair with each other. Baileys stores such a pair before it decrypts, so the
+/// caller commits it even when decryption fails.
+priv fn mappings_of(node: wa_binary.Node, author: wa_binary.Jid) -> Vec<wa_store.LidMapping> {
+    let out: Vec<wa_store.LidMapping> = []
+    let mode: str = attr_or(node, "addressing_mode")
+    let lid_mode: bool = if mode.len() > 0 { mode == "lid" } else { author.server == wa_binary.Server.Lid }
+    let alt: Option<wa_binary.Jid> = jid_of(alt_attr(node, lid_mode))
+    if alt is .Some(a) {
+        if author.server == wa_binary.Server.Pn && a.server == wa_binary.Server.Lid {
+            out.push(wa_store.LidMapping { pn: account_text(author.user, wa_binary.Server.Pn), lid: account_text(a.user, wa_binary.Server.Lid) })
+        }
+        if author.server == wa_binary.Server.Lid && a.server == wa_binary.Server.Pn {
+            out.push(wa_store.LidMapping { pn: account_text(a.user, wa_binary.Server.Pn), lid: account_text(author.user, wa_binary.Server.Lid) })
+        }
+    }
+    out
+}
+
+/// The Signal address that a pairwise session of `author` uses, and the other form to migrate a session from.
+/// A phone number with a known LID uses the LID address, the device kept, as Baileys' `getDecryptionJid` does.
+priv fn addresses_of(author: wa_binary.Jid, rows: Vec<wa_store.LidMapping>) -> (str, Option<str>) {
+    if author.server == wa_binary.Server.Pn {
+        let want: str = account_text(author.user, wa_binary.Server.Pn)
+        for r in rows {
+            if r.pn == want {
+                if jid_of(r.lid) is .Some(l) {
+                    return (address_of(on_lid(author, l.user)), .Some(address_of(author)))
+                }
+            }
+        }
+        return (address_of(author), .None)
+    }
+    if author.server == wa_binary.Server.Lid {
+        let want: str = account_text(author.user, wa_binary.Server.Lid)
+        for r in rows {
+            if r.lid == want {
+                if jid_of(r.pn) is .Some(p) {
+                    return (address_of(author), .Some(address_of(on_pn(author, p.user))))
+                }
+            }
+        }
+    }
+    (address_of(author), .None)
+}
