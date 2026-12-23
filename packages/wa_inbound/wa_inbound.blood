@@ -55,6 +55,9 @@ pub fn handle_message(node: wa_binary.Node, me: Me, fresh: Fresh) -> Outcome nee
     if node.tag != "message" && node.tag != "status" {
         return ack_only(node, me_id, 489)
     }
+    if has_long_jid(node) {
+        return ack_only(node, me_id, 500)
+    }
     let participant_attr: str = attr_or(node, "participant")
     let recipient_attr: str = attr_or(node, "recipient")
     let participant: Option<wa_binary.Jid> = jid_of(participant_attr)

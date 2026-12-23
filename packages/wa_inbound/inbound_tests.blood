@@ -136,6 +136,27 @@ priv fn it_fresh() -> Fresh {
     Fresh { random: it_pattern(512u64, 90u8) }
 }
 
+/// A JID whose user part is `n` bytes long: far past any real JID, and past the store's id limit.
+priv fn it_long_jid(n: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16)
+    for i in 0u64..n {
+        out.push_byte(97)
+    }
+    out.push_str("@s.whatsapp.net")
+    out.into_str_lossy()
+}
+
+/// Whether `handle_message` refuses `stanza` with an `InboundError`.
+priv fn it_refused(stanza: wa_binary.Node) -> bool needs { wa_store.Store } {
+    let refused: bool = try {
+        let _out: Outcome = handle_message(stanza, it_me(), it_fresh())?
+        false
+    } catch {
+        InboundError { .. } => true,
+    }
+    refused
+}
+
 priv fn it_attr(key: str, value: str) -> wa_binary.Attr {
     wa_binary.Attr { key: key.clone(), value: value.clone() }
 }
@@ -535,19 +556,17 @@ priv fn check_unsupported_stanzas_are_acked_with_their_code() needs { wa_store.S
         nine.push(it_enc("msg", 0u64, it_hex(IT_MSG_11)))
     }
     assert it_ack_only(handle_message(it_dm("X5", IT_ALICE, "1766500052", nine), it_me(), it_fresh())?) == "487"
+    // A JID past the store's id limit would make the store refuse the stanza forever, so it is acked with 500.
+    assert it_ack_only(handle_message(it_dm("X6", it_long_jid(300u64), "1766500053", [it_enc("msg", 0u64, it_hex(IT_MSG_11))]), it_me(), it_fresh())?) == "500"
 }
 
-/// A stanza without an `id` cannot be acked, so it fails and the server redelivers it.
+/// A stanza with no `id`, or an empty one, cannot be acked, so it fails and the server redelivers it.
 priv fn check_stanza_without_id_is_an_error() needs { wa_store.Store } fails { wa_store.StoreError } {
     it_pair()?
-    let stanza: wa_binary.Node = it_node("message", [it_attr("from", IT_ALICE)], [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))])
-    let refused: bool = try {
-        let _out: Outcome = handle_message(stanza, it_me(), it_fresh())?
-        false
-    } catch {
-        InboundError { .. } => true,
-    }
-    assert refused
+    let missing: wa_binary.Node = it_node("message", [it_attr("from", IT_ALICE)], [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))])
+    let empty: wa_binary.Node = it_node("message", [it_attr("id", ""), it_attr("from", IT_ALICE)], [it_enc("pkmsg", 0u64, it_hex(IT_PKMSG_1))])
+    assert it_refused(missing)
+    assert it_refused(empty)
 }
 
 /// Before pairing there are no keys, so the stanza fails. Nothing is acked.
@@ -727,7 +746,7 @@ test "unsupported stanzas are acked with the code that says why" {
     }
 }
 
-test "a stanza without an id is refused with InboundError" {
+test "a stanza with no id, or an empty one, is refused with InboundError" {
     provide { wa_store.Store.Memory } {
         check_stanza_without_id_is_an_error()?
     }

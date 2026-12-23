@@ -24,12 +24,32 @@ priv fn attr_or(node: wa_binary.Node, key: str) -> str {
     }
 }
 
-/// The value of attribute `key`. Fails when the stanza lacks it, because such a stanza cannot be acked.
+/// The value of attribute `key`. Fails when the stanza lacks it or leaves it empty, because such a stanza cannot
+/// be acked: an empty `id` would reach the events with no message id, and be skipped there.
 priv fn required(node: wa_binary.Node, key: str) -> str fails { InboundError } {
     match node.attr(key) {
-        .Some(v) => v.to_owned(),
+        .Some(v) => {
+            if v.len() == 0 {
+                fail InboundError { message: "message stanza has an empty ${key} attribute" }
+            }
+            v.to_owned()
+        },
         .None => fail InboundError { message: "message stanza has no ${key} attribute" },
     }
+}
+
+/// Longest JID or address text a stanza may carry, in bytes. Real JIDs are a few dozen bytes. The store refuses ids
+/// over its own limit, and a refused store call means the stanza is never acked, so the server would redeliver it
+/// forever. A longer text is refused here with a 500 ack instead.
+priv const MAX_JID_BYTES: u64 = 256
+
+/// Whether a JID-valued attribute of the stanza is longer than `MAX_JID_BYTES`.
+priv fn has_long_jid(node: wa_binary.Node) -> bool {
+    let keys: Vec<str> = ["from", "participant", "recipient", "sender_pn", "sender_lid", "participant_pn", "participant_lid", "peer_recipient_pn", "peer_recipient_lid"]
+    for key in keys {
+        if attr_or(node, key).len() > MAX_JID_BYTES { return true }
+    }
+    false
 }
 
 /// A JID from its text. `.None` for an empty or unparsable text.
