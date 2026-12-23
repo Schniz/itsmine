@@ -1,1 +1,49 @@
+/// SQLite archive of connector events. `Writer` appends events to one file, `Reader` serves
+/// several files through `connector.Catalog`. Every database access goes through `sql` with bound
+/// parameters; user text never becomes SQL text.
 namespace archive;
+
+/// One archive the reader serves: the source name callers use and the database file.
+pub struct Source {
+    pub name: str,
+    pub path: str,
+}
+
+/// How every archive file is opened. `trusted` skips SQLite's admission walk over the whole file,
+/// which costs time proportional to the file size. Without it, every append and every read would
+/// pay that cost, and a 100k-message append took 25 s instead of 3.6 s in release. Only files this
+/// package writes are opened, so the walk buys nothing here. Never point a source at a file from
+/// somewhere else.
+priv fn open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions { trusted: true }
+}
+
+/// Opens the file at `path` (creating it), and applies the migrations once.
+priv fn migrate_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, open_options()) } {
+        let steps = migrations()
+        let _ = sql.migrate(steps.view_of())?
+    }
+}
+
+/// Page size of every listing: at least 1 and at most 500.
+priv fn clamp_limit(limit: u64) -> u64 {
+    if limit < 1 { 1 } else if limit > 500 { 500 } else { limit }
+}
+
+/// Pattern for a case-insensitive substring match. `%`, `_` and `\` in `text` match themselves,
+/// because the query declares `ESCAPE '\'`.
+priv fn contains_pattern(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    "%${escaped}%"
+}
+
+/// The path of the source called `name`, or `CatalogError` for a name nobody configured.
+priv fn source_path(entries: [Source], name: str) -> str fails { connector.CatalogError } {
+    for entry in entries {
+        if entry.name == name {
+            return entry.path.clone()
+        }
+    }
+    fail connector.CatalogError { message: "unknown source: ${name}" }
+}
