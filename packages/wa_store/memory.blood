@@ -1,0 +1,215 @@
+/// `Store.Memory`: the device state in process memory, for tests that do not need a file. It applies
+/// the same rules as `Store.Sqlite`. `store_tests.blood` runs each case against both.
+namespace wa_store;
+
+/// Everything `Store.Memory` holds. One field per table of the SQLite file.
+priv struct MemState {
+    credentials: Option<Credentials>,
+    pinned: Option<str>,
+    sessions: Map<str, Vec<u8>>,
+    identities: Map<str, Vec<u8>>,
+    sender_keys: Map<SenderKeyId, Vec<u8>>,
+    prekeys: Map<u32, PreKey>,
+    lid_by_pn: Map<str, str>,
+    pn_by_lid: Map<str, str>,
+    app_state_keys: Map<Vec<u8>, Vec<u8>>,
+    history: Set<str>,
+}
+
+priv fn empty_state() -> MemState {
+    MemState {
+        credentials: .None,
+        pinned: .None,
+        sessions: Map.new<str, Vec<u8>>(),
+        identities: Map.new<str, Vec<u8>>(),
+        sender_keys: Map.new<SenderKeyId, Vec<u8>>(),
+        prekeys: Map.new<u32, PreKey>(),
+        lid_by_pn: Map.new<str, str>(),
+        pn_by_lid: Map.new<str, str>(),
+        app_state_keys: Map.new<Vec<u8>, Vec<u8>>(),
+        history: Set.new<str>(),
+    }
+}
+
+/// Reads everything `request` names from `st`. Same rows as the SQLite lookup.
+priv fn found_in(st: MemState, request: Lookup) -> Found {
+    let sessions: Vec<AddressRecord> = []
+    let identities: Vec<AddressRecord> = []
+    for address in request.addresses {
+        match st.sessions.lookup(address.clone()) {
+            Option.Some(data) => sessions.push(AddressRecord { address: address.clone(), data: data }),
+            Option.None => (),
+        }
+        match st.identities.lookup(address.clone()) {
+            Option.Some(data) => identities.push(AddressRecord { address: address.clone(), data: data }),
+            Option.None => (),
+        }
+    }
+    let sender_keys: Vec<SenderKey> = []
+    for key in request.sender_keys {
+        match st.sender_keys.lookup(key.clone()) {
+            Option.Some(data) => sender_keys.push(SenderKey { key: key.clone(), data: data }),
+            Option.None => (),
+        }
+    }
+    let prekeys: Vec<PreKey> = []
+    for id in request.prekey_ids {
+        match st.prekeys.lookup(id) {
+            Option.Some(p) => prekeys.push(p),
+            Option.None => (),
+        }
+    }
+    let lid_mappings: Vec<LidMapping> = []
+    let seen: Set<str> = Set.new<str>()
+    for pn in request.phone_numbers {
+        match st.lid_by_pn.lookup(pn.clone()) {
+            Option.Some(lid) => {
+                let _ = seen.insert(pn.clone())
+                lid_mappings.push(LidMapping { pn: pn.clone(), lid: lid })
+            },
+            Option.None => (),
+        }
+    }
+    for lid in request.lids {
+        match st.pn_by_lid.lookup(lid.clone()) {
+            Option.Some(pn) => {
+                if !seen.contains(pn) {
+                    let _ = seen.insert(pn.clone())
+                    lid_mappings.push(LidMapping { pn: pn, lid: lid.clone() })
+                }
+            },
+            Option.None => (),
+        }
+    }
+    let app_state_keys: Vec<AppStateKey> = []
+    for key_id in request.app_state_key_ids {
+        match st.app_state_keys.lookup(key_id.clone()) {
+            Option.Some(data) => app_state_keys.push(AppStateKey { key_id: key_id.clone(), data: data }),
+            Option.None => (),
+        }
+    }
+    let history_markers: Vec<str> = []
+    for marker in request.history_markers {
+        if st.history.contains(marker) {
+            history_markers.push(marker.clone())
+        }
+    }
+    Found {
+        sessions: sessions,
+        identities: identities,
+        sender_keys: sender_keys,
+        prekeys: prekeys,
+        lid_mappings: lid_mappings,
+        app_state_keys: app_state_keys,
+        history_markers: history_markers,
+    }
+}
+
+/// Applies `changes` to `st`. The only step that can fail is the pin check, and it runs before any
+/// field changes, so a refused commit leaves `st` as it was.
+priv fn apply_commit(mut st: MemState, changes: Commit) -> () fails { StoreError } {
+    match changes.credentials {
+        Option.Some(c) => {
+            st.pinned = pin_after(st.pinned.clone(), c.own_jid)?
+            st.credentials = Option.Some(c.clone())
+        },
+        Option.None => (),
+    }
+    for address in changes.removed_sessions {
+        let _ = st.sessions.remove(address)
+    }
+    for s in changes.sessions {
+        let _ = st.sessions.insert(s.address.clone(), s.data.clone())
+    }
+    for i in changes.identities {
+        let _ = st.identities.insert(i.address.clone(), i.data.clone())
+    }
+    for key in changes.removed_sender_keys {
+        let _ = st.sender_keys.remove(key)
+    }
+    for k in changes.sender_keys {
+        let _ = st.sender_keys.insert(k.key.clone(), k.data.clone())
+    }
+    for id in changes.removed_prekey_ids {
+        let _ = st.prekeys.remove(id)
+    }
+    for p in changes.prekeys {
+        let _ = st.prekeys.insert(p.id, p.clone())
+    }
+    for m in changes.lid_mappings {
+        // Same rule as the SQLite rows: another phone number that held this LID loses it.
+        match st.pn_by_lid.lookup(m.lid.clone()) {
+            Option.Some(other) => {
+                if other != m.pn {
+                    let _ = st.lid_by_pn.remove(other)
+                }
+            },
+            Option.None => (),
+        }
+        match st.lid_by_pn.lookup(m.pn.clone()) {
+            Option.Some(old_lid) => {
+                let _ = st.pn_by_lid.remove(old_lid)
+            },
+            Option.None => (),
+        }
+        let _ = st.lid_by_pn.insert(m.pn.clone(), m.lid.clone())
+        let _ = st.pn_by_lid.insert(m.lid.clone(), m.pn.clone())
+    }
+    for k in changes.app_state_keys {
+        let _ = st.app_state_keys.insert(k.key_id.clone(), k.data.clone())
+    }
+    for marker in changes.history_markers {
+        let _ = st.history.insert(marker.clone())
+    }
+}
+
+/// Clears everything but the pin, which `MemState.pinned` keeps.
+priv fn clear_device_state(mut st: MemState) -> () {
+    st.credentials = .None
+    st.sessions = Map.new<str, Vec<u8>>()
+    st.identities = Map.new<str, Vec<u8>>()
+    st.sender_keys = Map.new<SenderKeyId, Vec<u8>>()
+    st.prekeys = Map.new<u32, PreKey>()
+    st.lid_by_pn = Map.new<str, str>()
+    st.pn_by_lid = Map.new<str, str>()
+    st.app_state_keys = Map.new<Vec<u8>, Vec<u8>>()
+    st.history = Set.new<str>()
+}
+
+/// `Store` in process memory. Each provide starts empty. Its state lives in a shared mutex, and
+/// every call holds the lock for its whole body.
+pub layer Store.Memory: Store {
+    let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex<MemState>(empty_state())
+
+    fn credentials() -> Option<Credentials> {
+        std.sync.Shared.with_mutex<MemState, Option<Credentials>>(state, |mut st: MemState| {
+            st.credentials.clone()
+        })
+    }
+
+    fn pinned_account() -> Option<str> {
+        std.sync.Shared.with_mutex<MemState, Option<str>>(state, |mut st: MemState| {
+            st.pinned.clone()
+        })
+    }
+
+    fn lookup(request: Lookup) -> Found fails { StoreError } {
+        check_lookup(request)?
+        std.sync.Shared.with_mutex<MemState, Found>(state, |mut st: MemState| {
+            found_in(st, request)
+        })
+    }
+
+    fn commit(changes: Commit) fails { StoreError } {
+        check_commit(changes)?
+        std.sync.Shared.with_mutex<MemState, ()>(state, |mut st: MemState| {
+            apply_commit(mut st, changes)?
+        })
+    }
+
+    fn reset_after_logout() {
+        std.sync.Shared.with_mutex<MemState, ()>(state, |mut st: MemState| {
+            clear_device_state(mut st)
+        })
+    }
+}

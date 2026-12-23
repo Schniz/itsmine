@@ -1,0 +1,108 @@
+/// Cost per call on a device file, and on memory for comparison. Runs only when `WA_STORE_BENCH` is
+/// set, because each loop opens the file hundreds of times:
+/// `WA_STORE_BENCH=1 blood test packages/wa_store --release -k cost --show-output`.
+namespace wa_store;
+
+/// Microseconds per call, from a window that started at `started_ns` and ran `n` calls.
+priv fn us_per_call(started_ns: u64, n: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - started_ns) / 1_000 / n
+}
+
+/// `n` distinct addresses, `user<i>@s.whatsapp.net:1`.
+priv fn addresses(n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..n {
+        out.push("user${i}@s.whatsapp.net:1")
+    }
+    out
+}
+
+/// Measures one kind of store. Each line of output is microseconds per call.
+priv fn measure(label: str, path: str) -> () needs { Store, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { StoreError } {
+    Store.commit(pairing("111:1@s.whatsapp.net"))?
+
+    let started: u64 = std.sys.Clock.now()
+    for i in 0u64..200u64 {
+        let _ = Store.credentials()?
+    }
+    std.sys.Stdio.eprintln("${label}: credentials, 1 read: ${us_per_call(started, 200u64)} us")
+
+    let started0: u64 = std.sys.Clock.now()
+    for i in 0u64..200u64 {
+        ensure_side_files(path)?
+    }
+    std.sys.Stdio.eprintln("${label}: side files only (2 chmod opens): ${us_per_call(started0, 200u64)} us")
+
+    let started2: u64 = std.sys.Clock.now()
+    for i in 0u64..200u64 {
+        let _ = Store.lookup(Lookup { addresses: ["user1@s.whatsapp.net:1"] })?
+    }
+    std.sys.Stdio.eprintln("${label}: lookup, 1 address: ${us_per_call(started2, 200u64)} us")
+
+    let batch: Vec<str> = addresses(100u64)
+    Store.commit(Commit {
+        sessions: session_batch(100u64),
+    })?
+    let started3: u64 = std.sys.Clock.now()
+    for i in 0u64..200u64 {
+        let _ = Store.lookup(Lookup { addresses: batch.clone() })?
+    }
+    std.sys.Stdio.eprintln("${label}: lookup, 100 addresses: ${us_per_call(started3, 200u64)} us")
+
+    let keys: Vec<SenderKeyId> = []
+    let sender_keys: Vec<SenderKey> = []
+    for i in 0u64..100u64 {
+        let id: SenderKeyId = SenderKeyId { group_id: "g@g.us", sender_id: "user${i}@s.whatsapp.net:1" }
+        keys.push(id.clone())
+        sender_keys.push(SenderKey { key: id, data: bytes_of(40u64, 4u8) })
+    }
+    Store.commit(Commit { sender_keys: sender_keys })?
+    let started6: u64 = std.sys.Clock.now()
+    for i in 0u64..200u64 {
+        let _ = Store.lookup(Lookup { sender_keys: keys.clone() })?
+    }
+    std.sys.Stdio.eprintln("${label}: lookup, 100 sender keys: ${us_per_call(started6, 200u64)} us")
+
+    let started4: u64 = std.sys.Clock.now()
+    for i in 0u64..50u64 {
+        Store.commit(Commit {
+            sessions: [session("user${i}@s.whatsapp.net:1", 7u8)],
+            history_markers: ["marker-${i}"],
+        })?
+    }
+    std.sys.Stdio.eprintln("${label}: commit, 1 session: ${us_per_call(started4, 50u64)} us")
+
+    let started5: u64 = std.sys.Clock.now()
+    for i in 0u64..20u64 {
+        Store.commit(Commit {
+            sessions: session_batch(100u64),
+        })?
+    }
+    std.sys.Stdio.eprintln("${label}: commit, 100 sessions: ${us_per_call(started5, 20u64)} us")
+}
+
+/// `n` sessions, `user<i>@s.whatsapp.net:1`.
+priv fn session_batch(n: u64) -> Vec<AddressRecord> {
+    let out: Vec<AddressRecord> = []
+    for i in 0u64..n {
+        out.push(AddressRecord { address: "user${i}@s.whatsapp.net:1", data: bytes_of(200u64, 3u8) })
+    }
+    out
+}
+
+test "cost per call (WA_STORE_BENCH=1)" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("WA_STORE_BENCH") is .None {
+            return ()
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-bench")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Memory } {
+            measure("memory", path)?
+        }
+        provide { Store.Sqlite(path) } {
+            measure("sqlite", path)?
+        }
+    }
+}

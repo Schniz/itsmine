@@ -1,1 +1,328 @@
+/// Persistent state of one linked WhatsApp device: credentials, Signal state, app state keys and
+/// history markers. `Store` is the contract. `Store.Sqlite` keeps it in one file. `Store.Memory`
+/// keeps it in process, for tests. Both apply the same rules, and `store_tests.blood` runs every
+/// case against each.
+///
+/// Signal records (sessions, identities, sender keys, the account identity) are opaque bytes here.
+/// This package checks their lengths and never decodes them. Callers build every address and JID as
+/// a string; this package compares them byte for byte.
 namespace wa_store;
+
+/// Largest opaque record or key blob, in bytes.
+pub const MAX_RECORD_BYTES: u64 = 1_048_576
+
+/// Longest id (address, JID, group, marker), in bytes.
+pub const MAX_ID_BYTES: u64 = 512
+
+/// Most items one `Lookup` or `Commit` may hold in each list. A lookup binds at most two parameters
+/// per item, so one statement stays far below SQLite's bound-parameter limit. Larger work goes in
+/// several calls.
+pub const MAX_BATCH: u64 = 1_000
+
+/// Why a call failed. No variant carries key material, an account number or a path.
+@derive(Eq, Show)
+pub enum StoreError {
+    /// The file is pinned to another account. Nothing was written.
+    AccountMismatch,
+    /// An input broke a rule. `what` names the rule, never the value.
+    Invalid { what: str },
+    /// SQLite or the file system failed during `step`. `step` names the call, never the cause.
+    Storage { step: str },
+}
+
+/// Keys and identifiers of one linked device. Private fields are secrets. The type has no `Show`,
+/// so a failing assert prints `<value not shown>` instead of the keys.
+@derive(Eq)
+pub struct Credentials {
+    /// Curve25519 noise key pair, 32 bytes each.
+    pub noise_public: Vec<u8>,
+    pub noise_private: Vec<u8>,
+    /// Curve25519 identity key pair, 32 bytes each.
+    pub identity_public: Vec<u8>,
+    pub identity_private: Vec<u8>,
+    /// Signed pre-key: its ID, key pair (32 bytes each) and signature (64 bytes).
+    pub signed_prekey_id: u32,
+    pub signed_prekey_public: Vec<u8>,
+    pub signed_prekey_private: Vec<u8>,
+    pub signed_prekey_signature: Vec<u8>,
+    pub registration_id: u32,
+    /// 32 random bytes that prove which phone links the device.
+    pub adv_secret: Vec<u8>,
+    /// ID the next one-time pre-key gets, and the first one not yet uploaded to the server.
+    pub next_prekey_id: u32,
+    pub first_unuploaded_prekey_id: u32,
+    /// Client platform, for example `android`. Empty when unknown.
+    pub platform: str,
+    /// Signed device identity from the phone, protobuf-encoded by the caller. Empty before pairing.
+    pub account_identity: Vec<u8>,
+    /// Routing blob for the server. Empty when absent.
+    pub routing_info: Vec<u8>,
+    /// Own JID and LID. Empty before pairing. The user part of `own_jid` pins the file to an account.
+    pub own_jid: str,
+    pub own_lid: str,
+}
+
+/// One-time pre-key pair. The private key is a secret.
+@derive(Eq)
+pub struct PreKey {
+    pub id: u32,
+    pub public_key: Vec<u8>,
+    pub private_key: Vec<u8>,
+}
+
+/// One opaque Signal record (a session or an identity key) for one address. The caller builds the
+/// address string, for example `user@server:device`.
+@derive(Eq)
+pub struct AddressRecord {
+    pub address: str,
+    pub data: Vec<u8>,
+}
+
+/// The key of one sender key: the group and the sender inside it.
+@derive(Eq, Hash, Show)
+pub struct SenderKeyId {
+    pub group_id: str,
+    pub sender_id: str,
+}
+
+/// One opaque sender key record.
+@derive(Eq)
+pub struct SenderKey {
+    pub key: SenderKeyId,
+    pub data: Vec<u8>,
+}
+
+/// Phone-number JID and the LID of the same account. Both are stored as given.
+@derive(Eq, Show)
+pub struct LidMapping {
+    pub pn: str,
+    pub lid: str,
+}
+
+/// One app state sync key. The data is a secret.
+@derive(Eq)
+pub struct AppStateKey {
+    pub key_id: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+/// What one `Store.lookup` reads. Every list is optional and may be empty.
+pub struct Lookup {
+    /// Sessions and identities of these addresses.
+    pub addresses: Vec<str> = [],
+    /// Sender keys of these (group, sender) pairs.
+    pub sender_keys: Vec<SenderKeyId> = [],
+    /// One-time pre-keys with these IDs.
+    pub prekey_ids: Vec<u32> = [],
+    /// LID rows of these phone-number JIDs, and phone-number rows of these LIDs.
+    pub phone_numbers: Vec<str> = [],
+    pub lids: Vec<str> = [],
+    /// App state keys with these IDs.
+    pub app_state_key_ids: Vec<Vec<u8>> = [],
+    /// History markers from this list that were stored.
+    pub history_markers: Vec<str> = [],
+}
+
+/// What one `Store.lookup` found. A list holds only the rows that exist.
+pub struct Found {
+    pub sessions: Vec<AddressRecord> = [],
+    pub identities: Vec<AddressRecord> = [],
+    pub sender_keys: Vec<SenderKey> = [],
+    pub prekeys: Vec<PreKey> = [],
+    /// Each row once, when its phone number or its LID was asked for.
+    pub lid_mappings: Vec<LidMapping> = [],
+    pub app_state_keys: Vec<AppStateKey> = [],
+    pub history_markers: Vec<str> = [],
+}
+
+/// Changes applied by one `Store.commit`, all in one transaction. A key that is both removed and
+/// put ends up put: removals run first, then puts.
+pub struct Commit {
+    /// Replaces the credentials. Its `own_jid` pins or checks the file's account.
+    pub credentials: Option<Credentials> = .None,
+    pub sessions: Vec<AddressRecord> = [],
+    pub removed_sessions: Vec<str> = [],
+    pub identities: Vec<AddressRecord> = [],
+    pub sender_keys: Vec<SenderKey> = [],
+    pub removed_sender_keys: Vec<SenderKeyId> = [],
+    pub prekeys: Vec<PreKey> = [],
+    pub removed_prekey_ids: Vec<u32> = [],
+    /// Each mapping replaces any earlier mapping of its phone number, and of its LID.
+    pub lid_mappings: Vec<LidMapping> = [],
+    pub app_state_keys: Vec<AppStateKey> = [],
+    pub history_markers: Vec<str> = [],
+}
+
+/// Persistent state of one linked device. A call reads or changes one consistent state.
+pub service Store {
+    /// The stored credentials, or `.None` before the first save.
+    fn credentials() -> Option<Credentials> fails { StoreError }
+    /// The account this file is pinned to, or `.None` before the first pairing.
+    fn pinned_account() -> Option<str> fails { StoreError }
+    /// Reads every record `request` names. One call opens the file once, however many keys it lists.
+    fn lookup(request: Lookup) -> Found fails { StoreError }
+    /// Applies `changes` in one transaction and returns once it is durable. The caller may
+    /// acknowledge a message only after this returns. Fails with `AccountMismatch` before writing
+    /// anything when `changes` carries credentials of another account.
+    fn commit(changes: Commit) fails { StoreError }
+    /// Deletes the credentials and all Signal state, app state keys and history markers. Keeps the
+    /// account pin, so this file can pair again only with the same account.
+    fn reset_after_logout() fails { StoreError }
+}
+
+/// The account a JID belongs to: its user part, without the device (`:7`) and the server (`@...`).
+priv fn account_of(jid: str) -> str {
+    let user_and_device: Vec<str> = jid.split("@")
+    let user: Vec<str> = user_and_device[0].split(":")
+    user[0].clone()
+}
+
+/// The pin after a write that carries `own_jid`. An empty `own_jid` leaves the pin alone. Fails with
+/// `AccountMismatch` when the pin names another account. Does not write: the caller stores the result.
+priv fn pin_after(move pinned: Option<str>, own_jid: str) -> Option<str> fails { StoreError } {
+    if own_jid.len() == 0 {
+        return pinned
+    }
+    let account: str = account_of(own_jid)
+    match move pinned {
+        Option.Some(p) => {
+            if p != account {
+                fail StoreError.AccountMismatch
+            }
+            Option.Some(p)
+        },
+        Option.None => Option.Some(account),
+    }
+}
+
+/// Fails `Invalid` when `id` is empty or too long.
+priv fn check_id(what: str, id: str) -> () fails { StoreError } {
+    if id.len() == 0 || id.len() > MAX_ID_BYTES {
+        fail StoreError.Invalid { what: what.clone() }
+    }
+}
+
+/// Fails `Invalid` when `id` is longer than `MAX_ID_BYTES`. Empty is allowed.
+priv fn check_optional_id(what: str, id: str) -> () fails { StoreError } {
+    if id.len() > MAX_ID_BYTES {
+        fail StoreError.Invalid { what: what.clone() }
+    }
+}
+
+/// Fails `Invalid` when `data` is empty or longer than `MAX_RECORD_BYTES`.
+priv fn check_record(what: str, data: [u8]) -> () fails { StoreError } {
+    if data.len() == 0 || data.len() > MAX_RECORD_BYTES {
+        fail StoreError.Invalid { what: what.clone() }
+    }
+}
+
+/// Fails `Invalid` when `data` is longer than `MAX_RECORD_BYTES`. Empty is allowed.
+priv fn check_optional_blob(what: str, data: [u8]) -> () fails { StoreError } {
+    if data.len() > MAX_RECORD_BYTES {
+        fail StoreError.Invalid { what: what.clone() }
+    }
+}
+
+/// Fails `Invalid` unless `data` is exactly `want` bytes.
+priv fn check_exact(what: str, data: [u8], want: u64) -> () fails { StoreError } {
+    if data.len() != want {
+        fail StoreError.Invalid { what: what.clone() }
+    }
+}
+
+/// Fails `Invalid` when a list holds more than `MAX_BATCH` items.
+priv fn check_batch(what: str, n: u64) -> () fails { StoreError } {
+    if n > MAX_BATCH {
+        fail StoreError.Invalid { what: what.clone() }
+    }
+}
+
+/// Checks every id in `ids`.
+priv fn check_ids(what: str, ids: [str]) -> () fails { StoreError } {
+    check_batch(what, ids.len())?
+    for id in ids {
+        check_id(what, id)?
+    }
+}
+
+/// Checks a lookup before any layer opens a file.
+priv fn check_lookup(request: Lookup) -> () fails { StoreError } {
+    check_ids("addresses", request.addresses)?
+    check_batch("sender keys", request.sender_keys.len())?
+    for key in request.sender_keys {
+        check_id("sender key group", key.group_id)?
+        check_id("sender key sender", key.sender_id)?
+    }
+    check_batch("pre-key ids", request.prekey_ids.len())?
+    check_ids("phone numbers", request.phone_numbers)?
+    check_ids("LIDs", request.lids)?
+    check_batch("app state key ids", request.app_state_key_ids.len())?
+    for key_id in request.app_state_key_ids {
+        check_record("app state key id", key_id)?
+    }
+    check_ids("history markers", request.history_markers)?
+}
+
+/// Checks the credentials' key sizes and blob lengths.
+priv fn check_credentials(c: Credentials) -> () fails { StoreError } {
+    check_exact("noise public key", c.noise_public, 32)?
+    check_exact("noise private key", c.noise_private, 32)?
+    check_exact("identity public key", c.identity_public, 32)?
+    check_exact("identity private key", c.identity_private, 32)?
+    check_exact("signed pre-key public key", c.signed_prekey_public, 32)?
+    check_exact("signed pre-key private key", c.signed_prekey_private, 32)?
+    check_exact("signed pre-key signature", c.signed_prekey_signature, 64)?
+    check_exact("adv secret", c.adv_secret, 32)?
+    check_optional_blob("account identity", c.account_identity)?
+    check_optional_blob("routing info", c.routing_info)?
+    check_optional_id("platform", c.platform)?
+    check_optional_id("own JID", c.own_jid)?
+    check_optional_id("own LID", c.own_lid)?
+}
+
+/// Checks a commit before any layer opens a file, so a bad batch writes nothing.
+priv fn check_commit(changes: Commit) -> () fails { StoreError } {
+    match changes.credentials {
+        Option.Some(c) => check_credentials(c)?,
+        Option.None => (),
+    }
+    check_batch("sessions", changes.sessions.len())?
+    for s in changes.sessions {
+        check_id("session address", s.address)?
+        check_record("session record", s.data)?
+    }
+    check_ids("removed sessions", changes.removed_sessions)?
+    check_batch("identities", changes.identities.len())?
+    for i in changes.identities {
+        check_id("identity address", i.address)?
+        check_record("identity key", i.data)?
+    }
+    check_batch("sender keys", changes.sender_keys.len())?
+    for k in changes.sender_keys {
+        check_id("sender key group", k.key.group_id)?
+        check_id("sender key sender", k.key.sender_id)?
+        check_record("sender key record", k.data)?
+    }
+    check_batch("removed sender keys", changes.removed_sender_keys.len())?
+    for k in changes.removed_sender_keys {
+        check_id("sender key group", k.group_id)?
+        check_id("sender key sender", k.sender_id)?
+    }
+    check_batch("pre-keys", changes.prekeys.len())?
+    for p in changes.prekeys {
+        check_exact("pre-key public key", p.public_key, 32)?
+        check_exact("pre-key private key", p.private_key, 32)?
+    }
+    check_batch("removed pre-keys", changes.removed_prekey_ids.len())?
+    check_batch("LID mappings", changes.lid_mappings.len())?
+    for m in changes.lid_mappings {
+        check_id("phone number", m.pn)?
+        check_id("LID", m.lid)?
+    }
+    check_batch("app state keys", changes.app_state_keys.len())?
+    for k in changes.app_state_keys {
+        check_record("app state key id", k.key_id)?
+        check_record("app state key data", k.data)?
+    }
+    check_ids("history markers", changes.history_markers)?
+}

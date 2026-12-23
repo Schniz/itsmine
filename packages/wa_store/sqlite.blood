@@ -1,0 +1,435 @@
+/// `Store.Sqlite`: the device state in one SQLite file. Each call opens the file, runs its statements
+/// and closes it again, like `archive`. A layer cannot hold a connection, so a group of lookups goes
+/// in one `lookup` call. Every failure leaves as `StoreError`, and no error text reaches a caller.
+namespace wa_store;
+
+/// Owner read and write, nothing for anyone else.
+priv fn owner_only() -> u32 {
+    0o600u32
+}
+
+/// Opens the file trusted. This package opens only files it created, the same policy as `archive`.
+priv fn open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions { trusted: true }
+}
+
+/// The `StoreError.Storage` for `step`.
+priv fn storage_error(move step: str) -> StoreError {
+    StoreError.Storage { step: step }
+}
+
+/// Creates `path` with mode 0600 when it is missing, and sets 0600 on an existing file. The process
+/// umask can only remove bits from the creation mode, so `set_file_mode` (fchmod) then sets it exactly.
+priv fn ensure_private_file(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, owner_only())?
+    } catch {
+        _ => fail storage_error("create"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, owner_only())?
+    } catch {
+        _ => fail storage_error("chmod"),
+    }
+}
+
+/// Makes the `-wal` and `-shm` files owner-only before SQLite opens them. SQLite creates them with
+/// the default mode, 0644, and the WAL holds page images, which hold the keys. SQLite deletes both
+/// when the last connection closes, so every call does this again.
+priv fn ensure_side_files(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    ensure_private_file("${path}-wal")?
+    ensure_private_file("${path}-shm")?
+}
+
+/// Makes the file if it is missing, with owner-only permissions, and applies the migrations.
+priv fn prepare_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    ensure_private_file(path)?
+    ensure_side_files(path)?
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let steps = migrations()
+            let _ = sql.migrate(steps.view_of())?
+        }
+    } catch {
+        _ => fail storage_error("migrate"),
+    }
+}
+
+/// One row of `device`. Field names match the columns.
+@derive(sql.Row)
+priv struct DeviceRow {
+    noise_public: Vec<u8>,
+    noise_private: Vec<u8>,
+    identity_public: Vec<u8>,
+    identity_private: Vec<u8>,
+    signed_prekey_id: u32,
+    signed_prekey_public: Vec<u8>,
+    signed_prekey_private: Vec<u8>,
+    signed_prekey_signature: Vec<u8>,
+    registration_id: u32,
+    adv_secret: Vec<u8>,
+    next_prekey_id: u32,
+    first_unuploaded_prekey_id: u32,
+    platform: str,
+    account_identity: Vec<u8>,
+    routing_info: Vec<u8>,
+    own_jid: str,
+    own_lid: str,
+}
+
+/// One row of `sessions` or `identities`, with the record under the name `record`.
+@derive(sql.Row)
+priv struct AddressRow {
+    address: str,
+    record: Vec<u8>,
+}
+
+/// One row of `sender_keys`.
+@derive(sql.Row)
+priv struct SenderKeyRow {
+    group_id: str,
+    sender_id: str,
+    record: Vec<u8>,
+}
+
+/// One row of `prekeys`.
+@derive(sql.Row)
+priv struct PreKeyRow {
+    id: u32,
+    public_key: Vec<u8>,
+    private_key: Vec<u8>,
+}
+
+/// One row of `lid_mappings`.
+@derive(sql.Row)
+priv struct LidRow {
+    pn: str,
+    lid: str,
+}
+
+/// One row of `app_state_keys`.
+@derive(sql.Row)
+priv struct AppStateKeyRow {
+    key_id: Vec<u8>,
+    data: Vec<u8>,
+}
+
+/// One row of `history_markers`.
+@derive(sql.Row)
+priv struct MarkerRow {
+    marker: str,
+}
+
+/// Turns a `device` row into credentials.
+priv fn credentials_of(move row: DeviceRow) -> Credentials {
+    Credentials {
+        noise_public: row.noise_public,
+        noise_private: row.noise_private,
+        identity_public: row.identity_public,
+        identity_private: row.identity_private,
+        signed_prekey_id: row.signed_prekey_id,
+        signed_prekey_public: row.signed_prekey_public,
+        signed_prekey_private: row.signed_prekey_private,
+        signed_prekey_signature: row.signed_prekey_signature,
+        registration_id: row.registration_id,
+        adv_secret: row.adv_secret,
+        next_prekey_id: row.next_prekey_id,
+        first_unuploaded_prekey_id: row.first_unuploaded_prekey_id,
+        platform: row.platform,
+        account_identity: row.account_identity,
+        routing_info: row.routing_info,
+        own_jid: row.own_jid,
+        own_lid: row.own_lid,
+    }
+}
+
+/// Reads the stored credentials over a read-only connection.
+priv fn read_credentials(path: str) -> Option<Credentials> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let row: Option<DeviceRow> = try {
+        provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+            sql"SELECT noise_public, noise_private, identity_public, identity_private, signed_prekey_id, signed_prekey_public, signed_prekey_private, signed_prekey_signature, registration_id, adv_secret, next_prekey_id, first_unuploaded_prekey_id, platform, account_identity, routing_info, own_jid, own_lid FROM device WHERE id = 1".query_opt<DeviceRow>()?
+        }
+    } catch {
+        _ => fail storage_error("read credentials"),
+    }
+    match move row {
+        Option.Some(r) => Option.Some(credentials_of(r)),
+        Option.None => Option.None,
+    }
+}
+
+/// Reads the pinned account over a read-only connection.
+priv fn read_pin(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+            sql.scalar_opt<str>("SELECT account FROM account_pin WHERE id = 1", [])?
+        }
+    } catch {
+        _ => fail storage_error("read pin"),
+    }
+}
+
+/// Sessions of `addresses`, in one query.
+priv fn session_rows(addresses: [str]) -> Vec<AddressRecord> needs { sql.Db } fails { sql.Error } {
+    if addresses.len() == 0 {
+        return []
+    }
+    let rows: Vec<AddressRow> = sql"SELECT address, record FROM sessions WHERE address IN ${sql.list(addresses)}".query_as<AddressRow>()?
+    let out: Vec<AddressRecord> = []
+    for row in move rows {
+        out.push(AddressRecord { address: row.address, data: row.record })
+    }
+    out
+}
+
+/// Identities of `addresses`, in one query.
+priv fn identity_rows(addresses: [str]) -> Vec<AddressRecord> needs { sql.Db } fails { sql.Error } {
+    if addresses.len() == 0 {
+        return []
+    }
+    let rows: Vec<AddressRow> = sql"SELECT address, identity_key AS record FROM identities WHERE address IN ${sql.list(addresses)}".query_as<AddressRow>()?
+    let out: Vec<AddressRecord> = []
+    for row in move rows {
+        out.push(AddressRecord { address: row.address, data: row.record })
+    }
+    out
+}
+
+/// Sender keys of `keys`, in one query: a row-value `IN` over (group, sender) pairs. An OR chain
+/// would grow one tree level per pair and hit SQLite's expression depth limit.
+priv fn sender_key_rows(keys: [SenderKeyId]) -> Vec<SenderKey> needs { sql.Db } fails { sql.Error } {
+    if keys.len() == 0 {
+        return []
+    }
+    let tuples: Vec<sql.Query> = []
+    for key in keys {
+        tuples.push(sql"(${key.group_id}, ${key.sender_id})")
+    }
+    let rows: Vec<SenderKeyRow> = sql"SELECT group_id, sender_id, record FROM sender_keys WHERE (group_id, sender_id) IN (VALUES ${sql.join_queries(tuples, ", ")})".query_as<SenderKeyRow>()?
+    let out: Vec<SenderKey> = []
+    for row in move rows {
+        out.push(SenderKey {
+            key: SenderKeyId { group_id: row.group_id, sender_id: row.sender_id },
+            data: row.record,
+        })
+    }
+    out
+}
+
+/// Pre-keys with `ids`, in one query.
+priv fn prekey_rows(ids: [u32]) -> Vec<PreKey> needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0 {
+        return []
+    }
+    let rows: Vec<PreKeyRow> = sql"SELECT id, public_key, private_key FROM prekeys WHERE id IN ${sql.list(ids)}".query_as<PreKeyRow>()?
+    let out: Vec<PreKey> = []
+    for row in move rows {
+        out.push(PreKey { id: row.id, public_key: row.public_key, private_key: row.private_key })
+    }
+    out
+}
+
+/// LID rows whose phone number or LID is listed. One query, so each row comes back once.
+priv fn lid_rows(phone_numbers: [str], lids: [str]) -> Vec<LidMapping> needs { sql.Db } fails { sql.Error } {
+    let parts: Vec<sql.Query> = []
+    if phone_numbers.len() > 0 {
+        parts.push(sql"pn IN ${sql.list(phone_numbers)}")
+    }
+    if lids.len() > 0 {
+        parts.push(sql"lid IN ${sql.list(lids)}")
+    }
+    if parts.len() == 0 {
+        return []
+    }
+    let rows: Vec<LidRow> = sql"SELECT pn, lid FROM lid_mappings ${sql.where_any(parts)}".query_as<LidRow>()?
+    let out: Vec<LidMapping> = []
+    for row in move rows {
+        out.push(LidMapping { pn: row.pn, lid: row.lid })
+    }
+    out
+}
+
+/// App state keys with `ids`, in one query.
+priv fn app_state_key_rows(ids: [Vec<u8>]) -> Vec<AppStateKey> needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0 {
+        return []
+    }
+    let rows: Vec<AppStateKeyRow> = sql"SELECT key_id, data FROM app_state_keys WHERE key_id IN ${sql.list(ids)}".query_as<AppStateKeyRow>()?
+    let out: Vec<AppStateKey> = []
+    for row in move rows {
+        out.push(AppStateKey { key_id: row.key_id, data: row.data })
+    }
+    out
+}
+
+/// The markers of `markers` that are stored, in one query.
+priv fn marker_rows(markers: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if markers.len() == 0 {
+        return []
+    }
+    let rows: Vec<MarkerRow> = sql"SELECT marker FROM history_markers WHERE marker IN ${sql.list(markers)}".query_as<MarkerRow>()?
+    let out: Vec<str> = []
+    for row in move rows {
+        out.push(row.marker)
+    }
+    out
+}
+
+/// Reads everything `request` names over one read-only connection.
+priv fn read_found(path: str, request: Lookup) -> Found needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    check_lookup(request)?
+    if request.addresses.len() == 0 && request.sender_keys.len() == 0 && request.prekey_ids.len() == 0 && request.phone_numbers.len() == 0 && request.lids.len() == 0 && request.app_state_key_ids.len() == 0 && request.history_markers.len() == 0 {
+        return Found {}
+    }
+    try {
+        provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+            Found {
+                sessions: session_rows(request.addresses)?,
+                identities: identity_rows(request.addresses)?,
+                sender_keys: sender_key_rows(request.sender_keys)?,
+                prekeys: prekey_rows(request.prekey_ids)?,
+                lid_mappings: lid_rows(request.phone_numbers, request.lids)?,
+                app_state_keys: app_state_key_rows(request.app_state_key_ids)?,
+                history_markers: marker_rows(request.history_markers)?,
+            }
+        }
+    } catch {
+        _ => fail storage_error("lookup"),
+    }
+}
+
+/// Writes the credentials row, replacing the single row `device` holds.
+priv fn write_credentials(tx: sql.Tx, c: Credentials) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT OR REPLACE INTO device (id, noise_public, noise_private, identity_public, identity_private, signed_prekey_id, signed_prekey_public, signed_prekey_private, signed_prekey_signature, registration_id, adv_secret, next_prekey_id, first_unuploaded_prekey_id, platform, account_identity, routing_info, own_jid, own_lid) VALUES (1, ${c.noise_public}, ${c.noise_private}, ${c.identity_public}, ${c.identity_private}, ${c.signed_prekey_id}, ${c.signed_prekey_public}, ${c.signed_prekey_private}, ${c.signed_prekey_signature}, ${c.registration_id}, ${c.adv_secret}, ${c.next_prekey_id}, ${c.first_unuploaded_prekey_id}, ${c.platform}, ${c.account_identity}, ${c.routing_info}, ${c.own_jid}, ${c.own_lid})")?
+}
+
+/// Applies the pin rule inside the write transaction. Stores the account when the file has no pin yet.
+priv fn write_pin(tx: sql.Tx, own_jid: str) -> () needs { sql.Db } fails { sql.Error, StoreError } {
+    let pinned: Option<str> = tx.scalar_opt<str>(sql"SELECT account FROM account_pin WHERE id = 1")?
+    let next: Option<str> = pin_after(move pinned, own_jid)?
+    match next {
+        Option.Some(account) => {
+            let _ = tx.exec(sql"INSERT OR REPLACE INTO account_pin (id, account) VALUES (1, ${account})")?
+        },
+        Option.None => (),
+    }
+}
+
+/// Writes one commit in the open transaction. Removals run first, then puts. The pin check runs
+/// first of all, so a refused commit writes nothing.
+priv fn write_changes(tx: sql.Tx, changes: Commit) -> () needs { sql.Db } fails { sql.Error, StoreError } {
+    match changes.credentials {
+        Option.Some(c) => {
+            write_pin(tx, c.own_jid)?
+            write_credentials(tx, c)?
+        },
+        Option.None => (),
+    }
+    for address in changes.removed_sessions {
+        let _ = tx.exec(sql"DELETE FROM sessions WHERE address = ${address}")?
+    }
+    for s in changes.sessions {
+        let _ = tx.exec(sql"INSERT INTO sessions (address, record) VALUES (${s.address}, ${s.data}) ON CONFLICT (address) DO UPDATE SET record = excluded.record")?
+    }
+    for i in changes.identities {
+        let _ = tx.exec(sql"INSERT INTO identities (address, identity_key) VALUES (${i.address}, ${i.data}) ON CONFLICT (address) DO UPDATE SET identity_key = excluded.identity_key")?
+    }
+    for key in changes.removed_sender_keys {
+        let _ = tx.exec(sql"DELETE FROM sender_keys WHERE group_id = ${key.group_id} AND sender_id = ${key.sender_id}")?
+    }
+    for k in changes.sender_keys {
+        let _ = tx.exec(sql"INSERT INTO sender_keys (group_id, sender_id, record) VALUES (${k.key.group_id}, ${k.key.sender_id}, ${k.data}) ON CONFLICT (group_id, sender_id) DO UPDATE SET record = excluded.record")?
+    }
+    for id in changes.removed_prekey_ids {
+        let _ = tx.exec(sql"DELETE FROM prekeys WHERE id = ${id}")?
+    }
+    for p in changes.prekeys {
+        let _ = tx.exec(sql"INSERT INTO prekeys (id, public_key, private_key) VALUES (${p.id}, ${p.public_key}, ${p.private_key}) ON CONFLICT (id) DO UPDATE SET public_key = excluded.public_key, private_key = excluded.private_key")?
+    }
+    for m in changes.lid_mappings {
+        // Another phone number that held this LID loses it, so the LID stays unique.
+        let _ = tx.exec(sql"DELETE FROM lid_mappings WHERE lid = ${m.lid} AND pn <> ${m.pn}")?
+        let _ = tx.exec(sql"INSERT INTO lid_mappings (pn, lid) VALUES (${m.pn}, ${m.lid}) ON CONFLICT (pn) DO UPDATE SET lid = excluded.lid")?
+    }
+    for k in changes.app_state_keys {
+        let _ = tx.exec(sql"INSERT INTO app_state_keys (key_id, data) VALUES (${k.key_id}, ${k.data}) ON CONFLICT (key_id) DO UPDATE SET data = excluded.data")?
+    }
+    for marker in changes.history_markers {
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO history_markers (marker) VALUES (${marker})")?
+    }
+}
+
+/// Deletes all device state, and keeps `account_pin`.
+priv fn clear_sql_state(tx: sql.Tx) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM device")?
+    let _ = tx.exec(sql"DELETE FROM prekeys")?
+    let _ = tx.exec(sql"DELETE FROM sessions")?
+    let _ = tx.exec(sql"DELETE FROM identities")?
+    let _ = tx.exec(sql"DELETE FROM sender_keys")?
+    let _ = tx.exec(sql"DELETE FROM lid_mappings")?
+    let _ = tx.exec(sql"DELETE FROM app_state_keys")?
+    let _ = tx.exec(sql"DELETE FROM history_markers")?
+}
+
+/// Applies `changes` in one immediate transaction. The synchronous setting is per connection, and
+/// `NORMAL` (the default in WAL mode) can lose the last commits on power loss, so set it to `FULL`.
+priv fn write_commit(path: str, changes: Commit) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    check_commit(changes)?
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            sql.tx_write({ mut tx: sql.Tx =>
+                write_changes(tx, changes)?
+            })?
+        }
+    } catch {
+        StoreError.AccountMismatch => fail StoreError.AccountMismatch,
+        _ => fail storage_error("commit"),
+    }
+}
+
+/// Clears all device state in one transaction. The pin stays.
+priv fn write_reset(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            sql.tx_write({ mut tx: sql.Tx =>
+                clear_sql_state(tx)?
+            })?
+        }
+    } catch {
+        _ => fail storage_error("reset"),
+    }
+}
+
+/// `Store` over one SQLite file at `path`. Creates the file (owner-only) and applies the migrations
+/// when the layer is provided. The file must be one this package owns.
+pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let prepared: () = prepare_file(path)?
+
+    fn credentials() -> Option<Credentials> fails { StoreError } {
+        ensure_side_files(path)?
+        read_credentials(path)?
+    }
+
+    fn pinned_account() -> Option<str> fails { StoreError } {
+        ensure_side_files(path)?
+        read_pin(path)?
+    }
+
+    fn lookup(request: Lookup) -> Found fails { StoreError } {
+        ensure_side_files(path)?
+        read_found(path, request)?
+    }
+
+    fn commit(changes: Commit) fails { StoreError } {
+        ensure_side_files(path)?
+        write_commit(path, changes)?
+    }
+
+    fn reset_after_logout() fails { StoreError } {
+        ensure_side_files(path)?
+        write_reset(path)?
+    }
+}

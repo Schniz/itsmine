@@ -1,0 +1,531 @@
+/// Conformance: every case runs against `Store.Memory` and against `Store.Sqlite`, so the two layers
+/// cannot drift apart. Helpers are named `check_*` so the lint counts them as assertions.
+namespace wa_store;
+
+priv fn bytes_of(n: u64, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..n {
+        out.push(b)
+    }
+    out
+}
+
+priv fn sample_credentials(move own_jid: str, move own_lid: str) -> Credentials {
+    Credentials {
+        noise_public: bytes_of(32u64, 1u8),
+        noise_private: bytes_of(32u64, 2u8),
+        identity_public: bytes_of(32u64, 3u8),
+        identity_private: bytes_of(32u64, 4u8),
+        signed_prekey_id: 1u32,
+        signed_prekey_public: bytes_of(32u64, 5u8),
+        signed_prekey_private: bytes_of(32u64, 6u8),
+        signed_prekey_signature: bytes_of(64u64, 7u8),
+        registration_id: 4242u32,
+        adv_secret: bytes_of(32u64, 8u8),
+        next_prekey_id: 2u32,
+        first_unuploaded_prekey_id: 1u32,
+        platform: "android",
+        account_identity: bytes_of(3u64, 9u8),
+        routing_info: [],
+        own_jid: own_jid,
+        own_lid: own_lid,
+    }
+}
+
+priv fn pairing(move own_jid: str) -> Commit {
+    Commit {
+        credentials: Option.Some(sample_credentials(move own_jid, "900@lid")),
+    }
+}
+
+priv fn stored_credentials() -> Credentials needs { Store } fails { StoreError } {
+    match Store.credentials()? {
+        Option.Some(c) => c,
+        Option.None => fail StoreError.Storage { step: "test: no credentials" },
+    }
+}
+
+priv fn pinned_is(want: str) -> bool needs { Store } fails { StoreError } {
+    match Store.pinned_account()? {
+        Option.Some(p) => p == want,
+        Option.None => false,
+    }
+}
+
+/// The error a commit fails with, or `.None` when it succeeds.
+priv fn commit_error(changes: Commit) -> Option<StoreError> needs { Store } {
+    try {
+        Store.commit(changes)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn session(move address: str, b: u8) -> AddressRecord {
+    AddressRecord { address: address, data: bytes_of(16u64, b) }
+}
+
+/// The data stored under `address`, or an empty list when there is none.
+priv fn data_of(records: [AddressRecord], address: str) -> Vec<u8> {
+    for r in records {
+        if r.address == address {
+            return r.data.clone()
+        }
+    }
+    []
+}
+
+/// The LID stored for `pn`, or an empty string when there is none.
+priv fn lid_for(rows: [LidMapping], pn: str) -> str {
+    for r in rows {
+        if r.pn == pn {
+            return r.lid.clone()
+        }
+    }
+    ""
+}
+
+priv fn check_fresh_store() needs { Store } fails { StoreError } {
+    assert Store.credentials()? is .None
+    assert Store.pinned_account()? is .None
+    let found: Found = Store.lookup(Lookup { addresses: ["a@s.whatsapp.net:1"] })?
+    assert found.sessions.len() == 0
+    assert found.prekeys.len() == 0
+}
+
+priv fn check_credentials_round_trip() needs { Store } fails { StoreError } {
+    Store.commit(pairing("111:1@s.whatsapp.net"))?
+    assert stored_credentials()? == sample_credentials("111:1@s.whatsapp.net", "900@lid")
+    assert pinned_is("111")?
+}
+
+priv fn check_pairing_refuses_other_account() needs { Store } fails { StoreError } {
+    Store.commit(pairing("111:1@s.whatsapp.net"))?
+    let other: Commit = Commit {
+        credentials: Option.Some(sample_credentials("222:3@s.whatsapp.net", "901@lid")),
+        sessions: [session("x@s.whatsapp.net:1", 1u8)],
+    }
+    assert commit_error(other) is .Some(StoreError.AccountMismatch)
+    assert pinned_is("111")?
+    assert stored_credentials()?.own_jid == "111:1@s.whatsapp.net"
+    let found: Found = Store.lookup(Lookup { addresses: ["x@s.whatsapp.net:1"] })?
+    assert found.sessions.len() == 0
+}
+
+priv fn check_pin_survives_reset() needs { Store } fails { StoreError } {
+    Store.commit(pairing("111:1@s.whatsapp.net"))?
+    Store.reset_after_logout()?
+    assert Store.credentials()? is .None
+    assert pinned_is("111")?
+    assert commit_error(pairing("222:3@s.whatsapp.net")) is .Some(StoreError.AccountMismatch)
+    assert commit_error(pairing("111:2@s.whatsapp.net")) is .None
+    assert stored_credentials()?.own_jid == "111:2@s.whatsapp.net"
+}
+
+priv fn check_signal_records() needs { Store } fails { StoreError } {
+    Store.commit(Commit {
+        sessions: [session("a@s.whatsapp.net:1", 10u8), session("b@s.whatsapp.net:1", 11u8), session("c@s.whatsapp.net:1", 12u8)],
+        identities: [AddressRecord { address: "a@s.whatsapp.net:1", data: bytes_of(32u64, 20u8) }],
+    })?
+    let found: Found = Store.lookup(Lookup {
+        addresses: ["a@s.whatsapp.net:1", "b@s.whatsapp.net:1", "missing@s.whatsapp.net:1"],
+    })?
+    assert found.sessions.len() == 2
+    assert data_of(found.sessions, "a@s.whatsapp.net:1") == bytes_of(16u64, 10u8)
+    assert data_of(found.sessions, "b@s.whatsapp.net:1") == bytes_of(16u64, 11u8)
+    assert found.identities.len() == 1
+    assert data_of(found.identities, "a@s.whatsapp.net:1") == bytes_of(32u64, 20u8)
+
+    Store.commit(Commit {
+        sessions: [session("a@s.whatsapp.net:1", 30u8)],
+        removed_sessions: ["b@s.whatsapp.net:1"],
+    })?
+    let after: Found = Store.lookup(Lookup { addresses: ["a@s.whatsapp.net:1", "b@s.whatsapp.net:1"] })?
+    assert after.sessions.len() == 1
+    assert data_of(after.sessions, "a@s.whatsapp.net:1") == bytes_of(16u64, 30u8)
+}
+
+priv fn check_sender_keys_batch() needs { Store } fails { StoreError } {
+    let g1a: SenderKeyId = SenderKeyId { group_id: "g1@g.us", sender_id: "a@s.whatsapp.net:1" }
+    let g1b: SenderKeyId = SenderKeyId { group_id: "g1@g.us", sender_id: "b@s.whatsapp.net:1" }
+    let g2a: SenderKeyId = SenderKeyId { group_id: "g2@g.us", sender_id: "a@s.whatsapp.net:1" }
+    let g2b: SenderKeyId = SenderKeyId { group_id: "g2@g.us", sender_id: "b@s.whatsapp.net:1" }
+    Store.commit(Commit {
+        sender_keys: [
+            SenderKey { key: g1a.clone(), data: bytes_of(40u64, 1u8) },
+            SenderKey { key: g1b.clone(), data: bytes_of(40u64, 2u8) },
+            SenderKey { key: g2a, data: bytes_of(40u64, 3u8) },
+        ],
+    })?
+    let found: Found = Store.lookup(Lookup { sender_keys: [g1a.clone(), g2b] })?
+    assert found.sender_keys.len() == 1
+    assert found.sender_keys[0].key == g1a
+    assert found.sender_keys[0].data == bytes_of(40u64, 1u8)
+
+    Store.commit(Commit { removed_sender_keys: [g1a.clone()] })?
+    let after: Found = Store.lookup(Lookup { sender_keys: [g1a, g1b.clone()] })?
+    assert after.sender_keys.len() == 1
+    assert after.sender_keys[0].key == g1b
+}
+
+priv fn check_prekeys_put_and_remove() needs { Store } fails { StoreError } {
+    Store.commit(Commit {
+        prekeys: [
+            PreKey { id: 1u32, public_key: bytes_of(32u64, 1u8), private_key: bytes_of(32u64, 2u8) },
+            PreKey { id: 2u32, public_key: bytes_of(32u64, 3u8), private_key: bytes_of(32u64, 4u8) },
+            PreKey { id: 3u32, public_key: bytes_of(32u64, 5u8), private_key: bytes_of(32u64, 6u8) },
+        ],
+    })?
+    // One commit removes 2 and adds 4. Removals run before puts.
+    Store.commit(Commit {
+        prekeys: [PreKey { id: 4u32, public_key: bytes_of(32u64, 7u8), private_key: bytes_of(32u64, 8u8) }],
+        removed_prekey_ids: [2u32],
+    })?
+    let found: Found = Store.lookup(Lookup { prekey_ids: [1u32, 2u32, 3u32, 4u32] })?
+    assert found.prekeys.len() == 3
+    let seen_two: bool = false
+    for p in found.prekeys {
+        if p.id == 2u32 {
+            seen_two = true
+        }
+        if p.id == 4u32 {
+            assert p.private_key == bytes_of(32u64, 8u8)
+        }
+    }
+    assert !seen_two
+}
+
+priv fn check_commit_is_atomic() needs { Store } fails { StoreError } {
+    // The second sender key has an empty group, so the whole commit is refused.
+    let bad: Commit = Commit {
+        sessions: [session("atomic@s.whatsapp.net:1", 1u8)],
+        sender_keys: [
+            SenderKey { key: SenderKeyId { group_id: "g@g.us", sender_id: "s" }, data: bytes_of(8u64, 1u8) },
+            SenderKey { key: SenderKeyId { group_id: "", sender_id: "s" }, data: bytes_of(8u64, 1u8) },
+        ],
+    }
+    assert commit_error(bad) is .Some(StoreError.Invalid { .. })
+    let found: Found = Store.lookup(Lookup { addresses: ["atomic@s.whatsapp.net:1"] })?
+    assert found.sessions.len() == 0
+    let keys: Found = Store.lookup(Lookup { sender_keys: [SenderKeyId { group_id: "g@g.us", sender_id: "s" }] })?
+    assert keys.sender_keys.len() == 0
+}
+
+priv fn check_lid_mappings_last_write_wins() needs { Store } fails { StoreError } {
+    Store.commit(Commit { lid_mappings: [LidMapping { pn: "1@s.whatsapp.net", lid: "L1@lid" }] })?
+    // The LID moves to a second phone number, so the first one loses it.
+    Store.commit(Commit { lid_mappings: [LidMapping { pn: "2@s.whatsapp.net", lid: "L1@lid" }] })?
+    let by_pn: Found = Store.lookup(Lookup { phone_numbers: ["1@s.whatsapp.net", "2@s.whatsapp.net"] })?
+    assert by_pn.lid_mappings.len() == 1
+    assert lid_for(by_pn.lid_mappings, "2@s.whatsapp.net") == "L1@lid"
+    // The first phone number gets a new LID.
+    Store.commit(Commit { lid_mappings: [LidMapping { pn: "1@s.whatsapp.net", lid: "L2@lid" }] })?
+    let both: Found = Store.lookup(Lookup {
+        phone_numbers: ["1@s.whatsapp.net"],
+        lids: ["L1@lid", "L2@lid"],
+    })?
+    // Phone number 2 still holds L1, which the LID lookup finds. Phone number 1 is listed once.
+    assert both.lid_mappings.len() == 2
+    assert lid_for(both.lid_mappings, "1@s.whatsapp.net") == "L2@lid"
+    assert lid_for(both.lid_mappings, "2@s.whatsapp.net") == "L1@lid"
+}
+
+priv fn check_app_state_keys_and_markers() needs { Store } fails { StoreError } {
+    Store.commit(Commit {
+        app_state_keys: [AppStateKey { key_id: bytes_of(6u64, 1u8), data: bytes_of(32u64, 2u8) }],
+        history_markers: ["chunk-1"],
+    })?
+    let found: Found = Store.lookup(Lookup {
+        app_state_key_ids: [bytes_of(6u64, 1u8), bytes_of(6u64, 9u8)],
+        history_markers: ["chunk-1", "chunk-2"],
+    })?
+    assert found.app_state_keys.len() == 1
+    assert found.app_state_keys[0].data == bytes_of(32u64, 2u8)
+    assert found.history_markers.len() == 1
+    assert found.history_markers[0] == "chunk-1"
+}
+
+priv fn check_reset_clears_signal_state() needs { Store } fails { StoreError } {
+    Store.commit(Commit {
+        credentials: Option.Some(sample_credentials("111:1@s.whatsapp.net", "900@lid")),
+        sessions: [session("a@s.whatsapp.net:1", 1u8)],
+        identities: [AddressRecord { address: "a@s.whatsapp.net:1", data: bytes_of(32u64, 2u8) }],
+        prekeys: [PreKey { id: 1u32, public_key: bytes_of(32u64, 1u8), private_key: bytes_of(32u64, 2u8) }],
+        lid_mappings: [LidMapping { pn: "1@s.whatsapp.net", lid: "L1@lid" }],
+        app_state_keys: [AppStateKey { key_id: bytes_of(6u64, 1u8), data: bytes_of(32u64, 2u8) }],
+        history_markers: ["chunk-1"],
+    })?
+    Store.reset_after_logout()?
+    assert Store.credentials()? is .None
+    let found: Found = Store.lookup(Lookup {
+        addresses: ["a@s.whatsapp.net:1"],
+        prekey_ids: [1u32],
+        phone_numbers: ["1@s.whatsapp.net"],
+        lids: ["L1@lid"],
+        app_state_key_ids: [bytes_of(6u64, 1u8)],
+        history_markers: ["chunk-1"],
+    })?
+    assert found.sessions.len() == 0
+    assert found.identities.len() == 0
+    assert found.prekeys.len() == 0
+    assert found.lid_mappings.len() == 0
+    assert found.app_state_keys.len() == 0
+    assert found.history_markers.len() == 0
+}
+
+/// A full batch is read in one call, for each kind of record that takes a list.
+priv fn check_full_batch_lookup() needs { Store } fails { StoreError } {
+    let addresses: Vec<str> = []
+    let keys: Vec<SenderKey> = []
+    let ids: Vec<SenderKeyId> = []
+    let phones: Vec<str> = []
+    for i in 0u64..MAX_BATCH {
+        addresses.push("u${i}@s.whatsapp.net:1")
+        let id: SenderKeyId = SenderKeyId { group_id: "g@g.us", sender_id: "u${i}@s.whatsapp.net:1" }
+        ids.push(id.clone())
+        keys.push(SenderKey { key: id, data: bytes_of(8u64, 1u8) })
+        phones.push("p${i}@s.whatsapp.net")
+    }
+    Store.commit(Commit { sender_keys: keys })?
+    let found: Found = Store.lookup(Lookup { sender_keys: ids, addresses: addresses.clone() })?
+    assert found.sender_keys.len() == 1000
+    assert found.sessions.len() == 0
+    let lids: Found = Store.lookup(Lookup { phone_numbers: phones.clone(), lids: phones })?
+    assert lids.lid_mappings.len() == 0
+}
+
+priv fn check_empty_lookup_reads_nothing() needs { Store } fails { StoreError } {
+    let found: Found = Store.lookup(Lookup {})?
+    assert found.sessions.len() == 0
+    assert found.history_markers.len() == 0
+}
+
+priv fn check_invalid_inputs_are_refused() needs { Store } fails { StoreError } {
+    let short_key: Credentials = sample_credentials("111:1@s.whatsapp.net", "900@lid")
+    short_key.noise_public = bytes_of(31u64, 1u8)
+    let short: Commit = Commit {
+        credentials: Option.Some(short_key),
+    }
+    assert commit_error(short) is .Some(StoreError.Invalid { .. })
+    assert Store.credentials()? is .None
+
+    let empty_address: Lookup = Lookup { addresses: [""] }
+    let refused: bool = try {
+        Store.lookup(empty_address)?
+        false
+    } catch {
+        StoreError.Invalid { .. } => true,
+        e => fail e,
+    }
+    assert refused
+
+    let too_many: Vec<str> = []
+    for i in 0u64..10_001u64 {
+        too_many.push("a@s.whatsapp.net:1")
+    }
+    let big: bool = try {
+        Store.lookup(Lookup { addresses: too_many })?
+        false
+    } catch {
+        StoreError.Invalid { .. } => true,
+        e => fail e,
+    }
+    assert big
+}
+
+test "a fresh store is empty, with and without a file" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_fresh_store()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-fresh")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_fresh_store()?
+        }
+    }
+}
+
+test "credentials are stored, read back, and pin the account" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_credentials_round_trip()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-creds")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_credentials_round_trip()?
+        }
+    }
+}
+
+test "a file pinned to one account refuses another and writes nothing" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_pairing_refuses_other_account()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-pin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_pairing_refuses_other_account()?
+        }
+    }
+}
+
+test "a logout keeps the pin and clears the credentials" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_pin_survives_reset()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-reset-pin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_pin_survives_reset()?
+        }
+    }
+}
+
+test "sessions and identities are read in batches" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_signal_records()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-signal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_signal_records()?
+        }
+    }
+}
+
+test "sender keys are read by (group, sender) pair" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_sender_keys_batch()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-sender")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_sender_keys_batch()?
+        }
+    }
+}
+
+test "pre-keys are put and removed in one commit" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_prekeys_put_and_remove()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-prekeys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_prekeys_put_and_remove()?
+        }
+    }
+}
+
+test "a commit with one bad item writes nothing" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_commit_is_atomic()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-atomic")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_commit_is_atomic()?
+        }
+    }
+}
+
+test "a LID belongs to one phone number at a time" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_lid_mappings_last_write_wins()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-lid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_lid_mappings_last_write_wins()?
+        }
+    }
+}
+
+test "app state keys and history markers are stored and read" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_app_state_keys_and_markers()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-appstate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_app_state_keys_and_markers()?
+        }
+    }
+}
+
+test "a logout clears every kind of device state" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_reset_clears_signal_state()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-clear")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_reset_clears_signal_state()?
+        }
+    }
+}
+
+test "an empty lookup reads nothing and succeeds" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_empty_lookup_reads_nothing()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-empty")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_empty_lookup_reads_nothing()?
+        }
+    }
+}
+
+test "malformed and oversized input is refused before anything is written" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_invalid_inputs_are_refused()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-invalid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_invalid_inputs_are_refused()?
+        }
+    }
+}
+
+test "a full batch of 1000 items is read in one call" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_full_batch_lookup()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-batch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_full_batch_lookup()?
+        }
+    }
+}
