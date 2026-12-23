@@ -387,17 +387,53 @@ pub fn signal_decrypt(move session: SignalSession, wire: [u8], random: [u8; 32])
     signal_receive_message(move session, msg, random)?
 }
 
-/// Decrypts a PreKeySignalMessage (pkmsg). The caller picked `spk` and `opk` by the ids inside
-/// the message, and passes the registration id it expects from the peer.
-///
-/// With `existing` set and a matching base key and identity, the message goes to that session.
-/// Otherwise a new responder session starts, if the one-time pre-key matches what the message
-/// names. An existing session with another identity is refused.
-pub fn signal_receive_prekey(move existing: Option<SignalSession>, wire: [u8], local: CurveKeyPair, local_registration: u32, spk: CurveKeyPair, opk: Option<CurveKeyPair>, remote_registration: u32, random: [u8; 32]) -> (SignalSession, Vec<u8>) fails { SignalError } {
+/// What a PreKeySignalMessage says before any key is chosen: the sender's registration id, the
+/// one-time and signed pre-key ids to look up, and the sender's identity and base keys.
+pub struct SignalPreKeyHeader {
+    pub registration_id: u32,
+    pub pre_key_id: Option<u32>,
+    pub signed_pre_key_id: u32,
+    pub identity: [u8; 32],
+    pub base_key: [u8; 32],
+}
+
+/// Reads a PreKeySignalMessage header without decrypting it. The caller looks up the signed
+/// pre-key by `signed_pre_key_id` and, if present, the one-time pre-key by `pre_key_id`, then
+/// calls `signal_receive_prekey`.
+pub fn signal_peek_prekey(wire: [u8]) -> SignalPreKeyHeader fails { SignalError } {
     let w = signal_parse_prekey(wire)?
-    if w.registration != remote_registration {
-        fail SignalError.IdentityChanged
+    SignalPreKeyHeader {
+        registration_id: w.registration,
+        pre_key_id: w.pre_key_id,
+        signed_pre_key_id: w.signed_pre_key_id,
+        identity: w.identity,
+        base_key: w.base_key,
     }
+}
+
+/// Decrypts a PreKeySignalMessage (pkmsg).
+///
+/// The caller chooses `spk` and `opk` from the ids `signal_peek_prekey` returned. `opk` is read
+/// only when a new session starts, and then it must be `Some` exactly when the message names a
+/// one-time pre-key. A repeat that goes to an existing session (same identity and base key) needs
+/// no pre-key, so the caller passes `None` even if the message still names one.
+///
+/// The registration id comes from the message. The reference does the same
+/// (`wacore/libsignal/src/protocol/operations.rs:981`: `remote_registration:
+/// message.parsed.registration`), so there is no stored value to check it against.
+///
+/// Identity trust is the caller's decision, as in the reference, where it comes from the
+/// identity store (`operations.rs` `accept_received_identity`). This function does not replace a
+/// session with a different identity on its own: it fails `IdentityChanged`. To accept the new
+/// identity, the caller reads the header, decides, and calls again with `existing = None`. That
+/// starts a new session and drops the old one. The reference keeps the old one as an archive,
+/// which this package does not do.
+///
+/// With `existing` set and the same identity and base key, the message goes to that session. If
+/// the base key differs and the identity matches, a new session starts and replaces the old one,
+/// as the reference does for a new base key.
+pub fn signal_receive_prekey(move existing: Option<SignalSession>, wire: [u8], local: CurveKeyPair, local_registration: u32, spk: CurveKeyPair, opk: Option<CurveKeyPair>, random: [u8; 32]) -> (SignalSession, Vec<u8>) fails { SignalError } {
+    let w = signal_parse_prekey(wire)?
     let inner = signal_parse_message(w.message.view_of())?
     if existing is .Some(s) {
         if s.remote_identity != w.identity {
@@ -410,7 +446,7 @@ pub fn signal_receive_prekey(move existing: Option<SignalSession>, wire: [u8], l
     if w.pre_key_id.is_some() != opk.is_some() {
         fail SignalError.MissingKey
     }
-    let session = signal_respond(local, local_registration, spk, opk, w.identity, w.base_key, remote_registration)?
+    let session = signal_respond(local, local_registration, spk, opk, w.identity, w.base_key, w.registration)?
     signal_receive_message(move session, inner, random)?
 }
 

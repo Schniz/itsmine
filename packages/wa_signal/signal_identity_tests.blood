@@ -1,0 +1,160 @@
+/// Identity change and the same-base-key path.
+///
+/// A contact reinstalls and presents a new identity key in a pkmsg. The protocol does not decide
+/// trust: the caller does (see `signal_receive_prekey`). These tests walk the caller's flow:
+/// refuse by default, then accept with `existing = None`, and check the replaced session works.
+namespace wa_signal;
+
+priv fn sit_key(s: str) -> [u8; 32] {
+    let v: Vec<u8> = std.text.from_hex(s) ?? []
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn sit_sig(s: str) -> [u8; 64] {
+    let v: Vec<u8> = std.text.from_hex(s) ?? []
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn sit_pair(private_hex: str) -> CurveKeyPair {
+    let k = sit_key(private_hex)
+    CurveKeyPair { private: k, public: curve_keypair_from_random(k).public }
+}
+
+priv fn sit_hex(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+/// True when the receive is refused as `IdentityChanged`. Every other outcome is false.
+priv fn sit_refused_as_identity(move existing: Option<SignalSession>, wire: [u8]) -> bool {
+    let refused: bool = try {
+        let _x = signal_receive_prekey(move existing, wire, sit_pair("b0270bb6339941852771467091439c0e1237b02e15174aced6fcf6d0cff72655"), 12978, sit_pair("f0d0b6cd9001cb3da29da53d795691b5204bf7d0d392466dd3fea9acaaced144"), .Some(sit_pair("c00ae298b172ebf393d5904eeb02f613e3aaba87606b0cd18a56b80af24a2c5d")), [0u8; 32])?
+        false
+    } catch {
+        SignalError.IdentityChanged => true,
+        SignalError.Malformed => false,
+        SignalError.Version => false,
+        SignalError.Authentication => false,
+        SignalError.Duplicate => false,
+        SignalError.FutureMessage => false,
+        SignalError.MissingKey => false,
+        SignalError.InvalidKey => false,
+        SignalError.Crypto => false,
+        SignalError.Padding => false,
+        SignalError.Exhausted => false,
+    }
+    refused
+}
+
+test "identity change: a new identity is refused while the old session is kept, then accepted with existing = None" {
+    let bob = sit_pair("b0270bb6339941852771467091439c0e1237b02e15174aced6fcf6d0cff72655")
+    let spk = sit_pair("f0d0b6cd9001cb3da29da53d795691b5204bf7d0d392466dd3fea9acaaced144")
+    let opk = sit_pair("c00ae298b172ebf393d5904eeb02f613e3aaba87606b0cd18a56b80af24a2c5d")
+    let bundle = SignalBundle {
+        registration: 12978,
+        identity: sit_key("a00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b"),
+        signed_pre_key_id: 1,
+        signed_pre_key: sit_key("f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d459"),
+        signed_pre_key_sig: sit_sig("0bb3a229cc796f390eeae267a943d68bb8c3aa8295d9beddff03ff752b79ea3cce33f2dc3ba51eb207e154573af26e3bcdc9164988cf96ed0d69d22e70a8040f"),
+        pre_key: .Some(SignalPublicPreKey { id: 100, public: sit_key("cb070c5d466a7d51fa038af9ec1c21ac6ccd122a057a6dffe2c17d307951196b") }),
+    }
+    // The first identity: a session with Bob, from a pkmsg that names one-time pre-key 100.
+    let old_alice = sit_pair("c81a7ba69c3e2ebbc9e55e3a84200ce2ae6d7dd2627339b736cf148458813e74")
+    let base1 = sit_pair("2222222222222222222222222222222222222222222222222222222222222222")
+    let a0 = signal_initiate(old_alice, 8783, bundle, base1, [0x23u8; 32])?
+    let (_a1, old_wire) = signal_encrypt(move a0, sit_hex("68656c6c6f2066726f6d20746865206f6c642070686f6e65").view_of())?
+    let (bob1, old_pt) = signal_receive_prekey(.None, old_wire.view_of(), bob, 12978, spk, .Some(opk), [0x24u8; 32])?
+    assert std.enc.hex_str(old_pt.view_of()) == "68656c6c6f2066726f6d20746865206f6c642070686f6e65"
+
+    // A reinstalled contact: a new identity, a new registration, and a bundle with no one-time
+    // pre-key. The message names no one-time pre-key, so the caller passes opk = None.
+    let new_alice = signal_identity_from_random([0x44u8; 32])
+    let bundle_no_opk = SignalBundle {
+        registration: bundle.registration,
+        identity: bundle.identity,
+        signed_pre_key_id: bundle.signed_pre_key_id,
+        signed_pre_key: bundle.signed_pre_key,
+        signed_pre_key_sig: bundle.signed_pre_key_sig,
+        pre_key: .None,
+    }
+    let base2 = sit_pair("3333333333333333333333333333333333333333333333333333333333333333")
+    let n0 = signal_initiate(new_alice, 5150, bundle_no_opk, base2, [0x45u8; 32])?
+    let (_n1, new_wire) = signal_encrypt(move n0, sit_hex("68656c6c6f2066726f6d20746865206e65772070686f6e65").view_of())?
+
+    // The caller reads the header first: the identity differs from the stored session's.
+    let hdr = signal_peek_prekey(new_wire.view_of())?
+    assert hdr.identity != bob1.remote_identity
+    assert hdr.identity == new_alice.public
+    assert hdr.registration_id == 5150
+    assert hdr.pre_key_id == .None
+
+    // Default: refused, and the caller`s stored session is untouched.
+    let keep = bob1.clone()
+    assert sit_refused_as_identity(.Some(move keep), new_wire.view_of())
+
+    // The caller trusts the new identity, so it retries with no existing session.
+    let (bob2, new_pt) = signal_receive_prekey(.None, new_wire.view_of(), bob, 12978, spk, .None, [0x46u8; 32])?
+    assert std.enc.hex_str(new_pt.view_of()) == "68656c6c6f2066726f6d20746865206e65772070686f6e65"
+    assert bob2.remote_identity == new_alice.public
+    assert bob2.remote_registration == 5150
+
+    // The replaced session carries on: the new device`s next message decrypts through it.
+    let (_n2, next_wire) = signal_encrypt(move _n1, sit_hex("7365636f6e642066726f6d20746865206e65772070686f6e65").view_of())?
+    // The initiator is still pending, so its second message is a pkmsg too. It has the same
+    // identity and base key as the replaced session, so it goes to that session.
+    let (_bob3, next_pt) = signal_receive_prekey(.Some(move bob2), next_wire.view_of(), bob, 12978, spk, .None, [0x47u8; 32])?
+    assert std.enc.hex_str(next_pt.view_of()) == "7365636f6e642066726f6d20746865206e65772070686f6e65"
+}
+
+test "same base key: a repeat pkmsg decrypts after the one-time pre-key is gone (opk = None)" {
+    let bob = sit_pair("b0270bb6339941852771467091439c0e1237b02e15174aced6fcf6d0cff72655")
+    let spk = sit_pair("f0d0b6cd9001cb3da29da53d795691b5204bf7d0d392466dd3fea9acaaced144")
+    let opk = sit_pair("c00ae298b172ebf393d5904eeb02f613e3aaba87606b0cd18a56b80af24a2c5d")
+    let bundle = SignalBundle {
+        registration: 12978,
+        identity: sit_key("a00e3bc9e1bb75fa18cb2079e3a02d351eda34f295a5986db48b08af301b983b"),
+        signed_pre_key_id: 1,
+        signed_pre_key: sit_key("f8e59c1eeef711a26a6b043ff58c4ac1b316bf69f2848732d719776435a5d459"),
+        signed_pre_key_sig: sit_sig("0bb3a229cc796f390eeae267a943d68bb8c3aa8295d9beddff03ff752b79ea3cce33f2dc3ba51eb207e154573af26e3bcdc9164988cf96ed0d69d22e70a8040f"),
+        pre_key: .Some(SignalPublicPreKey { id: 100, public: sit_key("cb070c5d466a7d51fa038af9ec1c21ac6ccd122a057a6dffe2c17d307951196b") }),
+    }
+    let alice = sit_pair("c81a7ba69c3e2ebbc9e55e3a84200ce2ae6d7dd2627339b736cf148458813e74")
+    let base = sit_pair("4444444444444444444444444444444444444444444444444444444444444444")
+    let a0 = signal_initiate(alice, 8783, bundle, base, [0x55u8; 32])?
+    let (a1, first) = signal_encrypt(move a0, sit_hex("6f6e65").view_of())?
+    let (a2, repeat) = signal_encrypt(move a1, sit_hex("74776f").view_of())?
+    // Bob consumes one-time pre-key 100 on the first message, then the pre-key is deleted.
+    let (bob1, pt1) = signal_receive_prekey(.None, first.view_of(), bob, 12978, spk, .Some(opk), [0x56u8; 32])?
+    assert std.enc.hex_str(pt1.view_of()) == "6f6e65"
+    // The second pkmsg is the same base key, so it goes to the existing session. No pre-key.
+    let (bob2, pt2) = signal_receive_prekey(.Some(move bob1), repeat.view_of(), bob, 12978, spk, .None, [0x57u8; 32])?
+    assert std.enc.hex_str(pt2.view_of()) == "74776f"
+    // Replaying the first pkmsg with no pre-key also goes to the session and is rejected as a
+    // replay, not as a missing pre-key.
+    let keep = bob2.clone()
+    let replay_rejected: bool = try {
+        let _x = signal_receive_prekey(.Some(move keep), first.view_of(), bob, 12978, spk, .None, [0x58u8; 32])?
+        false
+    } catch {
+        SignalError.Duplicate => true,
+        SignalError.Authentication => true,
+        SignalError.Malformed => false,
+        SignalError.Version => false,
+        SignalError.FutureMessage => false,
+        SignalError.MissingKey => false,
+        SignalError.IdentityChanged => false,
+        SignalError.InvalidKey => false,
+        SignalError.Crypto => false,
+        SignalError.Padding => false,
+        SignalError.Exhausted => false,
+    }
+    assert replay_rejected
+    let _unused = a2
+}

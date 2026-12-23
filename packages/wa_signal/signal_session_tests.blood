@@ -93,19 +93,24 @@ test "fixture sessions: Bob replays the transcript and matches every output" {
     let opk = sst_pair("c00ae298b172ebf393d5904eeb02f613e3aaba87606b0cd18a56b80af24a2c5d")
     let w5 = sst_hex("330864122105bc0fa98e30d132d0684f826606456f6e36fce534b3e6e0a5adfe6081a5a6224c1a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2242330a2105a516796819edb034f43121a4fcb878acd7f9bb0a138979ec7a301904d05b0e4d1000180022105016714be4f5bd0086cc5695e72673fa6a8de61eaad0276b28cf443001")
     let r5 = sst_random("00af504662716e3e52dc77e4ab0b5500ddf972ed26011186157e0605b63b9e6a")
-    let (s1, pt5) = signal_receive_prekey(.None, w5.view_of(), id, 12978, spk, .Some(opk), 8783, r5)?
+    let hdr5 = signal_peek_prekey(w5.view_of())?
+    assert hdr5.registration_id == 8783
+    assert hdr5.pre_key_id == .Some(100u32)
+    assert hdr5.signed_pre_key_id == 1u32
+    assert hdr5.identity == sst_key("2963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a")
+    let (s1, pt5) = signal_receive_prekey(.None, w5.view_of(), id, 12978, spk, .Some(opk), r5)?
     assert std.enc.hex_str(pt5.view_of()) == "68656c6c6f20626f62"
     let w6 = sst_hex("330864122105bc0fa98e30d132d0684f826606456f6e36fce534b3e6e0a5adfe6081a5a6224c1a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2242330a2105a516796819edb034f43121a4fcb878acd7f9bb0a138979ec7a301904d05b0e4d100218002210232d78a5c805333ab013df0125fc268ad0b9fde0c571bf3d28cf443001")
     let r6 = sst_random("00af504662716e3e52dc77e4ab0b5500ddf972ed26011186157e0605b63b9e6a")
-    let (s2, pt6) = signal_receive_prekey(.Some(move s1), w6.view_of(), id, 12978, spk, .Some(opk), 8783, r6)?
+    let (s2, pt6) = signal_receive_prekey(.Some(move s1), w6.view_of(), id, 12978, spk, .None, r6)?
     assert std.enc.hex_str(pt6.view_of()) == "7468697264206d657373616765"
     let w7 = sst_hex("330864122105bc0fa98e30d132d0684f826606456f6e36fce534b3e6e0a5adfe6081a5a6224c1a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2252330a2105a516796819edb034f43121a4fcb878acd7f9bb0a138979ec7a301904d05b0e4d1001180022201e37dcc390e75f8ccea79a84da47d985c5c13d900db07d76d79e65832656dd78c128063f8f1a337028cf443001")
     let r7 = sst_random("00af504662716e3e52dc77e4ab0b5500ddf972ed26011186157e0605b63b9e6a")
-    let (s3, pt7) = signal_receive_prekey(.Some(move s2), w7.view_of(), id, 12978, spk, .Some(opk), 8783, r7)?
+    let (s3, pt7) = signal_receive_prekey(.Some(move s2), w7.view_of(), id, 12978, spk, .None, r7)?
     assert std.enc.hex_str(pt7.view_of()) == "7365636f6e64206d6573736167652c207374696c6c206120706b6d7367"
     let w8 = sst_hex("330864122105bc0fa98e30d132d0684f826606456f6e36fce534b3e6e0a5adfe6081a5a6224c1a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2242330a2105a516796819edb034f43121a4fcb878acd7f9bb0a138979ec7a301904d05b0e4d100318002210be2d3fa868d4234e88645c020f8ad310a37d501081494e0d28cf443001")
     let r8 = sst_random("00af504662716e3e52dc77e4ab0b5500ddf972ed26011186157e0605b63b9e6a")
-    let (s4, pt8) = signal_receive_prekey(.Some(move s3), w8.view_of(), id, 12978, spk, .Some(opk), 8783, r8)?
+    let (s4, pt8) = signal_receive_prekey(.Some(move s3), w8.view_of(), id, 12978, spk, .None, r8)?
     assert std.enc.hex_str(pt8.view_of()) == "666f75727468206d657373616765"
     // state survives a serialization round trip after seq 8
     let rt8 = SignalSession.from_bytes(SignalSession.to_bytes(s4).view_of())?
@@ -219,11 +224,11 @@ test "fixture sessions: a tampered MAC and a tampered ciphertext are rejected as
     let spk = sst_pair("f0d0b6cd9001cb3da29da53d795691b5204bf7d0d392466dd3fea9acaaced144")
     let opk = sst_pair("c00ae298b172ebf393d5904eeb02f613e3aaba87606b0cd18a56b80af24a2c5d")
     let good = sst_hex("330864122105bc0fa98e30d132d0684f826606456f6e36fce534b3e6e0a5adfe6081a5a6224c1a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2242330a2105a516796819edb034f43121a4fcb878acd7f9bb0a138979ec7a301904d05b0e4d1000180022105016714be4f5bd0086cc5695e72673fa6a8de61eaad0276b28cf443001")
-    let (ok_session, ok_pt) = signal_receive_prekey(.None, good.view_of(), id, 12978, spk, .Some(opk), 8783, sst_random("00af504662716e3e52dc77e4ab0b5500ddf972ed26011186157e0605b63b9e6a"))?
+    let (ok_session, ok_pt) = signal_receive_prekey(.None, good.view_of(), id, 12978, spk, .Some(opk), sst_random("00af504662716e3e52dc77e4ab0b5500ddf972ed26011186157e0605b63b9e6a"))?
     assert std.enc.hex_str(ok_pt.view_of()) == "68656c6c6f20626f62"
     let bad_mac = sst_hex("330864122105bc0fa98e30d132d0684f826606456f6e36fce534b3e6e0a5adfe6081a5a6224c1a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2242330a2105a516796819edb034f43121a4fcb878acd7f9bb0a138979ec7a301904d05b0e4d1000180022105016714be4f5bd0086cc5695e72673fa6a8de61eaad0276a28cf443001")
     let mac_rejected: bool = try {
-        let _x = signal_receive_prekey(.None, bad_mac.view_of(), id, 12978, spk, .Some(opk), 8783, [0u8; 32])?
+        let _x = signal_receive_prekey(.None, bad_mac.view_of(), id, 12978, spk, .Some(opk), [0u8; 32])?
         false
     } catch {
         SignalError.Malformed => false,
@@ -241,7 +246,7 @@ test "fixture sessions: a tampered MAC and a tampered ciphertext are rejected as
     assert mac_rejected
     let bad_ct = sst_hex("330864122105bc0fa98e30d132d0684f826606456f6e36fce534b3e6e0a5adfe6081a5a6224c1a21052963f4e42a371c17bf83cd145eac1d7ef7bdcd18ce69964c40f116f6d7a5451a2242330a2105a516796819edb034f43121a4fcb878acd7f9bb0a138979ec7a301904d05b0e4d1000180022105016714be4f5bd0086cc5695e72673fb6a8de61eaad0276b28cf443001")
     let ct_rejected: bool = try {
-        let _y = signal_receive_prekey(.None, bad_ct.view_of(), id, 12978, spk, .Some(opk), 8783, [0u8; 32])?
+        let _y = signal_receive_prekey(.None, bad_ct.view_of(), id, 12978, spk, .Some(opk), [0u8; 32])?
         false
     } catch {
         SignalError.Malformed => false,
