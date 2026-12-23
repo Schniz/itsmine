@@ -1,0 +1,48 @@
+/// The registration and login payloads, byte for byte, against what Baileys 7.3.0 encodes for the
+/// same inputs (`baileys_vectors_tests.blood`).
+namespace whatsapp;
+
+/// The Baileys inputs as credentials. Fields the payloads do not read hold empty values.
+priv fn payload_tests_creds() -> wa_store.Credentials fails { std.Malformed } {
+    wa_store.Credentials {
+        noise_public: vector_bytes(BAILEYS_NOISE_PUBLIC)?,
+        noise_private: vector_bytes(BAILEYS_NOISE_PRIVATE)?,
+        identity_public: vector_bytes(BAILEYS_IDENTITY_PUBLIC)?,
+        identity_private: vector_bytes(BAILEYS_IDENTITY_PRIVATE)?,
+        signed_prekey_id: 1u32,
+        signed_prekey_public: vector_bytes(BAILEYS_SKEY_PUBLIC)?,
+        signed_prekey_private: vector_bytes(BAILEYS_SKEY_PRIVATE)?,
+        signed_prekey_signature: vector_bytes(BAILEYS_SKEY_SIG)?,
+        registration_id: 4242u32,
+        adv_secret: vector_bytes(BAILEYS_ADV_SECRET)?,
+        next_prekey_id: 1u32,
+        first_unuploaded_prekey_id: 1u32,
+        platform: "",
+        account_identity: [],
+        routing_info: [],
+        own_jid: "",
+        own_lid: "",
+    }
+}
+
+test "registration payload is the bytes Baileys encodes" {
+    let got: Vec<u8> = registration_payload(payload_tests_creds()?)
+    let want: Vec<u8> = vector_bytes(BAILEYS_REG_PAYLOAD)?
+    assert std.bytes.eq(got.view_of(), want.view_of())
+}
+
+test "login payload is the bytes Baileys encodes" {
+    let got: Vec<u8> = login_payload(BAILEYS_ME)?
+    let want: Vec<u8> = vector_bytes(BAILEYS_LOGIN_PAYLOAD)?
+    assert std.bytes.eq(got.view_of(), want.view_of())
+}
+
+test "login payload refuses an own JID that is not a user" {
+    let refused: bool = try {
+        login_payload("not-a-jid")?
+        false
+    } catch {
+        PayloadError.BadJid { .. } => true,
+    }
+    assert refused
+}

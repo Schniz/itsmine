@@ -1,0 +1,155 @@
+/// The `ClientPayload` a client sends inside the Noise handshake: a registration while the device
+/// is not linked, a login afterwards. Field values and their presence follow Baileys'
+/// `Utils/validate-connection.ts`, so the encoded bytes match Baileys' for the same inputs.
+namespace whatsapp;
+
+/// The WhatsApp Web version the client claims. Baileys' default.
+pub const APP_PRIMARY: u32 = 2
+pub const APP_SECONDARY: u32 = 3000
+pub const APP_TERTIARY: u32 = 1060042243
+
+/// The browser the client shows in the linked-devices list. Baileys' `Browsers.macOS('Chrome')`.
+pub const BROWSER_OS: str = "Mac OS"
+pub const BROWSER_NAME: str = "Chrome"
+
+/// Why a payload could not be built.
+@derive(Eq, Show)
+pub enum PayloadError {
+    /// The JID is not a user JID with a numeric user part.
+    BadJid { what: str },
+}
+
+/// Big-endian bytes of `value`, `width` of them: Baileys' `encodeBigEndian`.
+pub fn be_bytes(value: u64, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < width {
+        let shift: u64 = (width - 1 - i) * 8
+        out.push((value >> shift).to_u8())
+        i += 1
+    }
+    out
+}
+
+/// An owned copy of `data`.
+pub fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data {
+        out.push(b.clone())
+    }
+    out
+}
+
+/// The app version as Baileys hashes it: `md5("2.3000.1060042243")`, sent as the build hash.
+pub fn build_hash() -> Vec<u8> {
+    let text: Vec<u8> = std.bytes.of_str("${APP_PRIMARY}.${APP_SECONDARY}.${APP_TERTIARY}")
+    let digest: [u8; 16] = std.crypto.md5(text)
+    copy_bytes(digest)
+}
+
+/// The user agent Baileys sends: a web client on macOS, in the release channel.
+pub fn user_agent() -> wa_proto.UserAgent {
+    wa_proto.UserAgent {
+        platform: Option.Some(wa_proto.UserAgentPlatform.Web),
+        app_version: Option.Some(wa_proto.UserAgentAppVersion {
+            primary: Option.Some(APP_PRIMARY),
+            secondary: Option.Some(APP_SECONDARY),
+            tertiary: Option.Some(APP_TERTIARY),
+        }),
+        mcc: Option.Some("000"),
+        mnc: Option.Some("000"),
+        os_version: Option.Some("0.1"),
+        device: Option.Some("Desktop"),
+        os_build_number: Option.Some("0.1"),
+        release_channel: Option.Some(wa_proto.UserAgentReleaseChannel.Release),
+        locale_language_iso6391: Option.Some("en"),
+        locale_country_iso31661_alpha2: Option.Some("US"),
+    }
+}
+
+/// The web sub-platform: WhatsApp Web in a browser.
+pub fn web_info() -> wa_proto.WebInfo {
+    wa_proto.WebInfo { web_sub_platform: Option.Some(wa_proto.WebSubPlatform.WebBrowser) }
+}
+
+/// The history-sync capabilities Baileys announces during registration.
+pub fn history_sync_config() -> wa_proto.DevicePropsHistorySyncConfig {
+    wa_proto.DevicePropsHistorySyncConfig {
+        storage_quota_mb: Option.Some(10240),
+        inline_initial_payload_in_e2ee_msg: Option.Some(true),
+        support_call_log_history: Option.Some(false),
+        support_bot_user_agent_chat_history: Option.Some(true),
+        support_cag_reactions_and_polls: Option.Some(true),
+        support_biz_hosted_msg: Option.Some(true),
+        support_recent_sync_chunk_message_count_tuning: Option.Some(true),
+        support_hosted_group_msg: Option.Some(true),
+        support_fbid_bot_chat_history: Option.Some(true),
+        support_message_association: Option.Some(true),
+        support_group_history: Option.Some(true),
+    }
+}
+
+/// The companion description the phone shows while linking: `DeviceProps`, encoded.
+pub fn device_props() -> Vec<u8> {
+    wa_proto.DeviceProps.encode(wa_proto.DeviceProps {
+        os: Option.Some(BROWSER_OS),
+        version: Option.Some(wa_proto.DevicePropsAppVersion {
+            primary: Option.Some(10),
+            secondary: Option.Some(15),
+            tertiary: Option.Some(7),
+        }),
+        platform_type: Option.Some(wa_proto.DevicePlatformType.Chrome),
+        require_full_sync: Option.Some(true),
+        history_sync_config: Option.Some(history_sync_config()),
+    })
+}
+
+/// The fields every payload carries: connection type, reason, user agent and web info.
+priv fn base_payload() -> wa_proto.ClientPayload {
+    wa_proto.ClientPayload {
+        connect_type: Option.Some(wa_proto.ConnectType.WifiUnknown),
+        connect_reason: Option.Some(wa_proto.ConnectReason.UserActivated),
+        user_agent: Option.Some(user_agent()),
+        web_info: Option.Some(web_info()),
+    }
+}
+
+/// The registration payload for a device that is not linked yet, encoded. The keys are the
+/// device's own: the identity, the signed pre-key and its signature, and the registration id.
+pub fn registration_payload(creds: wa_store.Credentials) -> Vec<u8> {
+    let payload = base_payload()
+    payload.passive = Option.Some(false)
+    payload.pull = Option.Some(false)
+    payload.device_pairing_data = Option.Some(wa_proto.DevicePairingRegistrationData {
+        e_regid: Option.Some(be_bytes(creds.registration_id.to_u64(), 4)),
+        e_keytype: Option.Some([5]),
+        e_ident: Option.Some(copy_bytes(creds.identity_public.view_of())),
+        e_skey_id: Option.Some(be_bytes(creds.signed_prekey_id.to_u64(), 3)),
+        e_skey_val: Option.Some(copy_bytes(creds.signed_prekey_public.view_of())),
+        e_skey_sig: Option.Some(copy_bytes(creds.signed_prekey_signature.view_of())),
+        build_hash: Option.Some(build_hash()),
+        device_props: Option.Some(device_props()),
+    })
+    wa_proto.ClientPayload.encode(payload)
+}
+
+/// The login payload for a linked device: the account's user and device numbers, passive and
+/// pull set, as Baileys' `generateLoginNode` sets them. Fails when `own_jid` is not a user JID.
+pub fn login_payload(own_jid: str) -> Vec<u8> fails { PayloadError } {
+    let jid: wa_binary.Jid = match wa_binary.Jid.parse(own_jid) {
+        .Some(j) => j,
+        .None => fail PayloadError.BadJid { what: "own JID does not parse" },
+    }
+    let user: u64 = try { std.num.parse_u64(jid.user.clone())? } catch {
+        _ => fail PayloadError.BadJid { what: "own JID user is not a number" },
+    }
+    let payload = base_payload()
+    payload.passive = Option.Some(true)
+    payload.pull = Option.Some(true)
+    payload.username = Option.Some(user)
+    if jid.device > 0 {
+        payload.device = Option.Some(jid.device.to_u32())
+    }
+    payload.lid_db_migrated = Option.Some(false)
+    wa_proto.ClientPayload.encode(payload)
+}

@@ -1,0 +1,203 @@
+/// Builders and readers for the stanzas the client sends and reads. Pure: no I/O, no clock.
+///
+/// Names and attribute order follow Baileys (`Socket/socket.ts`, `Utils/stanza-ack.ts`), so a
+/// stanza looks the same to the server as one from WhatsApp Web.
+namespace whatsapp;
+
+/// The server's address. Stanzas to the server carry it as `to`, as Baileys' `S_WHATSAPP_NET`.
+pub const SERVER: str = "@s.whatsapp.net"
+
+/// `key="value"`.
+pub fn attr(key: str, value: str) -> wa_binary.Attr {
+    wa_binary.Attr { key: key.clone(), value: value.clone() }
+}
+
+/// A stanza with no attributes and no children, such as `<ping/>`.
+pub fn leaf(tag: str) -> wa_binary.Node {
+    wa_binary.Node { tag: tag.clone(), attrs: [], content: wa_binary.Content.None }
+}
+
+/// A stanza with attributes and child stanzas.
+pub fn element(tag: str, move attrs: Vec<wa_binary.Attr>, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
+    wa_binary.Node { tag: tag.clone(), attrs: attrs, content: wa_binary.Content.Children(kids) }
+}
+
+/// A stanza with attributes and a byte payload, such as `<ref>...</ref>`.
+pub fn with_bytes(tag: str, move attrs: Vec<wa_binary.Attr>, move data: Vec<u8>) -> wa_binary.Node {
+    wa_binary.Node { tag: tag.clone(), attrs: attrs, content: wa_binary.Content.Bytes(data) }
+}
+
+/// An `iq` to `to` with the given id, type and namespace. An empty `xmlns` is left out.
+pub fn iq(to: str, id: str, typ: str, xmlns: str, move kids: Vec<wa_binary.Node>) -> wa_binary.Node {
+    let attrs: Vec<wa_binary.Attr> = [attr("to", to), attr("type", typ), attr("id", id)]
+    if xmlns.len() > 0 {
+        attrs.push(attr("xmlns", xmlns))
+    }
+    element("iq", attrs, kids)
+}
+
+/// The value of attribute `key` on `n`, or "" when there is none.
+pub fn get(n: wa_binary.Node, key: str) -> str {
+    match n.attr(key) {
+        .Some(v) => v.to_owned(),
+        .None => "".clone(),
+    }
+}
+
+/// The value of attribute `key` on the first child `tag`, or "" when either is missing.
+pub fn child_attr(n: wa_binary.Node, tag: str, key: str) -> str {
+    match n.child(tag) {
+        .Some(c) => get(c.to_owned(), key),
+        .None => "".clone(),
+    }
+}
+
+/// The byte payload of `n`, or an empty vector when `n` has no byte content.
+pub fn bytes_of(n: wa_binary.Node) -> Vec<u8> {
+    match n.content {
+        wa_binary.Content.Bytes(b) => b.clone(),
+        _ => [],
+    }
+}
+
+/// The byte payload of the first child `tag`, or an empty vector when it is missing.
+pub fn child_bytes(n: wa_binary.Node, tag: str) -> Vec<u8> {
+    match n.child(tag) {
+        .Some(c) => bytes_of(c.to_owned()),
+        .None => [],
+    }
+}
+
+/// The child `tag` of `n`, if it is there.
+pub fn child_of(n: wa_binary.Node, tag: str) -> Option<wa_binary.Node> {
+    match n.child(tag) {
+        .Some(c) => Option.Some(c.to_owned()),
+        .None => Option.None,
+    }
+}
+
+/// Every child of `n`, in order. Empty when `n` has no children.
+pub fn children_of(n: wa_binary.Node) -> Vec<wa_binary.Node> {
+    let out: Vec<wa_binary.Node> = []
+    match n.content {
+        wa_binary.Content.Children(kids) => {
+            for kid in kids {
+                out.push(kid.clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// The child stanzas named `tag`, in order.
+pub fn children_named(n: wa_binary.Node, tag: str) -> Vec<wa_binary.Node> {
+    let out: Vec<wa_binary.Node> = []
+    for kid in children_of(n) {
+        if kid.tag == tag {
+            out.push(kid.clone())
+        }
+    }
+    out
+}
+
+/// The acknowledgement for `n`, as Baileys' `buildAckStanza` builds it: the id and the sender are
+/// echoed, the class is the stanza's tag, and an `error` code is set only for a refusal.
+/// `participant`, `recipient` and `type` are echoed when the stanza has them.
+pub fn ack_for(n: wa_binary.Node, error: Option<u64>) -> wa_binary.Node {
+    let attrs: Vec<wa_binary.Attr> = [attr("id", get(n.clone(), "id")), attr("to", get(n.clone(), "from")), attr("class", n.tag.clone())]
+    match error {
+        .Some(code) => attrs.push(attr("error", "${code}")),
+        .None => (),
+    }
+    for key in ["participant", "recipient", "type"] {
+        let value = get(n.clone(), key)
+        if value.len() > 0 {
+            attrs.push(attr(key, value))
+        }
+    }
+    element("ack", attrs, [])
+}
+
+/// `<ping/>` to the server: the keepalive that WhatsApp Web sends about every 30 seconds.
+pub fn ping(id: str) -> wa_binary.Node {
+    iq(SERVER, id, "get", "w:p", [leaf("ping")])
+}
+
+/// The empty result that answers a server ping (`urn:xmpp:ping`), addressed back to its sender.
+pub fn ping_result(to: str, id: str) -> wa_binary.Node {
+    element("iq", [attr("to", to), attr("type", "result"), attr("id", id)], [])
+}
+
+/// The empty result that answers an `iq` from the server.
+pub fn result_to_server(id: str) -> wa_binary.Node {
+    element("iq", [attr("to", SERVER), attr("type", "result"), attr("id", id)], [])
+}
+
+/// `<iq xmlns="passive"><active/></iq>`: the client is active, so the phone keeps notifying.
+pub fn passive_iq(id: str, tag: str) -> wa_binary.Node {
+    iq(SERVER, id, "set", "passive", [leaf(tag)])
+}
+
+/// `<ib><unified_session id="..."/></ib>`: telemetry that WhatsApp Web sends after login.
+pub fn unified_session(session_id: str) -> wa_binary.Node {
+    element("ib", [], [element("unified_session", [attr("id", session_id)], [])])
+}
+
+/// `<ib><offline_batch count="N"/></ib>`: asks the server for the next batch of the offline backlog.
+pub fn offline_batch(count: u64) -> wa_binary.Node {
+    element("ib", [], [element("offline_batch", [attr("count", "${count}")], [])])
+}
+
+/// `<iq xmlns="encrypt" type="get"><count/></iq>`: how many one-time pre-keys the server holds.
+pub fn prekey_count_query(id: str) -> wa_binary.Node {
+    iq(SERVER, id, "get", "encrypt", [leaf("count")])
+}
+
+/// `<iq xmlns="encrypt" type="get"><digest/></iq>`: checks the key bundle the server holds.
+pub fn digest_query(id: str) -> wa_binary.Node {
+    iq(SERVER, id, "get", "encrypt", [leaf("digest")])
+}
+
+/// `<iq xmlns="w:m" type="set"><media_conn/></iq>`: the media hosts and their authorisation.
+pub fn media_conn_query(id: str) -> wa_binary.Node {
+    iq(SERVER, id, "set", "w:m", [leaf("media_conn")])
+}
+
+/// The hosts and token that a `media_conn` answer names.
+@derive(Eq, Show)
+pub struct MediaConn {
+    /// Host names, best first.
+    pub hosts: Vec<str>,
+    /// Token that some media URLs carry in their query string. Empty when absent.
+    pub auth: str,
+    /// Seconds the answer may be reused. 0 when absent.
+    pub ttl: u64,
+}
+
+/// Reads a `media_conn` answer. Hosts without a name are skipped. `None` when the answer has no
+/// `media_conn` child.
+pub fn media_conn_of(answer: wa_binary.Node) -> Option<MediaConn> {
+    match child_of(answer, "media_conn") {
+        .Some(conn) => {
+            let hosts: Vec<str> = []
+            for host in children_named(conn.clone(), "host") {
+                let name = get(host, "hostname")
+                if name.len() > 0 {
+                    hosts.push(name)
+                }
+            }
+            Option.Some(MediaConn {
+                hosts: hosts,
+                auth: get(conn.clone(), "auth"),
+                ttl: parse_u64_or_zero(get(conn, "ttl")),
+            })
+        },
+        .None => Option.None,
+    }
+}
+
+/// Reads a decimal number. Anything that is not a number reads as 0.
+pub fn parse_u64_or_zero(text: str) -> u64 {
+    try { std.num.parse_u64(text)? } catch { _ => 0u64 }
+}
