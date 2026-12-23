@@ -81,11 +81,14 @@ priv fn inner_of(move m: wa_proto.Message) -> wa_proto.Message {
     wa_proto.Message {}
 }
 
-priv fn unwrap(move m: wa_proto.Message) -> Unwrapped {
+/// Steps into the wrappers. A sender-key distribution carried by a wrapper is applied at its level:
+/// Baileys reads only the innermost message, which loses the distribution of a device-sent envelope.
+priv fn unwrap(env: Envelope, move m: wa_proto.Message, mut out: Output) -> Unwrapped {
     let cur: wa_proto.Message = m
     let hops: u64 = 0
     while is_wrapper(cur) {
         if hops == MAX_HOPS { return Unwrapped { msg: cur, deep: true } }
+        let _ = sender_keys(env, cur, mut out)
         cur = inner_of(move cur)
         hops += 1
     }
@@ -401,7 +404,7 @@ priv fn emit_row(env: Envelope, raw: [u8], move r: Row, emit_chat: bool, mut out
 /// One decoded message as it arrived (`raw`, unpadded). `emit_chat` is true for live messages: history
 /// emits its chats and contacts once per conversation instead.
 priv fn process(env: Envelope, raw: [u8], move m: wa_proto.Message, emit_chat: bool, mut out: Output) {
-    let u = unwrap(move m)
+    let u = unwrap(env, move m, mut out)
     if u.deep { out.faults.push(Fault.TooDeep) }
     let r = describe(env, u.msg, mut out)
     emit_row(env, raw, move r, emit_chat, mut out)

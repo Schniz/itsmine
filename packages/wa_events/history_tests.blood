@@ -87,3 +87,55 @@ test "a truncated zlib bundle fails to open" {
     cut.truncate(cut.len() / 2)
     assert (try History.open(cut.view_of(), me(), 1_000_000)).is_err()
 }
+
+test "a bundle message that does not decode is kept as other, with its fault" {
+    let key = with_suffix(field_str(1, "15551234567@s.whatsapp.net").view_of(), field_str(3, "JUNKID").view_of())
+    let junk: Vec<u8> = [0x00]
+    let item = with_suffix(field_bytes(1, key.view_of()).view_of(), field_bytes(2, junk.view_of()).view_of())
+    let msgs = field_bytes(1, item.view_of())
+    let conv = with_suffix(field_str(1, "15551234567@s.whatsapp.net").view_of(), field_bytes(2, msgs.view_of()).view_of())
+    let bundle = field_bytes(2, conv.view_of())
+    let blob = std.compress.deflate.deflate_zlib(bundle.view_of())
+    let h = History.open(blob.view_of(), "15550000000@s.whatsapp.net", 1_000_000)?
+    let out = History.next(mut h, 100)
+    assert tags(out) == "chat,message:other"
+    assert out.faults.len() == 1
+    match out.faults[0] {
+        Fault.Decode { at, fault } => assert at == 0,
+        _ => assert false,
+    }
+    match out.events[1] {
+        connector.Event.Message(m) => assert m.id == "JUNKID" && bytes_eq(m.raw.view_of(), junk.view_of()),
+        _ => assert false,
+    }
+}
+
+test "a broken bundle ends with a decode fault, and the events before it are kept" {
+    let conv = with_suffix(field_str(1, "15551234567@s.whatsapp.net").view_of(), field_varint(12, 1700000012).view_of())
+    let tail: Vec<u8> = [0x0a]
+    let bundle = with_suffix(field_bytes(2, conv.view_of()).view_of(), tail.view_of())
+    let blob = std.compress.deflate.deflate_zlib(bundle.view_of())
+    let h = History.open(blob.view_of(), "15550000000@s.whatsapp.net", 1_000_000)?
+    let out = History.next(mut h, 100)
+    assert tags(out) == "chat"
+    assert out.more == false
+    assert out.faults.len() == 1
+    match out.faults[0] {
+        Fault.Decode { at, fault } => assert at > 0,
+        _ => assert false,
+    }
+    let again = History.next(mut h, 100)
+    assert again.events.len() == 0
+    assert again.more == false
+}
+
+test "a history item without its message is a missing-key fault, not silent" {
+    let empty: Vec<u8> = []
+    let conv = with_suffix(field_str(1, "15551234567@s.whatsapp.net").view_of(), field_bytes(2, empty.view_of()).view_of())
+    let bundle = field_bytes(2, conv.view_of())
+    let blob = std.compress.deflate.deflate_zlib(bundle.view_of())
+    let h = History.open(blob.view_of(), "15550000000@s.whatsapp.net", 1_000_000)?
+    let out = History.next(mut h, 100)
+    assert tags(out) == "chat"
+    assert out.faults[0] == Fault.MissingKey
+}

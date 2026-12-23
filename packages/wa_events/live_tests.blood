@@ -301,3 +301,41 @@ test "no push name, no contact" {
     let out = decode_live(env, hex_bytes(wa_proto.vector_message_conversation()).view_of(), false)
     assert tags(out) == "message:text,chat"
 }
+
+test "an edit inside an edited wrapper is still an edit" {
+    let edit = hex_bytes(wa_proto.vector_message_protocol_edit())
+    let wrapped = field_bytes(58, field_bytes(1, edit.view_of()).view_of())
+    let out = decode_live(contact_env(false), wrapped.view_of(), false)
+    assert out.faults.len() == 0
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "edit" && m.text == "edited text" && m.target_id == "3EB0C767D0D0A4E3B1C2",
+        _ => assert false,
+    }
+}
+
+test "a reaction inside a device-sent wrapper is a reaction" {
+    let reaction = hex_bytes(wa_proto.vector_message_reaction())
+    let wrapped = field_bytes(31, field_bytes(2, reaction.view_of()).view_of())
+    let out = decode_live(contact_env(false), wrapped.view_of(), false)
+    assert out.faults.len() == 0
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.kind == "reaction" && m.text == "👍",
+        _ => assert false,
+    }
+}
+
+test "a sender-key distribution on a device-sent wrapper is applied, and its inner message is still read" {
+    let axo: Vec<u8> = [9, 9]
+    let skdm = with_suffix(field_str(1, "15551234567@s.whatsapp.net").view_of(), field_bytes(2, axo.view_of()).view_of())
+    let inner = field_str(1, "hello")
+    let outer = with_suffix(field_bytes(2, skdm.view_of()).view_of(), field_bytes(31, field_bytes(2, inner.view_of()).view_of()).view_of())
+    let out = decode_live(contact_env(false), outer.view_of(), false)
+    assert out.faults.len() == 0
+    assert out.sender_keys.len() == 1
+    assert out.sender_keys[0].group_id == "15551234567@s.whatsapp.net"
+    assert tags(out) == "message:text,chat,contact"
+    match out.events[0] {
+        connector.Event.Message(m) => assert m.text == "hello",
+        _ => assert false,
+    }
+}
