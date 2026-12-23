@@ -1,0 +1,84 @@
+/// Writer: appends connector events to one archive file.
+namespace archive;
+
+/// Writes events to the archive at `path`. Providing the layer creates the file and applies the
+/// migrations. Each `append` opens the file, writes the whole batch in one write transaction, and
+/// closes the file again, so a failed batch leaves nothing behind.
+pub layer Writer(path: str): connector.Sink needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+    let migrated: () = migrate_for_sink(path)?
+
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        write_for_sink(path, events)?
+    }
+}
+
+/// `migrate_file` with its `sql.Error` turned into the sink's error type.
+priv fn migrate_for_sink(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+    try { migrate_file(path)? } catch { e => fail connector.SinkError { message: "${e}" } }
+}
+
+/// Opens the archive, writes `events` in one transaction and closes it again.
+priv fn write_for_sink(path: str, events: [connector.Event]) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } { write_batch(events)? }
+    } catch { e => fail connector.SinkError { message: "${e}" } }
+}
+
+/// Writes `events` in one `Immediate` transaction and returns how many messages were new.
+priv fn write_batch(events: [connector.Event]) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx: sql.Tx =>
+        let added: u64 = 0
+        for event in events {
+            added += write_event(tx, event)?
+        }
+        added
+    })?
+}
+
+/// Writes one event and returns 1 when it added a message, 0 otherwise.
+priv fn write_event(tx: sql.Tx, event: connector.Event) -> u64 needs { sql.Db } fails { sql.Error } {
+    match event {
+        .Message(m) => write_message(tx, m)?,
+        .Chat(c) => {
+            write_chat(tx, c)?
+            0
+        },
+        .Contact(c) => {
+            write_contact(tx, c)?
+            0
+        },
+        .Media(media) => {
+            write_media(tx, media)?
+            0
+        },
+    }
+}
+
+/// Inserts a message unless `(chat_id, id)` is already stored. A redelivered message changes
+/// nothing. The chat's `last_message_s` moves forward in either case.
+priv fn write_message(tx: sql.Tx, m: connector.Message) -> u64 needs { sql.Db } fails { sql.Error } {
+    let inserted: i64 = tx.exec(sql"INSERT OR IGNORE INTO messages (chat_id, id, sender_id, from_me, timestamp_s, kind, text, target_id, raw) VALUES (${m.chat_id}, ${m.id}, ${m.sender_id}, ${m.from_me}, ${m.timestamp_s}, ${m.kind}, ${m.text}, ${m.target_id}, ${m.raw})")?
+    touch_chat(tx, m.chat_id, m.timestamp_s)?
+    inserted.to_u64()
+}
+
+/// Creates the chat when it is unknown, and moves its `last_message_s` forward.
+priv fn touch_chat(tx: sql.Tx, chat_id: str, seen_s: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO chats (chat_id, name, is_group, last_message_s) VALUES (${chat_id}, '', 0, ${seen_s}) ON CONFLICT (chat_id) DO UPDATE SET last_message_s = MAX(chats.last_message_s, excluded.last_message_s)")?
+}
+
+/// Upserts a chat. An empty name never replaces a known name, and `last_message_s` only moves
+/// forward.
+priv fn write_chat(tx: sql.Tx, c: connector.Chat) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO chats (chat_id, name, is_group, last_message_s) VALUES (${c.id}, ${c.name}, ${c.is_group}, ${c.last_message_s}) ON CONFLICT (chat_id) DO UPDATE SET name = CASE WHEN excluded.name = '' THEN chats.name ELSE excluded.name END, is_group = excluded.is_group, last_message_s = MAX(chats.last_message_s, excluded.last_message_s)")?
+}
+
+/// Upserts a contact. An empty name or push name never replaces a known one.
+priv fn write_contact(tx: sql.Tx, c: connector.Contact) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO contacts (contact_id, name, push_name) VALUES (${c.id}, ${c.name}, ${c.push_name}) ON CONFLICT (contact_id) DO UPDATE SET name = CASE WHEN excluded.name = '' THEN contacts.name ELSE excluded.name END, push_name = CASE WHEN excluded.push_name = '' THEN contacts.push_name ELSE excluded.push_name END")?
+}
+
+/// Stores media once per `(chat_id, message_id)`. A redelivered media item changes nothing.
+priv fn write_media(tx: sql.Tx, media: connector.Media) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT OR IGNORE INTO media (chat_id, message_id, mime, file_name, data) VALUES (${media.chat_id}, ${media.message_id}, ${media.mime}, ${media.file_name}, ${media.data})")?
+}

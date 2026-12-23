@@ -1,0 +1,153 @@
+/// Reader: serves several archive files through `connector.Catalog`.
+namespace archive;
+
+/// Serves the archives in `entries` by source name. Each call opens its file read-only, runs one
+/// query and closes it again. WAL lets these reads run while a `Writer` appends.
+pub layer Reader(move entries: Vec<Source>): connector.Catalog needs { std.sys.Fs, std.sys.Clock } {
+    fn sources() -> Vec<str> {
+        let names: Vec<str> = []
+        for entry in entries {
+            names.push(entry.name.clone())
+        }
+        names
+    }
+
+    fn chats(source: str, contains: str, limit: u64) -> Vec<connector.Chat> fails { connector.CatalogError } {
+        let path = readable_path(entries.view_of(), source)?
+        let rows = try { chat_rows_at(path, contains, clamp_limit(limit))? } catch { e => fail connector.CatalogError { message: "${e}" } }
+        let out: Vec<connector.Chat> = []
+        for row in move rows {
+            out.push(connector.Chat { id: row.id, name: row.name, is_group: row.is_group, last_message_s: row.last_message_s })
+        }
+        out
+    }
+
+    fn contacts(source: str, contains: str, limit: u64) -> Vec<connector.Contact> fails { connector.CatalogError } {
+        let path = readable_path(entries.view_of(), source)?
+        let rows = try { contact_rows_at(path, contains, clamp_limit(limit))? } catch { e => fail connector.CatalogError { message: "${e}" } }
+        let out: Vec<connector.Contact> = []
+        for row in move rows {
+            out.push(connector.Contact { id: row.id, name: row.name, push_name: row.push_name })
+        }
+        out
+    }
+
+    fn messages(source: str, query: connector.MessageQuery) -> Vec<connector.StoredMessage> fails { connector.CatalogError } {
+        let path = readable_path(entries.view_of(), source)?
+        let limit = clamp_limit(query.limit)
+        let rows = try { message_rows_at(path, query, limit)? } catch { e => fail connector.CatalogError { message: "${e}" } }
+        let out: Vec<connector.StoredMessage> = []
+        for row in move rows {
+            out.push(connector.StoredMessage {
+                id: row.id,
+                chat_id: row.chat_id,
+                chat_name: row.chat_name,
+                sender_id: row.sender_id,
+                sender_name: row.sender_name,
+                from_me: row.from_me,
+                timestamp_s: row.timestamp_s,
+                kind: row.kind,
+                text: row.text,
+                target_id: row.target_id,
+            })
+        }
+        out
+    }
+}
+
+/// The path of the configured source `name`, after checking that its file exists. A missing file
+/// is an error: opening it would create an empty archive and hide a wrong path.
+priv fn readable_path(entries: [Source], name: str) -> str needs { std.sys.Fs } fails { connector.CatalogError } {
+    let path = source_path(entries, name)?
+    let present: bool = try { std.sys.Fs.exists(path)? } catch { _ => fail connector.CatalogError { message: "cannot check archive file: ${path}" } }
+    if !present {
+        fail connector.CatalogError { message: "archive file not found: ${path}" }
+    }
+    path
+}
+
+priv fn chat_rows_at(path: str, contains: str, limit: u64) -> Vec<ChatRow> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+        chat_rows(contains, limit)?
+    }
+}
+
+priv fn contact_rows_at(path: str, contains: str, limit: u64) -> Vec<ContactRow> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+        contact_rows(contains, limit)?
+    }
+}
+
+priv fn message_rows_at(path: str, query: connector.MessageQuery, limit: u64) -> Vec<MessageRow> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+        message_rows(query.chat_id, query.contains, query.since_s, query.until_s, limit)?
+    }
+}
+
+@derive(sql.Row)
+priv struct ChatRow {
+    id: str,
+    name: str,
+    is_group: bool,
+    last_message_s: i64,
+}
+
+@derive(sql.Row)
+priv struct ContactRow {
+    id: str,
+    name: str,
+    push_name: str,
+}
+
+@derive(sql.Row)
+priv struct MessageRow {
+    id: str,
+    chat_id: str,
+    chat_name: str,
+    sender_id: str,
+    sender_name: str,
+    from_me: bool,
+    timestamp_s: i64,
+    kind: str,
+    text: str,
+    target_id: str,
+}
+
+/// The `ESCAPE` clause every `LIKE` in this file uses.
+priv fn like_escape() -> sql.Query {
+    sql.frag(r"ESCAPE '\'")
+}
+
+priv fn chat_rows(contains: str, limit: u64) -> Vec<ChatRow> needs { sql.Db } fails { sql.Error } {
+    let pattern = contains_pattern(contains)
+    let filter = if contains.len() == 0 {
+        sql.frag("")
+    } else {
+        sql"(name LIKE ${pattern} ${like_escape()} OR chat_id LIKE ${pattern} ${like_escape()})"
+    }
+    sql"SELECT chat_id AS id, name, is_group, last_message_s FROM chats ${sql.where_clause(filter)} ORDER BY last_message_s DESC, chat_id ASC LIMIT ${limit}".query_as<ChatRow>()?
+}
+
+priv fn contact_rows(contains: str, limit: u64) -> Vec<ContactRow> needs { sql.Db } fails { sql.Error } {
+    let pattern = contains_pattern(contains)
+    let filter = if contains.len() == 0 {
+        sql.frag("")
+    } else {
+        sql"(name LIKE ${pattern} ${like_escape()} OR push_name LIKE ${pattern} ${like_escape()} OR contact_id LIKE ${pattern} ${like_escape()})"
+    }
+    sql"SELECT contact_id AS id, name, push_name FROM contacts ${sql.where_clause(filter)} ORDER BY name COLLATE NOCASE ASC, contact_id ASC LIMIT ${limit}".query_as<ContactRow>()?
+}
+
+priv fn message_rows(chat_id: str, contains: str, since_s: i64, until_s: i64, limit: u64) -> Vec<MessageRow> needs { sql.Db } fails { sql.Error } {
+    let by_chat = if chat_id.len() == 0 { sql.frag("") } else { sql"m.chat_id = ${chat_id}" }
+    let by_text = if contains.len() == 0 {
+        sql.frag("")
+    } else {
+        let pattern = contains_pattern(contains)
+        sql"m.text LIKE ${pattern} ${like_escape()}"
+    }
+    let since = if since_s == 0 { sql.frag("") } else { sql"m.timestamp_s >= ${since_s}" }
+    let until = if until_s == 0 { sql.frag("") } else { sql"m.timestamp_s < ${until_s}" }
+    let filter = sql.where_all([by_chat, by_text, since, until])
+    sql"SELECT m.id AS id, m.chat_id AS chat_id, COALESCE(c.name, '') AS chat_name, m.sender_id AS sender_id, COALESCE(NULLIF(s.name, ''), NULLIF(s.push_name, ''), '') AS sender_name, m.from_me AS from_me, m.timestamp_s AS timestamp_s, m.kind AS kind, m.text AS text, m.target_id AS target_id FROM messages AS m LEFT JOIN chats AS c ON c.chat_id = m.chat_id LEFT JOIN contacts AS s ON s.contact_id = m.sender_id ${filter} ORDER BY m.timestamp_s DESC, m.rowid DESC LIMIT ${limit}".query_as<MessageRow>()?
+}

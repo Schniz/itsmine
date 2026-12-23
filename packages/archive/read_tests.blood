@@ -1,0 +1,293 @@
+/// Reader tests: every filter, ordering, clamping, LIKE escaping, injection-like input, and WAL
+/// visibility against a file that a Writer is appending to.
+namespace archive;
+
+priv fn msg(move id: str, move chat_id: str, move sender_id: str, timestamp_s: i64, from_me: bool, move text: str) -> connector.Event {
+    connector.Event.Message(connector.Message {
+        id: id,
+        chat_id: chat_id,
+        sender_id: sender_id,
+        from_me: from_me,
+        timestamp_s: timestamp_s,
+        kind: "text",
+        text: text,
+        target_id: "",
+        raw: [],
+    })
+}
+
+priv fn query(move chat_id: str, move contains: str, since_s: i64, until_s: i64, limit: u64) -> connector.MessageQuery {
+    connector.MessageQuery { chat_id: chat_id, contains: contains, since_s: since_s, until_s: until_s, limit: limit }
+}
+
+/// Six messages in two chats, one contact with a name, one with only a push name, and chats with
+/// and without a name. The chats table holds c1 "Family", c2 unnamed and c3 "Work Team".
+priv fn seed_fixture(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+    provide { archive.Writer(path) } {
+        let _ = connector.Sink.append([
+            connector.Event.Chat(connector.Chat { id: "c1", name: "Family", is_group: true, last_message_s: 0 }),
+            connector.Event.Chat(connector.Chat { id: "c3", name: "Work Team", is_group: true, last_message_s: 50 }),
+            connector.Event.Contact(connector.Contact { id: "u1", name: "Ada", push_name: "ada-push" }),
+            connector.Event.Contact(connector.Contact { id: "u2", name: "", push_name: "bob-push" }),
+            msg("m1", "c1", "u1", 100, false, "Hello 100% sure"),
+            msg("m2", "c1", "u2", 200, false, "HELLO again"),
+            msg("m3", "c2", "u1", 300, false, "a_b test"),
+            msg("m4", "c2", "me", 400, true, "axb test"),
+            msg("m5", "c1", "u1", 500, false, "back\\slash"),
+            msg("m6", "c1", "u2", 500, false, "same time"),
+        ])?
+    }
+}
+
+test "sources lists the configured names in order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-sources")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let work = std.path.join(std.r#test.TempDir.path(dir), "work.db")
+        let home = std.path.join(std.r#test.TempDir.path(dir), "home.db")
+        provide { archive.Reader([archive.Source { name: "work", path: work.clone() }, archive.Source { name: "home", path: home.clone() }]) } {
+            let names = connector.Catalog.sources()?
+            assert names.len() == 2u64
+            assert names[0] == "work"
+            assert names[1] == "home"
+        }
+    }
+}
+
+test "an unknown source is a CatalogError and a missing file is not created" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-unknown")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let missing = std.path.join(std.r#test.TempDir.path(dir), "missing.db")
+        provide { archive.Reader([archive.Source { name: "gone", path: missing.clone() }]) } {
+            assert (try connector.Catalog.chats("nope", "", 10)).is_err()
+            assert (try connector.Catalog.chats("gone", "", 10)).is_err()
+            assert (try connector.Catalog.messages("gone", query("", "", 0, 0, 10))).is_err()
+            assert !std.sys.Fs.exists(missing)?
+        }
+    }
+}
+
+test "chats are most recent first and contains matches the name or the id" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-chats")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        seed_fixture(path)?
+        provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            let all = connector.Catalog.chats("db", "", 10)?
+            assert all.len() == 3u64
+            assert all[0].id == "c1"
+            assert all[1].id == "c2"
+            assert all[1].name == ""
+            assert all[2].id == "c3"
+
+            let by_name = connector.Catalog.chats("db", "TEAM", 10)?
+            assert by_name.len() == 1u64
+            assert by_name[0].id == "c3"
+
+            let by_id = connector.Catalog.chats("db", "c2", 10)?
+            assert by_id.len() == 1u64
+            assert by_id[0].id == "c2"
+        }
+    }
+}
+
+test "contacts match the name, the push name or the id" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-contacts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        seed_fixture(path)?
+        provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            assert connector.Catalog.contacts("db", "", 10)?.len() == 2u64
+            let by_push = connector.Catalog.contacts("db", "bob", 10)?
+            assert by_push.len() == 1u64
+            assert by_push[0].id == "u2"
+            let by_name = connector.Catalog.contacts("db", "ADA", 10)?
+            assert by_name.len() == 1u64
+            assert by_name[0].id == "u1"
+            assert connector.Catalog.contacts("db", "u2", 10)?.len() == 1u64
+        }
+    }
+}
+
+test "messages come newest first and carry the chat and sender names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-messages")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        seed_fixture(path)?
+        provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            let rows = connector.Catalog.messages("db", query("", "", 0, 0, 500))?
+            assert rows.len() == 6u64
+            assert rows[0].timestamp_s == 500
+            assert rows[5].id == "m1"
+            let first_chat = rows[5]
+            assert first_chat.chat_name == "Family"
+            assert first_chat.sender_name == "Ada"
+            assert first_chat.kind == "text"
+            let from_me = rows[2]
+            assert from_me.id == "m4"
+            assert from_me.from_me
+            assert from_me.chat_name == ""
+            assert from_me.sender_name == ""
+            assert rows[4].sender_name == "bob-push"
+        }
+    }
+}
+
+test "messages filter by chat, lower bound inclusive, upper bound exclusive" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-filters")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        seed_fixture(path)?
+        provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            let in_c2 = connector.Catalog.messages("db", query("c2", "", 0, 0, 500))?
+            assert in_c2.len() == 2u64
+            assert in_c2[0].id == "m4"
+            assert in_c2[1].id == "m3"
+
+            let window = connector.Catalog.messages("db", query("c1", "", 200, 500, 500))?
+            assert window.len() == 1u64
+            assert window[0].id == "m2"
+
+            let from_200 = connector.Catalog.messages("db", query("c1", "", 200, 0, 500))?
+            assert from_200.len() == 3u64
+
+            let until_200 = connector.Catalog.messages("db", query("", "", 0, 200, 500))?
+            assert until_200.len() == 1u64
+            assert until_200[0].id == "m1"
+        }
+    }
+}
+
+test "contains is a case-insensitive substring match" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-contains")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        seed_fixture(path)?
+        provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            let hellos = connector.Catalog.messages("db", query("c1", "hello", 0, 0, 500))?
+            assert hellos.len() == 2u64
+            assert connector.Catalog.messages("db", query("", "AGAIN", 0, 0, 500))?.len() == 1u64
+        }
+    }
+}
+
+test "LIKE wildcards and the escape character match themselves" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-like")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        seed_fixture(path)?
+        provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            let percent = connector.Catalog.messages("db", query("", "%", 0, 0, 500))?
+            assert percent.len() == 1u64
+            assert percent[0].id == "m1"
+
+            let underscore = connector.Catalog.messages("db", query("", "_", 0, 0, 500))?
+            assert underscore.len() == 1u64
+            assert underscore[0].id == "m3"
+
+            let backslash = connector.Catalog.messages("db", query("", "\\", 0, 0, 500))?
+            assert backslash.len() == 1u64
+            assert backslash[0].id == "m5"
+
+            assert connector.Catalog.messages("db", query("", "%%", 0, 0, 500))?.len() == 0u64
+        }
+    }
+}
+
+test "input that looks like SQL is bound as data and changes nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-injection")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        seed_fixture(path)?
+        provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            assert connector.Catalog.messages("db", query("", "x' OR '1'='1", 0, 0, 500))?.len() == 0u64
+            assert connector.Catalog.messages("db", query("c1' OR '1'='1", "", 0, 0, 500))?.len() == 0u64
+            assert connector.Catalog.chats("db", "') OR 1=1 --", 10)?.len() == 0u64
+            assert connector.Catalog.contacts("db", "%' OR 1=1 --", 10)?.len() == 0u64
+            assert connector.Catalog.messages("db", query("", "'; DROP TABLE messages; --", 0, 0, 500))?.len() == 0u64
+            assert connector.Catalog.messages("db", query("", "", 0, 0, 500))?.len() == 6u64
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages", [])? == 6i64
+        }
+    }
+}
+
+test "limits clamp to 1 through 500" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-limits")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        seed_fixture(path)?
+        provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            assert connector.Catalog.messages("db", query("", "", 0, 0, 0))?.len() == 1u64
+            assert connector.Catalog.messages("db", query("", "", 0, 0, 2))?.len() == 2u64
+            assert connector.Catalog.chats("db", "", 0)?.len() == 1u64
+            assert connector.Catalog.contacts("db", "", 0)?.len() == 1u64
+        }
+        let bulk = provide { archive.Writer(path) } {
+            let events: Vec<connector.Event> = []
+            for i in 0i64..600i64 {
+                events.push(msg("bulk-${i}", "big", "u1", 1000 + i, false, "bulk"))
+            }
+            connector.Sink.append(events.view_of())?
+        }
+        assert bulk == 600u64
+        provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            assert connector.Catalog.messages("db", query("big", "", 0, 0, 100000))?.len() == 500u64
+        }
+    }
+}
+
+test "a reader sees the writer's commits, and not an uncommitted transaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-wal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        seed_fixture(path)?
+        provide { archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            provide { sql.sqlite.Open(path, .{}) } {
+                let committed = write_batch([msg("w1", "c1", "u1", 900, false, "committed")])?
+                assert committed == 1u64
+                assert connector.Catalog.messages("db", query("c1", "", 0, 0, 500))?.len() == 5u64
+
+                let seen_inside: u64 = sql.tx_write({ mut tx: sql.Tx =>
+                    let _ = write_message(tx, connector.Message {
+                        id: "w2",
+                        chat_id: "c1",
+                        sender_id: "u1",
+                        from_me: false,
+                        timestamp_s: 901,
+                        kind: "text",
+                        text: "uncommitted",
+                        target_id: "",
+                        raw: [],
+                    })?
+                    connector.Catalog.messages("db", query("c1", "", 0, 0, 500))?.len()
+                })?
+                assert seen_inside == 5u64
+                assert connector.Catalog.messages("db", query("c1", "", 0, 0, 500))?.len() == 6u64
+            }
+        }
+    }
+}
+
+test "Writer and Reader wire together in one provide" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("archive-wire")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        provide { archive.Writer(path.clone()), archive.Reader([archive.Source { name: "db", path: path.clone() }]) } {
+            assert connector.Sink.append([msg("w1", "c1", "u1", 10, false, "hi")])? == 1u64
+            assert connector.Catalog.messages("db", query("", "", 0, 0, 10))?.len() == 1u64
+        }
+    }
+}

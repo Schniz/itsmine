@@ -1,0 +1,40 @@
+/// Throughput check: 100 000 messages appended in batches of 500 through the Writer.
+/// Too slow for the default run, so it only runs when `ARCHIVE_BENCH` is set:
+/// `ARCHIVE_BENCH=1 blood test packages/archive --release -k 100k --show-output`.
+namespace archive;
+
+test "append 100k messages in batches of 500 (ARCHIVE_BENCH=1)" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ARCHIVE_BENCH") is .None {
+            return ()
+        }
+        let dir = std.r#test.TempDir.with_prefix("archive-bench")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // ARCHIVE_BENCH_OUT keeps the file, so the stock sqlite3 CLI can read it afterwards.
+        let path: str = match std.sys.Env.var("ARCHIVE_BENCH_OUT") {
+            .Some(out) => out,
+            .None => std.path.join(std.r#test.TempDir.path(dir), "archive.db"),
+        }
+        let started: u64 = std.sys.Clock.now()
+        let total: u64 = provide { archive.Writer(path) } {
+            let added: u64 = 0
+            for batch in 0i64..200i64 {
+                let events: Vec<connector.Event> = []
+                for i in 0i64..500i64 {
+                    let n: i64 = batch * 500 + i
+                    events.push(msg("m${n}", "chat-${n % 100}", "u${n % 50}", 1_700_000_000 + n, n % 2 == 0, "message number ${n}"))
+                }
+                added += connector.Sink.append(events.view_of())?
+            }
+            added
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1_000_000
+        std.sys.Stdio.eprintln("append 100k in batches of 500: ${elapsed_ms} ms")
+        assert total == 100_000u64
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages", [])? == 100_000i64
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM chats", [])? == 100i64
+            assert sql.scalar<str>("PRAGMA integrity_check", [])? == "ok"
+        }
+    }
+}
