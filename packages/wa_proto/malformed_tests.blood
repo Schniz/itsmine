@@ -1,0 +1,160 @@
+namespace wa_proto;
+
+fn push_all(mut out: Vec<u8>, src: [u8]) {
+    let i: u64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+}
+
+fn push_varint(mut out: Vec<u8>, value: u64) {
+    let v: u64 = value
+    while v >= 128 {
+        out.push(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+/// `Message { viewOnceMessage { message { ... } } }` nested `levels` times around `conversation: "a"`.
+/// Each level is two submessages deep: `Message` -> `FutureProofMessage` -> `Message`.
+fn nested_view_once(levels: u64) -> Vec<u8> {
+    let cur: Vec<u8> = [0x0au8, 0x01u8, 0x61u8]
+    let i: u64 = 0
+    while i < levels {
+        // FutureProofMessage.message (field 1): 0x0a <len> <cur>
+        let fp: Vec<u8> = [0x0au8]
+        push_varint(mut fp, cur.len())
+        push_all(mut fp, cur.view_of())
+        // Message.viewOnceMessage (field 37): key 0xaa 0x02 <len> <fp>
+        let next: Vec<u8> = [0xaau8, 0x02u8]
+        push_varint(mut next, fp.len())
+        push_all(mut next, fp.view_of())
+        cur = next
+        i += 1
+    }
+    cur
+}
+
+test "a truncated length prefix fails with LengthOutOfBounds" {
+    let data: Vec<u8> = [0x0au8, 0x05u8, 0x61u8]
+    let res = try Message.decode(data.view_of(), proto.Options.standard())
+    assert res.is_err()
+}
+
+test "invalid UTF-8 in a string field fails instead of trapping" {
+    let data: Vec<u8> = [0x0au8, 0x01u8, 0xffu8]
+    let res = try Message.decode(data.view_of(), proto.Options.standard())
+    match res {
+        .Err(e) => assert e.fault == proto.Fault.InvalidUtf8,
+        .Ok(_) => assert false,
+    }
+}
+
+test "field number 0 is invalid" {
+    let data: Vec<u8> = [0x00u8, 0x01u8]
+    let res = try Message.decode(data.view_of(), proto.Options.standard())
+    match res {
+        .Err(e) => assert e.fault == proto.Fault.InvalidFieldNumber { number: 0 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "wire types 6 and 7 are invalid" {
+    let data: Vec<u8> = [0x0eu8, 0x00u8]
+    let res = try Message.decode(data.view_of(), proto.Options.standard())
+    assert res.is_err()
+}
+
+test "a varint where a string belongs fails with UnexpectedWire" {
+    // conversation (field 1) sent as a varint, key 0x08.
+    let data: Vec<u8> = [0x08u8, 0x01u8]
+    let res = try Message.decode(data.view_of(), proto.Options.standard())
+    assert res.is_err()
+}
+
+test "an unterminated varint fails and an overlong one overflows" {
+    let short: Vec<u8> = [0x08u8, 0x80u8]
+    let short_res = try Message.decode(short.view_of(), proto.Options.standard())
+    assert short_res.is_err()
+
+    let long: Vec<u8> = [0x08u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8]
+    let long_res = try Message.decode(long.view_of(), proto.Options.standard())
+    assert long_res.is_err()
+}
+
+test "a group is skipped whole, and a mismatched end tag is rejected" {
+    // field 500 start group (0xa3 0x1f), conversation "g" inside it, field 500 end group (0xa4 0x1f).
+    let ok: Vec<u8> = [0xa3u8, 0x1fu8, 0x0au8, 0x01u8, 0x67u8, 0xa4u8, 0x1fu8]
+    let m = Message.decode(ok.view_of(), proto.Options.standard())?
+    assert m.conversation == .None
+
+    // end tag for field 501 closes field 500: mismatched.
+    let bad: Vec<u8> = [0xa3u8, 0x1fu8, 0x0au8, 0x01u8, 0x67u8, 0xacu8, 0x1fu8]
+    let res = try Message.decode(bad.view_of(), proto.Options.standard())
+    assert res.is_err()
+}
+
+test "nesting within max_depth decodes, nesting past it fails with DepthLimit" {
+    let shallow: Vec<u8> = nested_view_once(45)
+    let ok = try Message.decode(shallow.view_of(), proto.Options.standard())
+    assert ok.is_ok()
+
+    let deep: Vec<u8> = nested_view_once(60)
+    let res = try Message.decode(deep.view_of(), proto.Options.standard())
+    match res {
+        .Err(e) => assert e.fault == proto.Fault.DepthLimit { max: 100 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "messages over max_message_bytes are refused before any field is read" {
+    let data: Vec<u8> = [0x0au8, 0x05u8, 0x68u8, 0x65u8, 0x6cu8, 0x6cu8, 0x6fu8]
+    let opts = proto.Options { max_message_bytes: 4 }
+    let res = try Message.decode(data.view_of(), opts)
+    match res {
+        .Err(e) => assert e.fault == proto.Fault.MessageTooLarge { size: 7, max: 4 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "truncating a real image message at every byte never traps" {
+    let full: Vec<u8> = unhex(vector_message_image())
+    let n: u64 = full.len()
+    let cut: u64 = 0
+    while cut < n {
+        let prefix: Vec<u8> = []
+        push_all(mut prefix, full.view_of()[0..cut])
+        let _ = try Message.decode(prefix.view_of(), proto.Options.standard())
+        cut += 1
+    }
+    assert n > 0
+}
+
+@overflow(wrap)
+fn lcg_next(s: u64) -> u64 {
+    s * 6364136223846793005 + 1442695040888963407
+}
+
+test "pseudo-random byte strings never trap in any decoder" {
+    // Fixed-seed LCG: deterministic, so a failure here reproduces.
+    let state: u64 = 88172645463325252
+    let round: u64 = 0
+    while round < 2000 {
+        let len: u64 = round % 97
+        let buf: Vec<u8> = []
+        let k: u64 = 0
+        while k < len {
+            state = lcg_next(state)
+            buf.push((state >> 56).to_u8())
+            k += 1
+        }
+        let _ = try Message.decode(buf.view_of(), proto.Options.standard())
+        let _ = try HistorySync.decode(buf.view_of(), proto.Options.standard())
+        let _ = try HandshakeMessage.decode(buf.view_of(), proto.Options.standard())
+        let _ = try ADVSignedDeviceIdentity.decode(buf.view_of(), proto.Options.standard())
+        round += 1
+    }
+    assert round == 2000
+}

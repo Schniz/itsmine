@@ -1,0 +1,66 @@
+namespace wa_proto;
+
+test "server hello decodes ephemeral, static and payload from protobufjs bytes" {
+    let data: Vec<u8> = unhex(vector_hs_server_hello())
+    let m = HandshakeMessage.decode(data.view_of(), proto.Options.standard())?
+    let sh = m.server_hello ?? HandshakeServerHello {}
+    assert sh.ephemeral == .Some(pattern(32, 1))
+    assert sh.static_key == .Some(pattern(48, 2))
+    assert sh.payload == .Some(pattern(100, 3))
+    assert sh.extended_static == .None
+    assert m.client_hello == .None
+}
+
+test "client hello encodes byte-for-byte as protobufjs" {
+    let m = HandshakeMessage {
+        client_hello: .Some(HandshakeClientHello {
+            ephemeral: .Some(pattern(32, 4)),
+            use_extended: .Some(true),
+            send_server_hello_padded_bytes: .Some(false),
+            pq_mode: .Some(HandshakePqMode.XxkemFs),
+        }),
+    }
+    let got: Vec<u8> = HandshakeMessage.encode(m)
+    assert same_as_hex(got.view_of(), vector_hs_client_hello())
+}
+
+test "client hello decodes its enum and presence-only booleans" {
+    let data: Vec<u8> = unhex(vector_hs_client_hello())
+    let m = HandshakeMessage.decode(data.view_of(), proto.Options.standard())?
+    let ch = m.client_hello ?? HandshakeClientHello {}
+    assert ch.ephemeral == .Some(pattern(32, 4))
+    assert ch.use_extended == .Some(true)
+    assert ch.send_server_hello_padded_bytes == .Some(false)
+    assert ch.pq_mode == .Some(HandshakePqMode.XxkemFs)
+    assert ch.static_key == .None
+}
+
+test "client finish encodes byte-for-byte as protobufjs" {
+    let m = HandshakeMessage {
+        client_finish: .Some(HandshakeClientFinish {
+            static_key: .Some(pattern(48, 5)),
+            payload: .Some(pattern(64, 6)),
+            simulate_xxkem_fs: .Some(false),
+        }),
+    }
+    let got: Vec<u8> = HandshakeMessage.encode(m)
+    assert same_as_hex(got.view_of(), vector_hs_client_finish())
+}
+
+test "client finish decodes back the fields it was encoded from" {
+    let data: Vec<u8> = unhex(vector_hs_client_finish())
+    let m = HandshakeMessage.decode(data.view_of(), proto.Options.standard())?
+    let cf = m.client_finish ?? HandshakeClientFinish {}
+    assert cf.static_key == .Some(pattern(48, 5))
+    assert cf.payload == .Some(pattern(64, 6))
+    assert cf.simulate_xxkem_fs == .Some(false)
+    assert cf.extended_ciphertext == .None
+}
+
+test "unlisted pq_mode numbers decode as Unknown and keep their value" {
+    // HandshakeMessage { clientHello { pqMode: 42 } }: field 2 (len 2), field 9 varint 42.
+    let data: Vec<u8> = [0x12u8, 0x02u8, 0x48u8, 0x2au8]
+    let m = HandshakeMessage.decode(data.view_of(), proto.Options.standard())?
+    let ch = m.client_hello ?? HandshakeClientHello {}
+    assert ch.pq_mode == .Some(.Unknown(42))
+}

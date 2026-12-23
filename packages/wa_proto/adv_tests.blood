@@ -1,0 +1,60 @@
+namespace wa_proto;
+
+test "ADV device identity decodes and encodes byte-for-byte" {
+    let data: Vec<u8> = unhex(vector_adv_device_identity())
+    let di = ADVDeviceIdentity.decode(data.view_of(), proto.Options.standard())?
+    assert di.raw_id == .Some(1234)
+    assert di.timestamp == .Some(1700000000)
+    assert di.key_index == .Some(7)
+    assert di.account_type == .Some(ADVEncryptionType.NonE2ee)
+    assert di.device_type == .Some(ADVEncryptionType.Hosted)
+    let got: Vec<u8> = ADVDeviceIdentity.encode(di)
+    assert same_as_hex(got.view_of(), vector_adv_device_identity())
+}
+
+test "signed device identity decodes its four byte fields" {
+    let data: Vec<u8> = unhex(vector_adv_signed_device_identity())
+    let sdi = ADVSignedDeviceIdentity.decode(data.view_of(), proto.Options.standard())?
+    let details: Vec<u8> = sdi.details ?? []
+    let inner = ADVDeviceIdentity.decode(details.view_of(), proto.Options.standard())?
+    assert inner.raw_id == .Some(1234)
+    assert sdi.account_signature_key == .Some(pattern(32, 12))
+    assert sdi.account_signature == .Some(pattern(64, 13))
+    assert sdi.device_signature == .Some(pattern(64, 14))
+}
+
+test "signed device identity encodes byte-for-byte as protobufjs" {
+    let data: Vec<u8> = unhex(vector_adv_signed_device_identity())
+    let sdi = ADVSignedDeviceIdentity.decode(data.view_of(), proto.Options.standard())?
+    let got: Vec<u8> = ADVSignedDeviceIdentity.encode(sdi)
+    assert same_as_hex(got.view_of(), vector_adv_signed_device_identity())
+}
+
+test "signed device identity without the account key omits field 2 entirely" {
+    let data: Vec<u8> = unhex(vector_adv_signed_device_identity_no_key())
+    let sdi = ADVSignedDeviceIdentity.decode(data.view_of(), proto.Options.standard())?
+    assert sdi.account_signature_key == .None
+    let got: Vec<u8> = ADVSignedDeviceIdentity.encode(sdi)
+    assert same_as_hex(got.view_of(), vector_adv_signed_device_identity_no_key())
+}
+
+test "signed device identity HMAC decodes and encodes byte-for-byte" {
+    let data: Vec<u8> = unhex(vector_adv_signed_device_identity_hmac())
+    let h = ADVSignedDeviceIdentityHMAC.decode(data.view_of(), proto.Options.standard())?
+    assert h.hmac == .Some(pattern(32, 15))
+    assert h.account_type == .Some(ADVEncryptionType.Hosted)
+    let got: Vec<u8> = ADVSignedDeviceIdentityHMAC.encode(h)
+    assert same_as_hex(got.view_of(), vector_adv_signed_device_identity_hmac())
+}
+
+test "key index list decodes packed indexes and encodes them packed" {
+    let data: Vec<u8> = unhex(vector_adv_key_index_list())
+    let kl = ADVKeyIndexList.decode(data.view_of(), proto.Options.standard())?
+    assert kl.raw_id == .Some(9)
+    assert kl.timestamp == .Some(1700000000000)
+    assert kl.current_index == .Some(5)
+    assert kl.valid_indexes == [1u32, 2u32, 300u32]
+    assert kl.account_type == .Some(ADVEncryptionType.Hosted)
+    let got: Vec<u8> = ADVKeyIndexList.encode(kl)
+    assert same_as_hex(got.view_of(), vector_adv_key_index_list())
+}

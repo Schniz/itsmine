@@ -1,0 +1,252 @@
+/// History-sync payloads (WAProto `HistorySync` and what it nests): the chats, messages and push
+/// names a phone sends in a history bundle. Decode only. Baileys inflates the bundle and calls
+/// `HistorySync.decode` on the result. Only the fields the receive path reads are modeled.
+namespace wa_proto;
+
+@derive(Eq, Show, std.Default)
+pub struct Pushname {
+    pub id: Option<str> = .None,
+    pub pushname: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct HistorySyncMsg {
+    pub message: Option<WebMessageInfo> = .None,
+    pub msg_order_id: Option<u64> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct Conversation {
+    pub id: str = "",
+    pub messages: Vec<HistorySyncMsg> = [],
+    pub new_jid: Option<str> = .None,
+    pub old_jid: Option<str> = .None,
+    pub last_msg_timestamp: Option<u64> = .None,
+    pub unread_count: Option<u32> = .None,
+    pub read_only: Option<bool> = .None,
+    pub end_of_history_transfer: Option<bool> = .None,
+    pub ephemeral_expiration: Option<u32> = .None,
+    pub ephemeral_setting_timestamp: Option<i64> = .None,
+    pub conversation_timestamp: Option<u64> = .None,
+    pub name: Option<str> = .None,
+    pub p_hash: Option<str> = .None,
+    pub not_spam: Option<bool> = .None,
+    pub archived: Option<bool> = .None,
+    pub unread_mention_count: Option<u32> = .None,
+    pub marked_as_unread: Option<bool> = .None,
+    pub pinned: Option<u32> = .None,
+    pub mute_end_time: Option<u64> = .None,
+    pub display_name: Option<str> = .None,
+    pub pn_jid: Option<str> = .None,
+    pub lid_jid: Option<str> = .None,
+    pub username: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct WebMessageInfo {
+    pub key: Option<MessageKey> = .None,
+    pub message: Option<Message> = .None,
+    pub message_timestamp: Option<u64> = .None,
+    pub status: Option<WebMessageStatus> = .None,
+    pub participant: Option<str> = .None,
+    pub message_c2s_timestamp: Option<u64> = .None,
+    pub ignore: Option<bool> = .None,
+    pub starred: Option<bool> = .None,
+    pub broadcast: Option<bool> = .None,
+    pub push_name: Option<str> = .None,
+    pub media_ciphertext_sha256: Option<Vec<u8>> = .None,
+    pub multicast: Option<bool> = .None,
+    pub url_text: Option<bool> = .None,
+    pub url_number: Option<bool> = .None,
+    pub clear_media: Option<bool> = .None,
+    pub message_stub_parameters: Vec<str> = [],
+    pub duration: Option<u32> = .None,
+    pub labels: Vec<str> = [],
+    pub ephemeral_start_timestamp: Option<u64> = .None,
+    pub ephemeral_duration: Option<u32> = .None,
+    pub ephemeral_off_to_on: Option<bool> = .None,
+    pub ephemeral_out_of_sync: Option<bool> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct HistorySync {
+    pub sync_type: HistorySyncType = .InitialBootstrap,
+    pub conversations: Vec<Conversation> = [],
+    pub status_v3_messages: Vec<WebMessageInfo> = [],
+    pub chunk_order: Option<u32> = .None,
+    pub progress: Option<u32> = .None,
+    pub pushnames: Vec<Pushname> = [],
+}
+
+// ---- Pushname -------------------------------------------------------------------------------
+
+pub fn Pushname.decode(data: [u8], opts: proto.Options) -> Pushname fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    Pushname.merge_reader(Pushname {}, mut r, data)?
+}
+
+pub fn Pushname.merge_reader(move msg: Pushname, mut r: proto.Reader, data: [u8]) -> Pushname fails { proto.Error } {
+    let out: Pushname = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.id = .Some(r.string(data, f)?),
+            2 => out.pushname = .Some(r.string(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- HistorySyncMsg -------------------------------------------------------------------------
+
+pub fn HistorySyncMsg.decode(data: [u8], opts: proto.Options) -> HistorySyncMsg fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    HistorySyncMsg.merge_reader(HistorySyncMsg {}, mut r, data)?
+}
+
+pub fn HistorySyncMsg.merge_reader(move msg: HistorySyncMsg, mut r: proto.Reader, data: [u8]) -> HistorySyncMsg fails { proto.Error } {
+    let out: HistorySyncMsg = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.message {
+                    .Some(base) => WebMessageInfo.merge_reader(move base, mut sub, data)?,
+                    .None => WebMessageInfo.merge_reader(WebMessageInfo {}, mut sub, data)?,
+                }
+                out.message = .Some(merged)
+            },
+            2 => out.msg_order_id = .Some(r.uint64(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- Conversation ---------------------------------------------------------------------------
+
+pub fn Conversation.decode(data: [u8], opts: proto.Options) -> Conversation fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    Conversation.merge_reader(Conversation {}, mut r, data)?
+}
+
+pub fn Conversation.merge_reader(move msg: Conversation, mut r: proto.Reader, data: [u8]) -> Conversation fails { proto.Error } {
+    let out: Conversation = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.id = r.string(data, f)?,
+            2 => {
+                let sub = r.child(data, f)?
+                out.messages.push(HistorySyncMsg.merge_reader(HistorySyncMsg {}, mut sub, data)?)
+            },
+            3 => out.new_jid = .Some(r.string(data, f)?),
+            4 => out.old_jid = .Some(r.string(data, f)?),
+            5 => out.last_msg_timestamp = .Some(r.uint64(data, f)?),
+            6 => out.unread_count = .Some(r.uint32(data, f)?),
+            7 => out.read_only = .Some(r.bool(data, f)?),
+            8 => out.end_of_history_transfer = .Some(r.bool(data, f)?),
+            9 => out.ephemeral_expiration = .Some(r.uint32(data, f)?),
+            10 => out.ephemeral_setting_timestamp = .Some(r.int64(data, f)?),
+            12 => out.conversation_timestamp = .Some(r.uint64(data, f)?),
+            13 => out.name = .Some(r.string(data, f)?),
+            14 => out.p_hash = .Some(r.string(data, f)?),
+            15 => out.not_spam = .Some(r.bool(data, f)?),
+            16 => out.archived = .Some(r.bool(data, f)?),
+            18 => out.unread_mention_count = .Some(r.uint32(data, f)?),
+            19 => out.marked_as_unread = .Some(r.bool(data, f)?),
+            24 => out.pinned = .Some(r.uint32(data, f)?),
+            25 => out.mute_end_time = .Some(r.uint64(data, f)?),
+            38 => out.display_name = .Some(r.string(data, f)?),
+            39 => out.pn_jid = .Some(r.string(data, f)?),
+            42 => out.lid_jid = .Some(r.string(data, f)?),
+            43 => out.username = .Some(r.string(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- WebMessageInfo -------------------------------------------------------------------------
+
+pub fn WebMessageInfo.decode(data: [u8], opts: proto.Options) -> WebMessageInfo fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    WebMessageInfo.merge_reader(WebMessageInfo {}, mut r, data)?
+}
+
+pub fn WebMessageInfo.merge_reader(move msg: WebMessageInfo, mut r: proto.Reader, data: [u8]) -> WebMessageInfo fails { proto.Error } {
+    let out: WebMessageInfo = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.key {
+                    .Some(base) => MessageKey.merge_reader(move base, mut sub, data)?,
+                    .None => MessageKey.merge_reader(MessageKey {}, mut sub, data)?,
+                }
+                out.key = .Some(merged)
+            },
+            2 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.message {
+                    .Some(base) => Message.merge_reader(move base, mut sub, data)?,
+                    .None => Message.merge_reader(Message {}, mut sub, data)?,
+                }
+                out.message = .Some(merged)
+            },
+            3 => out.message_timestamp = .Some(r.uint64(data, f)?),
+            4 => out.status = .Some(WebMessageStatus.from_i32(r.enum_i32(data, f)?)),
+            5 => out.participant = .Some(r.string(data, f)?),
+            6 => out.message_c2s_timestamp = .Some(r.uint64(data, f)?),
+            16 => out.ignore = .Some(r.bool(data, f)?),
+            17 => out.starred = .Some(r.bool(data, f)?),
+            18 => out.broadcast = .Some(r.bool(data, f)?),
+            19 => out.push_name = .Some(r.string(data, f)?),
+            20 => out.media_ciphertext_sha256 = .Some(r.bytes(data, f)?),
+            21 => out.multicast = .Some(r.bool(data, f)?),
+            22 => out.url_text = .Some(r.bool(data, f)?),
+            23 => out.url_number = .Some(r.bool(data, f)?),
+            25 => out.clear_media = .Some(r.bool(data, f)?),
+            26 => out.message_stub_parameters.push(r.string(data, f)?),
+            27 => out.duration = .Some(r.uint32(data, f)?),
+            28 => out.labels.push(r.string(data, f)?),
+            32 => out.ephemeral_start_timestamp = .Some(r.uint64(data, f)?),
+            33 => out.ephemeral_duration = .Some(r.uint32(data, f)?),
+            34 => out.ephemeral_off_to_on = .Some(r.bool(data, f)?),
+            35 => out.ephemeral_out_of_sync = .Some(r.bool(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- HistorySync ----------------------------------------------------------------------------
+
+pub fn HistorySync.decode(data: [u8], opts: proto.Options) -> HistorySync fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    HistorySync.merge_reader(HistorySync {}, mut r, data)?
+}
+
+pub fn HistorySync.merge_reader(move msg: HistorySync, mut r: proto.Reader, data: [u8]) -> HistorySync fails { proto.Error } {
+    let out: HistorySync = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.sync_type = HistorySyncType.from_i32(r.enum_i32(data, f)?),
+            2 => {
+                let sub = r.child(data, f)?
+                out.conversations.push(Conversation.merge_reader(Conversation {}, mut sub, data)?)
+            },
+            3 => {
+                let sub = r.child(data, f)?
+                out.status_v3_messages.push(WebMessageInfo.merge_reader(WebMessageInfo {}, mut sub, data)?)
+            },
+            5 => out.chunk_order = .Some(r.uint32(data, f)?),
+            6 => out.progress = .Some(r.uint32(data, f)?),
+            7 => {
+                let sub = r.child(data, f)?
+                out.pushnames.push(Pushname.merge_reader(Pushname {}, mut sub, data)?)
+            },
+            _ => {},
+        }
+    }
+    out
+}

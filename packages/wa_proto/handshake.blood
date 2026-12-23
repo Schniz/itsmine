@@ -1,0 +1,227 @@
+/// Noise XX handshake envelope (WAProto `HandshakeMessage`). The client sends `ClientHello` and
+/// `ClientFinish`; the server answers with `ServerHello`. Presence is tracked with `Option`, as in
+/// proto3 `optional` fields; unknown fields are skipped.
+namespace wa_proto;
+
+@derive(Eq, Show, std.Default)
+pub struct HandshakeClientHello {
+    pub ephemeral: Option<Vec<u8>> = .None,
+    pub static_key: Option<Vec<u8>> = .None,
+    pub payload: Option<Vec<u8>> = .None,
+    pub use_extended: Option<bool> = .None,
+    pub extended_ciphertext: Option<Vec<u8>> = .None,
+    pub padded_bytes: Option<Vec<u8>> = .None,
+    pub send_server_hello_padded_bytes: Option<bool> = .None,
+    pub simulate_xxkem_fs: Option<bool> = .None,
+    pub pq_mode: Option<HandshakePqMode> = .None,
+    pub extended_ephemeral: Option<Vec<u8>> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct HandshakeServerHello {
+    pub ephemeral: Option<Vec<u8>> = .None,
+    pub static_key: Option<Vec<u8>> = .None,
+    pub payload: Option<Vec<u8>> = .None,
+    pub extended_static: Option<Vec<u8>> = .None,
+    pub padding_bytes: Option<Vec<u8>> = .None,
+    pub extended_ciphertext: Option<Vec<u8>> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct HandshakeClientFinish {
+    pub static_key: Option<Vec<u8>> = .None,
+    pub payload: Option<Vec<u8>> = .None,
+    pub extended_ciphertext: Option<Vec<u8>> = .None,
+    pub padded_bytes: Option<Vec<u8>> = .None,
+    pub simulate_xxkem_fs: Option<bool> = .None,
+}
+
+@derive(Eq, Show, std.Default)
+pub struct HandshakeMessage {
+    pub client_hello: Option<HandshakeClientHello> = .None,
+    pub server_hello: Option<HandshakeServerHello> = .None,
+    pub client_finish: Option<HandshakeClientFinish> = .None,
+}
+
+// ---- HandshakeClientHello -------------------------------------------------------------------
+
+pub fn HandshakeClientHello.write(msg: HandshakeClientHello, mut w: proto.Writer) {
+    if msg.ephemeral is .Some(v) { w.present_bytes(1, v.view_of()) }
+    if msg.static_key is .Some(v) { w.present_bytes(2, v.view_of()) }
+    if msg.payload is .Some(v) { w.present_bytes(3, v.view_of()) }
+    if msg.use_extended is .Some(v) { w.present_bool(4, v) }
+    if msg.extended_ciphertext is .Some(v) { w.present_bytes(5, v.view_of()) }
+    if msg.padded_bytes is .Some(v) { w.present_bytes(6, v.view_of()) }
+    if msg.send_server_hello_padded_bytes is .Some(v) { w.present_bool(7, v) }
+    if msg.simulate_xxkem_fs is .Some(v) { w.present_bool(8, v) }
+    if msg.pq_mode is .Some(v) { w.present_enum_i32(9, HandshakePqMode.to_i32(v)) }
+    if msg.extended_ephemeral is .Some(v) { w.present_bytes(10, v.view_of()) }
+}
+
+pub fn HandshakeClientHello.encode(msg: HandshakeClientHello) -> Vec<u8> {
+    let w = proto.Writer.new()
+    HandshakeClientHello.write(msg, mut w)
+    w.finish()
+}
+
+pub fn HandshakeClientHello.decode(data: [u8], opts: proto.Options) -> HandshakeClientHello fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    HandshakeClientHello.merge_reader(HandshakeClientHello {}, mut r, data)?
+}
+
+pub fn HandshakeClientHello.merge_reader(move msg: HandshakeClientHello, mut r: proto.Reader, data: [u8])
+    -> HandshakeClientHello fails { proto.Error } {
+    let out: HandshakeClientHello = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.ephemeral = .Some(r.bytes(data, f)?),
+            2 => out.static_key = .Some(r.bytes(data, f)?),
+            3 => out.payload = .Some(r.bytes(data, f)?),
+            4 => out.use_extended = .Some(r.bool(data, f)?),
+            5 => out.extended_ciphertext = .Some(r.bytes(data, f)?),
+            6 => out.padded_bytes = .Some(r.bytes(data, f)?),
+            7 => out.send_server_hello_padded_bytes = .Some(r.bool(data, f)?),
+            8 => out.simulate_xxkem_fs = .Some(r.bool(data, f)?),
+            9 => out.pq_mode = .Some(HandshakePqMode.from_i32(r.enum_i32(data, f)?)),
+            10 => out.extended_ephemeral = .Some(r.bytes(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- HandshakeServerHello -------------------------------------------------------------------
+
+pub fn HandshakeServerHello.write(msg: HandshakeServerHello, mut w: proto.Writer) {
+    if msg.ephemeral is .Some(v) { w.present_bytes(1, v.view_of()) }
+    if msg.static_key is .Some(v) { w.present_bytes(2, v.view_of()) }
+    if msg.payload is .Some(v) { w.present_bytes(3, v.view_of()) }
+    if msg.extended_static is .Some(v) { w.present_bytes(4, v.view_of()) }
+    if msg.padding_bytes is .Some(v) { w.present_bytes(5, v.view_of()) }
+    if msg.extended_ciphertext is .Some(v) { w.present_bytes(6, v.view_of()) }
+}
+
+pub fn HandshakeServerHello.decode(data: [u8], opts: proto.Options) -> HandshakeServerHello fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    HandshakeServerHello.merge_reader(HandshakeServerHello {}, mut r, data)?
+}
+
+pub fn HandshakeServerHello.merge_reader(move msg: HandshakeServerHello, mut r: proto.Reader, data: [u8])
+    -> HandshakeServerHello fails { proto.Error } {
+    let out: HandshakeServerHello = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.ephemeral = .Some(r.bytes(data, f)?),
+            2 => out.static_key = .Some(r.bytes(data, f)?),
+            3 => out.payload = .Some(r.bytes(data, f)?),
+            4 => out.extended_static = .Some(r.bytes(data, f)?),
+            5 => out.padding_bytes = .Some(r.bytes(data, f)?),
+            6 => out.extended_ciphertext = .Some(r.bytes(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- HandshakeClientFinish ------------------------------------------------------------------
+
+pub fn HandshakeClientFinish.write(msg: HandshakeClientFinish, mut w: proto.Writer) {
+    if msg.static_key is .Some(v) { w.present_bytes(1, v.view_of()) }
+    if msg.payload is .Some(v) { w.present_bytes(2, v.view_of()) }
+    if msg.extended_ciphertext is .Some(v) { w.present_bytes(3, v.view_of()) }
+    if msg.padded_bytes is .Some(v) { w.present_bytes(4, v.view_of()) }
+    if msg.simulate_xxkem_fs is .Some(v) { w.present_bool(5, v) }
+}
+
+pub fn HandshakeClientFinish.encode(msg: HandshakeClientFinish) -> Vec<u8> {
+    let w = proto.Writer.new()
+    HandshakeClientFinish.write(msg, mut w)
+    w.finish()
+}
+
+pub fn HandshakeClientFinish.decode(data: [u8], opts: proto.Options) -> HandshakeClientFinish fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    HandshakeClientFinish.merge_reader(HandshakeClientFinish {}, mut r, data)?
+}
+
+pub fn HandshakeClientFinish.merge_reader(move msg: HandshakeClientFinish, mut r: proto.Reader, data: [u8])
+    -> HandshakeClientFinish fails { proto.Error } {
+    let out: HandshakeClientFinish = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.static_key = .Some(r.bytes(data, f)?),
+            2 => out.payload = .Some(r.bytes(data, f)?),
+            3 => out.extended_ciphertext = .Some(r.bytes(data, f)?),
+            4 => out.padded_bytes = .Some(r.bytes(data, f)?),
+            5 => out.simulate_xxkem_fs = .Some(r.bool(data, f)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- HandshakeMessage -----------------------------------------------------------------------
+
+pub fn HandshakeMessage.write(msg: HandshakeMessage, mut w: proto.Writer) {
+    if msg.client_hello is .Some(v) {
+        let at = w.begin_message(2)
+        HandshakeClientHello.write(v, mut w)
+        w.end_message(2, at)
+    }
+    if msg.server_hello is .Some(v) {
+        let at = w.begin_message(3)
+        HandshakeServerHello.write(v, mut w)
+        w.end_message(3, at)
+    }
+    if msg.client_finish is .Some(v) {
+        let at = w.begin_message(4)
+        HandshakeClientFinish.write(v, mut w)
+        w.end_message(4, at)
+    }
+}
+
+pub fn HandshakeMessage.encode(msg: HandshakeMessage) -> Vec<u8> {
+    let w = proto.Writer.new()
+    HandshakeMessage.write(msg, mut w)
+    w.finish()
+}
+
+pub fn HandshakeMessage.decode(data: [u8], opts: proto.Options) -> HandshakeMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    HandshakeMessage.merge_reader(HandshakeMessage {}, mut r, data)?
+}
+
+pub fn HandshakeMessage.merge_reader(move msg: HandshakeMessage, mut r: proto.Reader, data: [u8])
+    -> HandshakeMessage fails { proto.Error } {
+    let out: HandshakeMessage = msg
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.client_hello {
+                    .Some(base) => HandshakeClientHello.merge_reader(move base, mut sub, data)?,
+                    .None => HandshakeClientHello.merge_reader(HandshakeClientHello {}, mut sub, data)?,
+                }
+                out.client_hello = .Some(merged)
+            },
+            3 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.server_hello {
+                    .Some(base) => HandshakeServerHello.merge_reader(move base, mut sub, data)?,
+                    .None => HandshakeServerHello.merge_reader(HandshakeServerHello {}, mut sub, data)?,
+                }
+                out.server_hello = .Some(merged)
+            },
+            4 => {
+                let sub = r.child(data, f)?
+                let merged = match move out.client_finish {
+                    .Some(base) => HandshakeClientFinish.merge_reader(move base, mut sub, data)?,
+                    .None => HandshakeClientFinish.merge_reader(HandshakeClientFinish {}, mut sub, data)?,
+                }
+                out.client_finish = .Some(merged)
+            },
+            _ => {},
+        }
+    }
+    out
+}

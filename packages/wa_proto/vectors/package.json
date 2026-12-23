@@ -1,0 +1,12 @@
+{
+  "name": "wa-proto-vectors",
+  "private": true,
+  "type": "module",
+  "description": "Generates ../vectors_tests.blood from protococktail, the official protobufjs bindings of WAProto.proto",
+  "scripts": {
+    "generate": "node gen_vectors.mjs ../vectors_tests.blood"
+  },
+  "dependencies": {
+    "protococktail": "3.1058448691.0"
+  }
+}
