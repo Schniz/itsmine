@@ -1,32 +1,22 @@
-/// Configuration of itsmine: the MCP server and the connector instances. `parse` checks a TOML
-/// text against the rules in `itsmine.example.toml`; `load` reads the file first. Every error names
-/// the key at fault. No error and no `Show` output carries a token.
+/// Configuration of itsmine: the MCP server and the connector instances. `parse` checks a TOML text
+/// against the tables, keys and rules in `spec.blood`, then against the rules that need more than one
+/// key: connector paths that must not clash. `load` reads the file first. Every error names the key
+/// at fault. No error and no `Show` output carries a secret: the config holds none.
 namespace itsmine;
 
 /// Config file read when `--config` is absent.
 pub const DEFAULT_CONFIG_PATH: str = "./itsmine.toml"
 
-/// Listen address used when `[mcp]` has no `listen`. Same port as `mcp.DEFAULT_PORT`.
-pub const DEFAULT_LISTEN: str = "127.0.0.1:8765"
-
-/// Largest TCP port.
-priv const MAX_PORT: u64 = 65535
-
-/// Longest environment variable name accepted for `token_env`.
-priv const MAX_ENV_NAME_BYTES: u64 = 255
-
-/// A config that cannot run. `message` names the key at fault. It never holds a token.
+/// A config that cannot run. `message` names the key at fault.
 pub struct ConfigError {
     pub message: str,
 }
 
-/// The MCP server's settings, checked. The token is in a struct with no `Show`, so nothing prints it.
+/// The MCP server's settings, checked.
 pub struct McpSettings {
     /// IPv4 address to bind, host byte order.
     pub addr: u32,
     pub port: u16,
-    /// Bearer token every request must present.
-    pub token: str,
     /// Exact `Origin` values a browser page may send.
     pub allowed_origins: Vec<str>,
 }
@@ -43,8 +33,9 @@ pub struct WhatsAppConfig {
     pub media_dir: str,
 }
 
-/// One connector instance, by kind. A new kind is a new variant here, a new case in
-/// `parse_connector`, a new arm in each `ConnectorConfig` accessor, and a new arm in the runner.
+/// One connector instance, by kind. A new kind is a new `[[table]]` in `spec.sections`, a new variant
+/// here, a new case in `parse_connectors`, a new arm in each `ConnectorConfig` accessor, and a new arm
+/// in the runner.
 pub enum ConnectorConfig {
     WhatsApp { config: WhatsAppConfig },
 }
@@ -56,13 +47,6 @@ pub struct Config {
     pub connectors: Vec<ConnectorConfig>,
 }
 
-/// An IPv4 address and a port, as `mcp.listen` writes them.
-@derive(Copy)
-priv struct Listen {
-    addr: u32,
-    port: u16,
-}
-
 /// A value that must be unique, and the key that wrote it. Used for connector names and paths.
 priv struct Claim {
     key: str,
@@ -70,8 +54,8 @@ priv struct Claim {
 }
 
 /// Reads the config file at `path`, then parses it. A relative `database` or `session` is resolved
-/// against the directory of `path`. `token_env` is read from the environment.
-pub fn load(path: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+/// against the directory of `path`.
+pub fn load(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
     let text: str = try {
         std.sys.Fs.read_text(path)?
     } catch {
@@ -82,9 +66,9 @@ pub fn load(path: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Confi
 }
 
 /// Parses and checks `text`, a whole config file. `dir` is the directory relative paths start from.
-pub fn parse(text: str, dir: str) -> Config needs { std.sys.Env } fails { ConfigError } {
+pub fn parse(text: str, dir: str) -> Config fails { ConfigError } {
     let root: Vec<toml.Entry> = root_entries(text)?
-    check_keys(root, top_level_keys(), "top level")?
+    check_root(root)?
     let settings: McpSettings = parse_mcp(root)?
     let connectors: Vec<ConnectorConfig> = parse_connectors(root, dir)?
     check_unique(connectors)?
@@ -138,36 +122,125 @@ priv fn root_entries(text: str) -> Vec<toml.Entry> fails { ConfigError } {
     }
 }
 
-/// The top-level keys: the MCP section and every connector kind.
-priv fn top_level_keys() -> Vec<str> {
-    ["mcp", "whatsapp"]
-}
-
-/// Keys the `[mcp]` table accepts.
-priv fn mcp_keys() -> Vec<str> {
-    ["listen", "token_env", "token", "allowed_origins"]
-}
-
-/// Keys a `[[whatsapp]]` table accepts.
-priv fn whatsapp_keys() -> Vec<str> {
-    ["name", "database", "session", "media_dir"]
-}
-
-/// Whether `key` names a connector kind, meaning it is written as `[[key]]`.
-priv fn is_connector_kind(key: str) -> bool {
-    key == "whatsapp"
-}
-
-/// Refuses any key in `entries` that is not in `allowed`. `section` names the table in the message.
-priv fn check_keys(entries: Vec<toml.Entry>, allowed: Vec<str>, section: str) -> () fails { ConfigError } {
-    for entry in entries {
-        if !allowed.contains(entry.key) {
-            fail ConfigError { message: "${section}: unknown key '${entry.key}'" }
+/// Checks the whole document against `spec.sections()`: no unknown top-level key, every table present
+/// when required, and each table checked by [[check_table]].
+priv fn check_root(root: Vec<toml.Entry>) -> () fails { ConfigError } {
+    for entry in root {
+        if section_named(entry.key).is_none() {
+            fail ConfigError { message: "top level: unknown key '${entry.key}'" }
         }
+    }
+    for section in sections() {
+        check_section(root, section)?
     }
 }
 
-/// The value under `key`, or `None` when `entries` has no such key.
+/// One table of the document, or each `[[table]]` of a repeated one.
+priv fn check_section(root: Vec<toml.Entry>, section: Section) -> () fails { ConfigError } {
+    let name: str = section.name.clone()
+    let value: toml.Value = match find(root, name) {
+        .Some(v) => v,
+        .None => {
+            if section.required {
+                if section.repeated {
+                    fail ConfigError { message: "at least one [[${name}]] table is required" }
+                }
+                fail ConfigError { message: "[${name}] section is required" }
+            }
+            return
+        },
+    }
+    if section.repeated {
+        let items: Vec<toml.Value> = match value {
+            toml.Value.Array { items } => items,
+            _ => fail ConfigError { message: "${name} must be an array of tables, written [[${name}]]" },
+        }
+        if section.required && items.is_empty() {
+            fail ConfigError { message: "at least one [[${name}]] table is required" }
+        }
+        for i in 0..items.len() {
+            let label: str = "${name}[${i}]"
+            let entries: Vec<toml.Entry> = match items[i].clone() {
+                toml.Value.Table { entries } => entries,
+                _ => fail ConfigError { message: "${label} must be a table, written [[${name}]]" },
+            }
+            check_table(entries, label, section.keys)?
+        }
+    } else {
+        let entries: Vec<toml.Entry> = match value {
+            toml.Value.Table { entries } => entries,
+            _ => fail ConfigError { message: "${name} must be a table, written [${name}]" },
+        }
+        check_table(entries, name, section.keys)?
+    }
+}
+
+/// Checks one table: no key outside `keys`, then each key in `keys` by [[check_value]].
+priv fn check_table(entries: Vec<toml.Entry>, label: str, keys: Vec<Key>) -> () fails { ConfigError } {
+    for entry in entries {
+        if !has_key(keys, entry.key) {
+            fail ConfigError { message: "${label}: unknown key '${entry.key}'" }
+        }
+    }
+    for key in keys {
+        check_value(entries, label, key)?
+    }
+}
+
+priv fn has_key(keys: Vec<Key>, name: str) -> bool {
+    for key in keys {
+        if key.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// One key: present with the right type and passing its rule, or absent and allowed to be.
+priv fn check_value(entries: Vec<toml.Entry>, label: str, key: Key) -> () fails { ConfigError } {
+    let path: str = "${label}.${key.name}"
+    let value: toml.Value = match find(entries, key.name) {
+        .Some(v) => v,
+        .None => {
+            if key.fallback is .Required {
+                fail ConfigError { message: "${path} is required" }
+            }
+            return
+        },
+    }
+    match key.kind {
+        .Text => {
+            let text: str = match value {
+                toml.Value.Str { v } => v,
+                _ => fail ConfigError { message: "${path} must be a string" },
+            }
+            check_rule(key.rule, text, path)?
+        },
+        .TextList => {
+            let items: Vec<toml.Value> = match value {
+                toml.Value.Array { items } => items,
+                _ => fail ConfigError { message: "${path} must be an array of strings" },
+            }
+            for i in 0..items.len() {
+                let item_path: str = "${path}[${i}]"
+                let text: str = match items[i].clone() {
+                    toml.Value.Str { v } => v,
+                    _ => fail ConfigError { message: "${item_path} must be a string" },
+                }
+                check_rule(key.rule, text, item_path)?
+            }
+        },
+    }
+}
+
+/// Fails with the rule's hint when `text` does not pass `rule`.
+priv fn check_rule(rule: Rule, text: str, path: str) -> () fails { ConfigError } {
+    if !Rule.accepts(rule, text) {
+        fail ConfigError { message: "${path} ${Rule.hint(rule)}" }
+    }
+}
+
+/// The value under `key` in `entries`, or `.None` when there is none.
 priv fn find(entries: Vec<toml.Entry>, key: str) -> Option<toml.Value> {
     for entry in entries {
         if entry.key == key {
@@ -177,7 +250,8 @@ priv fn find(entries: Vec<toml.Entry>, key: str) -> Option<toml.Value> {
     .None
 }
 
-/// The string under `key`. A key with another type fails naming it.
+/// The string under `key`, or `.None`. A key with another type fails naming it. [[check_value]] has
+/// already refused that, so the failure is a second line of defense.
 priv fn str_value(entries: Vec<toml.Entry>, section: str, key: str) -> Option<str> fails { ConfigError } {
     match find(entries, key) {
         .None => .None,
@@ -196,134 +270,28 @@ priv fn required_str(entries: Vec<toml.Entry>, section: str, key: str) -> str fa
     }
 }
 
-/// The `[mcp]` section, checked.
-priv fn parse_mcp(root: Vec<toml.Entry>) -> McpSettings needs { std.sys.Env } fails { ConfigError } {
+/// The `[mcp]` table, checked. Absent means the defaults.
+priv fn parse_mcp(root: Vec<toml.Entry>) -> McpSettings fails { ConfigError } {
     let entries: Vec<toml.Entry> = match find(root, "mcp") {
-        .None => fail ConfigError { message: "mcp section is required: add [mcp] with token_env or token" },
+        .None => [],
         .Some(value) => match value {
             toml.Value.Table { entries } => entries,
             _ => fail ConfigError { message: "mcp must be a table, written [mcp]" },
         },
     }
-    check_keys(entries, mcp_keys(), "mcp")?
-    let listen: Listen = parse_listen_key(entries)?
-    let token: str = token_value(entries)?
-    let allowed_origins: Vec<str> = origins_value(entries)?
-    McpSettings { addr: listen.addr, port: listen.port, token, allowed_origins }
-}
-
-/// `mcp.listen`, or the default when it is absent.
-priv fn parse_listen_key(entries: Vec<toml.Entry>) -> Listen fails { ConfigError } {
     let text: str = match str_value(entries, "mcp", "listen")? {
         .Some(v) => v,
-        .None => DEFAULT_LISTEN,
+        .None => LISTEN_DEFAULT,
     }
-    match parse_listen(text) {
-        .Some(listen) => listen,
-        .None => fail ConfigError { message: "mcp.listen must be an IPv4 address and a port, such as 127.0.0.1:8765; the port must be 1 to 65535" },
+    let listen: Listen = match parse_listen(text) {
+        .Some(l) => l,
+        .None => fail ConfigError { message: "mcp.listen ${Rule.hint(Rule.Listen)}" },
     }
+    let allowed_origins: Vec<str> = origins_value(entries)?
+    McpSettings { addr: listen.addr, port: listen.port, allowed_origins }
 }
 
-/// An IPv4 address, a colon and a port, such as `127.0.0.1:8765`. The port must not be 0.
-priv fn parse_listen(text: str) -> Option<Listen> {
-    let parts: Vec<str> = text.split(":")
-    if parts.len() != 2 {
-        return .None
-    }
-    let addr: u32 = parse_ipv4(parts[0])?
-    let port: u64 = decimal(parts[1], MAX_PORT)?
-    if port == 0 {
-        return .None
-    }
-    .Some(Listen { addr, port: port.to_u16() })
-}
-
-/// Four decimal octets, such as `127.0.0.1`, as one `u32` in host byte order.
-priv fn parse_ipv4(text: str) -> Option<u32> {
-    let octets: Vec<str> = text.split(".")
-    if octets.len() != 4 {
-        return .None
-    }
-    let addr: u64 = 0
-    for octet in octets {
-        let value: u64 = decimal(octet, 255)?
-        addr = addr * 256 + value
-    }
-    .Some(addr.to_u32())
-}
-
-/// Plain decimal digits of at most `max`. Refused: empty text, a sign, a space, more than five
-/// digits, and a leading zero (so `08765` and `0255` are not read as another number).
-priv fn decimal(text: str, max: u64) -> Option<u64> {
-    let n: u64 = text.len()
-    if n == 0 || n > 5 {
-        return .None
-    }
-    if n > 1 && text.byte(0) == 48 {
-        return .None
-    }
-    let value: u64 = 0
-    for i in 0..n {
-        let b: u8 = text.byte(i)
-        if b < 48 || b > 57 {
-            return .None
-        }
-        value = value * 10 + (b - 48).to_u64()
-    }
-    if value > max { .None } else { .Some(value) }
-}
-
-/// The bearer token, from `token_env` (read from the environment) or from `token`. Exactly one
-/// must be set. The token must be at least `mcp.MIN_TOKEN_BYTES` long.
-priv fn token_value(entries: Vec<toml.Entry>) -> str needs { std.sys.Env } fails { ConfigError } {
-    let env_name: Option<str> = str_value(entries, "mcp", "token_env")?
-    let literal: Option<str> = str_value(entries, "mcp", "token")?
-    if env_name is .Some(name) {
-        if literal is .Some(_) {
-            fail ConfigError { message: "mcp sets both token_env and token; set only one" }
-        }
-        if !is_env_name(name) {
-            fail ConfigError { message: "mcp.token_env must be an environment variable name, such as ITSMINE_MCP_TOKEN" }
-        }
-        let token: str = match std.sys.Env.var(name) {
-            .Some(v) => v,
-            .None => fail ConfigError { message: "mcp.token_env names ${name}, which is not set in the environment" },
-        }
-        return checked_token(token, "mcp.token_env (${name})")?
-    }
-    if literal is .Some(token) {
-        return checked_token(token, "mcp.token")?
-    }
-    fail ConfigError { message: "mcp needs one of token_env or token" }
-}
-
-/// Whether `name` is a plausible environment variable name: letters, digits and `_`, not starting
-/// with a digit, not too long.
-priv fn is_env_name(name: str) -> bool {
-    let n: u64 = name.len()
-    if n == 0 || n > MAX_ENV_NAME_BYTES {
-        return false
-    }
-    for i in 0..n {
-        let b: u8 = name.byte(i)
-        let letter: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
-        let digit: bool = b >= 48 && b <= 57
-        if !letter && !(digit && i > 0) {
-            return false
-        }
-    }
-    true
-}
-
-/// `token` when it is long enough. `source` names where it came from. The token is never printed.
-priv fn checked_token(move token: str, source: str) -> str fails { ConfigError } {
-    if token.len() < mcp.MIN_TOKEN_BYTES {
-        fail ConfigError { message: "${source} must be at least ${mcp.MIN_TOKEN_BYTES} bytes long" }
-    }
-    token
-}
-
-/// `mcp.allowed_origins`: an array of origins, empty when absent.
+/// `mcp.allowed_origins`, in order. Each one already passed its rule; this refuses a repeat.
 priv fn origins_value(entries: Vec<toml.Entry>) -> Vec<str> fails { ConfigError } {
     let out: Vec<str> = []
     let items: Vec<toml.Value> = match find(entries, "allowed_origins") {
@@ -334,95 +302,51 @@ priv fn origins_value(entries: Vec<toml.Entry>) -> Vec<str> fails { ConfigError 
         },
     }
     for i in 0..items.len() {
-        let key: str = "mcp.allowed_origins[${i}]"
         let origin: str = match items[i].clone() {
             toml.Value.Str { v } => v,
-            _ => fail ConfigError { message: "${key} must be a string" },
+            _ => fail ConfigError { message: "mcp.allowed_origins[${i}] must be a string" },
         }
-        check_origin(origin, key)?
         if out.contains(origin) {
-            fail ConfigError { message: "${key} is listed twice: ${origin}" }
+            fail ConfigError { message: "mcp.allowed_origins[${i}] is listed twice: ${origin}" }
         }
         out.push(origin)
     }
     out
 }
 
-/// An origin is `http://` or `https://` followed by a host and an optional port: no path, no
-/// trailing slash.
-priv fn check_origin(origin: str, key: str) -> () fails { ConfigError } {
-    let rest: str = if origin.starts_with("https://") {
-        origin["https://".len()..].clone()
-    } else if origin.starts_with("http://") {
-        origin["http://".len()..].clone()
-    } else {
-        fail ConfigError { message: "${key} must start with http:// or https://, such as https://example.com" }
-    }
-    if rest.is_empty() || rest.contains("/") {
-        fail ConfigError { message: "${key} must be a scheme and a host, such as https://example.com, with no path or trailing slash" }
-    }
-}
-
-/// Every `[[whatsapp]]` table, in document order. Connector kinds not known here are refused by
-/// `check_keys` at the top level, so this walks only the kind keys.
+/// Every `[[whatsapp]]` table, in document order. Each kind of repeated table gets its own loop here.
 priv fn parse_connectors(root: Vec<toml.Entry>, dir: str) -> Vec<ConnectorConfig> fails { ConfigError } {
     let out: Vec<ConnectorConfig> = []
-    for entry in root {
-        if !is_connector_kind(entry.key) {
-            continue
-        }
-        let items: Vec<toml.Value> = match entry.value.clone() {
+    let items: Vec<toml.Value> = match find(root, "whatsapp") {
+        .None => [],
+        .Some(value) => match value {
             toml.Value.Array { items } => items,
-            _ => fail ConfigError { message: "${entry.key} must be an array of tables, written [[${entry.key}]]" },
-        }
-        for i in 0..items.len() {
-            let section: str = "${entry.key}[${i}]"
-            let table: Vec<toml.Entry> = match items[i].clone() {
-                toml.Value.Table { entries } => entries,
-                _ => fail ConfigError { message: "${section} must be a table, written [[${entry.key}]]" },
-            }
-            out.push(parse_connector(entry.key, section, table, dir)?)
-        }
+            _ => fail ConfigError { message: "whatsapp must be an array of tables, written [[whatsapp]]" },
+        },
     }
-    if out.is_empty() {
-        fail ConfigError { message: "at least one connector is required: add a [[whatsapp]] table" }
+    for i in 0..items.len() {
+        let section: str = "whatsapp[${i}]"
+        let table: Vec<toml.Entry> = match items[i].clone() {
+            toml.Value.Table { entries } => entries,
+            _ => fail ConfigError { message: "${section} must be a table, written [[whatsapp]]" },
+        }
+        out.push(ConnectorConfig.WhatsApp { config: parse_whatsapp(section, table, dir)? })
     }
     out
 }
 
-/// One connector table, by kind. A new kind gets its own case here.
-priv fn parse_connector(kind: str, section: str, entries: Vec<toml.Entry>, dir: str) -> ConnectorConfig fails { ConfigError } {
-    if kind == "whatsapp" {
-        return ConnectorConfig.WhatsApp { config: parse_whatsapp(section, entries, dir)? }
-    }
-    fail ConfigError { message: "unknown connector kind '${kind}'" }
-}
-
-/// A `[[whatsapp]]` table, checked. `session` defaults to the database path with `.session.db` in
-/// place of `.db`. `media_dir` defaults to the database path with `.media` in place of `.db`.
+/// A `[[whatsapp]]` table, checked. The generic pass has already refused a bad name or an empty path.
+/// `session` and `media_dir` are derived from the database path when they are absent.
 priv fn parse_whatsapp(section: str, entries: Vec<toml.Entry>, dir: str) -> WhatsAppConfig fails { ConfigError } {
-    check_keys(entries, whatsapp_keys(), section)?
     let name: str = required_str(entries, section, "name")?
-    if !is_connector_name(name) {
-        fail ConfigError { message: "${section}.name may use only a-z, 0-9, '_' and '-', and must not be empty" }
-    }
     let database: str = required_str(entries, section, "database")?
-    if database.is_empty() {
-        fail ConfigError { message: "${section}.database must not be empty" }
-    }
     let session: str = match str_value(entries, section, "session")? {
         .Some(v) => v,
         .None => default_session(database),
     }
-    if session.is_empty() {
-        fail ConfigError { message: "${section}.session must not be empty" }
-    }
     let media_dir: str = match str_value(entries, section, "media_dir")? {
         .Some(v) => v,
         .None => default_media(database),
-    }
-    if media_dir.is_empty() {
-        fail ConfigError { message: "${section}.media_dir must not be empty" }
     }
     WhatsAppConfig {
         section: section.clone(),
@@ -442,22 +366,6 @@ priv fn default_media(database: str) -> str {
     } else {
         "${database}.media"
     }
-}
-
-/// Whether a connector name is one or more of `a-z`, `0-9`, `_` and `-`.
-priv fn is_connector_name(name: str) -> bool {
-    let n: u64 = name.len()
-    if n == 0 {
-        return false
-    }
-    for i in 0..n {
-        let b: u8 = name.byte(i)
-        let ok: bool = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
-        if !ok {
-            return false
-        }
-    }
-    true
 }
 
 /// The session path when `session` is absent: the database path with `.session.db` in place of

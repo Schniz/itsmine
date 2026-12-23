@@ -27,6 +27,14 @@ test "--help and -h ask for usage" {
     }
 }
 
+test "the single word schema asks for the schema, and nothing may follow it" {
+    match parse_args(["schema"]) {
+        .Ok(Command.Schema) => assert true,
+        _ => assert false,
+    }
+    assert parse_args(["schema", "--config", "a.toml"]).is_err()
+}
+
 test "--config without a path and unknown arguments are refused" {
     assert parse_args(["--config"]).is_err()
     assert parse_args(["extra"]).is_err()

@@ -6,7 +6,7 @@ namespace mcp;
 pub const ENDPOINT: str = "/mcp"
 
 /// The MCP endpoint as an `http.App`. It holds the config and reads the catalog per request.
-priv layer McpApp(move config: Config): http.App needs { connector.Catalog } {
+priv layer McpApp(move config: Config): http.App needs { connector.Catalog, Auth } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, ENDPOINT, 0)?
     }
@@ -17,6 +17,7 @@ priv layer McpApp(move config: Config): http.App needs { connector.Catalog } {
         }
         let transport: Request = Request {
             method: req.method(),
+            host: req.header("host"),
             origin: req.header("origin"),
             authorization: req.header("authorization"),
             protocol_version: req.header("mcp-protocol-version"),
@@ -31,8 +32,8 @@ priv const TICK_MS: u64 = 100
 
 /// Serves the MCP endpoint on `config`'s address until `shutdown` is cancelled. It does not drain.
 /// The reactor needs the tick: without it an idle server sleeps in the poller and never sees the
-/// cancellation. Refuses to start on an invalid config, including a missing or short bearer token.
-pub fn serve(move config: Config, shutdown: std.tasks.CancelToken) needs { connector.Catalog, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConfigError, std.sys.IoError, http.RouteConflict } {
+/// cancellation. Refuses to start on an invalid config. The caller provides [[Auth]].
+pub fn serve(move config: Config, shutdown: std.tasks.CancelToken) needs { connector.Catalog, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConfigError, std.sys.IoError, http.RouteConflict } {
     Config.validate(config)?
     let port: u16 = config.port
     let options: http.ServeOptions = http.ServeOptions {

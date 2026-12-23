@@ -1,0 +1,269 @@
+/// The shape of the config file, written once. `config.blood` checks a file against these sections,
+/// keys and rules, and `schema.blood` prints the JSON Schema from the same ones, so the two cannot
+/// disagree. A rule states its own JSON Schema pattern and its own check next to each other. Only
+/// what a schema cannot state stays in `config.blood`: paths that must not clash across connectors,
+/// and the paths derived from a database path.
+namespace itsmine;
+
+/// Address `[mcp] listen` holds when it is absent. Same port as `mcp.DEFAULT_PORT`.
+pub const LISTEN_DEFAULT: str = "127.0.0.1:8765"
+
+/// Largest TCP port.
+priv const MAX_PORT: u64 = 65535
+
+/// The JSON Schema pattern of an IPv4 address, a colon and a port from 1 to 65535. Each octet is
+/// `0` or has no leading zero, and the port has no leading zero either. Matches [[parse_listen]].
+priv const LISTEN_PATTERN: str = r#"^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]):(6553[0-5]|655[0-2][0-9]|65[0-4][0-9][0-9]|6[0-4][0-9][0-9][0-9]|[1-5][0-9][0-9][0-9][0-9]|[1-9][0-9]{0,3})$"#
+
+/// What a key holds.
+@derive(Copy)
+pub enum Kind {
+    /// One string.
+    Text,
+    /// An array of strings. The key's rule checks each item.
+    TextList,
+}
+
+/// What a key holds when the file leaves it out.
+pub enum Fallback {
+    /// The key must be present.
+    Required,
+    /// The key is optional and holds `value`.
+    Text { value: str },
+    /// The key is optional and holds an empty array.
+    Empty,
+    /// The key is optional and is computed from another key. `how` says how, for the docs.
+    Derived { how: str },
+}
+
+/// How a value is checked.
+@derive(Copy)
+pub enum Rule {
+    /// Any string.
+    Any,
+    /// At least one byte.
+    NonEmpty,
+    /// One or more of `a-z`, `0-9`, `_` and `-`.
+    ConnectorName,
+    /// An IPv4 address, a colon and a port from 1 to 65535, such as `127.0.0.1:8765`.
+    Listen,
+    /// `http://` or `https://`, then a host, then nothing: no path, no trailing slash.
+    Origin,
+}
+
+/// One key of a table.
+pub struct Key {
+    pub name: str,
+    pub kind: Kind,
+    pub rule: Rule,
+    pub fallback: Fallback,
+    /// What the key is for. The schema shows it as the description.
+    pub doc: str,
+}
+
+/// One table of the file: `[name]`, or `[[name]]` when `repeated`.
+pub struct Section {
+    pub name: str,
+    pub repeated: bool,
+    /// The table must be present. For a repeated table, at least one must be.
+    pub required: bool,
+    pub doc: str,
+    pub keys: Vec<Key>,
+}
+
+/// The tables of the file, in the order the schema shows them.
+pub fn sections() -> Vec<Section> {
+    [
+        Section { name: "mcp", repeated: false, required: false, doc: "The MCP endpoint that serves the archives to AI clients.", keys: mcp_keys() },
+        Section { name: "whatsapp", repeated: true, required: true, doc: "One WhatsApp account. At least one table is required.", keys: whatsapp_keys() },
+    ]
+}
+
+/// The section called `name`, or `.None`.
+pub fn section_named(name: str) -> Option<Section> {
+    for section in sections() {
+        if section.name == name {
+            return .Some(section.clone())
+        }
+    }
+    .None
+}
+
+/// The keys of `[mcp]`.
+pub fn mcp_keys() -> Vec<Key> {
+    [
+        Key {
+            name: "listen",
+            kind: Kind.Text,
+            rule: Rule.Listen,
+            fallback: Fallback.Text { value: LISTEN_DEFAULT },
+            doc: "IPv4 address and port the MCP endpoint listens on. Use 127.0.0.1 unless the endpoint must be reachable from other machines: it has no authentication.",
+        },
+        Key {
+            name: "allowed_origins",
+            kind: Kind.TextList,
+            rule: Rule.Origin,
+            fallback: Fallback.Empty,
+            doc: "Browser origins allowed to call the endpoint. A request with no Origin header, such as one from a client program, is always allowed.",
+        },
+    ]
+}
+
+/// The keys of a `[[whatsapp]]` table.
+pub fn whatsapp_keys() -> Vec<Key> {
+    [
+        Key {
+            name: "name",
+            kind: Kind.Text,
+            rule: Rule.ConnectorName,
+            fallback: Fallback.Required,
+            doc: "Source name the MCP tools take. Unique across all connectors.",
+        },
+        Key {
+            name: "database",
+            kind: Kind.Text,
+            rule: Rule.NonEmpty,
+            fallback: Fallback.Required,
+            doc: "Archive file (SQLite). Relative paths resolve against the directory of this file.",
+        },
+        Key {
+            name: "session",
+            kind: Kind.Text,
+            rule: Rule.NonEmpty,
+            fallback: Fallback.Derived { how: "the database path with .session.db in place of .db" },
+            doc: "Login state file for this account. Must not equal any other database, session or media directory.",
+        },
+        Key {
+            name: "media_dir",
+            kind: Kind.Text,
+            rule: Rule.NonEmpty,
+            fallback: Fallback.Derived { how: "the database path with .media in place of .db" },
+            doc: "Directory for downloaded media. Must not equal, or sit inside, another connector's media directory.",
+        },
+    ]
+}
+
+/// The JSON Schema `pattern` that states `r`, or `""` when the rule is a plain type or a length.
+pub fn Rule.pattern(r: Rule) -> str {
+    match r {
+        .ConnectorName => r#"^[a-z0-9_-]+$"#,
+        .Listen => LISTEN_PATTERN,
+        .Origin => r#"^https?://[^/]+$"#,
+        _ => "",
+    }
+}
+
+/// The JSON Schema `minLength` of `r`: 1 when the value must not be empty, otherwise 0.
+pub fn Rule.min_length(r: Rule) -> u64 {
+    match r {
+        .NonEmpty => 1,
+        _ => 0,
+    }
+}
+
+/// Whether `text` passes `r`. The parser uses only this; the schema uses [[Rule.pattern]] and
+/// [[Rule.min_length]], which must say the same thing.
+pub fn Rule.accepts(r: Rule, text: str) -> bool {
+    match r {
+        .Any => true,
+        .NonEmpty => text.len() > 0,
+        .ConnectorName => is_connector_name(text),
+        .Listen => parse_listen(text).is_some(),
+        .Origin => origin_ok(text),
+    }
+}
+
+/// What a failing value is told, after its path, such as `whatsapp[0].name may use only ...`.
+pub fn Rule.hint(r: Rule) -> str {
+    match r {
+        .Any => "must be a string",
+        .NonEmpty => "must not be empty",
+        .ConnectorName => "may use only a-z, 0-9, '_' and '-', and must not be empty",
+        .Listen => "must be an IPv4 address and a port, such as 127.0.0.1:8765; the port must be 1 to 65535",
+        .Origin => "must be http:// or https:// and a host, such as https://example.com, with no path or trailing slash",
+    }
+}
+
+/// An IPv4 address and a port, as `[mcp] listen` writes them.
+@derive(Copy)
+pub struct Listen {
+    pub addr: u32,
+    pub port: u16,
+}
+
+/// An IPv4 address, a colon and a port, such as `127.0.0.1:8765`. The port must be 1 to 65535.
+pub fn parse_listen(text: str) -> Option<Listen> {
+    let parts: Vec<str> = text.split(":")
+    if parts.len() != 2 {
+        return .None
+    }
+    let addr: u32 = parse_ipv4(parts[0])?
+    let port: u64 = decimal(parts[1], MAX_PORT)?
+    if port == 0 {
+        return .None
+    }
+    .Some(Listen { addr, port: port.to_u16() })
+}
+
+/// Four decimal octets, such as `127.0.0.1`, as one `u32` in host byte order.
+priv fn parse_ipv4(text: str) -> Option<u32> {
+    let octets: Vec<str> = text.split(".")
+    if octets.len() != 4 {
+        return .None
+    }
+    let addr: u64 = 0
+    for octet in octets {
+        let value: u64 = decimal(octet, 255)?
+        addr = addr * 256 + value
+    }
+    .Some(addr.to_u32())
+}
+
+/// Plain decimal digits of at most `max`. Refused: empty text, a sign, a space, more than five
+/// digits, and a leading zero (so `08765` and `0255` are not read as another number).
+priv fn decimal(text: str, max: u64) -> Option<u64> {
+    let n: u64 = text.len()
+    if n == 0 || n > 5 {
+        return .None
+    }
+    if n > 1 && text.byte(0) == 48 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..n {
+        let b: u8 = text.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    if value > max { .None } else { .Some(value) }
+}
+
+/// Whether a connector name is one or more of `a-z`, `0-9`, `_` and `-`.
+priv fn is_connector_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0 {
+        return false
+    }
+    for i in 0..n {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `origin` is `http://` or `https://` followed by a host, with no `/` after the scheme.
+priv fn origin_ok(origin: str) -> bool {
+    let rest: str = if origin.starts_with("https://") {
+        origin["https://".len()..].clone()
+    } else if origin.starts_with("http://") {
+        origin["http://".len()..].clone()
+    } else {
+        return false
+    }
+    !rest.is_empty() && !rest.contains("/")
+}

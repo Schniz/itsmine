@@ -3,7 +3,7 @@
 namespace mcp;
 
 test "list_sources returns the catalog's sources as structured content and text" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("list_sources", "{}")))
         assert text.contains("\"structuredContent\":{\"sources\":[\"wa-main\",\"wa-work\"]}")
         assert text.contains("\"isError\":false")
@@ -12,14 +12,14 @@ test "list_sources returns the catalog's sources as structured content and text"
 }
 
 test "list_sources ignores a call with no arguments object" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"list_sources\"}}"
         assert body_of(send(body)).contains("\"sources\":[\"wa-main\",\"wa-work\"]")
     }
 }
 
 test "list_chats passes source, contains and limit to the catalog" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("list_chats", r#"{"source":"wa-main","contains":"fam","limit":7}"#)))
         assert text.contains("\"name\":\"limit 7 contains fam\"")
         assert text.contains("\"is_group\":true")
@@ -29,21 +29,21 @@ test "list_chats passes source, contains and limit to the catalog" {
 }
 
 test "list_chats defaults the limit to 50 and the needle to empty" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("list_chats", r#"{"source":"wa-main"}"#)))
         assert text.contains("\"name\":\"limit 50 contains \"")
     }
 }
 
 test "list_chats clamps the limit to 1..=500" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         assert body_of(send(call_tool_body("list_chats", r#"{"source":"wa-main","limit":9000}"#))).contains("limit 500 ")
         assert body_of(send(call_tool_body("list_chats", r#"{"source":"wa-main","limit":0}"#))).contains("limit 1 ")
     }
 }
 
 test "list_chats without a source is an invalid-params error" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("list_chats", "{}")))
         assert text.contains("\"code\":-32602")
         assert !text.contains("\"result\"")
@@ -51,7 +51,7 @@ test "list_chats without a source is an invalid-params error" {
 }
 
 test "a catalog failure is a tool result with isError true, not a JSON-RPC error" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("list_chats", r#"{"source":"nope"}"#)))
         assert text.contains("\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"unknown source: nope\"}],\"isError\":true}")
         assert !text.contains("\"error\"")
@@ -59,7 +59,7 @@ test "a catalog failure is a tool result with isError true, not a JSON-RPC error
 }
 
 test "list_contacts passes its arguments and returns contacts" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("list_contacts", r#"{"source":"wa-main","contains":"an","limit":3}"#)))
         assert text.contains("\"contacts\":[{\"id\":\"222@s.whatsapp.net\",\"name\":\"limit 3 contains an\",\"push_name\":\"Ana P\"}]")
         assert text.contains("\"isError\":false")
@@ -67,13 +67,13 @@ test "list_contacts passes its arguments and returns contacts" {
 }
 
 test "list_contacts without a source is an invalid-params error" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         assert body_of(send(call_tool_body("list_contacts", "{}"))).contains("\"code\":-32602")
     }
 }
 
 test "search_messages passes every filter to the catalog" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let args = r#"{"source":"wa-main","chat_id":"111@g.us","contains":"hi","since":1700000000,"until":1700000500,"limit":20}"#
         let text = body_of(send(call_tool_body("search_messages", args)))
         assert text.contains("chat=111@g.us contains=hi since=1700000000 until=1700000500 limit=20")
@@ -85,14 +85,14 @@ test "search_messages passes every filter to the catalog" {
 }
 
 test "search_messages defaults: no bounds, no chat, no needle, limit 50" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("search_messages", r#"{"source":"wa-main"}"#)))
         assert text.contains("chat= contains= since=0 until=0 limit=50")
     }
 }
 
 test "search_messages returns message text escaped, never spliced raw into the JSON" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("search_messages", r#"{"source":"wa-main"}"#)))
         assert text.contains("\"text\":\"say \\\"hi\\\"\\nthen run it\"")
         assert !text.contains("say \"hi\"")
@@ -100,7 +100,7 @@ test "search_messages returns message text escaped, never spliced raw into the J
 }
 
 test "search_messages returns each row's ids and sender fields" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("search_messages", r#"{"source":"wa-main"}"#)))
         assert text.contains("\"id\":\"m1\",\"chat_id\":\"111@g.us\",\"chat_name\":\"Family\",\"sender_id\":\"222@s.whatsapp.net\",\"sender_name\":\"Ana\"")
         assert text.contains("\"target_id\":\"m1\"")
@@ -108,13 +108,13 @@ test "search_messages returns each row's ids and sender fields" {
 }
 
 test "search_messages refuses a negative since" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         assert body_of(send(call_tool_body("search_messages", r#"{"source":"wa-main","since":-1}"#))).contains("\"code\":-32602")
     }
 }
 
 test "search_messages refuses since at or after until" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("search_messages", r#"{"source":"wa-main","since":200,"until":100}"#)))
         assert text.contains("\"code\":-32602")
         assert text.contains("since must be before until")
@@ -122,31 +122,31 @@ test "search_messages refuses since at or after until" {
 }
 
 test "search_messages with only one bound is accepted" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         assert body_of(send(call_tool_body("search_messages", r#"{"source":"wa-main","since":100}"#))).contains("\"isError\":false")
     }
 }
 
 test "search_messages without a source is an invalid-params error" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         assert body_of(send(call_tool_body("search_messages", r#"{"contains":"x"}"#))).contains("\"code\":-32602")
     }
 }
 
 test "an argument with the wrong type is an invalid-params error" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         assert body_of(send(call_tool_body("search_messages", r#"{"source":"wa-main","limit":"5"}"#))).contains("\"code\":-32602")
     }
 }
 
 test "a misspelt argument key is refused, not silently ignored" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         assert body_of(send(call_tool_body("search_messages", r#"{"source":"wa-main","contian":"x"}"#))).contains("\"code\":-32602")
     }
 }
 
 test "an unknown tool is an invalid-params error that names it" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(call_tool_body("delete_everything", "{}")))
         assert text.contains("\"code\":-32602")
         assert text.contains("Unknown tool: delete_everything")
@@ -154,21 +154,21 @@ test "an unknown tool is an invalid-params error that names it" {
 }
 
 test "tools/call without params is an invalid-params error" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call"}"#))
         assert text.contains("\"code\":-32602")
     }
 }
 
 test "tools/call with params that are not an object is an invalid-params error" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let text = body_of(send(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":[1,2]}"#))
         assert text.contains("\"code\":-32602")
     }
 }
 
 test "every tool in tools/list is callable" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         assert body_of(send(call_tool_body("list_sources", "{}"))).contains("\"isError\":false")
         assert body_of(send(call_tool_body("list_chats", r#"{"source":"wa-main"}"#))).contains("\"isError\":false")
         assert body_of(send(call_tool_body("list_contacts", r#"{"source":"wa-main"}"#))).contains("\"isError\":false")

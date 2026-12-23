@@ -15,7 +15,7 @@
 *.session.db
 **/*.session.db
 
-# Config: the token and paths belong to the host, not the image
+# Config: paths belong to the host, not the image
 itsmine.toml
 **/itsmine.toml
 

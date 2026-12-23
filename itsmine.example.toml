@@ -1,14 +1,11 @@
+#:schema ./itsmine.schema.json
 # itsmine configuration. Copy to itsmine.toml (git-ignored) and edit.
 # Relative paths are resolved against the directory of this file.
 
 [mcp]
 # IPv4 address and port the MCP endpoint listens on. Optional. Default: 127.0.0.1:8765
+# The endpoint has no authentication. Keep it on loopback: any client that can reach it reads every message.
 listen = "127.0.0.1:8765"
-
-# The bearer token: set exactly one of these two.
-# token_env names an environment variable that holds the token. Prefer this: the secret stays out of the file.
-token_env = "ITSMINE_MCP_TOKEN"
-# token = "..."  # a literal token, instead of token_env
 
 # Browser origins allowed to call the endpoint. Optional. Default: []
 # A request without an Origin header (a client, not a browser page) is always allowed.

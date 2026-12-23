@@ -1,0 +1,84 @@
+/// Tests for `schema.blood` and the rules in `spec.blood`: the committed schema is current, the schema
+/// says what the spec says, and each rule's samples agree with its check.
+namespace itsmine;
+
+/// The committed schema at the repository root. Regenerate it with
+/// `blood build app -o build/itsmine && build/itsmine schema > itsmine.schema.json`.
+priv const COMMITTED_SCHEMA: str = "itsmine.schema.json"
+
+test "the committed itsmine.schema.json is the generated schema: a stale file fails here" {
+    provide { std.sys.Host } {
+        let committed: str = std.sys.Fs.read_text(COMMITTED_SCHEMA)?
+        let generated: str = schema_text()?
+        assert committed == generated
+    }
+}
+
+test "the schema forbids unknown keys at every level and has no token" {
+    let text: str = schema_text()?
+    assert text.contains("\"additionalProperties\": false")
+    assert !text.contains("token")
+    assert text.contains("\"required\": [\n    \"whatsapp\"\n  ]")
+}
+
+test "the schema states the listen default and the connector name pattern" {
+    let text: str = schema_text()?
+    assert text.contains("\"default\": \"127.0.0.1:8765\"")
+    assert text.contains("\"pattern\": \"^[a-z0-9_-]+$\"")
+    assert text.contains("\"minItems\": 1")
+}
+
+test "the schema text ends with one newline" {
+    let text: str = schema_text()?
+    assert text.ends_with("}\n")
+    assert !text.ends_with("}\n\n")
+}
+
+test "every key and table in the spec has a description the schema shows" {
+    for section in sections() {
+        assert !section.doc.is_empty()
+        for key in section.keys {
+            assert !key.doc.is_empty()
+        }
+    }
+}
+
+test "listen samples agree with the listen pattern: good ones pass, bad ones fail" {
+    let good: Vec<str> = ["127.0.0.1:8765", "0.0.0.0:1", "255.255.255.255:65535", "10.0.0.1:9999"]
+    let bad: Vec<str> = ["127.0.0.1:0", "127.0.0.1:65536", "127.0.0.01:1", "127.0.0.1:08765", "a:1", "127.0.0.1", "[::1]:8765", "127.0.0.1:+1"]
+    for s in good {
+        assert Rule.accepts(Rule.Listen, s)
+    }
+    for s in bad {
+        assert !Rule.accepts(Rule.Listen, s)
+    }
+}
+
+test "origin samples agree with the origin pattern" {
+    let good: Vec<str> = ["https://example.com", "http://localhost:3000", "https://a.test"]
+    let bad: Vec<str> = ["example.com", "ftp://x", "https://", "https://a.test/", "https://a.test/path"]
+    for s in good {
+        assert Rule.accepts(Rule.Origin, s)
+    }
+    for s in bad {
+        assert !Rule.accepts(Rule.Origin, s)
+    }
+}
+
+test "connector name samples agree with the connector name pattern" {
+    let good: Vec<str> = ["personal", "wa-main", "a_9", "0"]
+    let bad: Vec<str> = ["", "Personal", "a b", "a.b", "é"]
+    for s in good {
+        assert Rule.accepts(Rule.ConnectorName, s)
+    }
+    for s in bad {
+        assert !Rule.accepts(Rule.ConnectorName, s)
+    }
+}
+
+test "a rule's schema members say what its check says: the minimum length is one for NonEmpty" {
+    assert Rule.min_length(Rule.NonEmpty) == 1
+    assert Rule.min_length(Rule.Any) == 0
+    assert Rule.pattern(Rule.Any) == ""
+    assert Rule.pattern(Rule.NonEmpty) == ""
+}

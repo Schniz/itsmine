@@ -1,28 +1,10 @@
-/// Tests for `config.blood`: every rule the config file is checked against, and the messages it
-/// gives. Each message is compared exactly, so a changed key name shows up here.
+/// Tests for `config.blood` and `spec.blood`: every rule the config file is checked against, and the
+/// messages it gives. Each message is compared exactly, so a changed key name shows up here.
 namespace itsmine;
-
-/// A 32-byte token: the shortest one `mcp.MIN_TOKEN_BYTES` accepts.
-priv const TOKEN: str = "0123456789abcdef0123456789abcdef"
-
-/// An environment that holds `pairs` and nothing else.
-priv fn env_of(pairs: [(str, str)]) -> std.sys.EnvMap {
-    (try std.sys.EnvMap.from_in(.Exact, pairs)).ok() ?? std.sys.EnvMap.empty_in(.Exact)
-}
-
-/// Environment layer for tests: answers `var` from a fixed map, nothing else.
-priv layer EnvWith(move vars: std.sys.EnvMap): std.sys.Env {
-    fn var(name: str) -> Option<str> { vars.get(name) }
-    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { vars.get_bytes(name) }
-    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { vars.entries_bytes() }
-    fn arg(_i: u64) -> Option<str> { Option.None }
-    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
-    fn hostname() -> str fails { std.sys.IoError } { "test" }
-}
 
 /// The message `parse` fails with on `text`, or `"ok"` when it accepts it. Relative paths start
 /// from `/cfg`.
-priv fn error_of(text: str) -> str needs { std.sys.Env } {
+priv fn error_of(text: str) -> str {
     try {
         let _ = parse(text, "/cfg")?
         "ok"
@@ -31,26 +13,19 @@ priv fn error_of(text: str) -> str needs { std.sys.Env } {
     }
 }
 
-/// `error_of` under an environment that holds `pairs`.
-priv fn error_with_env(text: str, pairs: [(str, str)]) -> str {
-    provide { EnvWith(move env_of(pairs)) } {
-        error_of(text)
-    }
-}
-
-/// A complete, valid config with a literal token and one connector.
+/// A complete, valid config with one connector and no `[mcp]` table.
 priv fn minimal() -> str {
-    "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'personal'\ndatabase = 'data/personal.db'\n"
+    "[[whatsapp]]\nname = 'personal'\ndatabase = 'data/personal.db'\n"
 }
 
-/// `minimal()` with the `[mcp]` table body replaced by `mcp_body`.
+/// `minimal()` with a `[mcp]` table whose body is `mcp_body`.
 priv fn with_mcp(mcp_body: str) -> str {
     "[mcp]\n${mcp_body}\n[[whatsapp]]\nname = 'personal'\ndatabase = 'data/personal.db'\n"
 }
 
 /// `minimal()` with the connector table body replaced by `table_body`.
 priv fn with_whatsapp(table_body: str) -> str {
-    "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\n${table_body}\n"
+    "[[whatsapp]]\n${table_body}\n"
 }
 
 /// The IPv4 address `127.0.0.1` in host byte order.
@@ -59,32 +34,34 @@ priv const LOOPBACK: u32 = 2130706433
 priv const LISTEN_MESSAGE: str = "mcp.listen must be an IPv4 address and a port, such as 127.0.0.1:8765; the port must be 1 to 65535"
 
 test "minimal config takes the default listen address, no origins, and a default session" {
-    provide { EnvWith(move env_of([])) } {
-        let cfg: Config = parse(minimal(), "/cfg")?
-        let port: u16 = 8765
-        assert cfg.mcp.addr == LOOPBACK
-        assert cfg.mcp.port == port
-        assert cfg.mcp.token == TOKEN
-        assert cfg.mcp.allowed_origins.is_empty()
-        assert cfg.connectors.len() == 1
-        let c: ConnectorConfig = cfg.connectors[0].clone()
-        assert ConnectorConfig.name(c) == "personal"
-        assert ConnectorConfig.database(c) == "/cfg/data/personal.db"
-        assert ConnectorConfig.session(c) == "/cfg/data/personal.session.db"
-    }
+    let cfg: Config = parse(minimal(), "/cfg")?
+    let port: u16 = 8765
+    assert cfg.mcp.addr == LOOPBACK
+    assert cfg.mcp.port == port
+    assert cfg.mcp.allowed_origins.is_empty()
+    assert cfg.connectors.len() == 1
+    let c: ConnectorConfig = cfg.connectors[0].clone()
+    assert ConnectorConfig.name(c) == "personal"
+    assert ConnectorConfig.database(c) == "/cfg/data/personal.db"
+    assert ConnectorConfig.session(c) == "/cfg/data/personal.session.db"
+}
+
+test "the listen default in the spec is a valid listen address" {
+    assert parse_listen(LISTEN_DEFAULT).is_some()
+    assert LISTEN_DEFAULT == "127.0.0.1:8765"
+    let cfg: Config = parse(minimal(), "/cfg")?
+    assert cfg.mcp.port == 8765
 }
 
 test "listen parses an explicit IPv4 address and port" {
-    provide { EnvWith(move env_of([])) } {
-        let cfg: Config = parse(with_mcp("listen = '0.0.0.0:9000'\ntoken = '${TOKEN}'"), "/cfg")?
-        let any: u32 = 0
-        let port: u16 = 9000
-        assert cfg.mcp.addr == any
-        assert cfg.mcp.port == port
-        let other: Config = parse(with_mcp("listen = '10.1.2.3:1'\ntoken = '${TOKEN}'"), "/cfg")?
-        let ten: u32 = 167838211
-        assert other.mcp.addr == ten
-    }
+    let cfg: Config = parse(with_mcp("listen = '0.0.0.0:9000'"), "/cfg")?
+    let any: u32 = 0
+    let port: u16 = 9000
+    assert cfg.mcp.addr == any
+    assert cfg.mcp.port == port
+    let other: Config = parse(with_mcp("listen = '10.1.2.3:1'"), "/cfg")?
+    let ten: u32 = 167838211
+    assert other.mcp.addr == ten
 }
 
 test "listen refuses anything that is not IPv4 host:port with a port from 1 to 65535" {
@@ -105,189 +82,134 @@ test "listen refuses anything that is not IPv4 host:port with a port from 1 to 6
         "[::1]:8765",
     ]
     for text in bad {
-        let body: str = "listen = '${text}'\ntoken = '${TOKEN}'"
-        assert error_with_env(with_mcp(body), []) == LISTEN_MESSAGE
+        assert error_of(with_mcp("listen = '${text}'")) == LISTEN_MESSAGE
     }
 }
 
 test "unknown top-level key is refused, including a connector kind that does not exist" {
-    assert error_with_env("[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\n[extra]\nx = 1\n", []) == "top level: unknown key 'extra'"
-    assert error_with_env("[mcp]\ntoken = '${TOKEN}'\n[[telegram]]\nname = 'a'\ndatabase = 'a.db'\n", []) == "top level: unknown key 'telegram'"
+    assert error_of("[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\n[extra]\nx = 1\n") == "top level: unknown key 'extra'"
+    assert error_of("[[telegram]]\nname = 'a'\ndatabase = 'a.db'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\n") == "top level: unknown key 'telegram'"
 }
 
 test "unknown key in [mcp] is refused" {
-    assert error_with_env(with_mcp("token = '${TOKEN}'\ntokn = 'x'"), []) == "mcp: unknown key 'tokn'"
+    assert error_of(with_mcp("tokn = 'x'")) == "mcp: unknown key 'tokn'"
+}
+
+test "the token keys are gone: an old config that still sets one is refused" {
+    assert error_of(with_mcp("token = '0123456789abcdef0123456789abcdef'")) == "mcp: unknown key 'token'"
+    assert error_of(with_mcp("token_env = 'ITSMINE_MCP_TOKEN'")) == "mcp: unknown key 'token_env'"
 }
 
 test "unknown key in a connector table is refused" {
-    assert error_with_env(with_whatsapp("name = 'personal'\ndatabase = 'a.db'\nkind = 'x'"), []) == "whatsapp[0]: unknown key 'kind'"
+    assert error_of(with_whatsapp("name = 'personal'\ndatabase = 'a.db'\nkind = 'x'")) == "whatsapp[0]: unknown key 'kind'"
 }
 
-test "a missing [mcp] section is refused" {
-    assert error_with_env("[[whatsapp]]\nname = 'personal'\ndatabase = 'a.db'\n", []) == "mcp section is required: add [mcp] with token_env or token"
+test "[mcp] may be left out: the defaults apply" {
+    assert error_of(minimal()) == "ok"
 }
 
 test "[mcp] must be a table" {
-    assert error_with_env("mcp = 1\n[[whatsapp]]\nname = 'personal'\ndatabase = 'a.db'\n", []) == "mcp must be a table, written [mcp]"
-}
-
-test "mcp needs a token source" {
-    assert error_with_env(with_mcp("listen = '127.0.0.1:8765'"), []) == "mcp needs one of token_env or token"
-}
-
-test "mcp refuses token and token_env together" {
-    assert error_with_env(with_mcp("token = '${TOKEN}'\ntoken_env = 'ITSMINE_MCP_TOKEN'"), [("ITSMINE_MCP_TOKEN", TOKEN)]) == "mcp sets both token_env and token; set only one"
-}
-
-test "token_env names a variable that is not set" {
-    assert error_with_env(with_mcp("token_env = 'ITSMINE_MCP_TOKEN'"), []) == "mcp.token_env names ITSMINE_MCP_TOKEN, which is not set in the environment"
-}
-
-test "token_env must name an environment variable" {
-    assert error_with_env(with_mcp("token_env = '1BAD'"), []) == "mcp.token_env must be an environment variable name, such as ITSMINE_MCP_TOKEN"
-    assert error_with_env(with_mcp("token_env = 'has-dash'"), []) == "mcp.token_env must be an environment variable name, such as ITSMINE_MCP_TOKEN"
-    assert error_with_env(with_mcp("token_env = ''"), []) == "mcp.token_env must be an environment variable name, such as ITSMINE_MCP_TOKEN"
-}
-
-test "token_env reads the token from the environment" {
-    provide { EnvWith(move env_of([("ITSMINE_MCP_TOKEN", TOKEN)])) } {
-        let cfg: Config = parse(with_mcp("token_env = 'ITSMINE_MCP_TOKEN'"), "/cfg")?
-        assert cfg.mcp.token == TOKEN
-    }
-}
-
-test "a literal token shorter than 32 bytes is refused without echoing it" {
-    let secret: str = "short-secret-do-not-print"
-    let message: str = error_with_env(with_mcp("token = '${secret}'"), [])
-    assert message == "mcp.token must be at least 32 bytes long"
-    assert !message.contains(secret)
-}
-
-test "an environment token shorter than 32 bytes is refused without echoing it" {
-    let secret: str = "env-secret-do-not-print"
-    let message: str = error_with_env(with_mcp("token_env = 'ITSMINE_MCP_TOKEN'"), [("ITSMINE_MCP_TOKEN", secret.clone())])
-    assert message == "mcp.token_env (ITSMINE_MCP_TOKEN) must be at least 32 bytes long"
-    assert !message.contains(secret)
-}
-
-test "an empty literal token is refused as too short" {
-    assert error_with_env(with_mcp("token = ''"), []) == "mcp.token must be at least 32 bytes long"
-}
-
-test "token must be a string" {
-    assert error_with_env(with_mcp("token = 5"), []) == "mcp.token must be a string"
+    assert error_of("mcp = 1\n[[whatsapp]]\nname = 'personal'\ndatabase = 'a.db'\n") == "mcp must be a table, written [mcp]"
 }
 
 test "allowed_origins takes http and https origins, in order" {
-    provide { EnvWith(move env_of([])) } {
-        let body: str = "token = '${TOKEN}'\nallowed_origins = ['https://example.com', 'http://localhost:3000']"
-        let cfg: Config = parse(with_mcp(body), "/cfg")?
-        assert cfg.mcp.allowed_origins.len() == 2
-        assert cfg.mcp.allowed_origins[0] == "https://example.com"
-        assert cfg.mcp.allowed_origins[1] == "http://localhost:3000"
-    }
+    let body: str = "allowed_origins = ['https://example.com', 'http://localhost:3000']"
+    let cfg: Config = parse(with_mcp(body), "/cfg")?
+    assert cfg.mcp.allowed_origins.len() == 2
+    assert cfg.mcp.allowed_origins[0] == "https://example.com"
+    assert cfg.mcp.allowed_origins[1] == "http://localhost:3000"
 }
 
 test "allowed_origins refuses a value that is not a bare http or https origin" {
     let bad: Vec<str> = ["example.com", "ftp://example.com", "https://", "https://example.com/", "https://example.com/path"]
     for origin in bad {
-        let body: str = "token = '${TOKEN}'\nallowed_origins = ['${origin}']"
-        let message: str = error_with_env(with_mcp(body), [])
-        assert message.starts_with("mcp.allowed_origins[0] must ")
+        let message: str = error_of(with_mcp("allowed_origins = ['${origin}']"))
+        assert message.starts_with("mcp.allowed_origins[0] must be http:// or https://")
     }
 }
 
 test "allowed_origins refuses a duplicate" {
-    let body: str = "token = '${TOKEN}'\nallowed_origins = ['https://a.test', 'https://a.test']"
-    assert error_with_env(with_mcp(body), []) == "mcp.allowed_origins[1] is listed twice: https://a.test"
+    assert error_of(with_mcp("allowed_origins = ['https://a.test', 'https://a.test']")) == "mcp.allowed_origins[1] is listed twice: https://a.test"
 }
 
 test "allowed_origins must be an array of strings" {
-    assert error_with_env(with_mcp("token = '${TOKEN}'\nallowed_origins = 'https://a.test'"), []) == "mcp.allowed_origins must be an array of strings"
-    assert error_with_env(with_mcp("token = '${TOKEN}'\nallowed_origins = [1]"), []) == "mcp.allowed_origins[0] must be a string"
+    assert error_of(with_mcp("allowed_origins = 'https://a.test'")) == "mcp.allowed_origins must be an array of strings"
+    assert error_of(with_mcp("allowed_origins = [1]")) == "mcp.allowed_origins[0] must be a string"
 }
 
 test "at least one connector is required" {
-    assert error_with_env("[mcp]\ntoken = '${TOKEN}'\n", []) == "at least one connector is required: add a [[whatsapp]] table"
+    assert error_of("[mcp]\nlisten = '127.0.0.1:8765'\n") == "at least one [[whatsapp]] table is required"
 }
 
 test "connectors must be an array of tables" {
-    assert error_with_env("whatsapp = 1\n[mcp]\ntoken = '${TOKEN}'\n", []) == "whatsapp must be an array of tables, written [[whatsapp]]"
-    assert error_with_env("[mcp]\ntoken = '${TOKEN}'\n[whatsapp]\nname = 'personal'\ndatabase = 'a.db'\n", []) == "whatsapp must be an array of tables, written [[whatsapp]]"
+    assert error_of("whatsapp = 1\n") == "whatsapp must be an array of tables, written [[whatsapp]]"
+    assert error_of("[whatsapp]\nname = 'personal'\ndatabase = 'a.db'\n") == "whatsapp must be an array of tables, written [[whatsapp]]"
 }
 
 test "connector name is required and must match a-z 0-9 _ -" {
-    assert error_with_env(with_whatsapp("database = 'a.db'"), []) == "whatsapp[0].name is required"
-    assert error_with_env(with_whatsapp("name = 5\ndatabase = 'a.db'"), []) == "whatsapp[0].name must be a string"
+    assert error_of(with_whatsapp("database = 'a.db'")) == "whatsapp[0].name is required"
+    assert error_of(with_whatsapp("name = 5\ndatabase = 'a.db'")) == "whatsapp[0].name must be a string"
     let bad: Vec<str> = ["", "Personal", "a b", "a.b", "é"]
     for name in bad {
         let body: str = "name = '${name}'\ndatabase = 'a.db'"
-        assert error_with_env(with_whatsapp(body), []) == "whatsapp[0].name may use only a-z, 0-9, '_' and '-', and must not be empty"
+        assert error_of(with_whatsapp(body)) == "whatsapp[0].name may use only a-z, 0-9, '_' and '-', and must not be empty"
     }
 }
 
 test "connector names are unique across connectors" {
-    let text: str = "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'personal'\ndatabase = 'a.db'\n[[whatsapp]]\nname = 'personal'\ndatabase = 'b.db'\n"
-    assert error_with_env(text, []) == "whatsapp[1].name: name 'personal' is already used by whatsapp[0].name"
+    let text: str = "[[whatsapp]]\nname = 'personal'\ndatabase = 'a.db'\n[[whatsapp]]\nname = 'personal'\ndatabase = 'b.db'\n"
+    assert error_of(text) == "whatsapp[1].name: name 'personal' is already used by whatsapp[0].name"
 }
 
 test "connector database is required and must not be empty" {
-    assert error_with_env(with_whatsapp("name = 'personal'"), []) == "whatsapp[0].database is required"
-    assert error_with_env(with_whatsapp("name = 'personal'\ndatabase = ''"), []) == "whatsapp[0].database must not be empty"
-    assert error_with_env(with_whatsapp("name = 'personal'\ndatabase = 1"), []) == "whatsapp[0].database must be a string"
+    assert error_of(with_whatsapp("name = 'personal'")) == "whatsapp[0].database is required"
+    assert error_of(with_whatsapp("name = 'personal'\ndatabase = ''")) == "whatsapp[0].database must not be empty"
+    assert error_of(with_whatsapp("name = 'personal'\ndatabase = 1")) == "whatsapp[0].database must be a string"
 }
 
 test "session defaults to the database path with .session.db in place of .db" {
-    provide { EnvWith(move env_of([])) } {
-        let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/personal.db'"), "/cfg")?
-        assert ConnectorConfig.session(cfg.connectors[0].clone()) == "/cfg/data/personal.session.db"
-        let plain: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/archive'"), "/cfg")?
-        assert ConnectorConfig.session(plain.connectors[0].clone()) == "/cfg/data/archive.session.db"
-    }
+    let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/personal.db'"), "/cfg")?
+    assert ConnectorConfig.session(cfg.connectors[0].clone()) == "/cfg/data/personal.session.db"
+    let plain: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/archive'"), "/cfg")?
+    assert ConnectorConfig.session(plain.connectors[0].clone()) == "/cfg/data/archive.session.db"
 }
 
 test "session may be set explicitly" {
-    provide { EnvWith(move env_of([])) } {
-        let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nsession = 'state/p-login.db'"), "/cfg")?
-        assert ConnectorConfig.session(cfg.connectors[0].clone()) == "/cfg/state/p-login.db"
-    }
+    let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nsession = 'state/p-login.db'"), "/cfg")?
+    assert ConnectorConfig.session(cfg.connectors[0].clone()) == "/cfg/state/p-login.db"
 }
 
 test "session equal to its own database is refused" {
-    assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nsession = 'data/p.db'"), []) == "whatsapp[0].session: path '/cfg/data/p.db' is already used by whatsapp[0].database"
+    assert error_of(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nsession = 'data/p.db'")) == "whatsapp[0].session: path '/cfg/data/p.db' is already used by whatsapp[0].database"
 }
 
 test "a session may not equal another connector's database" {
-    let text: str = "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'a'\ndatabase = 'x.db'\nsession = 'shared.db'\n[[whatsapp]]\nname = 'b'\ndatabase = 'shared.db'\n"
-    assert error_with_env(text, []) == "whatsapp[1].database: path '/cfg/shared.db' is already used by whatsapp[0].session"
+    let text: str = "[[whatsapp]]\nname = 'a'\ndatabase = 'x.db'\nsession = 'shared.db'\n[[whatsapp]]\nname = 'b'\ndatabase = 'shared.db'\n"
+    assert error_of(text) == "whatsapp[1].database: path '/cfg/shared.db' is already used by whatsapp[0].session"
 }
 
 test "two connectors may not share a database, even when one path is relative and one absolute" {
-    let text: str = "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'a'\ndatabase = 'data/p.db'\n[[whatsapp]]\nname = 'b'\ndatabase = '/cfg/data/p.db'\n"
-    assert error_with_env(text, []) == "whatsapp[1].database: path '/cfg/data/p.db' is already used by whatsapp[0].database"
+    let text: str = "[[whatsapp]]\nname = 'a'\ndatabase = 'data/p.db'\n[[whatsapp]]\nname = 'b'\ndatabase = '/cfg/data/p.db'\n"
+    assert error_of(text) == "whatsapp[1].database: path '/cfg/data/p.db' is already used by whatsapp[0].database"
 }
 
 test "relative paths resolve against the config directory and are normalized" {
-    provide { EnvWith(move env_of([])) } {
-        let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = '../shared/./p.db'"), "/cfg/app")?
-        assert ConnectorConfig.database(cfg.connectors[0].clone()) == "/cfg/shared/p.db"
-        let abs: Config = parse(with_whatsapp("name = 'p'\ndatabase = '/var/db/p.db'"), "/cfg/app")?
-        assert ConnectorConfig.database(abs.connectors[0].clone()) == "/var/db/p.db"
-    }
+    let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = '../shared/./p.db'"), "/cfg/app")?
+    assert ConnectorConfig.database(cfg.connectors[0].clone()) == "/cfg/shared/p.db"
+    let abs: Config = parse(with_whatsapp("name = 'p'\ndatabase = '/var/db/p.db'"), "/cfg/app")?
+    assert ConnectorConfig.database(abs.connectors[0].clone()) == "/var/db/p.db"
 }
 
 test "connectors keep document order" {
-    provide { EnvWith(move env_of([])) } {
-        let text: str = "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'first'\ndatabase = 'a.db'\n[[whatsapp]]\nname = 'second'\ndatabase = 'b.db'\n"
-        let cfg: Config = parse(text, "/cfg")?
-        assert cfg.connectors.len() == 2
-        assert ConnectorConfig.name(cfg.connectors[0].clone()) == "first"
-        assert ConnectorConfig.name(cfg.connectors[1].clone()) == "second"
-    }
+    let text: str = "[[whatsapp]]\nname = 'first'\ndatabase = 'a.db'\n[[whatsapp]]\nname = 'second'\ndatabase = 'b.db'\n"
+    let cfg: Config = parse(text, "/cfg")?
+    assert cfg.connectors.len() == 2
+    assert ConnectorConfig.name(cfg.connectors[0].clone()) == "first"
+    assert ConnectorConfig.name(cfg.connectors[1].clone()) == "second"
 }
 
 test "a TOML syntax error is reported with its line and column" {
-    let message: str = error_with_env("[mcp\ntoken = 'x'\n", [])
+    let message: str = error_of("[mcp\nlisten = '127.0.0.1:8765'\n")
     assert message.starts_with("config line 1, column ")
 }
 
@@ -303,54 +225,50 @@ test "the default session path" {
 }
 
 test "media_dir defaults to the database path with .media in place of .db" {
-    provide { EnvWith(move env_of([])) } {
-        let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/personal.db'"), "/cfg")?
-        assert ConnectorConfig.media_dir(cfg.connectors[0].clone()) == "/cfg/data/personal.media"
-        let plain: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/archive'"), "/cfg")?
-        assert ConnectorConfig.media_dir(plain.connectors[0].clone()) == "/cfg/data/archive.media"
-    }
+    let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/personal.db'"), "/cfg")?
+    assert ConnectorConfig.media_dir(cfg.connectors[0].clone()) == "/cfg/data/personal.media"
+    let plain: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/archive'"), "/cfg")?
+    assert ConnectorConfig.media_dir(plain.connectors[0].clone()) == "/cfg/data/archive.media"
 }
 
 test "media_dir may be set explicitly and is resolved against the config directory" {
-    provide { EnvWith(move env_of([])) } {
-        let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_dir = 'files/p'"), "/cfg")?
-        assert ConnectorConfig.media_dir(cfg.connectors[0].clone()) == "/cfg/files/p"
-    }
+    let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_dir = 'files/p'"), "/cfg")?
+    assert ConnectorConfig.media_dir(cfg.connectors[0].clone()) == "/cfg/files/p"
 }
 
 test "media_dir must be a non-empty string" {
-    assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'a.db'\nmedia_dir = ''"), []) == "whatsapp[0].media_dir must not be empty"
-    assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'a.db'\nmedia_dir = 3"), []) == "whatsapp[0].media_dir must be a string"
+    assert error_of(with_whatsapp("name = 'p'\ndatabase = 'a.db'\nmedia_dir = ''")) == "whatsapp[0].media_dir must not be empty"
+    assert error_of(with_whatsapp("name = 'p'\ndatabase = 'a.db'\nmedia_dir = 3")) == "whatsapp[0].media_dir must be a string"
 }
 
 test "media_dir may not equal its own database or session" {
-    assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_dir = 'data/p.db'"), []) == "whatsapp[0].media_dir: path '/cfg/data/p.db' is already used by whatsapp[0].database"
-    assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_dir = 'data/p.session.db'\nsession = 'data/p.session.db'"), []) == "whatsapp[0].media_dir: path '/cfg/data/p.session.db' is already used by whatsapp[0].session"
+    assert error_of(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_dir = 'data/p.db'")) == "whatsapp[0].media_dir: path '/cfg/data/p.db' is already used by whatsapp[0].database"
+    assert error_of(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_dir = 'data/p.session.db'\nsession = 'data/p.session.db'")) == "whatsapp[0].media_dir: path '/cfg/data/p.session.db' is already used by whatsapp[0].session"
 }
 
 test "media_dir may not equal another connector's database or session" {
-    let text: str = "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\nsession = 'x/s.db'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\nmedia_dir = 'x/s.db'\n"
-    assert error_with_env(text, []) == "whatsapp[1].media_dir: path '/cfg/x/s.db' is already used by whatsapp[0].session"
+    let text: str = "[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\nsession = 'x/s.db'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\nmedia_dir = 'x/s.db'\n"
+    assert error_of(text) == "whatsapp[1].media_dir: path '/cfg/x/s.db' is already used by whatsapp[0].session"
 }
 
 test "two connectors may not share a media directory" {
-    let text: str = "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\nmedia_dir = 'm'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\nmedia_dir = 'm'\n"
-    assert error_with_env(text, []) == "whatsapp[1].media_dir: path '/cfg/m' is already used by whatsapp[0].media_dir"
+    let text: str = "[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\nmedia_dir = 'm'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\nmedia_dir = 'm'\n"
+    assert error_of(text) == "whatsapp[1].media_dir: path '/cfg/m' is already used by whatsapp[0].media_dir"
 }
 
 test "a media directory may not sit inside another connector's media directory" {
-    let text: str = "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\nmedia_dir = 'm'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\nmedia_dir = 'm/sub'\n"
-    assert error_with_env(text, []) == "whatsapp[1].media_dir: path '/cfg/m/sub' is inside whatsapp[0].media_dir '/cfg/m'"
+    let text: str = "[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\nmedia_dir = 'm'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\nmedia_dir = 'm/sub'\n"
+    assert error_of(text) == "whatsapp[1].media_dir: path '/cfg/m/sub' is inside whatsapp[0].media_dir '/cfg/m'"
 }
 
 test "a media directory may not contain another connector's media directory" {
-    let text: str = "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\nmedia_dir = 'm/sub'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\nmedia_dir = 'm'\n"
-    assert error_with_env(text, []) == "whatsapp[1].media_dir: path '/cfg/m' contains whatsapp[0].media_dir '/cfg/m/sub'"
+    let text: str = "[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\nmedia_dir = 'm/sub'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\nmedia_dir = 'm'\n"
+    assert error_of(text) == "whatsapp[1].media_dir: path '/cfg/m' contains whatsapp[0].media_dir '/cfg/m/sub'"
 }
 
 test "media directories that only share a name prefix are not nested" {
-    let text: str = "[mcp]\ntoken = '${TOKEN}'\n[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\nmedia_dir = 'm'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\nmedia_dir = 'mm'\n"
-    assert error_with_env(text, []) == "ok"
+    let text: str = "[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\nmedia_dir = 'm'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\nmedia_dir = 'mm'\n"
+    assert error_of(text) == "ok"
 }
 
 test "is_inside is strict and respects path segments" {
@@ -375,18 +293,18 @@ test "decimal accepts plain digits up to the maximum and nothing else" {
     assert decimal(" 1", 255).is_none()
 }
 
-test "environment variable names start with a letter or underscore" {
-    assert is_env_name("ITSMINE_MCP_TOKEN")
-    assert is_env_name("_x1")
-    assert !is_env_name("1X")
-    assert !is_env_name("a-b")
-    assert !is_env_name("")
-}
-
 test "connector names use only a-z 0-9 _ and -" {
     assert is_connector_name("a-b_9")
     assert !is_connector_name("A")
     assert !is_connector_name("")
+}
+
+test "origins must be a scheme and a host, with no path" {
+    assert origin_ok("https://example.com")
+    assert origin_ok("http://localhost:3000")
+    assert !origin_ok("https://")
+    assert !origin_ok("https://a/b")
+    assert !origin_ok("ftp://a")
 }
 
 test "load reads a file and resolves its paths against the file's directory" {

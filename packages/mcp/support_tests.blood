@@ -1,8 +1,6 @@
-/// Shared fixtures for the MCP tests: a fake catalog that echoes its arguments into its rows, so a
-/// test can see exactly what the tool passed, and request builders for [[respond]].
+/// Shared fixtures for the MCP tests: a fake catalog that echoes its arguments into its rows, fake
+/// authentication layers, and request builders for [[respond]].
 namespace mcp;
-
-priv const TEST_TOKEN: str = "test-token-0123456789abcdef0123456789"
 
 priv layer FakeCatalog: connector.Catalog {
     fn sources() -> Vec<str> fails { connector.CatalogError } {
@@ -57,8 +55,28 @@ priv layer FakeCatalog: connector.Catalog {
     }
 }
 
+/// Admits a request only when its `Authorization` header is exactly `Bearer good`. It is a stand-in
+/// for a real scheme, so the tests can see that the layer receives the header.
+priv layer HeaderGate: Auth {
+    fn authenticate(req: AuthRequest) -> Principal fails { Unauthorized } {
+        if req.authorization is .Some(v) {
+            if v == "Bearer good" {
+                return Principal { subject: "tester" }
+            }
+        }
+        fail Unauthorized { challenge: "Bearer" }
+    }
+}
+
+/// Refuses every request. The `401` path of [[respond]] is tested through it.
+priv layer DenyAll: Auth {
+    fn authenticate(_req: AuthRequest) -> Principal fails { Unauthorized } {
+        fail Unauthorized { challenge: "Bearer realm=\"itsmine\"" }
+    }
+}
+
 priv fn test_config() -> Config {
-    Config.new(TEST_TOKEN.clone())
+    Config.new()
 }
 
 /// A config whose only allowed browser origin is `origin`.
@@ -68,13 +86,16 @@ priv fn config_with_origin(move origin: str) -> Config {
     Config { allowed_origins: origins, ..base }
 }
 
-priv fn good_auth() -> Option<str> {
-    .Some("Bearer ${TEST_TOKEN}")
+/// The `Host` a client on this machine sends to [[test_config]].
+priv fn local_host() -> Option<str> {
+    .Some("127.0.0.1:8765")
 }
 
-priv fn request(move origin: Option<str>, move authorization: Option<str>) -> Request {
+/// A valid request from a local client: the given origin, host and authorization, JSON media type.
+priv fn request(move origin: Option<str>, move host: Option<str>, move authorization: Option<str>) -> Request {
     Request {
         method: http.Method.Post,
+        host,
         origin,
         authorization,
         protocol_version: .None,
@@ -82,15 +103,16 @@ priv fn request(move origin: Option<str>, move authorization: Option<str>) -> Re
     }
 }
 
-/// Sends `body` to [[respond]] under `config` and `req`.
-priv fn reply(config: Config, req: Request, body: str) -> http.Response needs { connector.Catalog } {
+/// Sends `body` to [[respond]] under `config` and `req`. The layer provided by the caller decides.
+priv fn reply(config: Config, req: Request, body: str) -> http.Response needs { connector.Catalog, Auth } {
     let bytes: Vec<u8> = std.bytes.of_str(body)
     respond(config, req, bytes.view_of())
 }
 
-/// A valid request: right token, no `Origin`, JSON media type.
-priv fn send(body: str) -> http.Response needs { connector.Catalog } {
-    reply(test_config(), request(.None, good_auth()), body)
+/// A valid request from a local client with no credentials, sent to [[respond]] under the caller's
+/// layer. For tests that are about the answer, not the gates.
+priv fn send(body: str) -> http.Response needs { connector.Catalog, Auth } {
+    reply(test_config(), request(.None, local_host(), .None), body)
 }
 
 priv fn body_of(move res: http.Response) -> str {

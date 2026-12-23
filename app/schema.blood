@@ -1,0 +1,151 @@
+/// The JSON Schema of the config file, built from `spec.blood`. `itsmine schema` prints it, and
+/// `itsmine.schema.json` at the repo root is that output. A test fails when the committed file is stale.
+///
+/// Editors read it through the `#:schema` line at the top of each example config (Taplo, Even Better
+/// TOML). It states what a schema can state: shape, types, patterns, lengths, defaults and required
+/// keys. It cannot state that connector paths are unique across connectors; `config.blood` checks that.
+namespace itsmine;
+
+/// The dialect of the schema.
+priv const DIALECT: str = r"https://json-schema.org/draft/2020-12/schema"
+
+/// Description of the whole file.
+priv const ROOT_DOC: str = "Configuration of itsmine, which archives chats into SQLite and serves them over MCP. Relative paths resolve against the directory of this file."
+
+/// The schema text: pretty-printed JSON with a final newline. Generated, not edited by hand.
+pub fn schema_text() -> str fails { std.json.Bad } {
+    let compact: str = root_schema()
+    let pretty: str = std.json.format_pretty(compact)?
+    "${pretty}\n"
+}
+
+/// The whole document as compact JSON. [[schema_text]] pretty-prints it.
+priv fn root_schema() -> str {
+    let props: Vec<str> = []
+    let required: Vec<str> = []
+    for section in sections() {
+        if section.required {
+            required.push(q(section.name))
+        }
+        props.push(field(section.name, section_schema(section)))
+    }
+    let members: Vec<str> = [
+        field(r"$schema", q(DIALECT)),
+        field("title", q("itsmine configuration")),
+        field("description", q(ROOT_DOC)),
+        field("type", q("object")),
+        field("additionalProperties", "false"),
+    ]
+    if !required.is_empty() {
+        members.push(field("required", arr(required)))
+    }
+    members.push(field("properties", obj(props)))
+    obj(members)
+}
+
+/// One `[table]`, or one `[[table]]` array, with its keys.
+priv fn section_schema(section: Section) -> str {
+    let props: Vec<str> = []
+    let required: Vec<str> = []
+    for key in section.keys.clone() {
+        if key.fallback is .Required {
+            required.push(q(key.name))
+        }
+        props.push(field(key.name, key_schema(key)))
+    }
+    let table: Vec<str> = [field("type", q("object")), field("additionalProperties", "false")]
+    if !required.is_empty() {
+        table.push(field("required", arr(required)))
+    }
+    table.push(field("properties", obj(props)))
+    if section.repeated {
+        let members: Vec<str> = [
+            field("type", q("array")),
+            field("description", q(section.doc)),
+            field("items", obj(table)),
+        ]
+        if section.required {
+            members.push(field("minItems", "1"))
+        }
+        obj(members)
+    } else {
+        table.push(field("description", q(section.doc)))
+        obj(table)
+    }
+}
+
+/// One key: a string, or an array of strings each checked by the rule, with its description and its
+/// fixed default when it has one.
+priv fn key_schema(key: Key) -> str {
+    let members: Vec<str> = match key.kind {
+        .Text => rule_members(key.rule),
+        .TextList => [
+            field("type", q("array")),
+            field("uniqueItems", "true"),
+            field("items", obj(rule_members(key.rule))),
+        ],
+    }
+    members.push(field("description", q(description_of(key))))
+    match key.fallback {
+        .Text { value } => members.push(field("default", q(value))),
+        .Empty => members.push(field("default", "[]")),
+        _ => {},
+    }
+    obj(members)
+}
+
+/// The members that state a value's type and its rule.
+priv fn rule_members(rule: Rule) -> Vec<str> {
+    let members: Vec<str> = [field("type", q("string"))]
+    let pattern: str = Rule.pattern(rule)
+    if !pattern.is_empty() {
+        members.push(field("pattern", q(pattern)))
+    }
+    let min: u64 = Rule.min_length(rule)
+    if min > 0 {
+        members.push(field("minLength", "${min}"))
+    }
+    members
+}
+
+/// The key's doc. A key with no fixed default says how its default is computed.
+priv fn description_of(key: Key) -> str {
+    match key.fallback {
+        .Derived { how } => "${key.doc} Defaults to ${how}.",
+        _ => key.doc.clone(),
+    }
+}
+
+/// A JSON string literal. Only `"` and `\` need escaping here: no description or pattern holds a control
+/// character.
+priv fn q(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34 || b == 92 {
+            out.push_byte(92)
+        }
+        out.push_byte(b)
+    }
+    out.push_byte(34)
+    out.to_str() ?? ""
+}
+
+/// `"name":value`, where `value` is already JSON.
+priv fn field(name: str, value: str) -> str {
+    let key: str = q(name)
+    "${key}:${value}"
+}
+
+/// A JSON object from `"name":value` members.
+priv fn obj(members: Vec<str>) -> str {
+    let body: str = std.text.join(members, ",")
+    "{${body}}"
+}
+
+/// A JSON array from JSON values.
+priv fn arr(items: Vec<str>) -> str {
+    let body: str = std.text.join(items, ",")
+    "[${body}]"
+}

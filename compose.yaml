@@ -1,6 +1,5 @@
 # itsmine in a container. Usage: see README.md, "Docker".
 #
-#   export ITSMINE_MCP_TOKEN="$(openssl rand -hex 16)"   # 32 ASCII bytes: the minimum
 #   docker compose up -d --build
 #   docker compose logs -f itsmine                        # the QR code prints here on first run
 name: itsmine
@@ -14,11 +13,9 @@ services:
     restart: unless-stopped
     # itsmine handles SIGTERM itself and exits 0. It is PID 1 here, so no `init: true`.
     stop_grace_period: 30s
-    environment:
-      # Required. Fails fast when unset. Set it in the shell that runs compose.
-      ITSMINE_MCP_TOKEN: ${ITSMINE_MCP_TOKEN:?set ITSMINE_MCP_TOKEN in your shell}
     ports:
-      # Host loopback only. Other machines cannot reach the endpoint.
+      # Host loopback only. Other machines cannot reach the endpoint. Local processes can:
+      # the endpoint has no authentication (see README, "Security").
       - "127.0.0.1:8765:8765"
     volumes:
       # Archives, WhatsApp session and media: owned by uid 10001.

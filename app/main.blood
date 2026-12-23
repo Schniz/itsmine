@@ -1,14 +1,15 @@
 /// `itsmine`: archives the configured chats into SQLite, serves them over MCP, and runs one
-/// supervised task per connector until Ctrl-C (SIGINT or SIGTERM).
+/// supervised task per connector until Ctrl-C (SIGINT or SIGTERM). `itsmine schema` prints the JSON
+/// Schema of the config file instead.
 namespace itsmine;
 
 /// Usage line, printed on `--help` and after a bad argument.
-priv const USAGE: str = "usage: itsmine [--config PATH]"
+priv const USAGE: str = "usage: itsmine [--config PATH] | itsmine schema"
 
 /// Nanoseconds between two checks of the shutdown wait for cancellation.
 priv const POLL_NS: u64 = 250000000
 
-/// A fatal error. `message` is printed on stderr. It never holds a token.
+/// A fatal error. `message` is printed on stderr.
 pub struct AppError {
     pub message: str,
 }
@@ -16,18 +17,20 @@ pub struct AppError {
 /// What the command line asked for.
 priv enum Command {
     Run { path: str },
+    Schema,
     Help,
 }
 
-/// The process entry point. Host services and the task layer are provided here, once.
+/// The process entry point. Host services, the task layer and the MCP authentication layer are
+/// provided here, once. `mcp.Auth.Open` admits every request: see the README on authentication.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.Auth.Open } {
         run(std.os.args())
     }
 }
 
-/// Parses the arguments, then runs the config they name, or prints usage.
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+/// Parses the arguments, then runs the config they name, prints the schema, or prints usage.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, mcp.Auth } {
     let command: Command = match parse_args(args) {
         .Ok(c) => c,
         .Err(message) => {
@@ -41,12 +44,17 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock
             std.sys.Stdio.eprintln(USAGE)
             0
         },
+        .Schema => print_schema(),
         .Run { path } => run_config(path),
     }
 }
 
-/// `--config PATH` (or `--config=PATH`), `-h`, or `--help`. The config defaults to `./itsmine.toml`.
+/// `--config PATH` (or `--config=PATH`), `-h`, `--help`, or the single word `schema`. The config
+/// defaults to `./itsmine.toml`.
 priv fn parse_args(args: Vec<str>) -> Result<Command, str> {
+    if args.len() == 1 && args[0] == "schema" {
+        return .Ok(Command.Schema)
+    }
     let path: str = DEFAULT_CONFIG_PATH
     let i: u64 = 0
     while i < args.len() {
@@ -70,8 +78,30 @@ priv fn parse_args(args: Vec<str>) -> Result<Command, str> {
     .Ok(Command.Run { path })
 }
 
+/// Prints the JSON Schema of the config file on stdout. Returns 0, or 1 when it cannot be written.
+priv fn print_schema() -> u8 needs { std.sys.Stdio } {
+    let text: str = try {
+        schema_text()?
+    } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("itsmine: cannot build the config schema")
+            return 1
+        },
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("itsmine: cannot write the config schema: ${e}")
+            1
+        },
+    }
+}
+
 /// Runs the config at `path` and returns the exit status: 0 after a clean shutdown, 1 on an error.
-priv fn run_config(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn run_config(path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, mcp.Auth } {
     try {
         serve_config(path)?
         0
@@ -84,7 +114,7 @@ priv fn run_config(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
 }
 
 /// Loads the config, creates and migrates every archive, then serves until shutdown.
-priv fn serve_config(path: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AppError } {
+priv fn serve_config(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, mcp.Auth } fails { AppError } {
     let config: Config = try {
         load(path)?
     } catch {
@@ -159,7 +189,7 @@ priv fn close_watcher(move watcher: std.sys.SignalWatcher) -> () needs { std.sys
 /// The services run in a forked task of one scope. The calling task waits for a signal in that
 /// scope. A failing service cancels the scope, which wakes the wait and stops the other services.
 /// The watcher stays with the calling task: it is linear, so a fork cannot hold it.
-priv fn serve_catalog(move sources: Vec<archive.Source>, move config: Config, watcher: std.sys.SignalWatcher) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AppError } {
+priv fn serve_catalog(move sources: Vec<archive.Source>, move config: Config, watcher: std.sys.SignalWatcher) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, mcp.Auth } fails { AppError } {
     let outcome: Result<(), AppError> = provide { archive.Reader(move sources) } {
         scope {
             let tok: std.tasks.CancelToken = std.tasks.scope_token()
@@ -181,7 +211,7 @@ priv fn serve_catalog(move sources: Vec<archive.Source>, move config: Config, wa
 
 /// The MCP server and the connector supervisors. The first to fail cancels the other, and the
 /// failure is returned. Connectors never fail here: `supervise` absorbs their errors.
-priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AppError } {
+priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, mcp.Auth, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AppError } {
     let _ = all {
         serve_mcp(mcp_settings, shutdown)?,
         supervise_all(connectors, 0),
@@ -189,18 +219,19 @@ priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>
 }
 
 /// Serves the MCP endpoint until `shutdown` is cancelled. Fails when it cannot start or stops with
-/// an error. The endpoint can fail in three ways. Each one is named here, so a new failure kind is
-/// a compile error rather than a silent catch-all.
-priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
+/// an error. A listen address that is not loopback gets a warning first: the endpoint has no
+/// authentication, so every client that can reach it reads every archived message.
+priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, mcp.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
     let addr: str = format_addr(settings.addr)
     let port: u16 = settings.port
     let config: mcp.Config = mcp_config(settings)
+    if !mcp.Config.binds_loopback(config) {
+        std.sys.Stdio.eprintln("itsmine: WARNING: MCP listens on ${addr}:${port}, which is not loopback. It has no authentication, so any client that can reach that address can read every archived message.")
+    }
     std.sys.Stdio.eprintln("itsmine: MCP on http://${addr}:${port}/mcp")
     try {
         mcp.serve(move config, shutdown)?
     } catch {
-        mcp.ConfigError.MissingToken => fail AppError { message: "mcp: the token is missing" },
-        mcp.ConfigError.TokenTooShort => fail AppError { message: "mcp: the token is too short" },
         mcp.ConfigError.ZeroLimit { field } => fail AppError { message: "mcp: ${field} must be above zero" },
         std.sys.IoError { .. } => fail AppError { message: "mcp: cannot serve on ${addr}:${port} (is the port already in use?)" },
         http.RouteConflict.Duplicate { .. }
@@ -212,10 +243,9 @@ priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () 
     }
 }
 
-/// The `mcp.Config` for `settings`: loopback defaults, with the configured address, port, token
-/// and origins.
+/// The `mcp.Config` for `settings`: loopback defaults, with the configured address, port and origins.
 priv fn mcp_config(settings: McpSettings) -> mcp.Config {
-    let config: mcp.Config = mcp.Config.new(settings.token.clone())
+    let config: mcp.Config = mcp.Config.new()
     config.addr = settings.addr
     config.port = settings.port
     config.allowed_origins = settings.allowed_origins.clone()

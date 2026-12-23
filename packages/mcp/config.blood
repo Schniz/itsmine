@@ -1,9 +1,6 @@
-/// Settings of the MCP server: where it listens, the bearer token that guards it, the browser
-/// origins it accepts, and the limits that bound one request.
+/// Settings of the MCP server: where it listens, the browser origins it accepts, and the limits that
+/// bound one request. Who may call it is decided by [[Auth]], not here.
 namespace mcp;
-
-/// Shortest bearer token accepted. `openssl rand -hex 16` gives 32 characters.
-pub const MIN_TOKEN_BYTES: u64 = 32
 
 /// Port used by [[Config.new]].
 pub const DEFAULT_PORT: u16 = 8765
@@ -11,10 +8,6 @@ pub const DEFAULT_PORT: u16 = 8765
 /// Why a [[Config]] cannot start a server.
 @derive(std.Eq, std.Show)
 pub enum ConfigError {
-    /// No bearer token. The endpoint serves private messages, so it never starts without one.
-    MissingToken,
-    /// The token is shorter than [[MIN_TOKEN_BYTES]].
-    TokenTooShort,
     /// A limit that must be above zero is zero. `field` names it.
     ZeroLimit { field: str },
 }
@@ -24,8 +17,6 @@ pub struct Config {
     /// IPv4 address to bind, host byte order. [[Config.new]] sets loopback (127.0.0.1).
     pub addr: u32,
     pub port: u16,
-    /// Bearer token every request must present. Never logged, never echoed back.
-    pub token: str,
     /// Exact `Origin` values a browser may send. A request with no `Origin` header did not come
     /// from a browser page and is accepted; one with an `Origin` not listed here gets `403`.
     pub allowed_origins: Vec<str>,
@@ -41,11 +32,10 @@ pub struct Config {
 }
 
 /// A loopback config on [[DEFAULT_PORT]] with no allowed origins and conservative limits.
-pub fn Config.new(move token: str) -> Config {
+pub fn Config.new() -> Config {
     Config {
         addr: http.LOOPBACK,
         port: DEFAULT_PORT,
-        token,
         allowed_origins: [],
         max_body_bytes: 65536,
         max_connections: 16,
@@ -54,14 +44,14 @@ pub fn Config.new(move token: str) -> Config {
     }
 }
 
+/// Whether the server binds a loopback address (127.0.0.0/8), so only processes on this machine
+/// can reach it.
+pub fn Config.binds_loopback(c: Config) -> bool {
+    c.addr / 16777216 == 127
+}
+
 /// Refuses a config that must not start the server.
 pub fn Config.validate(c: Config) fails { ConfigError } {
-    if c.token.len() == 0 {
-        fail ConfigError.MissingToken
-    }
-    if c.token.len() < MIN_TOKEN_BYTES {
-        fail ConfigError.TokenTooShort
-    }
     if c.max_body_bytes == 0 {
         fail ConfigError.ZeroLimit { field: "max_body_bytes" }
     }

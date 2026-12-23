@@ -97,7 +97,7 @@ COPY --from=data --chown=10001:10001 /data /data
 COPY --from=build --chmod=0555 /out/itsmine /usr/local/bin/itsmine
 
 # Config and data live in /data. Mount a config at /data/itsmine.toml (see
-# docker/itsmine.docker.toml). The token comes from the environment, never from the image.
+# docker/itsmine.docker.toml). The image holds neither a config nor a secret.
 WORKDIR /data
 USER 10001:10001
 VOLUME ["/data"]

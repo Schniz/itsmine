@@ -1,13 +1,12 @@
+#:schema ../itsmine.schema.json
 # itsmine configuration for the container. compose.yaml mounts this file read-only at
 # /data/itsmine.toml. Relative paths resolve against /data, the directory of that file.
 
 [mcp]
 # Inside a container the server must listen on all interfaces, or the published port
-# never reaches it. compose.yaml publishes the port on host loopback only.
+# never reaches it. compose.yaml publishes the port on host loopback only. This makes
+# itsmine print a non-loopback warning at start-up: the endpoint has no authentication.
 listen = "0.0.0.0:8765"
-
-# The token is read from the environment. The image and this file never hold it.
-token_env = "ITSMINE_MCP_TOKEN"
 
 allowed_origins = []
 

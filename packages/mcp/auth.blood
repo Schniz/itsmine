@@ -1,0 +1,43 @@
+/// Who may call the endpoint. `Auth` is the one place that decides it: the MCP handlers declare it in
+/// `needs` and never read a credential themselves. `Auth.Open` admits every caller. A layer that
+/// checks credentials provides the same service and fails with [[Unauthorized]], which becomes `401`.
+///
+/// The `Host` and `Origin` checks are not here. [[respond]] runs them before `Auth`, so no layer can
+/// skip them.
+namespace mcp;
+
+/// What an authentication layer reads from the request head. A scheme that needs another header adds
+/// a field here and fills it in `serve`.
+pub struct AuthRequest {
+    pub method: http.Method,
+    /// The `Host` header. `.None` when the request has none.
+    pub host: Option<str>,
+    /// The `Origin` header. `.None` when the request has none.
+    pub origin: Option<str>,
+    /// The `Authorization` header. `.None` when the request has none.
+    pub authorization: Option<str>,
+}
+
+/// The caller of an admitted request.
+pub struct Principal {
+    pub subject: str,
+}
+
+/// The request is not admitted. `challenge` is the value of the `WWW-Authenticate` header that the
+/// `401` response carries.
+pub struct Unauthorized {
+    pub challenge: str,
+}
+
+/// Decides whether a request may run, before its body is read.
+pub service Auth {
+    fn authenticate(req: AuthRequest) -> Principal fails { Unauthorized }
+}
+
+/// Admits every request. The endpoint then has no authentication: any client that can reach the listen
+/// address reads every archived message. Only loopback is safe with this layer; `serve` warns otherwise.
+pub layer Auth.Open: Auth {
+    fn authenticate(_req: AuthRequest) -> Principal fails { Unauthorized } {
+        Principal { subject: "anonymous" }
+    }
+}

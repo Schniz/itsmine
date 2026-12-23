@@ -1,140 +1,162 @@
-/// The endpoint's gates: bearer token, `Origin`, body size, and the config that must refuse to start.
+/// The endpoint's gates, in order: method, `Host`, `Origin`, the authentication layer, body size. Also
+/// the config that must refuse to start.
 namespace mcp;
 
 priv const PING: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sources","arguments":{}}}"#
 
-test "a request with no Authorization header is 401 with a Bearer challenge" {
-    provide { FakeCatalog } {
-        let res = reply(test_config(), request(.None, .None), PING)
+priv fn bearer_good() -> Option<str> {
+    .Some("Bearer good")
+}
+
+test "Auth.Open admits a request that carries no credentials" {
+    provide { FakeCatalog, Auth.Open } {
+        let res = reply(test_config(), request(.None, local_host(), .None), PING)
+        assert res.status == 200
+        assert body_of(res).contains("wa-main")
+    }
+}
+
+test "a refusing layer is 401, with its challenge, an empty body, and no tool run" {
+    provide { FakeCatalog, DenyAll } {
+        let res = reply(test_config(), request(.None, local_host(), .None), PING)
         assert res.status == 401
-        assert res.headers.contains("WWW-Authenticate: Bearer")
+        assert res.headers.contains("WWW-Authenticate: Bearer realm=\"itsmine\"")
         assert body_of(res) == ""
     }
 }
 
-test "a wrong bearer token is 401 and no tool runs" {
-    provide { FakeCatalog } {
-        let res = reply(test_config(), request(.None, .Some("Bearer nope-nope-nope-nope-nope-nope-nope")), PING)
-        assert res.status == 401
-        assert !body_of(res).contains("wa-main")
+test "the layer sees the Authorization header: only the exact value is admitted" {
+    provide { FakeCatalog, HeaderGate } {
+        assert reply(test_config(), request(.None, local_host(), bearer_good()), PING).status == 200
+        assert reply(test_config(), request(.None, local_host(), .Some("Bearer nope")), PING).status == 401
+        assert reply(test_config(), request(.None, local_host(), .Some("Bearer good ")), PING).status == 401
+        assert reply(test_config(), request(.None, local_host(), .Some("Basic good")), PING).status == 401
+        assert reply(test_config(), request(.None, local_host(), .None), PING).status == 401
     }
 }
 
-test "a token one byte short is 401" {
-    provide { FakeCatalog } {
-        let short: str = TEST_TOKEN[0..TEST_TOKEN.len() - 1]
-        assert reply(test_config(), request(.None, .Some("Bearer ${short}")), PING).status == 401
+test "authentication runs before the body is read: a bad body under a refusing layer is 401" {
+    provide { FakeCatalog, DenyAll } {
+        assert reply(test_config(), request(.None, local_host(), .None), "{not json").status == 401
     }
 }
 
-test "a token with extra bytes appended is 401" {
-    provide { FakeCatalog } {
-        assert reply(test_config(), request(.None, .Some("Bearer ${TEST_TOKEN}x")), PING).status == 401
-    }
-}
-
-test "the token alone, without the Bearer scheme, is 401" {
-    provide { FakeCatalog } {
-        assert reply(test_config(), request(.None, .Some(TEST_TOKEN)), PING).status == 401
-    }
-}
-
-test "a Basic scheme carrying the token is 401" {
-    provide { FakeCatalog } {
-        assert reply(test_config(), request(.None, .Some("Basic ${TEST_TOKEN}")), PING).status == 401
-    }
-}
-
-test "an oversized Authorization value is 401 without comparing it" {
-    provide { FakeCatalog } {
-        let long: std.bytes.Bytes = std.bytes.Bytes.new()
-        long.push_str("Bearer ")
-        for _ in 0..5000 {
-            long.push_byte(97)
-        }
-        let value: str = long.to_str() ?? ""
-        assert reply(test_config(), request(.None, .Some(value)), PING).status == 401
-    }
-}
-
-test "a missing token is checked before the body, so a bad body still gets 401" {
-    provide { FakeCatalog } {
-        assert reply(test_config(), request(.None, .None), "{not json").status == 401
-    }
-}
-
-test "a foreign browser origin is 403 even with the right token" {
-    provide { FakeCatalog } {
-        let res = reply(test_config(), request(.Some("https://evil.example"), good_auth()), PING)
+test "a foreign browser origin is 403 before the layer is asked" {
+    provide { FakeCatalog, DenyAll } {
+        let res = reply(test_config(), request(.Some("https://evil.example"), local_host(), bearer_good()), PING)
         assert res.status == 403
         assert !body_of(res).contains("wa-main")
     }
 }
 
-test "the literal null origin from a sandboxed page is 403" {
-    provide { FakeCatalog } {
-        assert reply(test_config(), request(.Some("null"), good_auth()), PING).status == 403
-    }
-}
-
-test "an origin is refused before the token is looked at" {
-    provide { FakeCatalog } {
-        assert reply(test_config(), request(.Some("https://evil.example"), .None), PING).status == 403
+test "the literal null origin from a sandboxed page is 403, even with Auth.Open" {
+    provide { FakeCatalog, Auth.Open } {
+        assert reply(test_config(), request(.Some("null"), local_host(), .None), PING).status == 403
     }
 }
 
 test "an origin on the allow list is accepted" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let cfg: Config = config_with_origin("http://localhost:6274")
-        assert reply(cfg, request(.Some("http://localhost:6274"), good_auth()), PING).status == 200
+        assert reply(cfg, request(.Some("http://localhost:6274"), local_host(), .None), PING).status == 200
     }
 }
 
 test "an allowed origin must match exactly, port and scheme included" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let cfg: Config = config_with_origin("http://localhost:6274")
-        assert reply(cfg, request(.Some("http://localhost:6275"), good_auth()), PING).status == 403
-        assert reply(cfg, request(.Some("https://localhost:6274"), good_auth()), PING).status == 403
+        assert reply(cfg, request(.Some("http://localhost:6275"), local_host(), .None), PING).status == 403
+        assert reply(cfg, request(.Some("https://localhost:6274"), local_host(), .None), PING).status == 403
+    }
+}
+
+test "on loopback, Host names this machine with or without this port" {
+    provide { FakeCatalog, Auth.Open } {
+        let names: Vec<str> = ["127.0.0.1:8765", "127.0.0.1", "localhost:8765", "localhost"]
+        for name in names {
+            assert reply(test_config(), request(.None, .Some(name.clone()), .None), PING).status == 200
+        }
+    }
+}
+
+test "on loopback, any 127.x.x.x address names this machine, so a server bound to 127.0.0.2 works" {
+    provide { FakeCatalog, Auth.Open } {
+        let cfg: Config = Config { addr: 2130706434, ..test_config() }
+        let names: Vec<str> = ["127.0.0.2:8765", "127.255.255.254:8765", "127.0.0.1"]
+        for name in names {
+            assert reply(cfg, request(.None, .Some(name.clone()), .None), PING).status == 200
+        }
+        assert reply(cfg, request(.None, .Some("10.0.0.1:8765"), .None), PING).status == 403
+    }
+}
+
+test "on loopback, a Host that names another site is 403: DNS rebinding" {
+    provide { FakeCatalog, Auth.Open } {
+        let names: Vec<str> = ["evil.example:8765", "evil.example", "127.0.0.1.evil.example:8765", "localhost.evil.example", "127.0.0.1:9999", "localhost:80", "[::1]:8765", "LOCALHOST:8765", "localhost:", "127.0.0.256:8765", "127.0.0.01:8765", "127.1:8765", "128.0.0.1:8765"]
+        for name in names {
+            assert reply(test_config(), request(.None, .Some(name.clone()), .None), PING).status == 403
+        }
+    }
+}
+
+test "on loopback, a request with no Host is 400" {
+    provide { FakeCatalog, Auth.Open } {
+        assert reply(test_config(), request(.None, .None, .None), PING).status == 400
+    }
+}
+
+test "the Host check runs before the Origin check and the layer" {
+    provide { FakeCatalog, DenyAll } {
+        assert reply(test_config(), request(.Some("https://evil.example"), .Some("evil.example"), .None), PING).status == 403
+    }
+}
+
+test "off loopback the Host header is not checked, since the server cannot know its own name" {
+    provide { FakeCatalog, Auth.Open } {
+        let base: Config = test_config()
+        let any: Config = Config { addr: 0, ..base }
+        assert reply(any, request(.None, .Some("evil.example"), .None), PING).status == 200
+        assert reply(any, request(.None, .None, .None), PING).status == 200
     }
 }
 
 test "a request body over max_body_bytes is 413 and not parsed" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let base: Config = test_config()
         let cfg: Config = Config { max_body_bytes: 16, ..base }
-        let res = reply(cfg, request(.None, good_auth()), PING)
+        let res = reply(cfg, request(.None, local_host(), .None), PING)
         assert res.status == 413
         assert body_of(res) == ""
     }
 }
 
 test "a request body exactly at max_body_bytes is parsed" {
-    provide { FakeCatalog } {
+    provide { FakeCatalog, Auth.Open } {
         let body: str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
         let base: Config = test_config()
         let cfg: Config = Config { max_body_bytes: body.len(), ..base }
-        assert reply(cfg, request(.None, good_auth()), body).status == 200
+        assert reply(cfg, request(.None, local_host(), .None), body).status == 200
     }
-}
-
-test "validate refuses a missing token" {
-    let missing: Config = Config.new("")
-    assert (try Config.validate(missing)).is_err()
-}
-
-test "validate refuses a token shorter than MIN_TOKEN_BYTES" {
-    let short: Config = Config.new("0123456789")
-    assert (try Config.validate(short)).is_err()
-}
-
-test "validate accepts a long enough token on the defaults" {
-    let ok: Config = test_config()
-    assert (try Config.validate(ok)).is_ok()
-    assert ok.addr == http.LOOPBACK
 }
 
 test "validate refuses a zero limit" {
     let base: Config = test_config()
     let zero: Config = Config { max_connections: 0, ..base }
     assert (try Config.validate(zero)).is_err()
+}
+
+test "validate accepts the defaults, which bind loopback" {
+    let ok: Config = test_config()
+    assert (try Config.validate(ok)).is_ok()
+    assert ok.addr == http.LOOPBACK
+    assert Config.binds_loopback(ok)
+}
+
+test "binds_loopback is true for every 127.x.x.x address only" {
+    let inner: Config = Config { addr: 2130706434, ..test_config() }
+    let other: Config = Config { addr: 167838211, ..test_config() }
+    let any: Config = Config { addr: 0, ..test_config() }
+    assert Config.binds_loopback(inner)
+    assert !Config.binds_loopback(other)
+    assert !Config.binds_loopback(any)
 }
