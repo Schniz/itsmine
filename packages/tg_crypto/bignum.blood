@@ -1,0 +1,284 @@
+/// Modular arithmetic on big numbers with Montgomery multiplication (CIOS; Koç, Acar and Kaliski
+/// 1996). `std.bigint` is variable time, so secret values use this.
+///
+/// A number is a vector of 64-bit limbs, least significant first, as long as the modulus. No
+/// branch and no index depends on the value of a number.
+namespace tg_crypto;
+
+/// Largest modulus, in bytes.
+pub const MODULUS_MAX_LEN: u64 = 512
+/// Largest exponent, in bytes.
+pub const EXPONENT_MAX_LEN: u64 = 1024
+
+/// An odd modulus, ready for Montgomery multiplication.
+priv struct Modulus {
+    n: Vec<u64>,
+    /// `-1 / n[0] mod 2^64`.
+    n0inv: u64,
+    /// `R mod n`, where `R = 2^(64 * k)`: the number 1 in Montgomery form.
+    one: Vec<u64>,
+    /// `R^2 mod n`: it converts into Montgomery form.
+    rr: Vec<u64>,
+    /// Limbs.
+    k: u64,
+    /// Bytes of the modulus.
+    len: u64,
+}
+
+priv fn big_zero(k: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(k)
+    for _i in 0..k {
+        out.push(0)
+    }
+    out
+}
+
+/// Loads a big-endian number into `k` limbs. The number must fit.
+priv fn big_load(be: [u8], k: u64) -> Vec<u64> requires be.len <= 8 * k {
+    let out = big_zero(k)
+    for i in 0..be.len {
+        let at = be.len - 1 - i
+        out[i / 8] = out[i / 8] | (be[at].to_u64() << (8 * (i % 8)))
+    }
+    out
+}
+
+/// The low `len` bytes of `x`, big-endian.
+priv fn big_store(x: [u64], len: u64) -> Vec<u8> requires len <= 8 * x.len {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        let at = len - 1 - i
+        out.push(((x[at / 8] >> (8 * (at % 8))) & 0xff).to_u8())
+    }
+    out
+}
+
+/// `acc + a * b + carry` as `(high, low)`. It cannot overflow 128 bits.
+@inline(always)
+@overflow(wrap)
+priv fn big_mac(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let prod = a.mul_wide(b)
+    let (s, c1) = std.u64.carrying_add(prod.lo, acc, false)
+    let (lo, c2) = std.u64.carrying_add(s, carry, false)
+    let (h1, _) = std.u64.carrying_add(prod.hi, 0, c1)
+    let (hi, _) = std.u64.carrying_add(h1, 0, c2)
+    (hi, lo)
+}
+
+/// `out = a - b` over `k` limbs. Returns the borrow, 0 or 1.
+priv fn big_sub(mut out: [u64], a: [u64], b: [u64], k: u64) -> u64 requires out.len >= k && a.len >= k && b.len >= k {
+    let borrow = false
+    for i in 0..k {
+        let (d, bo) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        out[i] = d
+        borrow = bo
+    }
+    if borrow { 1 } else { 0 }
+}
+
+/// `out = a + b` over `k` limbs. Returns the carry, 0 or 1.
+priv fn big_add(mut out: [u64], a: [u64], b: [u64], k: u64) -> u64 requires out.len >= k && a.len >= k && b.len >= k {
+    let carry = false
+    for i in 0..k {
+        let (s, c) = std.u64.carrying_add(a[i], b[i], carry)
+        out[i] = s
+        carry = c
+    }
+    if carry { 1 } else { 0 }
+}
+
+/// Copies `src` over `dst` when `mask` is all ones, and keeps `dst` when `mask` is zero.
+@inline
+priv fn big_select(mask: u64, mut dst: [u64], src: [u64], k: u64) requires dst.len >= k && src.len >= k {
+    for i in 0..k {
+        dst[i] = std.crypto.ct_pick_u64(mask, src[i], dst[i])
+    }
+}
+
+/// Whether `a < b`. Variable time only in the length.
+priv fn big_less(a: [u64], b: [u64], k: u64) -> bool requires a.len >= k && b.len >= k {
+    let tmp = big_zero(k)
+    big_sub(mut tmp, a, b, k) == 1
+}
+
+/// Reduces `t`, a number below `2n` in `k + 1` limbs, into `out`.
+priv fn big_reduce_once(mut out: [u64], t: [u64], n: [u64], k: u64) requires out.len >= k && t.len > k && n.len >= k {
+    let borrow = big_sub(mut out, t, n, k)
+    // `t >= n` when the top limb is set or the subtraction did not borrow.
+    let keep = std.crypto.ct_mask_u64((t[k] ^ 1) & borrow)
+    big_select(keep, mut out, t, k)
+}
+
+/// `out = a * b / R mod n`. `a` and `b` are below `n`. `t` is scratch of `k + 2` limbs.
+@overflow(wrap)
+priv fn mont_mul(m: Modulus, a: [u64], b: [u64], mut out: [u64], mut t: [u64])
+    requires a.len >= m.k && b.len >= m.k && out.len >= m.k && t.len >= m.k + 2 {
+    let k = m.k
+    for i in 0..(k + 2) {
+        t[i] = 0
+    }
+    for i in 0..k {
+        let bi = b[i]
+        let carry: u64 = 0
+        for j in 0..k {
+            let (hi, lo) = big_mac(t[j], a[j], bi, carry)
+            t[j] = lo
+            carry = hi
+        }
+        let (s, c) = std.u64.carrying_add(t[k], carry, false)
+        t[k] = s
+        t[k + 1] = if c { 1 } else { 0 }
+
+        let q = t[0] * m.n0inv
+        let (hi0, _) = big_mac(t[0], q, m.n[0], 0)
+        carry = hi0
+        for j in 1..k {
+            let (hi, lo) = big_mac(t[j], q, m.n[j], carry)
+            t[j - 1] = lo
+            carry = hi
+        }
+        let (s2, c2) = std.u64.carrying_add(t[k], carry, false)
+        t[k - 1] = s2
+        t[k] = t[k + 1] + (if c2 { 1 } else { 0 })
+    }
+    big_reduce_once(mut out, t, m.n, k)
+}
+
+/// `-1 / n0 mod 2^64` for an odd `n0`, by Newton steps.
+@overflow(wrap)
+priv fn neg_inverse(n0: u64) -> u64 {
+    let x = n0
+    for _i in 0..5 {
+        x = x * (2 - n0 * x)
+    }
+    0 - x
+}
+
+/// Doubles `x` modulo `n`.
+priv fn big_double_mod(mut x: [u64], n: [u64], k: u64) requires x.len >= k && n.len >= k {
+    let t = big_zero(k + 1)
+    t[k] = big_add(mut t, x, x, k)
+    big_reduce_once(mut x, t, n, k)
+}
+
+/// Prepares a big-endian modulus. It must be odd, above 1, and have no leading zero byte.
+priv fn modulus_new(be: [u8]) -> Modulus fails { CryptoError } {
+    if be.len == 0 || be.len > MODULUS_MAX_LEN || be[0] == 0 || be[be.len - 1] & 1 == 0 || (be.len == 1 && be[0] == 1) {
+        fail CryptoError.BadModulus
+    }
+    let k = (be.len + 7) / 8
+    let n = big_load(be, k)
+    let x = big_zero(k)
+    x[0] = 1
+    for _i in 0..(64 * k) {
+        big_double_mod(mut x, n, k)
+    }
+    let one = x.clone()
+    for _i in 0..(64 * k) {
+        big_double_mod(mut x, n, k)
+    }
+    Modulus { n0inv: neg_inverse(n[0]), n: n, one: one, rr: x, k: k, len: be.len }
+}
+
+/// `a * b mod n` for `a` and `b` below `n`.
+priv fn mod_mul(m: Modulus, a: [u64], b: [u64]) -> Vec<u64> requires a.len >= m.k && b.len >= m.k {
+    let t = big_zero(m.k + 2)
+    let half = big_zero(m.k)
+    mont_mul(m, a, b, mut half, mut t)
+    let out = big_zero(m.k)
+    mont_mul(m, half, m.rr, mut out, mut t)
+    out
+}
+
+/// `a - b mod n` for `a` and `b` below `n`.
+priv fn mod_sub(m: Modulus, a: [u64], b: [u64]) -> Vec<u64> requires a.len >= m.k && b.len >= m.k {
+    let out = big_zero(m.k)
+    let borrow = big_sub(mut out, a, b, m.k)
+    let fixed = big_zero(m.k)
+    let _carry = big_add(mut fixed, out, m.n, m.k)
+    big_select(std.crypto.ct_mask_u64(borrow), mut out, fixed, m.k)
+    out
+}
+
+/// The value of one 4-bit digit of a big-endian exponent. Digit 0 is the most significant.
+@inline
+priv fn exp_digit(exp: [u8], i: u64) -> u64 requires i / 2 < exp.len {
+    let b = exp[i / 2].to_u64()
+    if i % 2 == 0 { b >> 4 } else { b & 15 }
+}
+
+/// `base ^ exp mod n` for `base` below `n`, with a fixed window of 4 bits.
+priv fn mod_pow(m: Modulus, base: [u64], exp: [u8]) -> Vec<u64> requires base.len >= m.k {
+    let k = m.k
+    let t = big_zero(k + 2)
+    // table[16 * k]: base^0 .. base^15 in Montgomery form, one after the other.
+    let table = big_zero(16 * k)
+    let cur = big_zero(k)
+    for j in 0..k {
+        table[j] = m.one[j]
+    }
+    mont_mul(m, base, m.rr, mut cur, mut t)
+    let first = cur.clone()
+    let next = big_zero(k)
+    for d in 1u64..16 {
+        for j in 0..k {
+            table[d * k + j] = cur[j]
+        }
+        mont_mul(m, cur, first, mut next, mut t)
+        for j in 0..k {
+            cur[j] = next[j]
+        }
+    }
+    let acc = m.one.clone()
+    let tmp = big_zero(k)
+    let pick = big_zero(k)
+    for i in 0..(2 * exp.len) {
+        for _s in 0..4 {
+            mont_mul(m, acc, acc, mut tmp, mut t)
+            for j in 0..k {
+                acc[j] = tmp[j]
+            }
+        }
+        let digit = exp_digit(exp, i)
+        for d in 0u64..16 {
+            let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(d ^ digit))
+            for j in 0..k {
+                pick[j] = std.crypto.ct_pick_u64(mask, table[d * k + j], pick[j])
+            }
+        }
+        mont_mul(m, acc, pick, mut tmp, mut t)
+        for j in 0..k {
+            acc[j] = tmp[j]
+        }
+    }
+    // Out of Montgomery form.
+    let unit = big_zero(k)
+    unit[0] = 1
+    mont_mul(m, acc, unit, mut tmp, mut t)
+    tmp
+}
+
+/// Loads a big-endian number that must be below the modulus. It can be shorter than the modulus.
+priv fn mod_load(m: Modulus, be: [u8]) -> Vec<u64> fails { CryptoError } {
+    if be.len > m.len {
+        fail CryptoError.OutOfRange
+    }
+    let x = big_load(be, m.k)
+    if !big_less(x, m.n, m.k) {
+        fail CryptoError.OutOfRange
+    }
+    x
+}
+
+/// `base ^ exponent mod modulus`, all big-endian. The result has as many bytes as the modulus.
+///
+/// The work depends on the lengths only, so the exponent can be a secret. `base` must be below
+/// the modulus. The modulus must be odd and have no leading zero byte.
+pub fn modpow(base: [u8], exponent: [u8], modulus: [u8]) -> Vec<u8> fails { CryptoError } {
+    if exponent.len > EXPONENT_MAX_LEN {
+        fail CryptoError.BadLength
+    }
+    let m = modulus_new(modulus)?
+    let b = mod_load(m, base)?
+    big_store(mod_pow(m, b, exponent), m.len)
+}

@@ -1,0 +1,158 @@
+/// The two-factor password proof (https://core.telegram.org/api/srp) for
+/// `passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow`. Ported from mtcute
+/// `packages/core/src/utils/crypto/password.ts` (MIT).
+namespace tg_crypto;
+
+/// PBKDF2 rounds of the algorithm.
+priv const SRP_PBKDF2_ROUNDS: u64 = 100000
+/// Random bytes of the secret exponent `a`.
+pub const SRP_SECRET_LEN: u64 = 256
+
+/// The parameters of the algorithm, from `account.password`.
+pub struct SrpAlgo {
+    pub salt1: Vec<u8>,
+    pub salt2: Vec<u8>,
+    pub g: u32,
+    /// The prime, big-endian, 256 bytes.
+    pub p: Vec<u8>,
+}
+
+/// The values of `inputCheckPasswordSRP`: `A` and `M1`.
+pub struct SrpProof {
+    pub a: Vec<u8>,
+    pub m1: Vec<u8>,
+}
+
+/// `SH(data, salt)`: SHA-256 of `salt | data | salt`.
+priv fn salted_hash(data: [u8], salt: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(salt)
+    h.update(data)
+    h.update(salt)
+    h.finish()
+}
+
+/// PBKDF2-HMAC-SHA512 (RFC 8018), one block of 64 bytes.
+priv fn pbkdf2_sha512(password: [u8], salt: [u8], rounds: u64) -> [u8; 64] {
+    let keyed = std.crypto.HmacSha512.new(password)
+    let first = keyed.fork()
+    first.update(salt)
+    let index: [u8; 4] = [0, 0, 0, 1]
+    first.update(index)
+    let u: [u8; 64] = first.finish()
+    let out: [u8; 64] = u
+    for _round in 1..rounds {
+        let mac = keyed.fork()
+        mac.update(u)
+        u = mac.finish()
+        for i in 0u64..64 {
+            out[i] = out[i] ^ u[i]
+        }
+    }
+    out
+}
+
+/// `PH2(password, salt1, salt2)`: the private number `x`. It costs 100,000 PBKDF2 rounds.
+pub fn srp_password_hash(password: [u8], salt1: [u8], salt2: [u8]) -> [u8; 32] {
+    let inner: [u8; 32] = salted_hash(password, salt1)
+    let ph1: [u8; 32] = salted_hash(inner, salt2)
+    let stretched: [u8; 64] = pbkdf2_sha512(ph1, salt1, SRP_PBKDF2_ROUNDS)
+    salted_hash(stretched, salt2)
+}
+
+/// `be` with zero bytes in front, to 256 bytes.
+priv fn pad_number(be: [u8]) -> Vec<u8> requires be.len <= 256 {
+    let out: Vec<u8> = Vec.with_capacity(256)
+    for _i in be.len..256 {
+        out.push(0)
+    }
+    for i in 0..be.len {
+        out.push(be[i])
+    }
+    out
+}
+
+/// The proof that the user knows the password, for one `account.password` answer.
+///
+/// `srp_b` is `srp_B`. `secret` is 256 random bytes. `witnesses` is as in `check_dh_prime`.
+///
+/// Fails `BadPrime` or `BadGenerator` when `p` or `g` fails the Diffie-Hellman checks, and
+/// `OutOfRange` when `B` is not between 0 and `p` or `A` is outside the range of
+/// `check_dh_value`. After `OutOfRange` for `A`, call again with a new secret.
+pub fn srp_prove(password: [u8], algo: SrpAlgo, srp_b: [u8], secret: [u8], witnesses: [u8]) -> SrpProof fails { CryptoError } {
+    check_dh_prime(algo.p.view_of(), algo.g, witnesses)?
+    if secret.len != SRP_SECRET_LEN || srp_b.len > 256 || srp_b.len == 0 {
+        fail CryptoError.BadLength
+    }
+    let m = modulus_new(algo.p.view_of())?
+    let b_wide: Vec<u8> = pad_number(srp_b)
+    let big_b = mod_load(m, b_wide.view_of())?
+    if big_b == big_zero(m.k) {
+        fail CryptoError.OutOfRange
+    }
+
+    let g_bytes: Vec<u8> = pad_number([(algo.g & 0xff).to_u8()])
+    let g = mod_load(m, g_bytes.view_of())?
+    let a_pub: Vec<u8> = big_store(mod_pow(m, g, secret), 256)
+    check_dh_value(a_pub.view_of(), algo.p.view_of())?
+
+    let kh = std.crypto.Sha256.new()
+    kh.update(algo.p.view_of())
+    kh.update(g_bytes.view_of())
+    let k_hash: [u8; 32] = kh.finish()
+    let uh = std.crypto.Sha256.new()
+    uh.update(a_pub.view_of())
+    uh.update(b_wide.view_of())
+    let u_hash: [u8; 32] = uh.finish()
+    let x_hash: [u8; 32] = srp_password_hash(password, algo.salt1.view_of(), algo.salt2.view_of())
+
+    let v = mod_pow(m, g, x_hash)
+    // `k` and `p` have no fixed order, but a SHA-256 value is below a 2048-bit prime.
+    let k_pad: Vec<u8> = pad_number(k_hash)
+    let k_num = mod_load(m, k_pad.view_of())?
+    let kv = mod_mul(m, k_num, v)
+    let base = mod_sub(m, big_b, kv)
+
+    // The exponent `a + u * x` is not reduced. It fits in 33 limbs.
+    let u_num = big_load(u_hash, 4)
+    let x_num = big_load(x_hash, 4)
+    let ux = big_zero(33)
+    for i in 0u64..4 {
+        let carry: u64 = 0
+        for j in 0u64..4 {
+            let (hi, lo) = big_mac(ux[i + j], u_num[j], x_num[i], carry)
+            ux[i + j] = lo
+            carry = hi
+        }
+        ux[i + 4] = carry
+    }
+    let a_num = big_load(secret, 33)
+    let exp_num = big_zero(33)
+    let _carry = big_add(mut exp_num, a_num, ux, 33)
+    let exponent: Vec<u8> = big_store(exp_num, 264)
+
+    let shared: Vec<u8> = big_store(mod_pow(m, base, exponent.view_of()), 256)
+    let k_a: [u8; 32] = std.crypto.sha256(shared.view_of())
+
+    let hp: [u8; 32] = std.crypto.sha256(algo.p.view_of())
+    let hg: [u8; 32] = std.crypto.sha256(g_bytes.view_of())
+    let mixed: [u8; 32] = [0; 32]
+    for i in 0u64..32 {
+        mixed[i] = hp[i] ^ hg[i]
+    }
+    let hs1: [u8; 32] = std.crypto.sha256(algo.salt1.view_of())
+    let hs2: [u8; 32] = std.crypto.sha256(algo.salt2.view_of())
+    let mh = std.crypto.Sha256.new()
+    mh.update(mixed)
+    mh.update(hs1)
+    mh.update(hs2)
+    mh.update(a_pub.view_of())
+    mh.update(b_wide.view_of())
+    mh.update(k_a)
+    let m1: [u8; 32] = mh.finish()
+    let m1_out: Vec<u8> = Vec.with_capacity(32)
+    for i in 0u64..32 {
+        m1_out.push(m1[i])
+    }
+    SrpProof { a: a_pub, m1: m1_out }
+}

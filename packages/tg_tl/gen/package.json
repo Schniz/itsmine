@@ -1,0 +1,10 @@
+{
+  "name": "tg_tl-vectors",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@mtcute/tl-runtime": "0.32.9",
+    "@mtcute/tl-utils": "0.32.9",
+    "long": "5.2.3"
+  }
+}

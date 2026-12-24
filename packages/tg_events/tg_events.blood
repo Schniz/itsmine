@@ -1,0 +1,385 @@
+/// Turns decoded Telegram values into `connector` events and the facts a client needs to go on.
+///
+/// Pure: a `tg_tl.Doc` in, events and lists out. The client downloads media, keeps the update
+/// position and writes the events through `connector.Sink`. Secret chats are out of scope.
+///
+/// Chat and sender ids are Telegram's "marked" ids, as decimal text, so users, basic groups and
+/// channels cannot collide: a user is `id`, a basic group is `-id`, and a channel or supergroup is
+/// `-(1000000000000 + id)`.
+///
+/// A message row has the message id as its id, which is unique inside its chat. Rows that point at
+/// a message add a suffix: `<id>:edit:<edit date>:<content hash>`, `<id>:del` and
+/// `<id>:react:<sender>:<reaction>`. A redelivery gives the same ids.
+namespace tg_events;
+
+/// What the caller knows and the value does not say.
+@derive(Copy)
+pub struct Context {
+    /// The user id of the account.
+    pub self_id: i64,
+}
+
+/// One message of the input, for paging. `chat_id` is empty when the server does not say it
+/// (a deleted message in a private chat or basic group).
+@derive(Eq, Show)
+pub struct MessageKey {
+    pub chat_id: str,
+    pub id: i32,
+    /// Unix seconds. 0 when unknown.
+    pub date_s: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PeerKind {
+    User
+    /// A basic group.
+    Group
+    /// A channel or a supergroup.
+    Channel
+}
+
+/// A user, group or channel as the server described it. The client needs `access_hash` to name the
+/// peer in a request.
+@derive(Eq, Show)
+pub struct Peer {
+    pub chat_id: str,
+    pub kind: PeerKind,
+    /// The id without the marking.
+    pub id: i64,
+    pub access_hash: Option<i64>,
+    /// A reduced description (https://core.telegram.org/api/min). Its `access_hash` cannot name the
+    /// peer in a request: do not let it replace one from a full description.
+    pub min: bool,
+    /// The display name or title. Empty when unknown.
+    pub name: str,
+    /// Without "@". Empty when there is none.
+    pub username: str,
+    /// True for a basic group and a supergroup, false for a user and a broadcast channel.
+    pub is_group: bool,
+    pub is_self: bool,
+    pub is_contact: bool,
+    /// The account is not a member.
+    pub left: bool,
+    /// The supergroup that replaced a basic group. Empty when there is none.
+    pub migrated_to: str,
+}
+
+/// One entry of the chat list.
+@derive(Eq, Show)
+pub struct Dialog {
+    pub chat_id: str,
+    pub top_message: i32,
+    /// The date of the top message. 0 when the response does not carry it.
+    pub top_date_s: i64,
+    /// The update position of a channel.
+    pub pts: Option<i32>,
+    pub folder_id: i32,
+}
+
+/// A message that was deleted in a private chat or a basic group. The server does not say in which
+/// one: ids of those chats are unique for the account, so the client can find the chat, and then
+/// write `event(chat_id)`.
+@derive(Copy, Eq, Show)
+pub struct Deletion {
+    pub message_id: i32,
+    pub date_s: i64,
+}
+
+/// The update position that one update moves. `chat_id` is empty for the common position, else the
+/// channel that has its own.
+@derive(Eq, Show)
+pub struct Pts {
+    pub chat_id: str,
+    pub pts: i32,
+    pub count: i32,
+}
+
+/// The common update state (`updates.state`).
+@derive(Copy, Eq, Show)
+pub struct State {
+    pub pts: i32,
+    pub qts: i32,
+    pub date_s: i64,
+    pub seq: i32,
+}
+
+/// The sequence numbers of an `updates` container. `seq` 0 means the container has none.
+@derive(Copy, Eq, Show)
+pub struct Sequence {
+    pub date_s: i64,
+    pub seq_start: i32,
+    pub seq: i32,
+}
+
+/// The server cannot or did not send all updates: the client must fetch them.
+@derive(Eq, Show)
+pub enum Gap {
+    /// `updatesTooLong` or `updatePtsChanged`: get the difference.
+    Common,
+    /// `updates.differenceTooLong`: restart at `pts` and resync the chats from history.
+    Difference { pts: i32 },
+    /// Get the difference of one channel.
+    Channel { chat_id: str, pts: Option<i32> },
+}
+
+/// Something that could not be stored as it is. Every fault is reported; none is silent.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// A message or peer with an id outside Telegram's ranges, or with none. It is skipped.
+    BadPeer,
+    /// A response or update container that this package does not read.
+    Unsupported { id: u32 },
+}
+
+/// What one value contained. `events` are for `connector.Sink.append`.
+@derive(std.Default)
+pub struct Output {
+    pub events: Vec<connector.Event> = [],
+    /// Every message of the input, in input order.
+    pub messages: Vec<MessageKey> = [],
+    pub media: Vec<MediaRef> = [],
+    pub peers: Vec<Peer> = [],
+    pub dialogs: Vec<Dialog> = [],
+    pub deletions: Vec<Deletion> = [],
+    pub pts: Vec<Pts> = [],
+    pub state: Option<State> = .None,
+    pub sequence: Option<Sequence> = .None,
+    pub gaps: Vec<Gap> = [],
+    /// The position after an `updates.channelDifference*` of the channel that was asked for.
+    pub channel_pts: Option<i32> = .None,
+    /// True when the response is one part: ask for the next page or difference.
+    pub more: bool = false,
+    pub faults: Vec<Fault> = [],
+}
+
+/// What a walk gathers before it can write the chat and contact events.
+priv struct Walk {
+    out: Output,
+    /// Index of each peer in `out.peers`.
+    known: Map<str, u64>,
+    /// Chats of the messages and dialogs, with the newest date.
+    chats: Map<str, i64>,
+    /// The date of each message of the input, by "chat/id".
+    dates: Map<str, i64>,
+    senders: Set<str>,
+    /// Ids of the reaction rows so far.
+    reactions: Set<str>,
+}
+
+/// Reads any API response or `Updates` value that carries messages, peers or update state. An
+/// unknown kind of value is a fault. Never fails.
+pub fn collect(ctx: Context, d: tg_tl.Doc) -> Output {
+    let w = Walk { out: Output {}, known: Map.new(), chats: Map.new(), dates: Map.new(), senders: Set.new(), reactions: Set.new() }
+    let root = d.root()
+    if d.id(root) == 0 {
+        for e in d.elements(root) { add_peer(ctx, d, e, mut w) }
+    } else {
+        response(ctx, d, root, mut w)
+    }
+    name_events(ctx, mut w)
+    w.out
+}
+
+priv fn response(ctx: Context, d: tg_tl.Doc, r: tg_tl.Ref, mut w: Walk) {
+    let id = d.id(r)
+    match id {
+        tg_tl.ctor.MESSAGES_MESSAGES => message_list(ctx, d, r, mut w),
+        tg_tl.ctor.MESSAGES_MESSAGES_SLICE | tg_tl.ctor.MESSAGES_CHANNEL_MESSAGES => {
+            message_list(ctx, d, r, mut w)
+            w.out.more = true
+        },
+        tg_tl.ctor.MESSAGES_MESSAGES_NOT_MODIFIED | tg_tl.ctor.MESSAGES_DIALOGS_NOT_MODIFIED => {},
+        tg_tl.ctor.MESSAGES_DIALOGS => dialog_list(ctx, d, r, mut w),
+        tg_tl.ctor.MESSAGES_DIALOGS_SLICE => {
+            dialog_list(ctx, d, r, mut w)
+            w.out.more = true
+        },
+        tg_tl.ctor.CONTACTS_CONTACTS => peers(ctx, d, r, mut w),
+        tg_tl.ctor.CONTACTS_CONTACTS_NOT_MODIFIED => {},
+        tg_tl.ctor.AUTH_AUTHORIZATION => {
+            if d.get(r, tg_tl.field.USER) is .Some(user) { add_peer(ctx, d, user, mut w) }
+        },
+        tg_tl.ctor.AUTH_LOGIN_TOKEN_SUCCESS => {
+            if d.get(r, tg_tl.field.AUTHORIZATION) is .Some(auth) { response(ctx, d, auth, mut w) }
+        },
+        tg_tl.ctor.USER | tg_tl.ctor.CHAT | tg_tl.ctor.CHANNEL => add_peer(ctx, d, r, mut w),
+        tg_tl.ctor.UPDATES_STATE => w.out.state = .Some(state_of(d, r)),
+        tg_tl.ctor.UPDATES_DIFFERENCE_EMPTY => {
+            let seq = d.int(r, tg_tl.field.SEQ)
+            w.out.sequence = .Some(Sequence { date_s: d.int(r, tg_tl.field.DATE).to_i64(), seq_start: seq, seq: seq })
+        },
+        tg_tl.ctor.UPDATES_DIFFERENCE => difference(ctx, d, r, tg_tl.field.STATE, mut w),
+        tg_tl.ctor.UPDATES_DIFFERENCE_SLICE => {
+            difference(ctx, d, r, tg_tl.field.INTERMEDIATE_STATE, mut w)
+            w.out.more = true
+        },
+        tg_tl.ctor.UPDATES_DIFFERENCE_TOO_LONG => w.out.gaps.push(Gap.Difference { pts: d.int(r, tg_tl.field.PTS) }),
+        tg_tl.ctor.UPDATES_CHANNEL_DIFFERENCE_EMPTY => channel_position(d, r, mut w),
+        tg_tl.ctor.UPDATES_CHANNEL_DIFFERENCE => {
+            channel_position(d, r, mut w)
+            peers(ctx, d, r, mut w)
+            for m in d.items(r, tg_tl.field.NEW_MESSAGES) { message(ctx, d, m, .New, mut w) }
+            for u in d.items(r, tg_tl.field.OTHER_UPDATES) { update(ctx, d, u, 0, mut w) }
+        },
+        tg_tl.ctor.UPDATES_CHANNEL_DIFFERENCE_TOO_LONG => {
+            peers(ctx, d, r, mut w)
+            for m in d.items(r, tg_tl.field.MESSAGES) { message(ctx, d, m, .New, mut w) }
+            w.out.more = !d.has(r, tg_tl.field.FINAL)
+            if d.get(r, tg_tl.field.DIALOG) is .Some(entry) {
+                dialog(ctx, d, entry, mut w)
+                w.out.channel_pts = optional_int(d, entry, tg_tl.field.PTS)
+            }
+        },
+        _ => updates(ctx, d, r, mut w),
+    }
+}
+
+/// An `Updates` value.
+priv fn updates(ctx: Context, d: tg_tl.Doc, r: tg_tl.Ref, mut w: Walk) {
+    let id = d.id(r)
+    match id {
+        tg_tl.ctor.UPDATES | tg_tl.ctor.UPDATES_COMBINED => {
+            peers(ctx, d, r, mut w)
+            let seq = d.int(r, tg_tl.field.SEQ)
+            let seq_start = if id == tg_tl.ctor.UPDATES_COMBINED { d.int(r, tg_tl.field.SEQ_START) } else { seq }
+            let date = d.int(r, tg_tl.field.DATE).to_i64()
+            w.out.sequence = .Some(Sequence { date_s: date, seq_start: seq_start, seq: seq })
+            for u in d.items(r, tg_tl.field.UPDATES) { update(ctx, d, u, date, mut w) }
+        },
+        tg_tl.ctor.UPDATE_SHORT => {
+            if d.get(r, tg_tl.field.UPDATE) is .Some(u) {
+                update(ctx, d, u, d.int(r, tg_tl.field.DATE).to_i64(), mut w)
+            }
+        },
+        tg_tl.ctor.UPDATE_SHORT_MESSAGE | tg_tl.ctor.UPDATE_SHORT_CHAT_MESSAGE => short_message(ctx, d, r, mut w),
+        tg_tl.ctor.UPDATES_TOO_LONG => w.out.gaps.push(Gap.Common),
+        _ => w.out.faults.push(Fault.Unsupported { id: id }),
+    }
+}
+
+/// One `Update`. Updates that carry nothing to archive only move the position.
+priv fn update(ctx: Context, d: tg_tl.Doc, u: tg_tl.Ref, date_s: i64, mut w: Walk) {
+    let id = d.id(u)
+    // The channel that owns the position of this update. Empty when there is none, or when it
+    // cannot be told: then `of_channel` keeps the position from counting as the common one.
+    let channel: str = ""
+    let of_channel = d.has(u, tg_tl.field.CHANNEL_ID)
+    if of_channel {
+        channel = channel_chat_id(d.long(u, tg_tl.field.CHANNEL_ID)) ?? ""
+    }
+    match id {
+        tg_tl.ctor.UPDATE_NEW_MESSAGE => {
+            if d.get(u, tg_tl.field.MESSAGE) is .Some(m) { message(ctx, d, m, .New, mut w) }
+        },
+        tg_tl.ctor.UPDATE_EDIT_MESSAGE => {
+            if d.get(u, tg_tl.field.MESSAGE) is .Some(m) { message(ctx, d, m, .Edit, mut w) }
+        },
+        tg_tl.ctor.UPDATE_NEW_CHANNEL_MESSAGE | tg_tl.ctor.UPDATE_EDIT_CHANNEL_MESSAGE => {
+            of_channel = true
+            if d.get(u, tg_tl.field.MESSAGE) is .Some(m) {
+                channel = peer_field(d, m, tg_tl.field.PEER_ID)
+                let origin: Origin = if id == tg_tl.ctor.UPDATE_NEW_CHANNEL_MESSAGE { .New } else { .Edit }
+                message(ctx, d, m, origin, mut w)
+            }
+        },
+        tg_tl.ctor.UPDATE_DELETE_MESSAGES => {
+            for e in d.items(u, tg_tl.field.MESSAGES) {
+                w.out.deletions.push(Deletion { message_id: d.as_int(e), date_s: date_s })
+            }
+        },
+        tg_tl.ctor.UPDATE_DELETE_CHANNEL_MESSAGES => {
+            if channel == "" {
+                w.out.faults.push(Fault.BadPeer)
+            } else {
+                for e in d.items(u, tg_tl.field.MESSAGES) {
+                    w.out.events.push(deletion_event(channel, d.as_int(e), date_s))
+                }
+            }
+        },
+        tg_tl.ctor.UPDATE_MESSAGE_REACTIONS => {
+            let chat = peer_field(d, u, tg_tl.field.PEER)
+            if chat == "" {
+                w.out.faults.push(Fault.BadPeer)
+            } else if d.get(u, tg_tl.field.REACTIONS) is .Some(list) {
+                reactions(ctx, d, list, chat, d.int(u, tg_tl.field.MSG_ID), mut w)
+            }
+        },
+        tg_tl.ctor.UPDATE_USER_NAME => user_name(d, u, mut w),
+        tg_tl.ctor.UPDATE_CHANNEL_TOO_LONG => {
+            if channel == "" {
+                w.out.faults.push(Fault.BadPeer)
+            } else {
+                w.out.gaps.push(Gap.Channel { chat_id: channel.clone(), pts: optional_int(d, u, tg_tl.field.PTS) })
+            }
+        },
+        tg_tl.ctor.UPDATE_PTS_CHANGED => w.out.gaps.push(Gap.Common),
+        _ => {},
+    }
+    if d.has(u, tg_tl.field.PTS) && d.has(u, tg_tl.field.PTS_COUNT) && (!of_channel || channel != "") {
+        w.out.pts.push(Pts { chat_id: channel, pts: d.int(u, tg_tl.field.PTS), count: d.int(u, tg_tl.field.PTS_COUNT) })
+    }
+}
+
+priv fn optional_int(d: tg_tl.Doc, r: tg_tl.Ref, name: u16) -> Option<i32> {
+    match d.get(r, name) {
+        .Some(v) => .Some(d.as_int(v)),
+        .None => .None,
+    }
+}
+
+priv fn state_of(d: tg_tl.Doc, r: tg_tl.Ref) -> State {
+    State {
+        pts: d.int(r, tg_tl.field.PTS),
+        qts: d.int(r, tg_tl.field.QTS),
+        date_s: d.int(r, tg_tl.field.DATE).to_i64(),
+        seq: d.int(r, tg_tl.field.SEQ),
+    }
+}
+
+priv fn difference(ctx: Context, d: tg_tl.Doc, r: tg_tl.Ref, state_field: u16, mut w: Walk) {
+    peers(ctx, d, r, mut w)
+    for m in d.items(r, tg_tl.field.NEW_MESSAGES) { message(ctx, d, m, .New, mut w) }
+    for u in d.items(r, tg_tl.field.OTHER_UPDATES) { update(ctx, d, u, 0, mut w) }
+    if d.get(r, state_field) is .Some(s) { w.out.state = .Some(state_of(d, s)) }
+}
+
+priv fn channel_position(d: tg_tl.Doc, r: tg_tl.Ref, mut w: Walk) {
+    w.out.channel_pts = optional_int(d, r, tg_tl.field.PTS)
+    w.out.more = !d.has(r, tg_tl.field.FINAL)
+}
+
+priv fn message_list(ctx: Context, d: tg_tl.Doc, r: tg_tl.Ref, mut w: Walk) {
+    peers(ctx, d, r, mut w)
+    for m in d.items(r, tg_tl.field.MESSAGES) { message(ctx, d, m, .New, mut w) }
+}
+
+priv fn dialog_list(ctx: Context, d: tg_tl.Doc, r: tg_tl.Ref, mut w: Walk) {
+    message_list(ctx, d, r, mut w)
+    for entry in d.items(r, tg_tl.field.DIALOGS) { dialog(ctx, d, entry, mut w) }
+}
+
+/// One `dialog`. A `dialogFolder` is not a chat and is skipped.
+priv fn dialog(ctx: Context, d: tg_tl.Doc, entry: tg_tl.Ref, mut w: Walk) {
+    if d.id(entry) != tg_tl.ctor.DIALOG { return }
+    let chat = peer_field(d, entry, tg_tl.field.PEER)
+    if chat == "" {
+        w.out.faults.push(Fault.BadPeer)
+        return
+    }
+    let top = d.int(entry, tg_tl.field.TOP_MESSAGE)
+    let date = w.dates.lookup("$chat/$top") ?? 0
+    touch(mut w, chat, date)
+    w.out.dialogs.push(Dialog {
+        chat_id: chat,
+        top_message: top,
+        top_date_s: date,
+        pts: optional_int(d, entry, tg_tl.field.PTS),
+        folder_id: d.int(entry, tg_tl.field.FOLDER_ID),
+    })
+}
+
+/// Records that `chat` has something dated `date_s`.
+priv fn touch(mut w: Walk, chat: str, date_s: i64) {
+    let seen = w.chats.lookup(chat.clone()) ?? 0
+    w.chats.insert(chat.clone(), if date_s > seen { date_s } else { seen })
+}

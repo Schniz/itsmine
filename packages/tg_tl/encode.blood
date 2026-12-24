@@ -1,0 +1,138 @@
+/// The input types of the requests, and the primitives that write TL.
+namespace tg_tl;
+
+/// A peer as a request names it.
+@derive(Copy, Eq, Show)
+pub enum InputPeer {
+    Empty
+    /// The account itself ("Saved Messages").
+    Myself
+    Chat { chat_id: i64 },
+    User { user_id: i64, access_hash: i64 },
+    Channel { channel_id: i64, access_hash: i64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum InputUser {
+    Myself
+    User { user_id: i64, access_hash: i64 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct InputChannel {
+    pub channel_id: i64,
+    pub access_hash: i64,
+}
+
+/// Where a file is, for `upload.getFile`. `file_reference` expires: refetch the message for a new
+/// one.
+@derive(Eq, Show)
+pub enum FileLocation {
+    /// One size of a photo. `thumb_size` is the type letter of the size.
+    Photo { id: i64, access_hash: i64, file_reference: Vec<u8>, thumb_size: str },
+    /// A document. An empty `thumb_size` is the file itself.
+    Document { id: i64, access_hash: i64, file_reference: Vec<u8>, thumb_size: str },
+    /// The profile photo of a user, group or channel.
+    PeerPhoto { peer: InputPeer, photo_id: i64, big: bool },
+}
+
+priv fn put_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_le(v)
+}
+
+priv fn put_int(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_le(v.cast_unsigned())
+}
+
+priv fn put_long(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_le(v.cast_unsigned())
+}
+
+/// A `string` or `bytes`. Content past 2^24 - 1 bytes does not fit the format and is cut; no
+/// request of this package comes near that.
+priv fn put_bytes(mut out: std.bytes.Bytes, v: [u8]) {
+    let n: u64 = if v.len() > 0xff_ffff { 0xff_ffff } else { v.len() }
+    let head: u64 = if n < 254 { 1 } else { 4 }
+    if n < 254 {
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_u32_le(254 | (n.to_u32() << 8))
+    }
+    out.push_bytes(v[0..n])
+    for _i in 0..(4 - (head + n) % 4) % 4 {
+        out.push_byte(0)
+    }
+}
+
+priv fn put_str(mut out: std.bytes.Bytes, v: str) {
+    let b: [u8] = v
+    put_bytes(mut out, b)
+}
+
+priv fn put_vector(mut out: std.bytes.Bytes, count: u64) {
+    put_u32(mut out, 0x1cb5c415)
+    put_u32(mut out, count.to_u32())
+}
+
+priv fn put_peer(mut out: std.bytes.Bytes, peer: InputPeer) {
+    match peer {
+        .Empty => put_u32(mut out, method.INPUT_PEER_EMPTY),
+        .Myself => put_u32(mut out, method.INPUT_PEER_SELF),
+        .Chat { chat_id } => {
+            put_u32(mut out, method.INPUT_PEER_CHAT)
+            put_long(mut out, chat_id)
+        },
+        .User { user_id, access_hash } => {
+            put_u32(mut out, method.INPUT_PEER_USER)
+            put_long(mut out, user_id)
+            put_long(mut out, access_hash)
+        },
+        .Channel { channel_id, access_hash } => {
+            put_u32(mut out, method.INPUT_PEER_CHANNEL)
+            put_long(mut out, channel_id)
+            put_long(mut out, access_hash)
+        },
+    }
+}
+
+priv fn put_user(mut out: std.bytes.Bytes, user: InputUser) {
+    match user {
+        .Myself => put_u32(mut out, method.INPUT_USER_SELF),
+        .User { user_id, access_hash } => {
+            put_u32(mut out, method.INPUT_USER)
+            put_long(mut out, user_id)
+            put_long(mut out, access_hash)
+        },
+    }
+}
+
+priv fn put_channel(mut out: std.bytes.Bytes, channel: InputChannel) {
+    put_u32(mut out, method.INPUT_CHANNEL)
+    put_long(mut out, channel.channel_id)
+    put_long(mut out, channel.access_hash)
+}
+
+priv fn put_location(mut out: std.bytes.Bytes, location: FileLocation) {
+    match location {
+        .Photo { id, access_hash, file_reference, thumb_size } => {
+            put_u32(mut out, method.INPUT_PHOTO_FILE_LOCATION)
+            put_long(mut out, id)
+            put_long(mut out, access_hash)
+            put_bytes(mut out, file_reference.view_of())
+            put_str(mut out, thumb_size)
+        },
+        .Document { id, access_hash, file_reference, thumb_size } => {
+            put_u32(mut out, method.INPUT_DOCUMENT_FILE_LOCATION)
+            put_long(mut out, id)
+            put_long(mut out, access_hash)
+            put_bytes(mut out, file_reference.view_of())
+            put_str(mut out, thumb_size)
+        },
+        .PeerPhoto { peer, photo_id, big } => {
+            put_u32(mut out, method.INPUT_PEER_PHOTO_FILE_LOCATION)
+            put_u32(mut out, if big { 1 } else { 0 })
+            put_peer(mut out, peer)
+            put_long(mut out, photo_id)
+        },
+    }
+}

@@ -1,0 +1,245 @@
+/// Typed request encoders. Each returns the bytes of one method call.
+///
+/// Only the methods of a receive-only client are here. Do not add one that sends a message, marks a
+/// chat as read or changes the account. The list is pinned in gen/gen_schema.py.
+namespace tg_tl;
+
+/// What the server learns about the client, once for each connection.
+pub struct ClientInfo {
+    pub api_id: i32,
+    pub device_model: str,
+    pub system_version: str,
+    pub app_version: str,
+    pub system_lang_code: str,
+    pub lang_pack: str,
+    pub lang_code: str,
+}
+
+priv fn request(id: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_u32(mut out, id)
+    out
+}
+
+priv fn finish(move out: std.bytes.Bytes) -> Vec<u8> {
+    out.into_vec()
+}
+
+/// `invokeWithLayer` around `query`, with the layer of this schema.
+pub fn invoke_with_layer(query: [u8]) -> Vec<u8> {
+    let out = request(method.INVOKE_WITH_LAYER)
+    put_int(mut out, LAYER)
+    out.push_bytes(query)
+    finish(move out)
+}
+
+/// `initConnection` around `query`.
+pub fn init_connection(info: ClientInfo, query: [u8]) -> Vec<u8> {
+    let out = request(method.INIT_CONNECTION)
+    put_u32(mut out, 0)
+    put_int(mut out, info.api_id)
+    put_str(mut out, info.device_model)
+    put_str(mut out, info.system_version)
+    put_str(mut out, info.app_version)
+    put_str(mut out, info.system_lang_code)
+    put_str(mut out, info.lang_pack)
+    put_str(mut out, info.lang_code)
+    out.push_bytes(query)
+    finish(move out)
+}
+
+/// Result: `Config`.
+pub fn help_get_config() -> Vec<u8> {
+    finish(request(method.HELP_GET_CONFIG))
+}
+
+/// Result: `auth.LoginToken`. `except_ids` are accounts that are already linked.
+pub fn auth_export_login_token(api_id: i32, api_hash: str, except_ids: [i64]) -> Vec<u8> {
+    let out = request(method.AUTH_EXPORT_LOGIN_TOKEN)
+    put_int(mut out, api_id)
+    put_str(mut out, api_hash)
+    put_vector(mut out, except_ids.len())
+    for id in except_ids { put_long(mut out, id) }
+    finish(move out)
+}
+
+/// Result: `auth.LoginToken`. For a token that another data center gave.
+pub fn auth_import_login_token(token: [u8]) -> Vec<u8> {
+    let out = request(method.AUTH_IMPORT_LOGIN_TOKEN)
+    put_bytes(mut out, token)
+    finish(move out)
+}
+
+/// Result: `account.Password`, the SRP parameters of the two-step password.
+pub fn account_get_password() -> Vec<u8> {
+    finish(request(method.ACCOUNT_GET_PASSWORD))
+}
+
+/// Result: `auth.Authorization`. `a` and `m1` are the SRP answer.
+pub fn auth_check_password(srp_id: i64, a: [u8], m1: [u8]) -> Vec<u8> {
+    let out = request(method.AUTH_CHECK_PASSWORD)
+    put_u32(mut out, method.INPUT_CHECK_PASSWORD_SRP)
+    put_long(mut out, srp_id)
+    put_bytes(mut out, a)
+    put_bytes(mut out, m1)
+    finish(move out)
+}
+
+/// Result: `auth.ExportedAuthorization`, to use this login on the data center `dc_id`.
+pub fn auth_export_authorization(dc_id: i32) -> Vec<u8> {
+    let out = request(method.AUTH_EXPORT_AUTHORIZATION)
+    put_int(mut out, dc_id)
+    finish(move out)
+}
+
+/// Result: `auth.Authorization`.
+pub fn auth_import_authorization(id: i64, bytes: [u8]) -> Vec<u8> {
+    let out = request(method.AUTH_IMPORT_AUTHORIZATION)
+    put_long(mut out, id)
+    put_bytes(mut out, bytes)
+    finish(move out)
+}
+
+/// Result: a vector of `User`.
+pub fn users_get_users(ids: [InputUser]) -> Vec<u8> {
+    let out = request(method.USERS_GET_USERS)
+    put_vector(mut out, ids.len())
+    for i in 0..ids.len() { put_user(mut out, ids[i]) }
+    finish(move out)
+}
+
+/// One page of the chat list. The next page takes the date, top message id and peer of the last
+/// dialog.
+@derive(Copy)
+pub struct DialogsQuery {
+    pub exclude_pinned: bool,
+    /// The folder: 0 is the main list, 1 the archive. None asks for both.
+    pub folder_id: Option<i32>,
+    pub offset_date: i32,
+    pub offset_id: i32,
+    pub offset_peer: InputPeer,
+    pub limit: i32,
+    pub hash: i64,
+}
+
+/// Result: `messages.Dialogs`.
+pub fn messages_get_dialogs(q: DialogsQuery) -> Vec<u8> {
+    let out = request(method.MESSAGES_GET_DIALOGS)
+    let flags: u32 = 0
+    if q.exclude_pinned { flags = flags | 1 }
+    if q.folder_id.is_some() { flags = flags | 2 }
+    put_u32(mut out, flags)
+    if q.folder_id is .Some(folder) { put_int(mut out, folder) }
+    put_int(mut out, q.offset_date)
+    put_int(mut out, q.offset_id)
+    put_peer(mut out, q.offset_peer)
+    put_int(mut out, q.limit)
+    put_long(mut out, q.hash)
+    finish(move out)
+}
+
+/// One page of a chat, newest first. `offset_id` is the oldest id of the page before; 0 starts at
+/// the newest message.
+@derive(Copy)
+pub struct HistoryQuery {
+    pub peer: InputPeer,
+    pub offset_id: i32,
+    pub offset_date: i32,
+    pub add_offset: i32,
+    pub limit: i32,
+    pub max_id: i32,
+    pub min_id: i32,
+    pub hash: i64,
+}
+
+/// Result: `messages.Messages`.
+pub fn messages_get_history(q: HistoryQuery) -> Vec<u8> {
+    let out = request(method.MESSAGES_GET_HISTORY)
+    put_peer(mut out, q.peer)
+    put_int(mut out, q.offset_id)
+    put_int(mut out, q.offset_date)
+    put_int(mut out, q.add_offset)
+    put_int(mut out, q.limit)
+    put_int(mut out, q.max_id)
+    put_int(mut out, q.min_id)
+    put_long(mut out, q.hash)
+    finish(move out)
+}
+
+priv fn put_message_ids(mut out: std.bytes.Bytes, ids: [i32]) {
+    put_vector(mut out, ids.len())
+    for id in ids {
+        put_u32(mut out, method.INPUT_MESSAGE_ID)
+        put_int(mut out, id)
+    }
+}
+
+/// Messages of a channel or supergroup by id. Result: `messages.Messages`.
+pub fn channels_get_messages(channel: InputChannel, ids: [i32]) -> Vec<u8> {
+    let out = request(method.CHANNELS_GET_MESSAGES)
+    put_channel(mut out, channel)
+    put_message_ids(mut out, ids)
+    finish(move out)
+}
+
+/// Messages of private chats and basic groups by id. Result: `messages.Messages`.
+pub fn messages_get_messages(ids: [i32]) -> Vec<u8> {
+    let out = request(method.MESSAGES_GET_MESSAGES)
+    put_message_ids(mut out, ids)
+    finish(move out)
+}
+
+/// Result: `contacts.Contacts`.
+pub fn contacts_get_contacts(hash: i64) -> Vec<u8> {
+    let out = request(method.CONTACTS_GET_CONTACTS)
+    put_long(mut out, hash)
+    finish(move out)
+}
+
+/// Result: `updates.State`.
+pub fn updates_get_state() -> Vec<u8> {
+    finish(request(method.UPDATES_GET_STATE))
+}
+
+/// The update state that the client already has.
+@derive(Copy)
+pub struct DifferenceQuery {
+    pub pts: i32,
+    /// Above this many missed updates the server answers `updates.differenceTooLong`.
+    pub pts_total_limit: Option<i32>,
+    pub date: i32,
+    pub qts: i32,
+}
+
+/// Result: `updates.Difference`.
+pub fn updates_get_difference(q: DifferenceQuery) -> Vec<u8> {
+    let out = request(method.UPDATES_GET_DIFFERENCE)
+    put_u32(mut out, if q.pts_total_limit.is_some() { 1 } else { 0 })
+    put_int(mut out, q.pts)
+    if q.pts_total_limit is .Some(limit) { put_int(mut out, limit) }
+    put_int(mut out, q.date)
+    put_int(mut out, q.qts)
+    finish(move out)
+}
+
+/// Result: `updates.ChannelDifference`, with all kinds of messages.
+pub fn updates_get_channel_difference(channel: InputChannel, pts: i32, limit: i32, force: bool) -> Vec<u8> {
+    let out = request(method.UPDATES_GET_CHANNEL_DIFFERENCE)
+    put_u32(mut out, if force { 1 } else { 0 })
+    put_channel(mut out, channel)
+    put_u32(mut out, method.CHANNEL_MESSAGES_FILTER_EMPTY)
+    put_int(mut out, pts)
+    put_int(mut out, limit)
+    finish(move out)
+}
+
+/// One part of a file. Result: `upload.File`. CDN redirects are not requested. `offset` and `limit`
+/// follow the alignment rules of https://core.telegram.org/api/files.
+pub fn upload_get_file(location: FileLocation, offset: i64, limit: i32, precise: bool) -> Vec<u8> {
+    let out = request(method.UPLOAD_GET_FILE)
+    put_u32(mut out, if precise { 1 } else { 0 })
+    put_location(mut out, location)
+    put_long(mut out, offset)
+    put_int(mut out, limit)
+    finish(move out)
+}

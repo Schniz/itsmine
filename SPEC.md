@@ -7,7 +7,7 @@ Keep a private, queryable copy of your own chat data. Source connectors write it
 | Tag | Meaning |
 |---|---|
 | ✅ | Built and tested offline |
-| 🟢 | Also verified against the real WhatsApp servers |
+| 🟢 | Also verified against the real servers |
 | 🟡 | Built in part, or a known fault |
 | ❌ | Not built |
 | 💡 | Proposed. Not agreed yet. |
@@ -62,6 +62,10 @@ bank (not in app yet) ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLi
 | `wa_store` | Keys, sessions, job queue | ✅ |
 | `whatsapp` | Socket, pairing, login, workers | 🟢 up to the QR code |
 | `qr` | Terminal QR code | ✅ |
+| `tg_crypto` | MTProto 2.0 cryptography, SRP proof | ✅ |
+| `tg_mtproto` | MTProto key exchange, transport, encrypted session | ✅ (key exchange and ping are 🟢, test DC) |
+| `tg_tl` | Telegram TL codec, API layer 236 | ✅ |
+| `tg_events` | Telegram API values to events | ✅ |
 | `cdp` | Chrome DevTools Protocol client, for bank connectors. Not used by `app` yet | ✅ local Chrome and Chrome sidecar |
 | `bank` | Hapoalim, Leumi, Max and Isracard connectors. Not used by `app` yet | 🟡 tested against fake sites only |
 | `app` | TOML config, wiring, `main` | ✅ |
@@ -145,6 +149,27 @@ The order is mandatory. A crash then causes redelivery, not loss.
 | Poll votes and event responses | ❌ |
 | Disappearing-message and view-once flags | ❌ |
 
+### 4.5 Telegram
+
+There is no Telegram connector yet. The parts below are built and tested offline.
+
+| Part | Status |
+|---|---|
+| MTProto 2.0 cryptography | ✅ |
+| Key exchange, encrypted ping and pong, one API call and its `rpc_error` | ✅ 🟢 test DC 2 only |
+| Salt rotation, `bad_server_salt`, `bad_msg_notification`, reconnect | ✅ not verified against a real server |
+| Login and the SRP proof against a real server. Production data centres | ❌ not verified |
+| Timing properties of the cryptography. Source review only, no audit | 🟡 |
+| PFS, MTProxy, WebSocket, CDN data centres | ❌ |
+| Decode every type of the API schema (TDLib, layer 236). Request encoders for receive-only methods | ✅ |
+| Messages, captions, service messages, replies, edits, deletions, reactions, polls, contacts, locations to events | ✅ |
+| Names of users, groups and channels. Media descriptors | ✅ |
+| Forward and album details. Kept in `raw` only | 🟡 |
+| A removed reaction | ❌ not detected |
+| Files inside polls, stories, paid media and web previews. Video of a live photo | ❌ |
+| Text inside rich messages. Kept in `raw` only | ❌ |
+| Secret chats, scheduled messages, poll votes | ❌ |
+
 ## 5. Storage
 
 **Archive** (one for each account)
@@ -166,7 +191,7 @@ Built and tested offline. The app does not run a connector yet, and the ledger h
 
 **Contract** (`ledger`)
 
-- Money is integer minor units, an ISO 4217 code and the ISO exponent. Never a float. Parsers refuse to round. ✅
+- Money is integer minor units, an ISO 4217 code and the ISO exponent. Never a float. Parsers refuse to round, except that one repairs binary float noise such as `12.299999999999999`. ✅
 - A charge is negative. Dates are calendar dates in Israel. ✅
 - A connector writes a `Snapshot`: all that one account lists from a date to now, and whether that list is complete. ✅
 
