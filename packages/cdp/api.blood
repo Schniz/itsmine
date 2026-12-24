@@ -42,7 +42,7 @@ pub fn arg(text: str) -> std.json.Value {
 
 /// Opens a page.
 pub fn new_page(options: PageOptions = PageOptions {}) -> Page needs { Browser } fails { Error } {
-    match Browser.perform(Action.NewPage { options: options.clone() })? {
+    match Browser.perform(Action.NewPage { options: options })? {
         Reply.Opened(page) => page,
         _ => fail wrong_reply(),
     }

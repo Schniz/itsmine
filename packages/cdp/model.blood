@@ -168,10 +168,14 @@ pub fn Model.frame_index(m: Model, page: u64, id: str) -> Option<u64> {
 
 /// The index of the frame, made now if it is new. `.None` when there are too many frames.
 priv fn Model.frame_slot(mut m: Model, page: u64, id: str, session: str) -> Option<u64> {
+    // An event with no frame id names no frame. It does not mean the main frame.
+    if id.len() == 0 {
+        return Option.None
+    }
     if m.frame_index(page, id) is .Some(i) {
         return Option.Some(i)
     }
-    if id.len() == 0 || m.frames.len() >= MAX_FRAMES {
+    if m.frames.len() >= MAX_FRAMES {
         return Option.None
     }
     m.frames.push(FrameState {
@@ -231,6 +235,9 @@ priv fn Model.remove_children(mut m: Model, page: u64, id: str) {
 }
 
 priv fn Model.remove_frame(mut m: Model, page: u64, id: str) {
+    if id.len() == 0 {
+        return
+    }
     m.remove_children(page, id)
     m.frames.retain({ f => f.page != page || f.id != id })
 }
@@ -312,7 +319,7 @@ pub fn Model.apply(mut m: Model, session: str, method: str, params: std.json.Val
         m.navigated(page, session, jget(params, "frame"))
     } else if method == "Page.navigatedWithinDocument" {
         let id: str = jstr(params, "frameId")
-        if m.frame_index(page, id) is .Some(i) {
+        if m.frame_slot(page, id, session) is .Some(i) {
             m.frames[i].url = jstr(params, "url")
             if m.page_index(page) is .Some(p) {
                 if m.pages[p].target == id {
@@ -428,9 +435,16 @@ priv fn Model.detached(mut m: Model, session: str) {
 
 priv fn Model.navigated(mut m: Model, page: u64, session: str, frame: std.json.Value) {
     let id: str = jstr(frame, "id")
-    let i: u64 = m.frame_slot(page, id, session) ?? return
-    // A new document has none of the old child frames.
-    m.remove_children(page, id)
+    if m.frame_slot(page, id, session) is .None {
+        return
+    }
+    // A new document has none of the old child frames. For the main frame that is every other frame.
+    let at_page: u64 = m.page_index(page) ?? return
+    if m.pages[at_page].target == id {
+        m.frames.retain({ f => f.page != page || f.id == id })
+    } else {
+        m.remove_children(page, id)
+    }
     let i: u64 = m.frame_index(page, id) ?? return
     let parent: str = jstr(frame, "parentId")
     if parent.len() > 0 {
@@ -455,6 +469,9 @@ priv fn Model.navigated(mut m: Model, page: u64, session: str, frame: std.json.V
 }
 
 priv fn Model.lifecycle(mut m: Model, page: u64, frame: str, loader: str, name: str) {
+    if frame.len() == 0 {
+        return
+    }
     let i: u64 = m.frame_index(page, frame) ?? return
     if name == "init" {
         if m.frames[i].loader != loader {
@@ -502,7 +519,8 @@ priv fn Model.sent(mut m: Model, page: u64, session: str, params: std.json.Value
         }
     }
     if m.exchanges.len() >= MAX_EXCHANGES {
-        let _ = try m.exchanges.remove(0)
+        let oldest: u64 = m.exchanges[0].id
+        m.exchanges.retain({ e => e.id != oldest })
     }
     let body: str = jstr(request, "postData")
     let post: Option<str> = if body.len() > 0 && body.len() <= MAX_POST_BYTES { Option.Some(body) } else { Option.None }

@@ -91,11 +91,12 @@ priv fn ask_to_exit(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Cloc
     if !c.alive() {
         return
     }
-    try {
-        let _ = c.send(Command { method: "Browser.close", params: jobj([]), session: "" }, Purpose.Nobody)?
-        // The browser closes the socket when it is done, which ends the pump with a failure.
-        c.idle(5000)?
-    } catch { _ => () }
+    // Best effort: the process is killed after this in any case.
+    let sent: Option<u64> = try c.send(Command { method: "Browser.close", params: jobj([]), session: "" }, Purpose.Nobody)
+    if sent is .Some(_) {
+        // The browser closes the socket when it is done, which ends the wait with a failure.
+        let _closed: Result<(), Error> = try c.idle(5000)
+    }
 }
 
 /// Closes the pages of a browser that stays.
@@ -105,7 +106,8 @@ priv fn leave_browser(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
         pages.push(p.id)
     }
     for page in pages {
-        try { c.close_page(page)? } catch { _ => () }
+        // Best effort: the other pages must still close.
+        let _closed: Result<(), Error> = try c.close_page(page)
     }
 }
 

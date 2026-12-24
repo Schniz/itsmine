@@ -114,12 +114,8 @@ pub fn remove_profile(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clo
         std.sys.arg(mut command, "-rf")
         std.sys.arg(mut command, "--")
         std.sys.arg(mut command, dir)
-        try {
-            let _ = std.sys.Process.run(command)?
-        } catch {
-            std.sys.IoError { .. } => (),
-            std.sys.Nonzero { .. } => (),
-        }
+        // The check below is what counts.
+        let _ran: Option<std.sys.Output> = try std.sys.Process.run(command)
         if !file_exists(dir) {
             return
         }
@@ -153,11 +149,20 @@ pub fn active_port(text: str) -> Option<str> {
     if lines.len() < 2 || !lines[1].starts_with("/devtools/browser/") {
         return Option.None
     }
-    let port: u64 = try { std.num.parse_u64(lines[0])? } catch { _ => return Option.None }
+    let number: Option<u64> = try std.num.parse_u64(lines[0])
+    let port: u64 = number ?? return Option.None
     if port == 0 || port > 65535 {
         return Option.None
     }
     Option.Some("ws://127.0.0.1:${port}${lines[1]}")
+}
+
+/// The URL in the port file, or `.None` while the browser has not written it.
+priv fn read_port(file: str) -> Option<str> needs { std.sys.Fs } {
+    try { active_port(std.sys.Fs.read_text(file)?) } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
 }
 
 /// Waits until the browser says where it listens.
@@ -166,11 +171,7 @@ priv fn await_port(mut child: std.sys.IoChild, profile: str, timeout_ms: u64) ->
     let until: u64 = deadline_ns(timeout_ms)
     loop {
         check_cancel()?
-        let text: str = try { std.sys.Fs.read_text(file)? } catch {
-            std.sys.IoError { .. } => "",
-            std.Malformed { .. } => "",
-        }
-        if active_port(text) is .Some(url) {
+        if read_port(file) is .Some(url) {
             return url.clone()
         }
         if browser_exited(mut child, 20) {
@@ -201,7 +202,7 @@ pub fn launch(options: LaunchOptions, timeout_ms: u64) -> (Launched, str) needs 
                 }
             } catch { _ => fail Error.Launch { what: "the profile directory could not be made" } }
             // A file from an earlier run would name a port that is closed.
-            try { std.sys.Fs.remove(std.path.join(dir, "DevToolsActivePort"))? } catch { std.sys.IoError { .. } => () }
+            let _removed: Option<()> = try std.sys.Fs.remove(std.path.join(dir, "DevToolsActivePort"))
             dir.clone()
         },
         Option.None => {

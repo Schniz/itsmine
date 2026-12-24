@@ -1,0 +1,79 @@
+/// The endpoint of a browser that runs already, the file that a new browser writes, and URLs in errors.
+namespace cdp;
+
+test "endpoints are read" {
+    let plain: Endpoint = parse_endpoint("http://chrome:9222")?
+    assert plain.scheme == "http" && plain.host == "chrome" && plain.port == 9222 && plain.path == ""
+    let socket: Endpoint = parse_endpoint("ws://127.0.0.1:1/devtools/browser/x")?
+    assert socket.scheme == "ws" && socket.path == "/devtools/browser/x"
+    let secure: Endpoint = parse_endpoint("wss://browser.example?token=t")?
+    assert secure.port == 443 && secure.path == "?token=t"
+    for bad in ["", "chrome:9222", "https://chrome", "http://", "http://:1", "http://a:0", "http://a:70000", "http://a:x", "http://u@a:1", "http://[::1]:1", "http://a:1:2"] {
+        assert (try parse_endpoint(bad)) is .Err(_)
+    }
+}
+
+priv fn reply(head: str, body: str) -> Vec<u8> {
+    std.bytes.of_str("${head}\r\n\r\n${body}")
+}
+
+priv const BODY: str = "{\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/browser/abc\"}"
+
+test "the answer of /json/version gives the socket path" {
+    let whole: Vec<u8> = reply("HTTP/1.1 200 OK\r\nContent-Length: ${BODY.len()}", BODY)
+    assert version_reply(whole.view_of(), false)? == Option.Some("/devtools/browser/abc")
+    let unsized: Vec<u8> = reply("HTTP/1.1 200 OK", BODY)
+    assert version_reply(unsized.view_of(), false)? is .None
+    assert version_reply(unsized.view_of(), true)? == Option.Some("/devtools/browser/abc")
+    assert version_reply(whole.view_of()[0..20], false)? is .None
+}
+
+test "a bad answer of /json/version is an error" {
+    let cases: Vec<Vec<u8>> = [
+        reply("HTTP/1.1 500 Host header is specified and is not an IP address", ""),
+        reply("HTTP/1.1 200 OK\r\nContent-Length: nope", BODY),
+        reply("HTTP/1.1 200 OK\r\nContent-Length: 999999999", BODY),
+        reply("HTTP/1.1 200 OK", "not json"),
+        reply("HTTP/1.1 200 OK", "{}"),
+        reply("HTTP/1.1 200 OK\r\nX-Odd-Header-é: ééééééé", "{}"),
+        std.bytes.of_str("HTTP/1.1 200"),
+    ]
+    for bytes in cases {
+        assert (try version_reply(bytes.view_of(), true)) is .Err(_)
+    }
+}
+
+test "the port file is read only when it is whole" {
+    assert active_port("9222\n/devtools/browser/abc") == Option.Some("ws://127.0.0.1:9222/devtools/browser/abc")
+    for partial in ["", "9222", "9222\n", "x\n/devtools/browser/abc", "0\n/devtools/browser/abc", "70000\n/devtools/browser/abc", "9222\n/other"] {
+        assert active_port(partial) is .None
+    }
+}
+
+test "the browser listens on loopback with its own profile" {
+    let args: Vec<str> = chrome_args(LaunchOptions { args: ["--lang=he"] }, "/p")
+    assert args.contains("--remote-debugging-port=0") && args.contains("--remote-debugging-address=127.0.0.1")
+    assert args.contains("--user-data-dir=/p") && args.contains("--headless=new") && args.contains("--lang=he")
+    assert !args.contains("--no-sandbox")
+    assert !chrome_args(LaunchOptions { headless: false }, "/p").contains("--headless=new")
+}
+
+test "a URL in an error has no query, fragment or user" {
+    assert redact_url("https://a.example/p?token=secret#x") == "https://a.example/p"
+    assert redact_url("https://user:pw@a.example/p@q") == "https://a.example/p@q"
+    assert redact_url("data:text/html,secret") == "data:"
+    assert redact_url("about:blank") == "about:blank"
+}
+
+test "showing a script error does not repeat its text" {
+    assert "${Error.Script { message: "TypeError: account 123 is odd" }}" == "script failed: TypeError"
+    assert "${Error.Script { message: "account 123" }}" == "script failed: exception"
+    assert "${Error.Script { message: "" }}" == "script failed: exception"
+}
+
+test "URL tests" {
+    let url: str = "https://a.example/api/login"
+    assert UrlMatch.Exact(url.clone()).matches(url) && UrlMatch.Prefix("https://a.").matches(url)
+    assert UrlMatch.Suffix("/login").matches(url) && UrlMatch.Contains("/api/").matches(url)
+    assert !UrlMatch.Exact("https://a.example").matches(url)
+}

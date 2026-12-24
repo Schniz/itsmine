@@ -163,9 +163,8 @@ priv fn on_object(mut c: Conn, target: Element, function: str, args: [std.json.V
 }
 
 priv fn release(mut c: Conn, session: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    try {
-        let _ = c.send(Command { method: "Runtime.releaseObjectGroup", params: jobj([("objectGroup", js(OBJECT_GROUP))]), session: session.clone() }, Purpose.Nobody)?
-    } catch { _ => () }
+    // Best effort: a failure here means that the session is gone, and its objects with it.
+    let _sent: Option<u64> = try c.send(Command { method: "Runtime.releaseObjectGroup", params: jobj([("objectGroup", js(OBJECT_GROUP))]), session: session.clone() }, Purpose.Nobody)
 }
 
 /// `$eval` and `$$eval`: runs `function(element, ...args)`, or `function(elements, ...args)` when `all`.

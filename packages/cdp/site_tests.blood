@@ -83,7 +83,7 @@ priv layer Site: http.App {
         if http.unmatched_response(req) is .Some(answer) {
             return answer
         }
-        let path: str = try { std.text.from_utf8_slice(req.path())? } catch { _ => "" }
+        let path: str = try { std.text.from_utf8_slice(req.path())? } catch { std.Malformed { .. } => "not text" }
         if path == "/" {
             page_response(INDEX_HTML.clone(), HTML)
         } else if path == "/second" {
@@ -108,7 +108,7 @@ priv layer Site: http.App {
         } else if path == "/cookie" {
             page_response("<!doctype html><p>cookie</p>", HTML).with_added_header("Set-Cookie", "XSRF-TOKEN=fictitious; Path=/")
         } else if path == "/api/login" {
-            let body: str = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
+            let body: str = try { std.text.from_utf8_slice(req.body_bytes())? } catch { std.Malformed { .. } => "not text" }
             let ok: bool = body == r#"{"user":"ada","pass":"correct horse"}"#
             page_response(if ok { r#"{"ok":true}"# } else { r#"{"ok":false}"# }, "application/json")
         } else {

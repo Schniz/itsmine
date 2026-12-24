@@ -62,7 +62,7 @@ priv fn wait_at_most(root: str, limit_ms: i64) -> str needs { std.sys.Net, std.s
         "finished"
     } catch {
         std.tasks.Timeout { .. } => "cancelled",
-        _ => "failed",
+        e => "failed: ${e}",
     }
 }
 

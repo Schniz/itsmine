@@ -207,6 +207,7 @@ pub struct Viewport {
     pub height: u64 = 768,
 }
 
+@derive(Copy)
 pub struct PageOptions {
     /// A fresh browser context: no cookies and no storage from other pages. Set it to false to use the
     /// cookies of a persistent profile.
@@ -259,7 +260,8 @@ pub fn redact_url(url: str) -> str {
         }
     }
     let cut: view str = url[0..end]
-    let scheme: u64 = try { cut.find("://")? + 3 } catch { _ => return cut.to_owned() }
+    let found: Option<u64> = try cut.find("://")
+    let scheme: u64 = (found ?? return cut.to_owned()) + 3
     for i in scheme..cut.len() {
         let c: u8 = cut.byte(i)
         if c == '/' {
