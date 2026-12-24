@@ -1,0 +1,207 @@
+/// The one WebSocket to the browser. A command is sent, and the socket is read until its reply arrives.
+/// Every event read on the way goes to the [[Model]], so nothing is lost while the client waits. All
+/// work happens inside the caller's calls: between them the browser's messages stay in the socket.
+namespace cdp;
+
+/// How long one read waits before the deadline and the cancellation are looked at again, in ns.
+priv const READ_SLICE_NS: u64 = 50000000
+
+/// How long one socket write can take, in ns.
+priv const SEND_TIMEOUT_NS: u64 = 10000000000
+
+priv const NS_PER_MS: u64 = 1000000
+
+/// The reply to a command of the caller.
+struct Settled {
+    id: u64,
+    method: str,
+    ok: bool,
+    result: std.json.Value,
+    code: i64,
+    message: str,
+}
+
+pub struct Conn {
+    /// Holds one socket until the connection is closed.
+    priv ws: Vec<http.WsConn>,
+    priv rpc: Rpc,
+    pub model: Model,
+    priv settled: Option<Settled>,
+    /// Why the connection is gone, or empty while it works.
+    priv lost: str,
+    pub timeout_ms: u64,
+}
+
+/// The monotonic clock, in ns.
+priv fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn deadline_ns(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    now_ns() + std.num.min(timeout_ms, 86400000) * NS_PER_MS
+}
+
+priv fn check_cancel() -> () fails { Error } {
+    if std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
+}
+
+/// Opens the WebSocket at `url`. A `ws://` URL is not encrypted.
+pub fn Conn.open(url: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let limits: http.WsClientConfig = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES }
+    let config: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: timeout_ms, client: limits }
+    let dialed: Result<http.WsConn, http.WsConnError> = provide { http.DnsLookup } {
+        try http.WsConn.connect(url, [], Option.None, config)
+    }
+    let socket: http.WsConn = match move dialed {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            check_cancel()?
+            // The reason can repeat the URL, which can hold a token.
+            let _ = e
+            fail Error.Launch { what: "the DevTools socket does not open" }
+        },
+    }
+    let ws: Vec<http.WsConn> = Vec.new_linear<http.WsConn>()
+    ws.push_linear(move socket)
+    Conn { ws: ws, rpc: Rpc.new(), model: Model.new(), settled: Option.None, lost: "", timeout_ms: timeout_ms }
+}
+
+/// Whether the socket still works.
+pub fn Conn.alive(c: Conn) -> bool {
+    c.lost.len() == 0 && c.ws.len() == 1
+}
+
+priv fn Conn.lose(mut c: Conn, what: str) -> Error {
+    if c.lost.len() == 0 {
+        c.lost = what.clone()
+    }
+    Error.ConnectionLost { what: c.lost.clone() }
+}
+
+/// Sends a command and does not wait. Returns the id that its reply will carry.
+pub fn Conn.send(mut c: Conn, command: Command, purpose: Purpose) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !c.alive() {
+        fail c.lose("the connection is closed")
+    }
+    let issued: Result<(u64, str), Malformed> = try c.rpc.issue(command, purpose)
+    let (id, text): (u64, str) = match move issued {
+        Result.Ok(pair) => pair,
+        Result.Err(e) => fail Error.Protocol { method: command.method.clone(), code: 0, message: e.what.clone() },
+    }
+    let sent: Result<(), http.WsConnError> = try http.WsConn.send_text(mut c.ws[0], text, now_ns() + SEND_TIMEOUT_NS)
+    if sent is .Err(_) {
+        check_cancel()?
+        fail c.lose("a write failed")
+    }
+    id
+}
+
+/// Takes one message from the browser and applies it.
+priv fn Conn.accept(mut c: Conn, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let read: Result<Message, Malformed> = try decode(text)
+    let message: Message = match move read {
+        Result.Ok(m) => m,
+        // It can be the reply that the running operation waits for, so that operation fails. The
+        // connection stays.
+        Result.Err(e) => fail Error.Protocol { method: "receive", code: 0, message: e.what.clone() },
+    }
+    match move message {
+        Message.Reply { id, result } => {
+            if c.rpc.settle(id) is .Some(pending) {
+                if pending.purpose == Purpose.Caller {
+                    c.settled = Option.Some(Settled { id: id, method: pending.method.clone(), ok: true, result: result, code: 0, message: "" })
+                } else if pending.purpose == Purpose.FrameTree {
+                    c.model.apply_frame_tree(pending.session, result)
+                }
+            }
+        },
+        Message.Failure { id, code, message } => {
+            if c.rpc.settle(id) is .Some(pending) {
+                if pending.purpose == Purpose.Caller {
+                    c.settled = Option.Some(Settled { id: id, method: pending.method.clone(), ok: false, result: std.json.Value.Null, code: code, message: message })
+                }
+            }
+        },
+        Message.Event { session, method, params } => {
+            for reaction in c.model.apply(session, method, params) {
+                let _ = c.send(Command { method: reaction.command.method.clone(), params: reaction.command.params.clone(), session: reaction.command.session.clone() }, reaction.purpose)?
+            }
+        },
+    }
+}
+
+/// Reads at most one event of the socket, waiting no later than `until_ns`.
+pub fn Conn.pump(mut c: Conn, until_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    check_cancel()?
+    if !c.alive() {
+        fail c.lose("the connection is closed")
+    }
+    let slice: u64 = std.num.min(until_ns, now_ns() + READ_SLICE_NS)
+    let got: Result<Option<http.WsEvent>, http.WsConnError> = try http.WsConn.next_event(mut c.ws[0], slice)
+    match move got {
+        Result.Ok(event) => match move event {
+            Option.None => fail c.lose("the browser closed the connection"),
+            Option.Some(e) => match move e {
+                http.WsEvent.Message(msg) => match move msg {
+                    http.WsMessage.Text(text) => c.accept(text)?,
+                    http.WsMessage.Binary(_) => fail c.lose("the browser sent a binary message"),
+                },
+                http.WsEvent.Closed(_) => fail c.lose("the browser closed the connection"),
+                _ => (),
+            },
+        },
+        Result.Err(e) => match e {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => (),
+            http.WsConnError.Transport(http.FetchError.Cancelled {}) => fail Error.Cancelled,
+            _ => fail c.lose("the socket failed: ${e}"),
+        },
+    }
+}
+
+/// Sends `command` and reads until its reply. `step` names the wait in a timeout.
+pub fn Conn.call(mut c: Conn, command: Command, step: str, timeout_ms: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id: u64 = c.send(command, Purpose.Caller)?
+    let until: u64 = deadline_ns(timeout_ms)
+    loop {
+        let arrived: Option<Settled> = std.mem.replace(mut c.settled, Option.None)
+        if arrived is .Some(reply) {
+            if reply.id == id {
+                if !reply.ok {
+                    fail Error.Protocol { method: reply.method.clone(), code: reply.code, message: reply.message.clone() }
+                }
+                return reply.result.clone()
+            }
+        }
+        if now_ns() >= until {
+            let _ = c.rpc.settle(id)
+            fail Error.Timeout { step: step.clone() }
+        }
+        c.pump(until)?
+    }
+}
+
+/// Reads events for `duration_ms`.
+pub fn Conn.idle(mut c: Conn, duration_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until: u64 = deadline_ns(duration_ms)
+    loop {
+        c.pump(until)?
+        if now_ns() >= until {
+            break
+        }
+    }
+}
+
+/// Closes the socket.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let Conn { ws, rpc: _, model: _, settled: _, lost, timeout_ms: _ } = move c
+    let clean: bool = lost.len() == 0
+    std.Vec.drain_with(move ws) { move socket =>
+        if clean {
+            http.WsConn.close(move socket, http.WsClose.normal(), 500)
+        } else {
+            http.WsConn.abort(move socket)
+        }
+    }
+}

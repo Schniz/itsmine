@@ -1,0 +1,190 @@
+/// Finds the WebSocket of a browser that runs already. For an `http://host:port` endpoint it asks
+/// `/json/version`. Chrome refuses a `Host` header that is a name other than `localhost`, so a host name,
+/// such as the name of a sidecar container, is resolved first and the address is used.
+namespace cdp;
+
+/// The most bytes of the answer of `/json/version`.
+priv const MAX_VERSION_BYTES: u64 = 65536
+
+pub struct Endpoint {
+    /// `http`, `ws` or `wss`.
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    /// Empty, or starts with `/`.
+    pub path: str,
+}
+
+priv fn bad_endpoint(what: str) -> Error {
+    Error.Launch { what: "the endpoint ${what}" }
+}
+
+/// Reads `http://host:port`, `ws://host:port/path` or `wss://host[:port]/path`. IPv4 and names only.
+pub fn parse_endpoint(text: str) -> Endpoint fails { Error } {
+    let scheme: str = if text.starts_with("http://") {
+        "http"
+    } else if text.starts_with("ws://") {
+        "ws"
+    } else if text.starts_with("wss://") {
+        "wss"
+    } else {
+        fail bad_endpoint("must start with http://, ws:// or wss://")
+    }
+    let rest: view str = text[scheme.len() + 3..]
+    let slash: u64 = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' || rest.byte(i) == '?' {
+            slash = i
+            break
+        }
+    }
+    let authority: str = rest[0..slash].clone()
+    let path: str = rest[slash..].clone()
+    if authority.contains("@") || authority.contains("[") {
+        fail bad_endpoint("must be a name or an IPv4 address")
+    }
+    let parts: Vec<str> = []
+    for part in authority.split(":") {
+        parts.push(part.clone())
+    }
+    if parts.len() > 2 || parts.len() == 0 || parts[0].len() == 0 {
+        fail bad_endpoint("has no host")
+    }
+    let port: u16 = if parts.len() == 2 {
+        let n: u64 = try { std.num.parse_u64(parts[1])? } catch { _ => fail bad_endpoint("has a bad port") }
+        if n == 0 || n > 65535 {
+            fail bad_endpoint("has a bad port")
+        }
+        n.to_u16()
+    } else if scheme == "wss" {
+        443
+    } else {
+        80
+    }
+    Endpoint { scheme: scheme, host: parts[0].clone(), port: port, path: path }
+}
+
+/// The address to dial for `host`. `localhost` is `127.0.0.1`.
+priv fn resolve_host(host: str) -> str needs { std.sys.Dns } fails { Error } {
+    if host == "localhost" {
+        return "127.0.0.1"
+    }
+    if http.parse_ip(host) is .Some(_) {
+        return host.clone()
+    }
+    let found: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => fail bad_endpoint("does not resolve") }
+    for address in found {
+        if !address.contains(":") {
+            return address.clone()
+        }
+    }
+    fail bad_endpoint("has no IPv4 address")
+}
+
+/// The index after the blank line that ends an HTTP head, or `.None`.
+priv fn head_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 4 {
+        return Option.None
+    }
+    for i in 0..bytes.len() - 3 {
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' {
+            return Option.Some(i + 4)
+        }
+    }
+    Option.None
+}
+
+/// Reads the HTTP answer of `/json/version`. `.None` means that more bytes are needed. `closed` says that
+/// the server closed the connection, so no more will come. The result is the path of the browser's socket.
+pub fn version_reply(bytes: [u8], closed: bool) -> Option<str> fails { Error } {
+    if bytes.len() > MAX_VERSION_BYTES {
+        fail bad_endpoint("sent too much")
+    }
+    let body_at: u64 = head_end(bytes) ?? {
+        if closed {
+            fail bad_endpoint("closed before it answered")
+        }
+        return Option.None
+    }
+    let head: str = try { std.text.from_utf8_slice(bytes[0..body_at])? } catch { _ => fail bad_endpoint("sent a bad head") }
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        fail bad_endpoint("did not answer /json/version with 200")
+    }
+    let length: Option<u64> = Option.None
+    for line in head.split("\r\n") {
+        if line.len() > 15 && line.is_char_boundary(15) && line[0..15].eq_ignore_ascii_case("content-length:") {
+            length = Option.Some(try { std.num.parse_u64(line[15..].trim())? } catch { _ => fail bad_endpoint("sent a bad length") })
+        }
+    }
+    let have: u64 = bytes.len() - body_at
+    if length is .Some(n) {
+        if n > MAX_VERSION_BYTES {
+            fail bad_endpoint("sent too much")
+        }
+        if have < n {
+            if closed {
+                fail bad_endpoint("closed before the whole answer")
+            }
+            return Option.None
+        }
+    } else if !closed {
+        return Option.None
+    }
+    let end: u64 = body_at + (length ?? have)
+    let body: std.json.Value = try { std.json.Value.parse_bytes(bytes[body_at..end])? } catch { _ => fail bad_endpoint("did not send JSON") }
+    let url: str = jstr(body, "webSocketDebuggerUrl")
+    if url.len() == 0 {
+        fail bad_endpoint("named no browser socket")
+    }
+    Option.Some(parse_endpoint(url)?.path.clone())
+}
+
+/// Asks `/json/version` at `address:port` for the path of the browser's socket.
+priv fn ask_version(address: str, port: u16, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let target: std.sys.SocketAddr = try { std.sys.SocketAddr.parse_ip(address, port)? } catch { _ => fail bad_endpoint("has a bad address") }
+    let limit: Option<std.os.Timespec> = Option.Some(std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * NS_PER_MS).to_i64() })
+    let fd: std.os.Fd = try { std.sys.Net.connect(target, limit)? } catch { _ => fail bad_endpoint("does not accept a connection") }
+    defer std.sys.Net.close_quiet(move fd)
+    let request: str = "GET /json/version HTTP/1.1\r\nHost: ${address}:${port}\r\nConnection: close\r\n\r\n"
+    try {
+        std.sys.Net.send(fd, std.bytes.of_str(request).view_of())?
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch { _ => fail bad_endpoint("did not take the request") }
+    let until: u64 = deadline_ns(timeout_ms)
+    let answer: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        check_cancel()?
+        let read: Result<u64, std.sys.IoError> = try std.sys.Net.recv(fd, mut answer)
+        let closed: bool = false
+        match move read {
+            Result.Ok(n) => closed = n == 0,
+            Result.Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                    fail bad_endpoint("closed the connection")
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+        }
+        if version_reply(answer.view_of(), closed)? is .Some(path) {
+            return path.clone()
+        }
+        if now_ns() >= until {
+            fail Error.Timeout { step: "ask the endpoint for its socket" }
+        }
+    }
+}
+
+/// The WebSocket URL to dial for `endpoint`.
+pub fn browser_socket_url(endpoint: str, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Dns } fails { Error } {
+    let at: Endpoint = parse_endpoint(endpoint)?
+    // With TLS the name must stay, because the certificate is for it.
+    if at.scheme == "wss" {
+        return endpoint.clone()
+    }
+    let address: str = resolve_host(at.host)?
+    if at.scheme == "ws" {
+        return "ws://${address}:${at.port}${at.path}"
+    }
+    let path: str = ask_version(address, at.port, timeout_ms)?
+    "ws://${address}:${at.port}${path}"
+}
