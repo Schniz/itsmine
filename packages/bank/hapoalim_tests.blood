@@ -77,7 +77,7 @@ test "hapoalim: an account that fails does not stop the other one" {
             assert failure_of(try hapoalim_scrape(session, test_window()?)) == "BankError.Http { status: 404 }"
         }
         provide { FakeBank([route("/ServerServices/general/accounts", accounts), route_status("balanceAndCreditLimit", 429)]) } {
-            assert failure_of(try hapoalim_scrape(session, test_window()?)) == "BankError.Blocked"
+            assert failure_of(try hapoalim_scrape(session, test_window()?)) == "BankError.ClientRefused"
         }
     }
 }

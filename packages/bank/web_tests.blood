@@ -125,7 +125,7 @@ test "a failure before the password is not final, and the page is closed" {
         assert failed_scrape("leumi", Broken.Redirected)? == "BankError.WrongHost { at: leumi } | open,close"
         assert failed_scrape("isracard", Broken.Redirected)? == "BankError.WrongHost { at: isracard } | open,close"
         assert failed_scrape("max", Broken.Redirected)? == "BankError.WrongHost { at: max } | open,close"
-        assert failed_scrape("hapoalim", Broken.Forbidden)? == "BankError.Blocked | open,close"
+        assert failed_scrape("hapoalim", Broken.Forbidden)? == "BankError.ClientRefused | open,close"
         assert failed_scrape("max", Broken.Offline)? == "BankError.Network | open,close"
         assert failed_scrape("leumi", Broken.Stopped)? == "BankError.BrowserUnavailable { at: leumi: login page } | open,close"
         assert failed_scrape("hapoalim", Broken.NoForm)? == "BankError.ChangedPage { at: hapoalim: login form } | open,close"
@@ -137,8 +137,6 @@ test "after the password, an outcome that is not known is final" {
         assert failed_scrape("hapoalim", Broken.LostAfterSubmit)? == "BankError.LoginUnrecognized | open,type,type,click,close"
         assert failed_scrape("leumi", Broken.Silent)? == "BankError.LoginUnrecognized | open,type,type,click,close"
         assert failed_scrape("max", Broken.Silent)? == "BankError.LoginUnrecognized | open,login,close"
-        assert BankError.is_final(BankError.LoginUnrecognized)
-        assert BankError.is_final(BankError.CodeRequired)
     }
 }
 

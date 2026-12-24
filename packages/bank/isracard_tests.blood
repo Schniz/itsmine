@@ -65,7 +65,7 @@ test "isracard: a month that does not answer makes the snapshot incomplete" {
             assert failure_of(try isracard_scrape(isracard_site(), "", test_window()?)) == "BankError.ChangedPage { at: cards answer }"
         }
         provide { FakeBank([route_status("reqName=", 429)]) } {
-            assert failure_of(try isracard_scrape(isracard_site(), "", test_window()?)) == "BankError.Blocked"
+            assert failure_of(try isracard_scrape(isracard_site(), "", test_window()?)) == "BankError.ClientRefused"
         }
     }
 }

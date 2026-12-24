@@ -78,7 +78,7 @@ pub fn send_once(request: Request) -> Vec<u8> needs { Transport } fails { BankEr
     let response: Response = Transport.send(request)?
     let status: u16 = response.status
     if status == 429 || body_says_blocked(response.body.view_of()) {
-        fail BankError.Blocked
+        fail BankError.ClientRefused
     }
     if status == 204 {
         return []

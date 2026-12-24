@@ -500,7 +500,7 @@ priv fn isracard_browse(web: Site, credentials: Credentials, window: Window) -> 
     open(web, page, "${site.url}/personalarea/Login", cdp.WaitUntil.Load, "login page")?
     expect_origin(web, page)?
     isracard_sign_in(web, page, site, credentials)?
-    let cards: str = isracard_card_list(web, page, site)
+    let cards: str = isracard_card_list(web, page, site)?
     provide { PageTransport(web, page) } {
         isracard_scrape(site, cards, window)?
     }
@@ -527,11 +527,16 @@ priv fn isracard_sign_in(web: Site, page: cdp.Page, site: IsracardSite, credenti
 
 /// The text of the card list page. Empty when it does not show: the balances are then unknown, and
 /// the transactions are still read.
-priv fn isracard_card_list(web: Site, page: cdp.Page, site: IsracardSite) -> str needs { cdp.Browser } {
+priv fn isracard_card_list(web: Site, page: cdp.Page, site: IsracardSite) -> str needs { cdp.Browser } fails { BankError } {
     let outcome: Result<str, BankError> = try isracard_read_card_list(web, page, site)
     match move outcome {
         Result.Ok(text) => text.clone(),
-        Result.Err(_) => "",
+        Result.Err(error) => {
+            if BankError.ends_scrape(error) {
+                fail error.clone()
+            }
+            ""
+        },
     }
 }
 

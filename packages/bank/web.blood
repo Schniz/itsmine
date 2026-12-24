@@ -89,7 +89,7 @@ priv fn open(web: Site, page: cdp.Page, url: str, until: cdp.WaitUntil, step: st
     }
     if response is .Some(answer) {
         if answer.status == 403 || answer.status == 429 {
-            fail BankError.Blocked
+            fail BankError.ClientRefused
         }
         if answer.status >= 400 {
             fail BankError.Http { status: status_of(answer.status) }

@@ -445,11 +445,11 @@ priv fn max_login_answer(web: Site, answer: str) -> () fails { BankError } {
     }
     let status: u64 = number_of(json_text(root, "status")?)
     if status == 429 {
-        fail BankError.Blocked
+        fail BankError.ClientRefused
     }
     if outcome == "logoff" {
         if status == 403 {
-            fail BankError.Blocked
+            fail BankError.ClientRefused
         }
         fail BankError.Http { status: status_of(status) }
     }

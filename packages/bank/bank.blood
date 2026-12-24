@@ -26,8 +26,10 @@ pub enum BankError {
     InvalidPassword,
     /// The institution asks for a new password.
     ChangePassword,
-    /// The institution blocked the account or the client.
+    /// The institution blocked the account.
     Blocked,
+    /// The site refused this browser or this network, which can be for a moment.
+    ClientRefused,
     /// The login asks for a one-time code, which nothing can enter yet.
     CodeRequired,
     /// The login answered in a way that the connector does not know.
@@ -48,25 +50,10 @@ pub enum BankError {
     Storage,
 }
 
-/// Whether the connector must stop until a restart. A login failure is never tried again, because
-/// institutions lock an account after a few bad passwords. An unknown login answer counts, because
-/// it can be a bad password.
-pub fn BankError.is_final(e: BankError) -> bool {
-    match e {
-        BankError.InvalidPassword => true,
-        BankError.ChangePassword => true,
-        BankError.Blocked => true,
-        BankError.CodeRequired => true,
-        BankError.LoginUnrecognized => true,
-        BankError.Setup { .. } => true,
-        BankError.Timeout => false,
-        BankError.Network => false,
-        BankError.Http { .. } => false,
-        BankError.ChangedPage { .. } => false,
-        BankError.WrongHost { .. } => false,
-        BankError.BrowserUnavailable { .. } => false,
-        BankError.Storage => false,
-    }
+/// Whether the failure ends the scrape: the other parts of the login would fail too, or must not be
+/// tried. `login_hold` says when the next login is permitted.
+pub fn BankError.ends_scrape(e: BankError) -> bool {
+    e is BankError.Setup { field: _ } || BankError.login_hold(e).is_some()
 }
 
 /// Whether the same data request can succeed when sent again at once.
@@ -92,10 +79,10 @@ pub struct Scraped {
     pub failures: Vec<BankError>,
 }
 
-/// Keeps the failure of one part, so that the other parts are still read. A final failure ends the
-/// scrape.
+/// Keeps the failure of one part, so that the other parts are still read. A failure that ends the
+/// scrape is raised.
 priv fn keep_going(error: BankError, mut failures: Vec<BankError>) fails { BankError } {
-    if BankError.is_final(error) {
+    if BankError.ends_scrape(error) {
         fail error.clone()
     }
     failures.push(error.clone())
