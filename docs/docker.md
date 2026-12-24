@@ -1,0 +1,115 @@
+# Docker
+
+A Debian slim image, configured like the linuxserver.io images: `PUID`, `PGID`, `UMASK` and `TZ` are environment variables, and the state lives in three volumes.
+
+| Volume | Holds |
+|---|---|
+| `/config` | `itsmine.toml`, written on first start and never overwritten. `itsmine.schema.json`, rewritten on every start so it matches the binary. |
+| `/data` | Archive databases and media. |
+| `/state` | WhatsApp session state. It holds keys, so it is owner-only. |
+
+`compose.yaml` in this repository:
+
+```yaml
+services:
+  itsmine:
+    build: .
+    image: itsmine:0.0.20
+    container_name: itsmine
+    environment:
+      - PUID=911
+      - PGID=911
+      - UMASK=022
+      - TZ=Etc/UTC
+    volumes:
+      - ./config:/config     # itsmine.toml and the schema
+      - ./data:/data         # archive databases and media
+      - ./state:/state       # WhatsApp login state (keys): owner-only
+    ports:
+      - 127.0.0.1:8765:8765
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+      - FOWNER
+      - SETUID
+      - SETGID
+      - SETPCAP
+    security_opt:
+      - no-new-privileges:true
+```
+
+```sh
+docker compose up -d --build
+docker compose logs -f itsmine    # the pairing QR prints here on first start
+```
+
+Without compose:
+
+```sh
+docker build -t itsmine:0.0.20 .
+docker run -d --name=itsmine \
+  -e PUID=911 -e PGID=911 -e UMASK=022 -e TZ=Etc/UTC \
+  -v "$PWD/config:/config" -v "$PWD/data:/data" -v "$PWD/state:/state" \
+  -p 127.0.0.1:8765:8765 \
+  --restart unless-stopped \
+  --read-only --tmpfs /tmp \
+  --cap-drop ALL \
+  --cap-add CHOWN --cap-add DAC_READ_SEARCH --cap-add FOWNER \
+  --cap-add SETUID --cap-add SETGID --cap-add SETPCAP \
+  --security-opt no-new-privileges:true \
+  itsmine:0.0.20
+```
+
+### Parameters
+
+| Parameter | Function |
+|---|---|
+| `-p 127.0.0.1:8765:8765` | The MCP endpoint. Keep it on loopback: it has no authentication. See [Security](../README.md#security). |
+| `-v /config` | `itsmine.toml` and `itsmine.schema.json`. |
+| `-v /data` | Archive databases and media. |
+| `-v /state` | WhatsApp session state (keys). |
+| `-e PUID=911` | The user id that owns the volumes and runs itsmine. Default `911`. |
+| `-e PGID=911` | The group id that owns the volumes and runs itsmine. Default `911`. |
+| `-e UMASK=022` | The umask for files itsmine creates. Session files are `0600` whatever the umask. |
+| `-e TZ=Etc/UTC` | The time zone, an IANA name such as `Europe/Amsterdam`. |
+
+### Behaviour
+
+**Ownership.** The container starts as root. It sets the owner of `/config`, `/data` and `/state` to `PUID:PGID`, then drops to that user and `exec`s itsmine, which runs as PID 1 and receives SIGTERM directly. The owner it applied is kept in `/config/.owner`. When `PUID` or `PGID` changes, all three volumes are walked once, so the new user can write into the existing media folders. A normal start walks nothing, so a large library costs no time per start. The first start after a change can take a while on a large library.
+
+**Another user.** If the container starts as a non-root user (`user:` in compose, or `--user`), the entrypoint changes no ownership and ignores `PUID` and `PGID`. The volumes must already be writable by that user. The capabilities are then not needed, so `cap_drop: ALL` with no `cap_add` works.
+
+**Config.** Edit `config/itsmine.toml` on the host. Its paths are absolute and point into the volumes: `/data` for the archive and media, `/state` for the session. The first line, `#:schema ./itsmine.schema.json`, lets editors that support TOML schemas complete the keys.
+
+**Pairing.** On first start, itsmine prints a QR code to stdout. It shows in `docker compose logs` and `docker logs`. Scan the last block in WhatsApp, under Linked devices. The code refreshes while it waits for a scan, so older blocks have expired.
+
+**Stop.** `docker compose stop` sends SIGTERM. itsmine handles it and exits 0. No `init:` is needed.
+
+**Capabilities.** The entrypoint needs these before it drops to `PUID:PGID`. itsmine itself runs with none, and `no-new-privileges` is set.
+
+- `CHOWN`: change the owner of files in the volumes.
+- `DAC_READ_SEARCH`: walk directories that the target user owns with mode `700` (`/state`), which root cannot otherwise search.
+- `FOWNER`: change the mode and owner of files that root does not own.
+- `SETUID`, `SETGID`: `setpriv` switches to `PUID:PGID`.
+- `SETPCAP`: `setpriv` empties the bounding set before the `exec`.
+
+**Read-only root.** The root filesystem is read-only. Writes go to the three volumes and to `/tmp`.
+
+### Build
+
+**Layers.** `toolchain` (Debian trixie, Clang, Blood `0.0.20`, installed by `tools/install/install.sh` after a SHA-256 check) and `deps` (`blood pkg fetch` on the manifests and `package.lock` only) change rarely. Source edits rebuild from `build` onward. The build fails if the committed `itsmine.schema.json` differs from what `itsmine schema` prints. `runtime` is Debian slim with `tzdata`, `ca-certificates`, the binary and the entrypoint. Base images and the installer checksum are pinned in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together.
+
+**Platforms.** `linux/arm64` and `linux/amd64`, selected with `docker build --platform ...`. A multi-platform build with `docker buildx build --platform linux/amd64,linux/arm64 .` needs a registry to push to.
+
+**CPU target.** The build sets `BLOOD_CPU=generic`. Blood's default is `x86-64-v3` (AVX2) on amd64 and `armv8.2-a` with dot product on arm64. Those fail on older CPUs and under emulators without AVX, such as Rosetta. `generic` gives SSE2 on amd64 and ARMv8.0 on arm64, which runs on every CPU of its architecture. Checked with `objdump`:
+
+- amd64: no AVX, no ymm/zmm registers. The AES-NI, PCLMUL and SHA-NI code is reached only after `cpuid` says the CPU has it.
+- arm64: the LSE atomics are compiler-rt helpers that check `__aarch64_have_lse_atomics`. The crypto kernels run only when `getauxval` reports the matching HWCAP.
+
+The amd64 image has not been built end to end.

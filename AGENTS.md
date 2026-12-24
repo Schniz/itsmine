@@ -28,8 +28,13 @@ The WhatsApp connector is receive-only: it never sends user messages.
 
 ## Upstream references (read-only, not in git)
 
-`/Users/schniz/Code/Schniz/itsmine/.tmp.dontcommit/`: `baileys` (TS), `whatsapp-rust` (the Rust core Baileys wraps), `blood-src` (std and pkg sources).
-Test vectors: `/Users/schniz/Code/Schniz/itsmine/fixtures/`.
+Clone into `.tmp.dontcommit/`:
+
+- `baileys`: https://github.com/WhiskeySockets/Baileys
+- `whatsapp-rust`: https://github.com/oxidezap/whatsapp-rust at `ec30606e790b56e357213901eab07a3e2ebf18f4`
+- `blood-src`: https://github.com/anomalyco/blood
+
+Test vectors are in `fixtures/`.
 
 ## Rules
 

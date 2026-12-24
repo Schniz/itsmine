@@ -146,7 +146,7 @@ Media files are `media_dir/<2 hex>/<sha256>.<ext>`.
 - Full-text search. ❌ (substring only, case folding for ASCII only)
 - `Auth` service decides each request. The only layer allows all. ✅
 - `Origin` and loopback `Host` checks stay. ✅
-- A real authentication layer. ❌ (design to come from you)
+- A real authentication layer. ❌ (not designed yet)
 
 ## 7. Deployment
 

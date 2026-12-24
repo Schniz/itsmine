@@ -26,7 +26,7 @@ const PKG = resolve(here, "..");
 const OUT = join(PKG, "media_vectors_tests.blood");
 const ORACLE_DIR =
   process.env.ORACLE_DIR ??
-  "/Users/schniz/Code/Schniz/itsmine/.tmp.dontcommit/oracle";
+  new URL("../../../.tmp.dontcommit/oracle", import.meta.url).pathname;
 const pkgUrl = (rel) => pathToFileURL(join(ORACLE_DIR, "node_modules", rel)).href;
 
 const media = await import(pkgUrl("baileys/lib/Utils/messages-media.js"));

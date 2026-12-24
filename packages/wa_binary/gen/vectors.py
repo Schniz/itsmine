@@ -26,7 +26,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
 UPSTREAM_LOCK = Path(
-    "/Users/schniz/Code/Schniz/itsmine/.tmp.dontcommit/whatsapp-rust/Cargo.lock"
+    str(__import__("pathlib").Path(__file__).resolve().parents[3] / ".tmp.dontcommit/whatsapp-rust/Cargo.lock")
 )
 SCRATCH = Path(
     os.environ.get(
@@ -132,7 +132,7 @@ def blood_node(node):
 def run_upstream(specs):
     SCRATCH.mkdir(parents=True, exist_ok=True)
     src = HERE / "vectors_rs"
-    shutil.copy(src / "Cargo.toml", SCRATCH / "Cargo.toml")
+    (SCRATCH / "Cargo.toml").write_text((src / "Cargo.toml").read_text().replace("../../../..", str(HERE.resolve().parents[2])))
     shutil.copytree(src / "src", SCRATCH / "src", dirs_exist_ok=True)
     shutil.copy(UPSTREAM_LOCK, SCRATCH / "Cargo.lock")
     env = dict(os.environ, CARGO_TARGET_DIR=str(SCRATCH / "target"))

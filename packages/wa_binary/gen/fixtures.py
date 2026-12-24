@@ -24,7 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
-DEFAULT_FIXTURES = Path("/Users/schniz/Code/Schniz/itsmine/fixtures/wabinary")
+DEFAULT_FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "wabinary"
 RUN_MIN = 1024
 
 
