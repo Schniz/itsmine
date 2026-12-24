@@ -35,6 +35,7 @@ priv struct Engine {
     refresh_at_ms: i64,
 }
 
+@derive(Copy)
 priv enum Step {
     /// Something was done; step again.
     Busy
@@ -140,6 +141,13 @@ priv fn back_off(mut e: Engine) needs { std.sys.Clock } {
     e.not_before_ms = now_ms() + e.backoff_ms
 }
 
+priv fn moved_to(message: str) -> Option<i32> {
+    for prefix in ["USER_MIGRATE_", "NETWORK_MIGRATE_", "PHONE_MIGRATE_"] {
+        if suffix_number(message, prefix) is .Some(dc) { return .Some(dc.to_i32()) }
+    }
+    .None
+}
+
 /// Sends one request of the engine and says what to do with the answer. A flood wait is kept in the
 /// session file, so a restart honours it too.
 priv fn request(mut e: Engine, query: Vec<u8>) -> Reply needs { Api, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
@@ -172,6 +180,17 @@ priv fn request(mut e: Engine, query: Vec<u8>) -> Reply needs { Api, tg_store.St
             } else if is_revoked(code, message) {
                 say(e.name, "the login was revoked: ${message}")
                 Reply.LoggedOut
+            } else if moved_to(message) is .Some(target) {
+                // The account lives in another data centre now.
+                let moved: Result<(), ApiError> = try import_login(e.home, target)
+                if moved is .Ok(_) {
+                    say(e.name, "the account moved to data centre ${target}")
+                    e.home = target
+                    save_number("home_dc", target.to_i64())?
+                } else {
+                    back_off(mut e)
+                }
+                Reply.Later
             } else if code >= 500 || code < 0 || code == 420 || message == "PERSISTENT_TIMESTAMP_OUTDATED" {
                 say(e.name, "the server failed with ${code} ${message}; trying again")
                 back_off(mut e)
@@ -606,7 +625,7 @@ priv fn step(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.Store,
         },
         .Err(err) => fail store_error(err),
     }
-    if open_listing()? is .Some(cursor) { return dialogs_page(mut e, cursor.clone())? }
+    if open_listing()? is .Some(cursor) { return dialogs_page(mut e, cursor)? }
     if e.contacts_due { return contacts(mut e)? }
 
     let due: Result<Option<tg_store.Chat>, tg_store.StoreError> = try tg_store.Store.next_backfill()

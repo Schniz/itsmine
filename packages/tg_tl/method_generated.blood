@@ -5,6 +5,7 @@
 namespace tg_tl.method;
 
 pub const INVOKE_WITH_LAYER: u32 = 0xda9b0d0d
+pub const INVOKE_WITHOUT_UPDATES: u32 = 0xbf9459b7
 pub const INIT_CONNECTION: u32 = 0xc1cd5ea9
 pub const HELP_GET_CONFIG: u32 = 0xc4f9186b
 pub const AUTH_EXPORT_LOGIN_TOKEN: u32 = 0xb7e085fe

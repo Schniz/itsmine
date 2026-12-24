@@ -1,0 +1,506 @@
+/// `Api` over MTProto: one TCP connection and one session for each data centre that a task talks
+/// to. The keys are in the session file. Each task has its own layer, so it shares no connection.
+namespace telegram;
+
+priv const CONNECT_TIMEOUT_S: i64 = 10
+priv const HANDSHAKE_TIMEOUT_MS: i64 = 30000
+priv const REQUEST_TIMEOUT_MS: i64 = 60000
+/// The longest one read waits before the session's timers run again, in ms.
+priv const READ_SLICE_MS: i64 = 1000
+priv const RECV_MAX: u64 = 65536
+/// Sends of one request before giving up.
+priv const CALL_ATTEMPTS: u64 = 3
+priv const PORT: u16 = 443
+/// Added to the data centre id to keep the keys of the test servers apart.
+priv const TEST_KEYS: i32 = 10000
+
+/// The well-known addresses of the data centres 1 to 5 and of the test data centres 1 to 3.
+priv const PRODUCTION: [u32; 5] = [0x959aaf32, 0x959aa733, 0x959aaf64, 0x959aa75b, 0x959aab05]
+priv const TEST: [u32; 3] = [0x959aaf0a, 0x959aa728, 0x959aaf75]
+
+@derive(Copy)
+priv struct LinkConfig {
+    api_id: i32,
+    test_mode: bool,
+    /// Whether this task wants the server's updates.
+    updates: bool,
+}
+
+/// The connection to one data centre.
+priv linear struct Sock {
+    dc: i32,
+    fd: std.os.Fd,
+    transport: tg_mtproto.Transport,
+}
+
+/// What is kept for one data centre across connections.
+priv struct Center {
+    dc: i32,
+    session: tg_mtproto.Session,
+    key: Vec<u8>,
+    salt: u64,
+    time_offset: i64,
+    /// `initConnection` was accepted on this session.
+    initialized: bool,
+}
+
+priv linear struct Link {
+    centers: Vec<Center>,
+    socks: Vec<Sock>,
+    pushes: Vec<Push>,
+    token: u64,
+}
+
+priv fn link_new() -> Link {
+    Link { centers: [], socks: [], pushes: [], token: 0 }
+}
+
+/// Why a connection cannot be used.
+@derive(Copy)
+priv enum LinkFault {
+    /// Not connected, or the stream broke. A new connection may work.
+    Broken
+    /// The server does not know the key.
+    KeyUnknown
+}
+
+priv fn link_say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("telegram: ${line}")
+}
+
+priv fn address_of(config: LinkConfig, dc: i32) -> Option<std.sys.SocketAddr> {
+    let bits: u32 = if config.test_mode {
+        if dc < 1 || dc > 3 { return .None }
+        TEST[(dc - 1).to_u64()]
+    } else {
+        if dc < 1 || dc > 5 { return .None }
+        PRODUCTION[(dc - 1).to_u64()]
+    }
+    .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits), PORT))
+}
+
+priv fn key_id(config: LinkConfig, dc: i32) -> i32 {
+    if config.test_mode { dc + TEST_KEYS } else { dc }
+}
+
+priv fn center_of(l: Link, dc: i32) -> Option<u64> {
+    for i in 0..l.centers.len() {
+        if l.centers[i].dc == dc { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sock_of(l: Link, dc: i32) -> Option<u64> {
+    for i in 0..l.socks.len() {
+        if l.socks[i].dc == dc { return .Some(i) }
+    }
+    .None
+}
+
+priv fn close_sock(move s: Sock) needs { std.sys.Net } {
+    let Sock { dc: _, fd, transport: _ } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn drop_sock(mut l: Link, dc: i32) needs { std.sys.Net } {
+    let .Some(i) = sock_of(l, dc) else { return }
+    let .Ok(s) = try l.socks.remove(i) else { return }
+    close_sock(move s)
+}
+
+priv fn drop_center(mut l: Link, dc: i32) needs { std.sys.Net } {
+    drop_sock(mut l, dc)
+    let .Some(i) = center_of(l, dc) else { return }
+    let .Ok(_) = try l.centers.remove(i) else { return }
+}
+
+priv fn drop_all(mut l: Link) needs { std.sys.Net } {
+    while (try l.socks.pop()) is .Ok(s) { close_sock(move s) }
+    l.centers = []
+    l.pushes = []
+}
+
+priv fn open_sock(config: LinkConfig, dc: i32) -> Sock needs { std.sys.Net, std.sys.Random } fails { LinkFault } {
+    let .Some(address) = address_of(config, dc) else { fail LinkFault.Broken }
+    let transport = try { tg_mtproto.Transport.new()? } catch { _ => fail LinkFault.Broken }
+    let fd = try {
+        std.sys.Net.connect(address, .Some(std.os.Timespec { sec: CONNECT_TIMEOUT_S, nsec: 0 }))?
+    } catch { _ => fail LinkFault.Broken }
+    Sock { dc: dc, fd: fd, transport: transport }
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    // The descriptor is gone either way, so a failure changes nothing.
+    let _closed: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut p)
+}
+
+/// Whether bytes can be read within `ms`.
+priv fn readable(s: Sock, ms: i64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer close_poller(mut p)
+    std.sys.Poll.register_fd(mut p, s.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let wait: u64 = if ms > 0 { ms.to_u64() * 1000000 } else { 0 }
+    std.sys.Poll.wait(mut p, mut events, .Some(wait))? > 0
+}
+
+priv fn write(mut s: Sock, message: [u8]) needs { std.sys.Net } fails { LinkFault } {
+    let wire = try { s.transport.encode(message)? } catch { _ => fail LinkFault.Broken }
+    try { std.sys.Net.send(s.fd, wire.view_of())? } catch { _ => fail LinkFault.Broken }
+}
+
+/// The messages in the next bytes of the socket. Empty when nothing arrives within `ms`.
+priv fn read(mut s: Sock, ms: i64) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll } fails { LinkFault } {
+    let ready: bool = try { readable(s, ms)? } catch { _ => fail LinkFault.Broken }
+    if !ready { return [] }
+    let chunk = std.bytes.Bytes.new()
+    let got: u64 = try { std.sys.Net.recv_upto(s.fd, mut chunk, RECV_MAX)? } catch { _ => fail LinkFault.Broken }
+    if got == 0 { fail LinkFault.Broken }
+    let out: Vec<Vec<u8>> = []
+    let frames: Vec<tg_mtproto.Frame> = try { s.transport.receive(chunk.view_of())? } catch { _ => fail LinkFault.Broken }
+    for frame in frames {
+        match frame {
+            tg_mtproto.Frame.Packet(p) => out.push(p.clone()),
+            tg_mtproto.Frame.Error(code) => fail if code == 404 { LinkFault.KeyUnknown } else { LinkFault.Broken },
+        }
+    }
+    out
+}
+
+/// Creates the authorization key of a data centre over a new connection.
+priv fn handshake(config: LinkConfig, mut s: Sock) -> tg_mtproto.AuthState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkFault } {
+    let options = tg_mtproto.HandshakeOptions { dc_id: s.dc.cast_unsigned(), test_mode: config.test_mode, media: false }
+    let started = try { tg_mtproto.Handshake.start(options)? } catch { _ => fail LinkFault.Broken }
+    let exchange = started.0
+    write(mut s, started.1.view_of())?
+    let until = now_ms() + HANDSHAKE_TIMEOUT_MS
+    while now_ms() < until {
+        for packet in read(mut s, READ_SLICE_MS)? {
+            let next: tg_mtproto.HandshakeStep = try { exchange.receive(packet.view_of())? } catch { _ => fail LinkFault.Broken }
+            match next {
+                tg_mtproto.HandshakeStep.Send(message) => write(mut s, message.view_of())?,
+                tg_mtproto.HandshakeStep.Done(state) => return state.clone(),
+            }
+        }
+    }
+    fail LinkFault.Broken
+}
+
+priv fn save_key(config: LinkConfig, c: Center) needs { tg_store.Store, std.sys.Stdio } {
+    let done: Result<(), tg_store.StoreError> = try tg_store.Store.save_dc_key(tg_store.DcKey {
+        dc: key_id(config, c.dc),
+        auth_key: c.key.clone(),
+        server_salt: c.salt,
+        time_offset: c.time_offset,
+    })
+    if done is .Err(e) { link_say("a key was not saved: ${e}") }
+}
+
+/// Makes the session and the connection of `dc` ready. A connection that replaces one of this
+/// session adds `Push.Missed`.
+priv fn ensure(config: LinkConfig, mut l: Link, dc: i32) needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LinkFault } {
+    let got: Result<Option<tg_store.DcKey>, tg_store.StoreError> = try tg_store.Store.dc_key(key_id(config, dc))
+    let stored: Option<tg_store.DcKey> = match move got {
+        .Ok(k) => k,
+        .Err(e) => {
+            link_say("a key was not read: ${e}")
+            fail LinkFault.Broken
+        },
+    }
+    if center_of(l, dc) is .Some(i) {
+        // Another task made a new key, or a logout removed it.
+        let same = if stored is .Some(k) { k.auth_key == l.centers[i].key } else { false }
+        if !same { drop_center(mut l, dc) }
+    }
+    if center_of(l, dc) is .None {
+        let state: tg_mtproto.AuthState = if stored is .Some(k) {
+            tg_mtproto.AuthState { auth_key: k.auth_key.clone(), server_salt: k.server_salt, time_offset: k.time_offset }
+        } else {
+            let s = open_sock(config, dc)?
+            let made: Result<tg_mtproto.AuthState, LinkFault> = try handshake(config, mut s)
+            match move made {
+                .Ok(state) => {
+                    l.socks.push(move s)
+                    state
+                },
+                .Err(fault) => {
+                    close_sock(move s)
+                    fail fault
+                },
+            }
+        }
+        let session = try { tg_mtproto.Session.new(tg_mtproto.AuthState { auth_key: state.auth_key.clone(), server_salt: state.server_salt, time_offset: state.time_offset })? } catch { _ => fail LinkFault.Broken }
+        let c = Center { dc: dc, session: session, key: state.auth_key.clone(), salt: state.server_salt, time_offset: state.time_offset, initialized: false }
+        if stored is .None { save_key(config, c) }
+        l.centers.push(move c)
+    }
+    if sock_of(l, dc) is .None {
+        let s = open_sock(config, dc)?
+        l.socks.push(move s)
+        let .Some(i) = center_of(l, dc) else { fail LinkFault.Broken }
+        l.centers[i].session.reconnected()
+        if l.centers[i].initialized && config.updates { l.pushes.push(Push.Missed) }
+    }
+}
+
+/// Sends what the session has to send, waits up to `ms` for packets and returns the events.
+priv fn pump(config: LinkConfig, mut l: Link, dc: i32, ms: i64) -> Vec<tg_mtproto.Event> needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LinkFault } {
+    let .Some(i) = center_of(l, dc) else { fail LinkFault.Broken }
+    let .Some(j) = sock_of(l, dc) else { fail LinkFault.Broken }
+    let packets: Vec<Vec<u8>> = try { l.centers[i].session.flush()? } catch { _ => fail LinkFault.Broken }
+    for p in packets { write(mut l.socks[j], p.view_of())? }
+    if l.centers[i].session.is_stale() { fail LinkFault.Broken }
+    let due = l.centers[i].session.wait_ms().to_i64()
+    let wait = if due > 0 && due < ms { due } else { ms }
+    let events: Vec<tg_mtproto.Event> = []
+    for packet in read(mut l.socks[j], if wait > READ_SLICE_MS { READ_SLICE_MS } else { wait })? {
+        let got: Vec<tg_mtproto.Event> = try { l.centers[i].session.receive(packet.view_of())? } catch { _ => fail LinkFault.Broken }
+        for e in move got { events.push(e) }
+    }
+    let answers: Vec<Vec<u8>> = try { l.centers[i].session.flush()? } catch { _ => fail LinkFault.Broken }
+    for p in answers { write(mut l.socks[j], p.view_of())? }
+    let state = l.centers[i].session.state()
+    if state.server_salt != l.centers[i].salt || state.time_offset != l.centers[i].time_offset {
+        l.centers[i].salt = state.server_salt
+        l.centers[i].time_offset = state.time_offset
+        save_key(config, l.centers[i])
+    }
+    events
+}
+
+/// Throws away a key that the server does not know.
+priv fn forget_key(config: LinkConfig, mut l: Link, dc: i32) needs { tg_store.Store, std.sys.Net, std.sys.Stdio } {
+    link_say("data centre ${dc} does not know the key")
+    drop_center(mut l, dc)
+    let done: Result<(), tg_store.StoreError> = try tg_store.Store.remove_dc_key(key_id(config, dc))
+    if done is .Err(e) { link_say("the key was not removed: ${e}") }
+}
+
+/// The query as it goes out: the first one of a session says who the client is.
+priv fn wrap(config: LinkConfig, initialized: bool, query: [u8]) -> Vec<u8> {
+    let inner: Vec<u8> = []
+    if config.updates {
+        for i in 0..query.len { inner.push(query[i]) }
+    } else {
+        inner = tg_tl.invoke_without_updates(query)
+    }
+    if initialized { return inner }
+    let info = tg_tl.ClientInfo {
+        api_id: config.api_id,
+        device_model: "itsmine",
+        system_version: "server",
+        app_version: "0.1.0",
+        system_lang_code: "en",
+        lang_pack: "",
+        lang_code: "en",
+    }
+    let hello = tg_tl.init_connection(info, inner.view_of())
+    tg_tl.invoke_with_layer(hello.view_of())
+}
+
+priv enum CallResult {
+    Body(Vec<u8>)
+    Failed(ApiError)
+}
+
+/// Keeps what the server pushed.
+priv fn keep(mut l: Link, event: tg_mtproto.Event) {
+    match event {
+        tg_mtproto.Event.Update { body } => l.pushes.push(Push.Update(body.clone())),
+        tg_mtproto.Event.UpdatesLost => l.pushes.push(Push.Missed),
+        _ => {},
+    }
+}
+
+priv fn link_call(config: LinkConfig, mut l: Link, dc: i32, query: [u8]) -> CallResult needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for _attempt in 0..CALL_ATTEMPTS {
+        let ready: Result<(), LinkFault> = try ensure(config, mut l, dc)
+        if ready is .Err(_) {
+            drop_sock(mut l, dc)
+            return CallResult.Failed(ApiError.Offline)
+        }
+        let .Some(i) = center_of(l, dc) else { return CallResult.Failed(ApiError.Offline) }
+        l.token += 1
+        let token = l.token
+        let body = wrap(config, l.centers[i].initialized, query)
+        let queued: Result<(), tg_mtproto.MtError> = try l.centers[i].session.send(token, body.view_of())
+        if queued is .Err(_) {
+            drop_center(mut l, dc)
+            continue
+        }
+        let until = now_ms() + REQUEST_TIMEOUT_MS
+        let again = false
+        while !again {
+            let left = until - now_ms()
+            if left <= 0 {
+                let .Some(at) = center_of(l, dc) else { break }
+                let _ = l.centers[at].session.cancel(token)
+                drop_sock(mut l, dc)
+                return CallResult.Failed(ApiError.Offline)
+            }
+            let pumped: Result<Vec<tg_mtproto.Event>, LinkFault> = try pump(config, mut l, dc, left)
+            match move pumped {
+                .Ok(events) => {
+                    for event in events {
+                        match event {
+                            tg_mtproto.Event.Result { token: of, body } => {
+                                if of == token {
+                                    let .Some(at) = center_of(l, dc) else { continue }
+                                    l.centers[at].initialized = true
+                                    return CallResult.Body(body.clone())
+                                }
+                            },
+                            tg_mtproto.Event.Failed { token: of, code, message } => {
+                                if of != token { continue }
+                                let .Some(at) = center_of(l, dc) else { continue }
+                                if message == "CONNECTION_NOT_INITED" || message == "CONNECTION_LAYER_INVALID" {
+                                    l.centers[at].initialized = false
+                                    again = true
+                                } else if code == 0 {
+                                    return CallResult.Failed(ApiError.Offline)
+                                } else {
+                                    // An error of the method still means the connection is set up.
+                                    if code != 401 && !message.starts_with("CONNECTION_") {
+                                        l.centers[at].initialized = true
+                                    }
+                                    return CallResult.Failed(ApiError.Rpc { code: code, message: message.clone() })
+                                }
+                            },
+                            _ => keep(mut l, event),
+                        }
+                    }
+                },
+                .Err(LinkFault.KeyUnknown) => {
+                    forget_key(config, mut l, dc)
+                    return CallResult.Failed(ApiError.Rpc { code: 401, message: "AUTH_KEY_UNREGISTERED" })
+                },
+                .Err(LinkFault.Broken) => {
+                    drop_sock(mut l, dc)
+                    // The session keeps the request, so a new connection sends it again.
+                    let key: Vec<u8> = if center_of(l, dc) is .Some(at) { l.centers[at].key.clone() } else { [] }
+                    let reopened: Result<(), LinkFault> = try ensure(config, mut l, dc)
+                    if reopened is .Err(_) {
+                        if center_of(l, dc) is .Some(at) { let _ = l.centers[at].session.cancel(token) }
+                        drop_sock(mut l, dc)
+                        return CallResult.Failed(ApiError.Offline)
+                    }
+                    // Another task replaced the key: the new session does not hold the request.
+                    if center_of(l, dc) is .Some(at) { again = l.centers[at].key != key }
+                    std.sys.Clock.sleep(std.time.millis(READ_SLICE_MS))
+                },
+            }
+        }
+    }
+    CallResult.Failed(ApiError.Offline)
+}
+
+priv fn link_listen(config: LinkConfig, mut l: Link, dc: i32, ms: i64) -> Vec<Push> needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let until = now_ms() + ms
+    loop {
+        let left = until - now_ms()
+        let ready: Result<(), LinkFault> = try ensure(config, mut l, dc)
+        if ready is .Err(_) {
+            drop_sock(mut l, dc)
+            if left > 0 { std.sys.Clock.sleep(std.time.millis(left)) }
+            break
+        }
+        let pumped: Result<Vec<tg_mtproto.Event>, LinkFault> = try pump(config, mut l, dc, if left > 0 { left } else { 0 })
+        match move pumped {
+            .Ok(events) => { for event in events { keep(mut l, event) } },
+            .Err(LinkFault.KeyUnknown) => {
+                forget_key(config, mut l, dc)
+                // The next request with a new key shows that the login is gone.
+                l.pushes.push(Push.Missed)
+            },
+            .Err(LinkFault.Broken) => {
+                drop_sock(mut l, dc)
+                if left > 0 { std.sys.Clock.sleep(std.time.millis(if left > READ_SLICE_MS { READ_SLICE_MS } else { left })) }
+            },
+        }
+        if !l.pushes.is_empty() || now_ms() >= until { break }
+    }
+    std.mem.replace(mut l.pushes, [])
+}
+
+priv fn close_link(move state: std.sync.Shared<std.sync.Mutex<Link>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move state) { move l =>
+        let Link { centers: _, socks, pushes: _, token: _ } = move l
+        for s in move socks { close_sock(move s) }
+    }
+}
+
+priv layer MtprotoApi(config: LinkConfig): Api needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<Link>> = std.sync.Shared.new_mutex<Link>(link_new())
+    defer close_link(move state)
+
+    fn call(dc: i32, query: [u8]) -> Vec<u8> fails { ApiError } {
+        let got: CallResult = std.sync.Shared.with_mutex<Link, CallResult>(state, |mut l: Link| {
+            link_call(config, mut l, dc, query)
+        })
+        match move got {
+            .Body(b) => b,
+            .Failed(e) => fail e,
+        }
+    }
+
+    fn listen(dc: i32, timeout_ms: u64) -> Vec<Push> {
+        std.sync.Shared.with_mutex<Link, Vec<Push>>(state, |mut l: Link| {
+            link_listen(config, mut l, dc, timeout_ms.to_i64())
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<Link, ()>(state, |mut l: Link| {
+            drop_all(mut l)
+        })
+    }
+}
+
+/// `PH2` and the SRP proof of `tg_crypto` for the value of `account.password`.
+priv layer SrpLive: Srp needs { std.sys.Random } {
+    fn prove(password: str, account_password: [u8]) -> PasswordProof fails { SrpError } {
+        prove_password(password, account_password)?
+    }
+}
+
+/// Draws of the secret before giving up.
+priv const SRP_DRAWS: u64 = 8
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { SrpError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(n)? } catch { _ => fail SrpError { what: "no random bytes" } }
+    if raw.len() != n { fail SrpError { what: "no random bytes" } }
+    raw
+}
+
+priv fn prove_password(password: str, account_password: [u8]) -> PasswordProof needs { std.sys.Random } fails { SrpError } {
+    let input: Vec<u8> = []
+    for i in 0..account_password.len { input.push(account_password[i]) }
+    let doc: Result<tg_tl.Doc, tg_tl.TlError> = try tg_tl.decode(move input)
+    let .Ok(d) = doc else { fail SrpError { what: "the password settings do not decode" } }
+    let root = d.root()
+    if d.id(root) != tg_tl.ctor.ACCOUNT_PASSWORD { fail SrpError { what: "the answer is not the password settings" } }
+    let .Some(algo) = d.get(root, tg_tl.field.CURRENT_ALGO) else { fail SrpError { what: "the account names no algorithm" } }
+    if d.id(algo) != tg_tl.ctor.PASSWORD_KDF_ALGO_SHA256_SHA256_PBKDF2_HMACSHA512ITER100000_SHA256_MOD_POW {
+        fail SrpError { what: "the account uses an algorithm that this client does not know" }
+    }
+    let parameters = tg_crypto.SrpAlgo {
+        salt1: d.bytes(algo, tg_tl.field.SALT1),
+        salt2: d.bytes(algo, tg_tl.field.SALT2),
+        g: d.int(algo, tg_tl.field.G).cast_unsigned(),
+        p: d.bytes(algo, tg_tl.field.P),
+    }
+    let witnesses: Vec<u8> = []
+    if !tg_crypto.is_known_dh_prime(parameters.p.view_of()) { witnesses = random(tg_crypto.DH_WITNESS_LEN)? }
+    let srp_b = d.bytes(root, tg_tl.field.SRP_B)
+    let secret_word: Vec<u8> = std.bytes.of_str(password)
+    for _draw in 0..SRP_DRAWS {
+        let secret = random(tg_crypto.SRP_SECRET_LEN)?
+        let proof: Result<tg_crypto.SrpProof, tg_crypto.CryptoError> = try tg_crypto.srp_prove(secret_word.view_of(), tg_crypto.SrpAlgo { salt1: parameters.salt1.clone(), salt2: parameters.salt2.clone(), g: parameters.g, p: parameters.p.clone() }, srp_b.view_of(), secret.view_of(), witnesses.view_of())
+        match move proof {
+            .Ok(p) => return PasswordProof { srp_id: d.long(root, tg_tl.field.SRP_ID), a: p.a.clone(), m1: p.m1.clone() },
+            .Err(tg_crypto.CryptoError.OutOfRange) => {},
+            .Err(_) => fail SrpError { what: "the server's password parameters fail the safety checks" },
+        }
+    }
+    fail SrpError { what: "no usable secret" }
+}

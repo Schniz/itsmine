@@ -89,14 +89,16 @@ priv fn show_code(name: str, token: [u8]) needs { std.sys.Stdio } {
         .Ok(m) => {
             let art: str = qr.render_half_blocks_with(m, qr.RenderOptions { colors: qr.Colors.Explicit })
             let shown = std.bytes.of_str("telegram ${name}: scan this code in Telegram, under Settings > Devices > Link Desktop Device\n${art}\n")
-            try { std.sys.Stdio.write_out(shown.view_of())? } catch { _ => say(name, "the code could not be written to stdout") }
+            try { std.sys.Stdio.write_out(shown.view_of())? } catch {
+                std.sys.IoError { .. } => say(name, "the code could not be written to stdout"),
+            }
         },
         .Err(_) => say(name, "the code is too long to draw"),
     }
 }
 
 /// Stops the login until a restart: no retry can change the outcome.
-priv fn give_up(name: str, dc: i32, why: str, cancel: std.tasks.CancelToken) needs { Api, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn give_up(name: str, dc: i32, why: str, cancel: std.tasks.CancelToken) needs { Api, std.sys.Stdio, std.tasks.Tasks } {
     say(name, why)
     while !cancel.is_cancelled() {
         let _ = Api.listen(dc, SLICE_MS.to_u64())
@@ -104,13 +106,14 @@ priv fn give_up(name: str, dc: i32, why: str, cancel: std.tasks.CancelToken) nee
 }
 
 /// Pins the session file to the account that logged in and remembers that the login is done.
-priv fn finish(options: Options, dc: i32, d: tg_tl.Doc, user: tg_tl.Ref) needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+priv fn finish(options: Options, dc: i32, d: tg_tl.Doc, user: tg_tl.Ref) needs { Api, connector.Sink, tg_store.Store, std.sys.Stdio } fails { Error } {
     let id = d.long(user, tg_tl.field.ID)
     let pinned: Result<(), tg_store.StoreError> = try tg_store.Store.pin(id)
     if pinned is .Err(err) {
         if err is .AccountMismatch {
             say(options.name, "another account scanned the code; nothing of it was archived. Remove the new session on that phone, under Settings > Devices")
-            let _ = try tg_store.Store.forget_login()
+            let forgot: Result<(), tg_store.StoreError> = try tg_store.Store.forget_login()
+            if forgot is .Err(e) { say(options.name, "the refused login was not removed: ${e}") }
             Api.reset()
         }
         fail store_error(err)
@@ -216,9 +219,10 @@ priv fn login(options: Options, cancel: std.tasks.CancelToken) needs { Api, Srp,
                     return
                 }
                 if is_revoked(code, message) {
-                    let _ = try tg_store.Store.remove_dc_key(dc)
+                    let removed: Result<(), tg_store.StoreError> = try tg_store.Store.remove_dc_key(dc)
+                    if removed is .Err(e) { fail store_error(e) }
                     Api.reset()
-                } else if message == "API_ID_INVALID" {
+                } else if message == "API_ID_INVALID" || message == "CONNECTION_API_ID_INVALID" {
                     give_up(name, dc, "api_id or api_hash is wrong. Get them from https://my.telegram.org and restart", cancel)
                     return
                 } else {
@@ -259,7 +263,7 @@ priv fn login(options: Options, cancel: std.tasks.CancelToken) needs { Api, Srp,
 }
 
 /// Handles `auth.loginTokenSuccess`. False for any other value.
-priv fn accept_success(options: Options, dc: i32, d: tg_tl.Doc) -> bool needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+priv fn accept_success(options: Options, dc: i32, d: tg_tl.Doc) -> bool needs { Api, connector.Sink, tg_store.Store, std.sys.Stdio } fails { Error } {
     let root = d.root()
     if d.id(root) != tg_tl.ctor.AUTH_LOGIN_TOKEN_SUCCESS { return false }
     let .Some(authorization) = d.get(root, tg_tl.field.AUTHORIZATION) else { return false }

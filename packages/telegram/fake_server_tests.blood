@@ -523,6 +523,12 @@ priv fn answer(mut w: World, dc: i32, q: [u8], at_ms: i64) -> Answer {
     w.calls.push(Call { dc: dc, method: method, at_ms: at_ms, chat_id: chat_id })
     for i in 0..w.faults.len() {
         if w.faults[i].method == method {
+            // A revoked session: no key is logged in any more, and the phone has to scan again.
+            if w.faults[i].message == "SESSION_REVOKED" {
+                w.logged_in = []
+                w.accepted = false
+                w.code_shown = false
+            }
             let fault = refuse(w.faults[i].code, w.faults[i].message.clone())
             let .Ok(_) = try w.faults.remove(i) else { return fault }
             return fault
@@ -728,6 +734,7 @@ priv fn test_options(move session_path: str) -> Options {
         media_workers: 1,
         max_media_mb: 1,
         channel_media: false,
+        test_mode: false,
     }
 }
 

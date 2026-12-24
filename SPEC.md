@@ -60,6 +60,8 @@ MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog �
 | `tg_events` | Telegram API values to events | ✅ |
 | `tg_crypto` | MTProto 2.0 cryptography, SRP proof | ✅ |
 | `tg_mtproto` | MTProto key exchange, transport, encrypted session | ✅ (key exchange and ping are 🟢, test DC) |
+| `tg_store` | Telegram keys, update positions, backfill, media jobs | ✅ |
+| `telegram` | Login, history, updates, media | ✅ against a scripted server only. Not in `app` |
 | `app` | TOML config, wiring, `main` | ✅ |
 
 **A new source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change.
@@ -129,7 +131,23 @@ The order is mandatory. A crash then causes redelivery, not loss.
 
 ### 4.5 Telegram
 
-There is no Telegram connector yet. The parts below are built and tested offline.
+`packages/telegram` is a receive-only client for a user account. `app` does not start it yet. It never sends a message, never marks one as read and never sets the account online. It shows as "itsmine" in the account's device list.
+
+| Behaviour | Status |
+|---|---|
+| QR login on stdout, new code before expiry, move to the account's data centre | ✅ |
+| Two-step password. A missing or wrong password waits for a restart. A wrong one is tried once | ✅ |
+| Revoked login: new keys and a new code. The archive stays. The session file stays pinned to the first account | ✅ |
+| All chats of the main list and the archive. Private chats first, then groups, then broadcast channels | ✅ |
+| Full text history, newest first, resumes after a restart | ✅ |
+| Updates, gap recovery (common and channel), deletions | ✅ |
+| `FLOOD_WAIT` honoured exactly, also after a restart. One history request at a time | ✅ |
+| Media: queue, workers, other data centres, expired references, size cap (`max_media_mb`, default 64) | ✅ |
+| Files of a broadcast channel's history | recorded only, unless `channel_media`. New posts are downloaded |
+| Link over MTProto: key, saved key, `rpc_error`, unknown key (404) | ✅ 🟢 test DC 2 only |
+| Test data centres (`test_mode`) | ✅ |
+
+The parts below it are built and tested offline.
 
 | Part | Status |
 |---|---|
@@ -150,6 +168,8 @@ Not verified:
 
 - Production data centres.
 - A login, and the SRP proof against a real server.
+- Any request that needs an `api_id`: login, history, updates and media against a real server.
+- Reconnect of the link, and a request that runs into its time limit.
 - Salt rotation, `bad_server_salt`, `bad_msg_notification` and reconnect against a real server.
 - Timing properties of the cryptography. Source review only, no audit.
 

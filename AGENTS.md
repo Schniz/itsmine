@@ -27,9 +27,11 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 | `packages/tg_crypto` | MTProto 2.0 cryptography and the SRP proof. Sans-I/O. |
 | `packages/tg_mtproto` | MTProto key exchange, transport and encrypted session. Sans-I/O. |
 | `packages/tg_live` | Manual check of `tg_mtproto` against a Telegram test server |
+| `packages/tg_store` | Telegram session state (keys, update positions, backfill, media jobs) in its own SQLite file |
+| `packages/telegram` | The Telegram connector: QR login, history, updates, media. Not wired into `app` yet. |
 | `app` | TOML config, connector wiring, `main` |
 
-The WhatsApp connector is receive-only: it never sends user messages.
+The connectors are receive-only: they never send user messages.
 
 ## Upstream references (read-only, not in git)
 

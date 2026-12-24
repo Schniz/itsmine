@@ -25,6 +25,8 @@ pub struct Options {
     pub max_media_mb: u64,
     /// Also download the files of broadcast channel history.
     pub channel_media: bool,
+    /// Use Telegram's test servers. Their accounts are not the real ones.
+    pub test_mode: bool,
 }
 
 pub const MEDIA_WORKERS_DEFAULT: u64 = 2

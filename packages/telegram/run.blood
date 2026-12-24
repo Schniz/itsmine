@@ -1,0 +1,73 @@
+/// The connector's entry point: the sync task, the media workers, and what they share.
+namespace telegram;
+
+/// Runs the connector until the scope it runs in is cancelled, then returns without an error. It
+/// fails only for the conditions in `Error`. A login that cannot go on (no password, a wrong one)
+/// does not end the run: it says what to change and waits.
+pub fn run(options: Options) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    check_options(options)?
+    // One append at a time: the archive opens a connection for each.
+    let gate: std.sync.Shared<std.sync.Mutex<()>> = std.sync.Shared.new_mutex<()>(())
+    defer std.sync.Shared.release_mutex(move gate)
+    try {
+        provide { GatedSink(gate) } {
+            provide { tg_store.Store.Sqlite(options.session_path) } {
+                prepare(options)?
+                let result: Result<(), Error> = Result.Ok(())
+                scope {
+                    let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+                    start_tasks(0, options, cancel, mut result)
+                }
+                result?
+            }
+        }
+    } catch {
+        tg_store.StoreError.AccountMismatch => fail Error.AccountMismatch,
+        tg_store.StoreError.Storage { step } => fail Error.Store { step: step },
+        _ => ?,
+    }
+}
+
+/// Forks the media workers, one per nested scope, and runs the sync task inside the innermost one.
+/// When it ends, the workers are cancelled and joined.
+priv fn start_tasks(i: u64, options: Options, cancel: std.tasks.CancelToken, mut result: Result<(), Error>) needs { connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    if i >= options.media_workers {
+        result = try sync_task(options, cancel)
+        return
+    }
+    scope {
+        let stop: std.tasks.CancelToken = std.tasks.scope_token()
+        let job: std.tasks.Task<(), std.tasks.NoError> = fork { media_task(options, stop) }
+        start_tasks(i + 1, options, cancel, mut result)
+        std.tasks.CancelToken.cancel(stop)
+        std.tasks.Task.join_ok(move job)
+    }
+}
+
+priv fn link_config(options: Options, updates: bool) -> LinkConfig {
+    LinkConfig { api_id: options.api_id, test_mode: options.test_mode, updates: updates }
+}
+
+priv fn sync_task(options: Options, cancel: std.tasks.CancelToken) needs { connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    provide { SrpLive } {
+        provide { MtprotoApi(link_config(options, true)) } {
+            sync_loop(options, cancel)?
+        }
+    }
+}
+
+priv fn media_task(options: Options, cancel: std.tasks.CancelToken) needs { connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    provide { MtprotoApi(link_config(options, false)) } {
+        let done: Result<(), Error> = try media_loop(options, cancel)
+        if done is .Err(e) { std.sys.Stdio.eprintln("telegram ${options.name}: a media worker stopped: ${e}") }
+    }
+}
+
+/// The sink the tasks share, one append at a time.
+priv layer GatedSink(gate: std.sync.Shared<std.sync.Mutex<()>>): connector.Sink needs { connector.Sink } {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        std.sync.Shared.with_mutex<(), Result<u64, connector.SinkError>>(gate, |mut _g: ()| {
+            try connector.Sink.append(events)
+        })?
+    }
+}

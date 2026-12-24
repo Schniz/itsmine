@@ -228,7 +228,7 @@ priv fn read_number(path: str, move query: sql.Query) -> Option<i64> needs { std
     } catch { _ => fail storage("read number") }
 }
 
-@derive(sql.Row)
+@derive(sql.Row, Copy)
 priv struct NumberRow {
     value: i64,
 }

@@ -91,7 +91,7 @@ priv fn relocate(job: tg_store.MediaJob, fresh: tg_events.MediaRef) -> Option<(i
         tg_tl.FileLocation.Document { access_hash, file_reference, .. } => (access_hash, file_reference.clone()),
         _ => return .None,
     }
-    let saved: Result<(), tg_store.StoreError> = try tg_store.Store.relocate_media(job.id, fresh.dc_id, access_hash, reference.clone())
+    let saved: Result<(), tg_store.StoreError> = try tg_store.Store.relocate_media(job.id, fresh.dc_id, access_hash, reference)
     if saved is .Err(e) { fail store_error(e) }
     .Some((fresh.dc_id, reference))
 }

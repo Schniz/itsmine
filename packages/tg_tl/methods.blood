@@ -33,6 +33,13 @@ pub fn invoke_with_layer(query: [u8]) -> Vec<u8> {
     finish(move out)
 }
 
+/// `invokeWithoutUpdates` around `query`: the server sends this connection no updates for it.
+pub fn invoke_without_updates(query: [u8]) -> Vec<u8> {
+    let out = request(method.INVOKE_WITHOUT_UPDATES)
+    out.push_bytes(query)
+    finish(move out)
+}
+
 /// `initConnection` around `query`.
 pub fn init_connection(info: ClientInfo, query: [u8]) -> Vec<u8> {
     let out = request(method.INIT_CONNECTION)
