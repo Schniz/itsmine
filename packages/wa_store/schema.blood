@@ -64,5 +64,28 @@ priv fn migrations() -> Vec<sql.Migration> {
             );
             """,
         },
+        sql.Migration {
+            version: 2,
+            name: "jobs",
+            up: """
+            CREATE TABLE jobs (
+                id INTEGER PRIMARY KEY,
+                job_key TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL CHECK (kind IN ('media', 'history')),
+                lane INTEGER NOT NULL CHECK (lane IN (0, 1)),
+                sort_s INTEGER NOT NULL,
+                state INTEGER NOT NULL CHECK (state IN (0, 1, 2, 3)),
+                claim INTEGER NOT NULL CHECK (claim >= 0),
+                attempts INTEGER NOT NULL CHECK (attempts >= 0),
+                next_ms INTEGER NOT NULL,
+                lease_until_ms INTEGER NOT NULL,
+                cursor INTEGER NOT NULL CHECK (cursor >= 0),
+                last_error TEXT NOT NULL,
+                payload BLOB NOT NULL
+            );
+            CREATE INDEX jobs_claim ON jobs (kind, state, lane, sort_s, id);
+            CREATE INDEX jobs_lease ON jobs (state, lease_until_ms);
+            """,
+        },
     ]
 }

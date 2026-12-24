@@ -19,9 +19,9 @@ priv const NS_PER_S: u64 = 1000000000
 
 /// The WhatsApp connector `name`: runs the client until its scope is cancelled. A refusal by the server
 /// is final: dialing a banned or blocked account again only makes it worse, so the connector waits.
-pub fn run_whatsapp(name: str, session: str) -> () needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+pub fn run_whatsapp(name: str, session: str, media_workers: u64) -> () needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
     try {
-        whatsapp.run(whatsapp.Options { name: name.clone(), session_path: session.clone() })?
+        whatsapp.run(whatsapp.Options { name: name.clone(), session_path: session.clone(), media_workers })?
     } catch {
         whatsapp.Error.Refused { code } => {
             std.sys.Stdio.eprintln("itsmine: whatsapp '${name}' was refused with status ${code}; not retrying")
@@ -55,7 +55,7 @@ priv fn run_once(c: ConnectorConfig) -> () needs { std.sys.Net, std.sys.Poll, st
     match c {
         .WhatsApp { config } => try {
             provide { archive.Writer(config.database, config.media_dir) } {
-                run_whatsapp(config.name, config.session)?
+                run_whatsapp(config.name, config.session, config.media_workers)?
             }
         } catch {
             connector.SinkError { message } => fail ConnectorError { message },

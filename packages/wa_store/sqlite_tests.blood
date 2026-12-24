@@ -84,8 +84,8 @@ test "migrations are recorded once, however often the file opens" {
             assert Store.pinned_account()? is .None
         }
         provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true }) } {
-            assert sql.scalar<i64>("SELECT COUNT(*) FROM schema_migrations", [])? == 1i64
-            assert sql.scalar<i64>("SELECT MAX(version) FROM schema_migrations", [])? == 1i64
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM schema_migrations", [])? == 2i64
+            assert sql.scalar<i64>("SELECT MAX(version) FROM schema_migrations", [])? == 2i64
             assert sql.scalar<str>("PRAGMA integrity_check", [])? == "ok"
         }
     }

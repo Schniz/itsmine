@@ -1,0 +1,234 @@
+/// The job codecs, keys, retry policy and failure classes. Nothing here touches the store or the network.
+namespace whatsapp;
+
+/// A media request with every field set, so a round trip shows each one.
+priv fn jobs_tests_media(kind: wa_events.MediaKind) -> wa_events.MediaRequest {
+    wa_events.MediaRequest {
+        chat_id: "15550001111@s.whatsapp.net",
+        message_id: "3EB0C0FFEE",
+        kind: kind,
+        mime: "image/jpeg",
+        file_name: "photo.jpg",
+        url: "https://mmg.whatsapp.net/v/t62.7118-24/x.enc",
+        direct_path: "/v/t62.7118-24/x.enc?ccb=1",
+        media_key: jobs_tests_bytes(32u64, 3u8),
+        file_enc_sha256: jobs_tests_bytes(32u64, 4u8),
+        file_sha256: jobs_tests_bytes(32u64, 5u8),
+        file_length: 12345u64,
+    }
+}
+
+/// A history notification with an inline bundle of `n` bytes and no media.
+priv fn jobs_tests_inline(n: u64) -> wa_events.HistoryNotification {
+    wa_events.HistoryNotification {
+        sync_type: Option.None,
+        chunk_order: 0u32,
+        progress: 0u32,
+        peer_session: "",
+        inline_payload: jobs_tests_bytes(n, 9u8),
+        media: Option.None,
+    }
+}
+
+/// Whether two byte vectors hold the same bytes.
+priv fn jobs_tests_same(a: Vec<u8>, b: Vec<u8>) -> bool {
+    std.bytes.eq(a.view_of(), b.view_of())
+}
+
+test "a media payload decodes to the request it was made from" {
+    let m: wa_events.MediaRequest = media_from_payload(media_payload(jobs_tests_media(wa_events.MediaKind.Video)).view_of())?
+    assert m.chat_id == "15550001111@s.whatsapp.net"
+    assert m.message_id == "3EB0C0FFEE"
+    assert m.kind == wa_events.MediaKind.Video
+    assert m.mime == "image/jpeg"
+    assert m.file_name == "photo.jpg"
+    assert m.url == "https://mmg.whatsapp.net/v/t62.7118-24/x.enc"
+    assert m.direct_path == "/v/t62.7118-24/x.enc?ccb=1"
+    assert jobs_tests_same(m.media_key, jobs_tests_bytes(32u64, 3u8))
+    assert jobs_tests_same(m.file_enc_sha256, jobs_tests_bytes(32u64, 4u8))
+    assert jobs_tests_same(m.file_sha256, jobs_tests_bytes(32u64, 5u8))
+    assert m.file_length == 12345u64
+}
+
+test "every media kind survives a round trip" {
+    let kinds: Vec<wa_events.MediaKind> = [
+        wa_events.MediaKind.Image,
+        wa_events.MediaKind.Video,
+        wa_events.MediaKind.Audio,
+        wa_events.MediaKind.Document,
+        wa_events.MediaKind.Sticker,
+        wa_events.MediaKind.History,
+    ]
+    for k in kinds {
+        let m: wa_events.MediaRequest = media_from_payload(media_payload(jobs_tests_media(k)).view_of())?
+        assert m.kind == k
+    }
+}
+
+test "a history payload decodes to the bundle it holds, inline or remote" {
+    let inline: HistoryPayload = history_from_payload(history_payload(HistoryPayload.Inline { bytes: jobs_tests_bytes(40u64, 6u8) }).view_of())?
+    match inline {
+        HistoryPayload.Inline { bytes } => assert jobs_tests_same(bytes, jobs_tests_bytes(40u64, 6u8)),
+        HistoryPayload.Remote { request: _ } => assert false,
+    }
+    let remote: HistoryPayload = history_from_payload(history_payload(HistoryPayload.Remote { request: jobs_tests_media(wa_events.MediaKind.History) }).view_of())?
+    match remote {
+        HistoryPayload.Remote { request } => assert request.kind == wa_events.MediaKind.History,
+        HistoryPayload.Inline { bytes: _ } => assert false,
+    }
+}
+
+test "a payload of one kind does not decode as another" {
+    let media: Vec<u8> = media_payload(jobs_tests_media(wa_events.MediaKind.Image))
+    let wrong_h: Result<HistoryPayload, CodecError> = try history_from_payload(media.view_of())
+    assert wrong_h is .Err(_)
+    let history: Vec<u8> = history_payload(HistoryPayload.Inline { bytes: jobs_tests_bytes(4u64, 1u8) })
+    let wrong_m: Result<wa_events.MediaRequest, CodecError> = try media_from_payload(history.view_of())
+    assert wrong_m is .Err(_)
+}
+
+test "truncated, padded and empty payloads are refused, never read past their end" {
+    let whole: Vec<u8> = media_payload(jobs_tests_media(wa_events.MediaKind.Image))
+    let cut: Vec<u8> = []
+    for i in 0u64..whole.len() - 1u64 {
+        cut.push(whole[i])
+    }
+    let cut_r: Result<wa_events.MediaRequest, CodecError> = try media_from_payload(cut.view_of())
+    assert cut_r is .Err(_)
+    let padded: Vec<u8> = []
+    for i in 0u64..whole.len() {
+        padded.push(whole[i])
+    }
+    padded.push(0u8)
+    let padded_r: Result<wa_events.MediaRequest, CodecError> = try media_from_payload(padded.view_of())
+    assert padded_r is .Err(_)
+    let none: Vec<u8> = []
+    let none_m: Result<wa_events.MediaRequest, CodecError> = try media_from_payload(none.view_of())
+    assert none_m is .Err(_)
+    let none_h: Result<HistoryPayload, CodecError> = try history_from_payload(none.view_of())
+    assert none_h is .Err(_)
+}
+
+test "a field length larger than the rest of the payload is refused before any allocation" {
+    // Tag 2 (inline history), then a length of 0xFFFFFFFF with three bytes after it.
+    let lying: Vec<u8> = [2u8, 255u8, 255u8, 255u8, 255u8, 1u8, 2u8, 3u8]
+    let lying_r: Result<HistoryPayload, CodecError> = try history_from_payload(lying.view_of())
+    assert lying_r is .Err(_)
+}
+
+test "an unknown media kind is refused" {
+    let whole: Vec<u8> = media_payload(jobs_tests_media(wa_events.MediaKind.Image))
+    // The kind byte follows the chat id and the message id: tag, then two length-prefixed fields.
+    let chat_len: u64 = 4u64 + jobs_tests_media(wa_events.MediaKind.Image).chat_id.len()
+    let id_len: u64 = 4u64 + jobs_tests_media(wa_events.MediaKind.Image).message_id.len()
+    let kind_at: u64 = 1u64 + chat_len + id_len
+    let bad: Vec<u8> = []
+    for i in 0u64..whole.len() {
+        bad.push(if i == kind_at { 99u8 } else { whole[i] })
+    }
+    let bad_r: Result<wa_events.MediaRequest, CodecError> = try media_from_payload(bad.view_of())
+    assert bad_r is .Err(CodecError.Malformed { what: "media kind" })
+}
+
+test "a media key names the chat and the message, and a chat id with a colon cannot forge another key" {
+    assert media_key("1@s.whatsapp.net", "M1") == "media:16:1@s.whatsapp.net:M1"
+    assert media_key("1:x", "y") != media_key("1", "x:y")
+}
+
+test "a history key is the digest of its source, so the same bundle makes the same key" {
+    let a: str = history_key(jobs_tests_bytes(16u64, 7u8).view_of())
+    assert a.starts_with("history:")
+    assert a == history_key(jobs_tests_bytes(16u64, 7u8).view_of())
+    assert a != history_key(jobs_tests_bytes(16u64, 8u8).view_of())
+}
+
+test "the retry wait doubles from the base and stops at the cap" {
+    assert job_backoff_ms(1u64) == JOB_BACKOFF_BASE_MS
+    assert job_backoff_ms(2u64) == JOB_BACKOFF_BASE_MS * 2i64
+    assert job_backoff_ms(3u64) == JOB_BACKOFF_BASE_MS * 4i64
+    assert job_backoff_ms(20u64) == JOB_BACKOFF_CAP_MS
+    assert job_backoff_ms(200u64) == JOB_BACKOFF_CAP_MS
+}
+
+test "a transient failure waits and retries, and a permanent one fails at once" {
+    match settle_for(0u64, JobFault.Transient { error: "network" }, 1000i64) {
+        wa_store.Settle.Retry { next_ms, error } => {
+            assert next_ms == 1000i64 + JOB_BACKOFF_BASE_MS
+            assert error == "network"
+        },
+        _ => assert false,
+    }
+    match settle_for(0u64, JobFault.Permanent { error: "expired" }, 1000i64) {
+        wa_store.Settle.Failed { error } => assert error == "expired",
+        _ => assert false,
+    }
+}
+
+test "a transient failure gives up once the attempts are used up" {
+    let retry: wa_store.Settle = settle_for(JOB_MAX_ATTEMPTS - 2u64, JobFault.Transient { error: "x" }, 0i64)
+    assert retry is wa_store.Settle.Retry { next_ms: _, error: _ }
+    let last: wa_store.Settle = settle_for(JOB_MAX_ATTEMPTS - 1u64, JobFault.Transient { error: "x" }, 0i64)
+    assert last is wa_store.Settle.Failed { error: _ }
+}
+
+test "download failures are classed by whether another attempt can help" {
+    assert media_fault(wa_media.MediaError.Unavailable) is JobFault.Transient { error: _ }
+    assert media_fault(wa_media.MediaError.Http { status: 503u16 }) is JobFault.Transient { error: _ }
+    assert media_fault(wa_media.MediaError.Http { status: 429u16 }) is JobFault.Transient { error: _ }
+    assert media_fault(wa_media.MediaError.Http { status: 404u16 }) is JobFault.Permanent { error: _ }
+    assert media_fault(wa_media.MediaError.Expired { status: 410u16 }) is JobFault.Permanent { error: _ }
+    assert media_fault(wa_media.MediaError.MacMismatch) is JobFault.Permanent { error: _ }
+    assert media_fault(wa_media.MediaError.TooLarge { max: 1u64 }) is JobFault.Permanent { error: _ }
+}
+
+test "a history notification with an inline bundle queues a backfill job keyed by its digest" {
+    match history_job(jobs_tests_inline(24)) {
+        Result.Ok(spec) => {
+            assert spec.kind == wa_store.JobKind.History
+            assert spec.lane == wa_store.Lane.Backfill
+            assert spec.key.starts_with("history:")
+            match history_from_payload(spec.payload.view_of())? {
+                HistoryPayload.Inline { bytes } => assert bytes.len() == 24u64,
+                HistoryPayload.Remote { request: _ } => assert false,
+            }
+        },
+        Result.Err(_) => assert false,
+    }
+}
+
+test "a history notification with no payload is not queued" {
+    let empty: wa_events.HistoryNotification = jobs_tests_inline(0)
+    assert history_job(empty) is .Err(_)
+}
+
+test "a media job is keyed by its message, and its sort time comes from the message in the batch" {
+    let m: wa_events.MediaRequest = jobs_tests_media(wa_events.MediaKind.Image)
+    let spec: wa_store.JobSpec = media_job(m, wa_store.Lane.Live, 42i64)
+    assert spec.key == media_key("15550001111@s.whatsapp.net", "3EB0C0FFEE")
+    assert spec.lane == wa_store.Lane.Live
+    assert spec.sort_s == 42i64
+    let events: Vec<connector.Event> = [
+        connector.Event.Message(connector.Message {
+            id: "3EB0C0FFEE",
+            chat_id: "15550001111@s.whatsapp.net",
+            sender_id: "",
+            from_me: false,
+            timestamp_s: 1700000000i64,
+            kind: "image",
+            text: "",
+            target_id: "",
+            raw: [],
+        }),
+    ]
+    assert sort_of(events.view_of(), "15550001111@s.whatsapp.net", "3EB0C0FFEE", 0i64) == 1700000000i64
+    assert sort_of(events.view_of(), "15550001111@s.whatsapp.net", "missing", 7i64) == 7i64
+}
+
+/// `n` copies of `v`.
+priv fn jobs_tests_bytes(n: u64, v: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0u64..n {
+        out.push(v)
+    }
+    out
+}

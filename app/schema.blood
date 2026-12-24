@@ -84,10 +84,16 @@ priv fn key_schema(key: Key) -> str {
             field("uniqueItems", "true"),
             field("items", obj(rule_members(key.rule))),
         ],
+        .Integer { min, max } => [
+            field("type", q("integer")),
+            field("minimum", "${min}"),
+            field("maximum", "${max}"),
+        ],
     }
     members.push(field("description", q(description_of(key))))
     match key.fallback {
         .Text { value } => members.push(field("default", q(value))),
+        .Int { value } => members.push(field("default", "${value}")),
         .Empty => members.push(field("default", "[]")),
         _ => {},
     }

@@ -31,6 +31,8 @@ pub struct WhatsAppConfig {
     pub session: str,
     /// Directory for downloaded media. Never equal to, or inside, another connector's directory.
     pub media_dir: str,
+    /// Media downloads that run at once, from `whatsapp.MEDIA_WORKERS_MIN` to `MEDIA_WORKERS_MAX`.
+    pub media_workers: u64,
 }
 
 /// One connector instance, by kind. A new kind is a new `[[table]]` in `spec.sections`, a new variant
@@ -230,6 +232,15 @@ priv fn check_value(entries: Vec<toml.Entry>, label: str, key: Key) -> () fails 
                 check_rule(key.rule, text, item_path)?
             }
         },
+        .Integer { min, max } => {
+            let n: i64 = match value {
+                toml.Value.Int { v } => v,
+                _ => fail ConfigError { message: "${path} must be an integer" },
+            }
+            if n < min || n > max {
+                fail ConfigError { message: "${path} must be from ${min} to ${max}" }
+            }
+        },
     }
 }
 
@@ -258,6 +269,17 @@ priv fn str_value(entries: Vec<toml.Entry>, section: str, key: str) -> Option<st
         .Some(value) => match value {
             toml.Value.Str { v } => .Some(v),
             _ => fail ConfigError { message: "${section}.${key} must be a string" },
+        },
+    }
+}
+
+/// The integer under `key`, or `.None`. [[check_value]] has already refused a value that is not one.
+priv fn int_value(entries: Vec<toml.Entry>, section: str, key: str) -> Option<i64> fails { ConfigError } {
+    match find(entries, key) {
+        .None => .None,
+        .Some(value) => match value {
+            toml.Value.Int { v } => .Some(v),
+            _ => fail ConfigError { message: "${section}.${key} must be an integer" },
         },
     }
 }
@@ -348,12 +370,17 @@ priv fn parse_whatsapp(section: str, entries: Vec<toml.Entry>, dir: str) -> What
         .Some(v) => v,
         .None => default_media(database),
     }
+    let media_workers: u64 = match int_value(entries, section, "media_workers")? {
+        .Some(n) => n.to_u64(),
+        .None => whatsapp.MEDIA_WORKERS_DEFAULT,
+    }
     WhatsAppConfig {
         section: section.clone(),
         name,
         database: resolve(dir, database),
         session: resolve(dir, session),
         media_dir: resolve(dir, media_dir),
+        media_workers,
     }
 }
 

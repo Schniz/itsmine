@@ -162,8 +162,11 @@ See `itsmine.example.toml`. Every key is checked: an unknown key is an error, an
 | `database` | `[[whatsapp]]` | yes | archive file |
 | `session` | `[[whatsapp]]` | no | defaults to `database` with `.session.db` for `.db` |
 | `media_dir` | `[[whatsapp]]` | no | defaults to `database` with `.media` for `.db` |
+| `media_workers` | `[[whatsapp]]` | no (`4`) | whole number from 2 to 16 |
 
 `[mcp]` may be left out; the defaults apply. `token` and `token_env` were removed: an old config that still sets one is refused as an unknown key.
+
+The schema cannot tell a TOML float from an integer, so it accepts `media_workers = 4.0`. The parser refuses it.
 
 Rules across connectors (the schema cannot state these, so the parser checks them):
 

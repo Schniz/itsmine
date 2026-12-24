@@ -1,21 +1,22 @@
 /// The one place that calls `wa_inbound`, and the order in which an outcome is applied.
 ///
 /// `wa_inbound` never writes. The caller applies what it returns in this order, so a crash between two
-/// steps only makes the server send the message again: events, then state, then replies. Media and
-/// history come back for the caller to run once the state is stored.
+/// steps only makes the server send the message again: events, then state, then replies. The media and the
+/// history the outcome found are recorded as jobs in the same commit as the state, so they survive a
+/// restart. The workers run them after the socket has moved on.
 namespace whatsapp;
 
 /// What the link still has to do after an outcome is stored.
 pub struct Applied {
     /// Acks and receipts to send, in order.
     pub replies: Vec<wa_binary.Node>,
-    /// Media to download, decrypt and store.
-    pub media: Vec<wa_events.MediaRequest>,
-    /// History bundles to import.
-    pub history: Vec<wa_events.HistoryNotification>,
     /// The new credentials, when the outcome changed them. The link must replace its cached copy, or a
     /// later save writes a stale pre-key counter back.
     pub credentials: Option<wa_store.Credentials>,
+    /// How many jobs were recorded with the state. The link wakes the workers when this is not zero.
+    pub queued: u64,
+    /// Media or history that could not be queued, each with its reason. The message is still stored and acked.
+    pub skipped: Vec<str>,
 }
 
 /// Why an outcome was not stored. No reply is sent after either.
@@ -27,16 +28,36 @@ pub enum ApplyError {
     Store { what: str },
 }
 
-/// Turns one inbound `<message>` into an outcome. It reads the store and writes nothing.
-pub fn inbound_receive(node: wa_binary.Node, me: wa_inbound.Me, fresh: wa_inbound.Fresh) -> Result<wa_inbound.Outcome, wa_inbound.InboundError> needs { wa_store.Store } {
-    try wa_inbound.handle_message(node, me, fresh)
+/// Reads one inbound `<message>` into an outcome. The link calls it. A test replaces it with a scripted outcome.
+pub service Inbound {
+    /// Turns one `<message>` into an outcome. Writes nothing.
+    fn receive(node: wa_binary.Node, me: wa_inbound.Me, fresh: wa_inbound.Fresh) -> wa_inbound.Outcome fails { wa_inbound.InboundError }
 }
 
-/// Stores `outcome`: the events to the sink, then the state to the store. Returns what the link still
-/// has to send and run. Fails before anything is sent.
-pub fn inbound_apply(move outcome: wa_inbound.Outcome) -> Result<Applied, ApplyError> needs { connector.Sink, wa_store.Store } {
-    let events: Vec<connector.Event> = outcome.events.clone()
-    let changes: wa_store.Commit = outcome.changes.clone()
+/// `Inbound` through `wa_inbound.handle_message`, which reads the store.
+pub layer Inbound.Real: Inbound needs { wa_store.Store } {
+    fn receive(node: wa_binary.Node, me: wa_inbound.Me, fresh: wa_inbound.Fresh) -> wa_inbound.Outcome fails { wa_inbound.InboundError } {
+        wa_inbound.handle_message(node, me, fresh)?
+    }
+}
+
+/// Stores `outcome`: the events to the sink, then the state and the jobs to the store. Returns what the link
+/// still has to send. Fails before anything is sent. `now_s` is the wall clock in Unix seconds. A media job
+/// whose message carries no time sorts by it.
+pub fn inbound_apply(move outcome: wa_inbound.Outcome, now_s: i64) -> Result<Applied, ApplyError> needs { connector.Sink, wa_store.Store } {
+    let wa_inbound.Outcome { events, changes, replies, media, history } = outcome
+    let skipped: Vec<str> = []
+    for m in move media {
+        let sort: i64 = sort_of(events.view_of(), m.chat_id, m.message_id, now_s)
+        changes.jobs.push(media_job(m, wa_store.Lane.Live, sort))
+    }
+    for h in move history {
+        match history_job(move h) {
+            Result.Ok(spec) => changes.jobs.push(spec),
+            Result.Err(reason) => skipped.push(reason),
+        }
+    }
+    let queued: u64 = changes.jobs.len()
     if events.len() > 0 {
         let appended: Result<u64, connector.SinkError> = try connector.Sink.append(events.view_of())
         if appended is .Err(e) {
@@ -48,5 +69,5 @@ pub fn inbound_apply(move outcome: wa_inbound.Outcome) -> Result<Applied, ApplyE
     if committed is .Err(e) {
         return Result.Err(ApplyError.Store { what: "${e}" })
     }
-    Result.Ok(Applied { replies: outcome.replies.clone(), media: outcome.media.clone(), history: outcome.history.clone(), credentials: credentials })
+    Result.Ok(Applied { replies: replies, credentials: credentials, queued: queued, skipped: skipped })
 }

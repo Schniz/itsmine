@@ -82,3 +82,14 @@ test "a rule's schema members say what its check says: the minimum length is one
     assert Rule.pattern(Rule.Any) == ""
     assert Rule.pattern(Rule.NonEmpty) == ""
 }
+
+test "media_workers is an integer from 2 to 16 with default 4, from the whatsapp constants" {
+    let text: str = schema_text()?
+    assert text.contains("\"media_workers\": {\n")
+    assert text.contains("\"type\": \"integer\"")
+    assert text.contains("\"minimum\": 2")
+    assert text.contains("\"maximum\": 16")
+    assert text.contains("\"default\": 4")
+    assert whatsapp.MEDIA_WORKERS_MIN.to_i64() == 2
+    assert whatsapp.MEDIA_WORKERS_MAX.to_i64() == 16
+}

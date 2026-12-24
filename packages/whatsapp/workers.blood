@@ -1,0 +1,287 @@
+/// The workers that run the jobs the socket records. One history worker imports a bundle one batch at a time,
+/// in order, and commits each batch's state, media jobs and progress together. `media_workers` media workers
+/// download and decrypt media, live jobs first. A worker that finds nothing due waits on the wake channel, so a
+/// job the socket records starts at once. A wait ends after `IDLE_WAIT_NS` at the latest, so a missed wake
+/// costs a delay, never a job.
+///
+/// A worker never fails the connector. A step that fails is recorded on its job, as a retry or as final. A
+/// store failure is logged, and the worker waits, so its next claim tries again. A cancelled run stops every
+/// worker at its next claim, or at its next batch. A claim still held then is due again after the restart.
+namespace whatsapp;
+
+/// Tokens the wake channel holds at most. Each job the socket records sends this many, and a full channel drops
+/// the rest. So up to this many idle workers start at once, and the bound is the most workers there can be.
+pub const WAKE_TOKENS: u64 = 16
+
+/// Most media jobs of the backfill lane that may run at once. With three or more workers, two may run backfill,
+/// so at least one stays free for live media. With fewer, one may run backfill, and one stays free too.
+pub fn backfill_limit_for(workers: u64) -> u64 {
+    if workers >= 3u64 { 2u64 } else { 1u64 }
+}
+
+/// The wall clock, in ms since the Unix epoch. Job times use it, because a job must mean the same time after a
+/// restart.
+pub fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000i64
+}
+
+/// The monotonic clock, in ms. Media hosts expire on it, because the protocol reads its answers on it.
+fn mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / NS_PER_MS
+}
+
+/// Asks the idle workers to look for work. Each token wakes one waiting worker. A full channel already holds
+/// enough tokens, so the rest are dropped.
+pub fn wake_workers(wake: std.sync.Channel<u8>) -> () {
+    for _ in 0u64..WAKE_TOKENS {
+        let _ = wake.try_send(1u8)
+    }
+}
+
+/// Waits for a token, at most `IDLE_WAIT_NS`. Returns at once when the wake channel is closed.
+fn idle_wait(wake: std.sync.Channel<u8>) -> () {
+    let _ = wake.recv_timeout(IDLE_WAIT_NS)
+}
+
+/// Ends a claim with `outcome`. A claim that no longer holds its job changes nothing, and that is not an error.
+fn settle_job(name: str, job: wa_store.Job, move outcome: wa_store.Settle) -> () needs { wa_store.Store, std.sys.Stdio } {
+    let saved: Result<bool, wa_store.StoreError> = try wa_store.Store.settle(job.id, job.claim, move outcome)
+    if saved is .Err(e) {
+        std.sys.Stdio.eprintln("whatsapp ${name}: a job was not settled: ${e}")
+    }
+}
+
+/// The settle for a step that failed in a way another attempt may fix.
+fn retry_later(job: wa_store.Job, move error: str) -> wa_store.Settle needs { std.sys.Clock } {
+    settle_for(job.attempts, JobFault.Transient { error: error }, wall_ms())
+}
+
+/// Downloads `request` and decrypts it. A failure is classed for its job, so the job knows whether to retry.
+pub fn media_download(request: wa_events.MediaRequest, hosts: [str]) -> Result<Vec<u8>, JobFault> needs { http.Client } {
+    let kind: wa_media.MediaType = media_type_of(request.kind)
+    let found: wa_media.MediaRequest = if request.direct_path.len() > 0 {
+        wa_media.MediaRequest.from_path(request.direct_path, MEDIA_MAX_BYTES)
+    } else {
+        wa_media.MediaRequest.from_url(request.url, MEDIA_MAX_BYTES)
+    }
+    let blob: Result<Vec<u8>, wa_media.MediaError> = try wa_media.fetch(found, hosts)
+    let encrypted: Vec<u8> = match move blob {
+        Result.Ok(b) => b,
+        Result.Err(e) => return Result.Err(media_fault(e)),
+    }
+    let plain: Result<Vec<u8>, wa_media.MediaError> = try wa_media.decrypt(encrypted.view_of(), request.media_key.view_of(), kind, request.file_enc_sha256.view_of(), request.file_sha256.view_of())
+    match move plain {
+        Result.Ok(p) => Result.Ok(p),
+        Result.Err(e) => Result.Err(media_fault(e)),
+    }
+}
+
+/// Runs one claimed media job and settles it. The file goes to the sink as one media event, and the claim ends
+/// only after the sink took it, so a crash before that makes the job due again.
+fn media_job_run(name: str, job: wa_store.Job, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> () needs { wa_store.Store, connector.Sink, http.Client, std.sys.Clock, std.sys.Stdio } {
+    if job.attempts >= JOB_MAX_ATTEMPTS {
+        settle_job(name, job, wa_store.Settle.Failed { error: "gave up after ${job.attempts} attempts" })
+        return
+    }
+    let decoded: Result<wa_events.MediaRequest, CodecError> = try media_from_payload(job.payload.view_of())
+    let request: wa_events.MediaRequest = match move decoded {
+        Result.Ok(m) => m,
+        Result.Err(_) => {
+            settle_job(name, job, wa_store.Settle.Failed { error: "the job does not decode" })
+            return
+        },
+    }
+    let hosts: Vec<str> = media_cell_read(cell, mono_ms())
+    let fetched: Result<Vec<u8>, JobFault> = media_download(request.clone(), hosts.view_of())
+    let data: Vec<u8> = match move fetched {
+        Result.Ok(bytes) => bytes,
+        Result.Err(fault) => {
+            settle_job(name, job, settle_for(job.attempts, move fault, wall_ms()))
+            return
+        },
+    }
+    let media: connector.Media = connector.Media {
+        chat_id: request.chat_id.clone(),
+        message_id: request.message_id.clone(),
+        mime: request.mime.clone(),
+        file_name: request.file_name.clone(),
+        data: data,
+    }
+    let batch: Vec<connector.Event> = [connector.Event.Media(media)]
+    let sent: Result<u64, connector.SinkError> = try connector.Sink.append(batch.view_of())
+    match move sent {
+        Result.Ok(_) => settle_job(name, job, wa_store.Settle.Done),
+        Result.Err(_) => settle_job(name, job, retry_later(job, "the sink did not take the media")),
+    }
+}
+
+/// One media worker. Claims the next media job, live before backfill, and runs it, until the run is cancelled.
+/// It owns its share of the media cell and gives it back when it returns.
+pub fn media_worker(name: str, workers: u64, wake: std.sync.Channel<u8>, move cell: std.sync.Shared<std.sync.Mutex<MediaView>>, cancel: std.tasks.CancelToken) -> () needs { wa_store.Store, connector.Sink, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move cell)
+    loop {
+        if cancel.is_cancelled() {
+            return
+        }
+        let claimed: Result<Option<wa_store.Job>, wa_store.StoreError> = try wa_store.Store.claim(wa_store.ClaimRequest {
+            kind: wa_store.JobKind.Media,
+            now_ms: wall_ms(),
+            lease_ms: MEDIA_LEASE_MS,
+            backfill_limit: backfill_limit_for(workers),
+        })
+        match move claimed {
+            Result.Err(e) => {
+                std.sys.Stdio.eprintln("whatsapp ${name}: the media queue could not be read: ${e}")
+                idle_wait(wake)
+            },
+            Result.Ok(Option.None) => idle_wait(wake),
+            Result.Ok(Option.Some(job)) => media_job_run(name, job, cell),
+        }
+    }
+}
+
+/// Imports one claimed bundle, one batch at a time. A batch goes to the sink first, then its state, its media
+/// jobs and the progress go to the store in one commit. A bundle resumes after the batches it already committed.
+fn history_job_run(name: str, job: wa_store.Job, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>, cancel: std.tasks.CancelToken) -> () needs { wa_store.Store, connector.Sink, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if job.attempts >= JOB_MAX_ATTEMPTS {
+        settle_job(name, job, wa_store.Settle.Failed { error: "gave up after ${job.attempts} attempts" })
+        return
+    }
+    let decoded: Result<HistoryPayload, CodecError> = try history_from_payload(job.payload.view_of())
+    let source: HistoryPayload = match move decoded {
+        Result.Ok(p) => p,
+        Result.Err(_) => {
+            settle_job(name, job, wa_store.Settle.Failed { error: "the job does not decode" })
+            return
+        },
+    }
+    let stored: Result<Option<wa_store.Credentials>, wa_store.StoreError> = try wa_store.Store.credentials()
+    let me: str = match move stored {
+        Result.Ok(found) => match move found {
+            Option.Some(c) => c.own_jid.clone(),
+            Option.None => {
+                settle_job(name, job, retry_later(job, "the device has no keys yet"))
+                return
+            },
+        },
+        Result.Err(_) => {
+            settle_job(name, job, retry_later(job, "the device could not be read"))
+            return
+        },
+    }
+    let bundle: Result<Vec<u8>, JobFault> = match move source {
+        HistoryPayload.Inline { bytes } => Result.Ok(bytes),
+        HistoryPayload.Remote { request } => {
+            let hosts: Vec<str> = media_cell_read(cell, mono_ms())
+            media_download(request, hosts.view_of())
+        },
+    }
+    let data: Vec<u8> = match move bundle {
+        Result.Ok(b) => b,
+        Result.Err(fault) => {
+            settle_job(name, job, settle_for(job.attempts, move fault, wall_ms()))
+            return
+        },
+    }
+    let opened: Result<wa_events.History, wa_events.Fault> = try wa_events.History.open(data.view_of(), me, HISTORY_MAX_BYTES)
+    let h: wa_events.History = match move opened {
+        Result.Ok(x) => x,
+        Result.Err(_) => {
+            settle_job(name, job, wa_store.Settle.Failed { error: "the history bundle does not open" })
+            return
+        },
+    }
+    // The batches before the cursor were committed on an earlier run. Read past them without sending anything.
+    let passed: u64 = 0u64
+    while passed < job.cursor {
+        let skipped: wa_events.Output = wa_events.History.next(mut h, HISTORY_BATCH)
+        passed = passed + 1u64
+        if !skipped.more {
+            break
+        }
+    }
+    let committed: u64 = job.cursor
+    loop {
+        if cancel.is_cancelled() {
+            // The claim is left as it is. The next run requeues it, and resumes after the committed batches.
+            return
+        }
+        let out: wa_events.Output = wa_events.History.next(mut h, HISTORY_BATCH)
+        if out.events.len() > 0u64 {
+            let sent: Result<u64, connector.SinkError> = try connector.Sink.append(out.events.view_of())
+            if sent is .Err(_) {
+                settle_job(name, job, retry_later(job, "the sink did not take the history batch"))
+                return
+            }
+        }
+        let jobs: Vec<wa_store.JobSpec> = []
+        for m in out.media.clone() {
+            let sort: i64 = sort_of(out.events.view_of(), m.chat_id, m.message_id, 0i64)
+            jobs.push(media_job(m, wa_store.Lane.Backfill, sort))
+        }
+        let queued: u64 = jobs.len()
+        let keys: Vec<wa_store.AppStateKey> = []
+        for k in out.app_state_keys.clone() {
+            keys.push(wa_store.AppStateKey { key_id: k.key_id.clone(), data: k.key_data.clone() })
+        }
+        let progress: wa_store.JobProgress = wa_store.JobProgress {
+            id: job.id,
+            claim: job.claim,
+            cursor: committed + 1u64,
+            lease_until_ms: wall_ms() + HISTORY_LEASE_MS,
+        }
+        let saved: Result<(), wa_store.StoreError> = try wa_store.Store.commit(wa_store.Commit {
+            app_state_keys: keys,
+            jobs: jobs,
+            progress: Option.Some(progress),
+        })
+        match move saved {
+            Result.Ok(_) => (),
+            Result.Err(wa_store.StoreError.Invalid { what }) => {
+                // The claim is no longer this run's, so another run owns the bundle now. Nothing is changed here.
+                if what == "job is not claimed" {
+                    return
+                }
+                settle_job(name, job, wa_store.Settle.Failed { error: "the batch was refused: ${what}" })
+                return
+            },
+            Result.Err(_) => {
+                settle_job(name, job, retry_later(job, "the store did not take the batch"))
+                return
+            },
+        }
+        committed = committed + 1u64
+        if queued > 0u64 {
+            wake_workers(wake)
+        }
+        if !out.more {
+            settle_job(name, job, wa_store.Settle.Done)
+            return
+        }
+    }
+}
+
+/// The history worker. Claims the next bundle and imports it, until the run is cancelled. It owns its share of
+/// the media cell and gives it back when it returns.
+pub fn history_worker(name: str, wake: std.sync.Channel<u8>, move cell: std.sync.Shared<std.sync.Mutex<MediaView>>, cancel: std.tasks.CancelToken) -> () needs { wa_store.Store, connector.Sink, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move cell)
+    loop {
+        if cancel.is_cancelled() {
+            return
+        }
+        let claimed: Result<Option<wa_store.Job>, wa_store.StoreError> = try wa_store.Store.claim(wa_store.ClaimRequest {
+            kind: wa_store.JobKind.History,
+            now_ms: wall_ms(),
+            lease_ms: HISTORY_LEASE_MS,
+            backfill_limit: 0u64,
+        })
+        match move claimed {
+            Result.Err(e) => {
+                std.sys.Stdio.eprintln("whatsapp ${name}: the history queue could not be read: ${e}")
+                idle_wait(wake)
+            },
+            Result.Ok(Option.None) => idle_wait(wake),
+            Result.Ok(Option.Some(job)) => history_job_run(name, job, wake, cell, cancel),
+        }
+    }
+}
