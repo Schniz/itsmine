@@ -1,0 +1,381 @@
+/// The events of responses and updates that mtcute serialized (gen/scenarios.mjs).
+namespace tg_events;
+
+test "a page of a private chat" {
+    provide { std.sys.Host } {
+        let out = run("history")?
+        assert rows(out) == [
+            "2001 20 1000 me 1750000020 text [see you] ",
+            "2001 20:react:2001:👍 2001 - 0 reaction [👍] 20",
+            "2001 19 2001 - 1750000019 text [fixed typo] 12",
+            "2001 19:edit:1750000900:# 2001 - 1750000900 edit [fixed typo] 19",
+            "2001 18 2001 - 1750000018 text [quiet change] ",
+            "2001 17 2001 - 1750000017 text [passing it on] ",
+            "2001 16 2001 - 1750000016 image [one] ",
+            "2001 15 2001 - 1750000015 image [] ",
+            "2001 14 2001 - 1750000014 image [] ",
+            "2001 13 2001 - 1750000013 image [] ",
+            "2001 12 2001 - 1750000012 document [the map] ",
+            "2001 11 2001 - 1750000011 audio [] ",
+            "2001 10 2001 - 1750000010 sticker [] ",
+            "2001 9 2001 - 1750000009 video [] ",
+            "2001 8 2001 - 1750000008 poll [Where to?\\n- North\\n- South] ",
+            "2001 7 2001 - 1750000007 contact [Cy Card\\n+000555] ",
+            "2001 6 2001 - 1750000006 location [32.0853,34.7818] ",
+            "2001 5 2001 - 1750000005 location [Cafe\\n1 Main St\\n32.0853,34.7818] ",
+            "2001 4 2001 - 1750000004 other [🎲] ",
+            "2001 3 2001 - 1750000003 text [look https://example.org] ",
+            "2001 2 1000 me 1750000002 service [pin_message] 1",
+            "2001 1 2001 - 1750000001 text [hello] ",
+        ]
+        assert out.messages.len() == 21
+        assert out.messages[20] == MessageKey { chat_id: "2001", id: 21, date_s: 0 }
+        assert chats(out) == ["2001 [Ada Book] - 1750000020"]
+        // The contact's name is the address book one; the others chose theirs.
+        assert contacts(out) == [
+            "1000 name=[] push=[Sam Self]",
+            "2001 name=[Ada Book] push=[]",
+            "2002 name=[] push=[Bo]",
+            "2003 name=[] push=[Mina]",
+        ]
+        assert !out.more
+        assert out.faults == []
+    }
+}
+
+test "media descriptors" {
+    provide { std.sys.Host } {
+        let out = run("history")?
+        let lines: Vec<str> = []
+        for m in out.media {
+            let once: str = if m.view_once { "once" } else { "-" }
+            lines.push("${m.message_id} ${m.msg_id} ${m.kind} ${m.mime} [${m.file_name}] ${m.size} dc${m.dc_id} ${m.file_id} ${once} ${m.grouped_id}")
+        }
+        // 13 is a view-once photo that the server no longer gives.
+        assert lines == [
+            "16 16 image image/jpeg [] 120000 dc2 700 - 9000",
+            "15 15 image image/jpeg [] 120000 dc2 701 - 9000",
+            "14 14 image image/jpeg [] 120000 dc2 702 once 0",
+            "12 12 document application/pdf [map.pdf] 5000000000 dc4 800 - 0",
+            "11 11 audio audio/ogg [] 4000 dc4 801 - 0",
+            "10 10 sticker image/webp [] 2000 dc4 802 - 0",
+            "9 9 video video/mp4 [round.mp4] 90000 dc4 803 - 0",
+        ]
+        assert out.media[0].location == tg_tl.FileLocation.Photo {
+            id: 700,
+            access_hash: 701,
+            file_reference: b"\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11".to_vec(),
+            thumb_size: "y",
+        }
+        assert out.media[3].location == tg_tl.FileLocation.Document {
+            id: 800,
+            access_hash: 801,
+            file_reference: b"\x14\x15\x16\x17\x18\x19\x1a\x1b".to_vec(),
+            thumb_size: "",
+        }
+    }
+}
+
+test "raw decodes again with its layer" {
+    provide { std.sys.Host } {
+        let out = run("history")?
+        let .Some(m) = find(out, "2001", "17") else { assert false
+            return }
+        let .Some(raw) = unpack_raw(m.raw.view_of()) else { assert false
+            return }
+        assert raw.layer == tg_tl.LAYER
+        let Raw { data, .. } = move raw
+        let d = tg_tl.decode(move data)?
+        assert d.id(d.root()) == tg_tl.ctor.MESSAGE
+        assert d.str(d.root(), tg_tl.field.MESSAGE) == "passing it on"
+        assert d.get(d.root(), tg_tl.field.FWD_FROM).is_some()
+    }
+}
+
+test "a redelivery gives the same ids" {
+    provide { std.sys.Host } {
+        let first = run("history")?
+        let again = run("history")?
+        let a: Vec<str> = []
+        for e in first.events {
+            if e is .Message(m) { a.push(m.id.clone()) }
+        }
+        let b: Vec<str> = []
+        for e in again.events {
+            if e is .Message(m) { b.push(m.id.clone()) }
+        }
+        assert a == b
+    }
+}
+
+test "the chat list" {
+    provide { std.sys.Host } {
+        let out = run("dialogs")?
+        assert out.dialogs == [
+            Dialog { chat_id: "1000", top_message: 3, top_date_s: 1750000003, pts: .None, folder_id: 0 },
+            Dialog { chat_id: "-3001", top_message: 4, top_date_s: 1750000004, pts: .None, folder_id: 0 },
+            Dialog { chat_id: "-1000000004002", top_message: 5, top_date_s: 1750000005, pts: .Some(77), folder_id: 1 },
+        ]
+        assert chats(out) == [
+            "1000 [Saved Messages] - 1750000003",
+            "-3001 [Hiking] group 1750000004",
+            "-1000000004002 [Builders] group 1750000005",
+        ]
+        assert rows(out) == [
+            "1000 3 1000 me 1750000003 text [note to self] ",
+            "-3001 4 2003 - 1750000004 text [who is in] ",
+            "-1000000004002 5 2002 - 1750000005 service [chat_edit_title: Builders] ",
+        ]
+        assert out.more
+        assert out.faults == []
+    }
+}
+
+test "peers carry what a request needs" {
+    provide { std.sys.Host } {
+        let out = run("dialogs")?
+        let lines: Vec<str> = []
+        for p in out.peers {
+            let hash = p.access_hash ?? -1
+            lines.push("${p.chat_id} ${p.kind} ${p.id} ${hash} min=${p.min} group=${p.is_group} self=${p.is_self} contact=${p.is_contact} [${p.name}] [${p.username}]")
+        }
+        assert lines == [
+            "1000 PeerKind.User 1000 7000 min=false group=false self=true contact=false [Sam Self] [sam_self]",
+            "2001 PeerKind.User 2001 14007 min=false group=false self=false contact=true [Ada Book] []",
+            "2002 PeerKind.User 2002 14014 min=false group=false self=false contact=false [Bo] [bo_b]",
+            "2003 PeerKind.User 2003 14021 min=true group=false self=false contact=false [Mina] []",
+            "-3001 PeerKind.Group 3001 -1 min=false group=true self=false contact=false [Hiking] []",
+            "-1000000004001 PeerKind.Channel 4001 91 min=false group=false self=false contact=false [Daily News] [daily_news]",
+            "-1000000004002 PeerKind.Channel 4002 92 min=false group=true self=false contact=false [Builders] []",
+        ]
+    }
+}
+
+test "live updates" {
+    provide { std.sys.Host } {
+        let out = run("updates")?
+        assert rows(out) == [
+            "-1000000004002 30 2002 - 1750000030 text [new here] 29",
+            "-1000000004002 31 2002 - 1750000031 text [in a topic] ",
+            "-1000000004002 30 2002 - 1750000030 image [new here!] ",
+            "-1000000004002 30:edit:1750000950:# 2002 - 1750000950 edit [new here!] 30",
+            "-1000000004002 28:del  - 1750001000 revoke [] 28",
+            "-1000000004002 29:del  - 1750001000 revoke [] 29",
+            "-3001 40 2001 - 1750000040 text [trail at 9] ",
+            "-1000000004002 30:react:1000:🔥 1000 me 1750000500 reaction [🔥] 30",
+            "-1000000004002 30:react:2002:🔥 2002 - 1750000500 reaction [🔥] 30",
+            "-1000000004002 30:react:2001:custom:42 2001 - 1750000500 reaction [custom:42] 30",
+        ]
+        // The edit brought a photo: it belongs to the edit row.
+        assert out.media.len() == 1
+        assert out.media[0].message_id.starts_with("30:edit:1750000950:")
+        assert out.media[0].msg_id == 30
+        assert out.deletions.len() == 2
+        assert line_of_event(out.deletions[0].event("2001")) == "2001 4:del  - 1750001000 revoke [] 4"
+        assert out.pts == [
+            Pts { chat_id: "-1000000004002", pts: 101, count: 1 },
+            Pts { chat_id: "-1000000004002", pts: 102, count: 1 },
+            Pts { chat_id: "-1000000004002", pts: 103, count: 1 },
+            Pts { chat_id: "-1000000004002", pts: 105, count: 2 },
+            Pts { chat_id: "", pts: 900, count: 2 },
+            Pts { chat_id: "", pts: 901, count: 1 },
+            Pts { chat_id: "", pts: 902, count: 1 },
+        ]
+        assert out.gaps == [Gap.Channel { chat_id: "-1000000004001", pts: .Some(12) }]
+        assert out.sequence == .Some(Sequence { date_s: 1750001000, seq_start: 5, seq: 5 })
+        assert contacts(out).contains("2002 name=[] push=[Bo Renamed]")
+        assert chats(out) == [
+            "-1000000004002 [Builders] group 1750000031",
+            "-3001 [Hiking] group 1750000040",
+        ]
+        assert out.faults == []
+    }
+}
+
+priv fn line_of_event(e: connector.Event) -> str {
+    match e {
+        .Message(m) => line_of(m),
+        _ => "",
+    }
+}
+
+test "what cannot be told is not guessed" {
+    provide { std.sys.Host } {
+        let out = run("unmarked")?
+        // No reaction row: a `min` list does not say whose it is.
+        assert rows(out) == []
+        // No position: a channel's must not move the common one.
+        assert out.pts == []
+        assert out.faults == [Fault.BadPeer]
+    }
+}
+
+test "short messages" {
+    provide { std.sys.Host } {
+        let private_chat = run("short_message")?
+        assert rows(private_chat) == ["2002 50 1000 me 1750000050 text [short one] "]
+        assert chats(private_chat) == ["2002 [] - 1750000050"]
+        assert private_chat.pts == [Pts { chat_id: "", pts: 903, count: 1 }]
+        let group = run("short_chat")?
+        assert rows(group) == ["-3001 51 2001 - 1750000051 text [short two] 40"]
+        assert chats(group) == ["-3001 [] group 1750000051"]
+    }
+}
+
+test "differences and state" {
+    provide { std.sys.Host } {
+        let state = run("state")?
+        assert state.state == .Some(State { pts: 904, qts: 0, date_s: 1750002000, seq: 6 })
+
+        let slice = run("difference")?
+        assert rows(slice) == [
+            "2001 52 2001 - 1750000052 text [while away] ",
+            "2001 1 2001 - 1750000001 text [hello there] ",
+            "2001 1:edit:1750000960:# 2001 - 1750000960 edit [hello there] 1",
+        ]
+        assert slice.more
+        assert slice.state == .Some(State { pts: 904, qts: 0, date_s: 1750002000, seq: 6 })
+
+        assert run("difference_empty")?.sequence == .Some(Sequence { date_s: 1750000000, seq_start: 9, seq: 9 })
+        assert run("difference_too_long")?.gaps == [Gap.Difference { pts: 5000 }]
+        assert run("updates_too_long")?.gaps == [Gap.Common]
+
+        let short = run("update_short")?
+        assert short.deletions.len() == 1
+        assert short.deletions[0].date_s == 1750003000
+    }
+}
+
+test "channel differences" {
+    provide { std.sys.Host } {
+        let difference = run("channel_difference")?
+        assert rows(difference) == [
+            "-1000000004002 32 2002 - 1750000032 text [caught up] ",
+            "-1000000004002 31:del  - 0 revoke [] 31",
+        ]
+        assert difference.channel_pts == .Some(110)
+        assert !difference.more
+
+        let empty = run("channel_difference_empty")?
+        assert empty.channel_pts == .Some(110)
+        assert empty.more
+
+        let too_long = run("channel_too_long")?
+        assert rows(too_long) == ["-1000000004002 90 2002 - 1750000090 text [latest] "]
+        assert too_long.channel_pts == .Some(500)
+        assert too_long.dialogs == [Dialog { chat_id: "-1000000004002", top_message: 90, top_date_s: 1750000090, pts: .Some(500), folder_id: 0 }]
+
+        let page = run("channel_messages")?
+        assert page.more
+        assert page.messages == [MessageKey { chat_id: "-1000000004002", id: 33, date_s: 1750000033 }]
+    }
+}
+
+test "contacts, users and the login" {
+    provide { std.sys.Host } {
+        for name in ["contacts", "users"] {
+            let out = run(name)?
+            assert out.peers.len() == 4
+            assert contacts(out).len() == 4
+            assert chats(out) == []
+        }
+        let login = run("authorization")?
+        assert login.peers.len() == 1
+        assert login.peers[0].is_self
+    }
+}
+
+test "one id in three kinds of chat gives three chats" {
+    provide { std.sys.Host } {
+        let out = run("collide")?
+        assert rows(out) == [
+            "5 1 5 - 1750000001 text [user five] ",
+            "-5 1 5 - 1750000001 text [group five] ",
+            "-1000000000005 1 -1000000000005 - 1750000001 text [channel five] ",
+        ]
+        assert out.faults == [Fault.BadPeer, Fault.BadPeer]
+    }
+}
+
+test "a value without messages is a fault" {
+    provide { std.sys.Host } {
+        let out = run("unrelated")?
+        assert out.events.len() == 0
+        assert out.faults == [Fault.Unsupported { id: tg_tl.ctor.UPLOAD_FILE }]
+    }
+}
+
+test "chat ids take apart and do not overlap" {
+    assert parse_chat_id("5") == .Some(ChatRef.User(5))
+    assert parse_chat_id("-5") == .Some(ChatRef.Group(5))
+    assert parse_chat_id("-1000000000005") == .Some(ChatRef.Channel(5))
+    assert parse_chat_id("-999999999999") == .Some(ChatRef.Group(999999999999))
+    for bad in ["0", "", "x", "-1000000000000", "-2000000000000", "1099511627776", "-9223372036854775808"] {
+        assert parse_chat_id(bad).is_none()
+    }
+    assert user_chat_id(0).is_none()
+    assert group_chat_id(1000000000000).is_none()
+    assert channel_chat_id(997852516352).is_none()
+    assert channel_chat_id(1002147483649) == .Some("-2002147483649")
+    assert user_chat_id(9223372036854775807).is_none()
+    assert channel_chat_id(-9223372036854775808).is_none()
+}
+
+test "names are chosen with care" {
+    let base = Peer {
+        chat_id: "5",
+        kind: .User,
+        id: 5,
+        access_hash: .None,
+        min: false,
+        name: "",
+        username: "handle",
+        is_group: false,
+        is_self: false,
+        is_contact: false,
+        left: false,
+        migrated_to: "",
+    }
+    // No name: the username stands in, but not for a reduced description, which may lack the name.
+    assert contact_of(base, false) is .Some(c) && c.push_name == "@handle" && c.name == ""
+    let reduced = base.clone()
+    reduced.min = true
+    assert contact_of(reduced, true).is_none()
+    // A reduced description never gives an address book name.
+    reduced.name = "Public"
+    reduced.is_contact = true
+    assert contact_of(reduced, true) is .Some(c) && c.name == "" && c.push_name == "Public"
+}
+
+test "random and mutated responses never trap" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/telegram/events/scenarios.tsv")?
+        let seed: u64 = 7
+        for line in text.trim().lines() {
+            let parts = line.split("\t")
+            let data = std.enc.hex_decode_vec(parts[1])?
+            for _round in 0..400 {
+                let bad = data.clone()
+                for _change in 0..3 {
+                    seed = step(seed)
+                    let at = seed % bad.len()
+                    seed = step(seed)
+                    // Small values keep many mutants decodable, so that the walk meets them.
+                    bad[at] = if seed % 3 == 0 { ((seed >> 32) & 255).to_u8() } else { bad[at] ^ 1 }
+                }
+                let decoded = try tg_tl.decode(move bad)
+                match decoded {
+                    .Ok(d) => {
+                        let _ = collect(Context { self_id: SELF }, d)
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn step(x: u64) -> u64 {
+    x * 6364136223846793005 + 1442695040888963407
+}

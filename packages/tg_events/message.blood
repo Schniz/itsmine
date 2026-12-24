@@ -1,0 +1,267 @@
+/// Messages, edits, deletions and reactions as rows.
+namespace tg_events;
+
+/// How the server delivered a message.
+@derive(Copy, Eq, Show)
+priv enum Origin {
+    New
+    Edit
+}
+
+/// The TL bytes of a value with the layer that reads them.
+pub struct Raw {
+    pub layer: i32,
+    pub data: Vec<u8>,
+}
+
+/// The `raw` column of a row: the layer (4 bytes, little endian) and then the TL value, which
+/// `tg_tl.decode` of that layer reads.
+pub fn pack_raw(value: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 4)
+    out.push_u32_le(tg_tl.LAYER.cast_unsigned())
+    out.push_bytes(value)
+    out.into_vec()
+}
+
+/// Takes a `raw` column apart. None when it is too short.
+pub fn unpack_raw(raw: [u8]) -> Option<Raw> {
+    if raw.len() < 4 { return .None }
+    let layer: u32 = raw[0].to_u32() | (raw[1].to_u32() << 8) | (raw[2].to_u32() << 16) | (raw[3].to_u32() << 24)
+    let data: Vec<u8> = Vec.with_capacity(raw.len() - 4)
+    for i in 4..raw.len() { data.push(raw[i]) }
+    .Some(Raw { layer: layer.cast_signed(), data: data })
+}
+
+priv fn deletion_event(chat_id: str, message_id: i32, date_s: i64, move raw: Vec<u8>) -> connector.Event {
+    connector.Event.Message(connector.Message {
+        id: "$message_id:del",
+        chat_id: chat_id.clone(),
+        sender_id: "",
+        from_me: false,
+        timestamp_s: date_s,
+        kind: "revoke",
+        text: "",
+        target_id: "$message_id",
+        raw: raw,
+    })
+}
+
+/// The row of a deleted message, once the client knows its chat.
+pub fn Deletion.event(del: Deletion, chat_id: str) -> connector.Event {
+    deletion_event(chat_id, del.message_id, del.date_s, del.raw.clone())
+}
+
+/// What the header of a row needs.
+priv struct Row {
+    chat: str,
+    sender: str,
+    from_me: bool,
+    id: i32,
+    date_s: i64,
+    /// The id of the message that this one answers. Empty when there is none.
+    reply: str,
+}
+
+priv fn reply_target(d: tg_tl.Doc, m: tg_tl.Ref, chat: str) -> str {
+    let .Some(header) = d.get(m, tg_tl.field.REPLY_TO) else { return "" }
+    if d.id(header) != tg_tl.ctor.MESSAGE_REPLY_HEADER || !d.has(header, tg_tl.field.REPLY_TO_MSG_ID) { return "" }
+    // In a forum, every message of a topic "replies" to the topic itself.
+    if d.has(header, tg_tl.field.FORUM_TOPIC) && !d.has(header, tg_tl.field.REPLY_TO_TOP_ID) { return "" }
+    // A reply to a message of another chat: its id means nothing in this one.
+    if d.has(header, tg_tl.field.REPLY_TO_PEER_ID) && peer_field(d, header, tg_tl.field.REPLY_TO_PEER_ID) != chat {
+        return ""
+    }
+    let id = d.int(header, tg_tl.field.REPLY_TO_MSG_ID)
+    "$id"
+}
+
+/// The sender when a message names none: the chat itself, or the account for its own messages in a
+/// private chat.
+priv fn default_sender(ctx: Context, chat: str, out: bool) -> str {
+    match parse_chat_id(chat) {
+        .Some(.User(_)) => if out { user_chat_id(ctx.self_id) ?? chat.clone() } else { chat.clone() },
+        _ => chat.clone(),
+    }
+}
+
+/// A `Message` value.
+priv fn message(ctx: Context, d: tg_tl.Doc, m: tg_tl.Ref, origin: Origin, mut w: Walk) {
+    let ctor = d.id(m)
+    let id = d.int(m, tg_tl.field.ID)
+    let chat = peer_field(d, m, tg_tl.field.PEER_ID)
+    let date = d.int(m, tg_tl.field.DATE).to_i64()
+    if ctor == tg_tl.ctor.MESSAGE_EMPTY {
+        w.out.messages.push(MessageKey { chat_id: chat, id: id, date_s: 0 })
+        return
+    }
+    if chat == "" || id <= 0 {
+        w.out.faults.push(Fault.BadPeer)
+        return
+    }
+    let out = d.has(m, tg_tl.field.OUT)
+    let sender = peer_field(d, m, tg_tl.field.FROM_ID)
+    if sender == "" { sender = default_sender(ctx, chat, out) }
+    let from_me = out || sender == "${ctx.self_id}"
+    w.out.messages.push(MessageKey { chat_id: chat.clone(), id: id, date_s: date })
+    touch(mut w, chat, date)
+    let _ = w.senders.insert(sender.clone())
+    let row = Row { chat: chat, sender: sender, from_me: from_me, id: id, date_s: date, reply: reply_target(d, m, chat) }
+
+    let service = ctor == tg_tl.ctor.MESSAGE_SERVICE
+    let content = if service { service_content(d, m) } else { content_of(d, m) }
+
+    let edit_date = d.int(m, tg_tl.field.EDIT_DATE)
+    // `edit_hide` marks changes that clients do not show as edits, such as reactions. A live
+    // location has nothing but those.
+    let edited = edit_date != 0 && (!d.has(m, tg_tl.field.EDIT_HIDE) || content.kind == "live_location")
+
+    w.out.events.push(connector.Event.Message(connector.Message {
+        id: "$id",
+        chat_id: row.chat.clone(),
+        sender_id: row.sender.clone(),
+        from_me: from_me,
+        timestamp_s: date,
+        kind: content.kind.clone(),
+        text: content.text.clone(),
+        target_id: row.reply.clone(),
+        raw: pack_raw(d.raw(m)),
+    }))
+
+    let media_id: str = "$id"
+    if edited {
+        let hash = content_hash(d, m)
+        let edit_id: str = "$id:edit:$edit_date:$hash"
+        w.out.events.push(connector.Event.Message(connector.Message {
+            id: edit_id.clone(),
+            chat_id: row.chat.clone(),
+            sender_id: row.sender.clone(),
+            from_me: from_me,
+            timestamp_s: edit_date.to_i64(),
+            kind: "edit",
+            text: content.text.clone(),
+            target_id: "$id",
+            raw: pack_raw(d.raw(m)),
+        }))
+        // A live edit can bring a new file. It belongs to the edit and leaves the first one.
+        if origin == .Edit { media_id = edit_id }
+    }
+    if !service {
+        media_of(d, m, row.chat, media_id, id, content.kind, mut w)
+    }
+    if d.get(m, tg_tl.field.REACTIONS) is .Some(list) {
+        reactions(ctx, d, list, row.chat, id, mut w)
+    }
+}
+
+/// `updateShortMessage` and `updateShortChatMessage`: a text message without the objects around it.
+priv fn short_message(ctx: Context, d: tg_tl.Doc, r: tg_tl.Ref, mut w: Walk) {
+    let group = d.id(r) == tg_tl.ctor.UPDATE_SHORT_CHAT_MESSAGE
+    let chat: Option<str> = if group {
+        group_chat_id(d.long(r, tg_tl.field.CHAT_ID))
+    } else {
+        user_chat_id(d.long(r, tg_tl.field.USER_ID))
+    }
+    let .Some(chat_id) = chat else {
+        w.out.faults.push(Fault.BadPeer)
+        return
+    }
+    let id = d.int(r, tg_tl.field.ID)
+    let date = d.int(r, tg_tl.field.DATE).to_i64()
+    let out = d.has(r, tg_tl.field.OUT)
+    let sender: str = if group {
+        user_chat_id(d.long(r, tg_tl.field.FROM_ID)) ?? ""
+    } else {
+        default_sender(ctx, chat_id, out)
+    }
+    if sender == "" || id <= 0 {
+        w.out.faults.push(Fault.BadPeer)
+        return
+    }
+    let from_me = out || sender == "${ctx.self_id}"
+    w.out.messages.push(MessageKey { chat_id: chat_id.clone(), id: id, date_s: date })
+    touch(mut w, chat_id, date)
+    let _ = w.senders.insert(sender.clone())
+    w.out.events.push(connector.Event.Message(connector.Message {
+        id: "$id",
+        chat_id: chat_id.clone(),
+        sender_id: sender,
+        from_me: from_me,
+        timestamp_s: date,
+        kind: "text",
+        text: d.str(r, tg_tl.field.MESSAGE),
+        target_id: reply_target(d, r, chat_id),
+        raw: pack_raw(d.raw(r)),
+    }))
+    w.out.pts.push(Pts { chat_id: "", pts: d.int(r, tg_tl.field.PTS), count: d.int(r, tg_tl.field.PTS_COUNT) })
+}
+
+/// The key and the text of a `Reaction`. None for `reactionEmpty`.
+priv struct Emoji {
+    key: str,
+    text: str,
+}
+
+priv fn emoji_of(d: tg_tl.Doc, r: tg_tl.Ref) -> Option<Emoji> {
+    let .Some(reaction) = d.get(r, tg_tl.field.REACTION) else { return .None }
+    let ctor = d.id(reaction)
+    match ctor {
+        tg_tl.ctor.REACTION_EMOJI => {
+            let e = d.str(reaction, tg_tl.field.EMOTICON)
+            .Some(Emoji { key: e.clone(), text: e })
+        },
+        tg_tl.ctor.REACTION_CUSTOM_EMOJI => {
+            let doc = d.long(reaction, tg_tl.field.DOCUMENT_ID)
+            .Some(Emoji { key: "custom:$doc", text: "custom:$doc" })
+        },
+        tg_tl.ctor.REACTION_PAID => .Some(Emoji { key: "paid", text: "⭐" }),
+        _ => .None,
+    }
+}
+
+/// One reaction row. The id has no date, so that the same reaction of the same sender is one row.
+priv fn reaction_row(chat: str, message_id: i32, sender: str, from_me: bool, date_s: i64, e: Emoji, move raw: Vec<u8>, mut w: Walk) {
+    let id: str = "$message_id:react:$sender:${e.key}"
+    if !w.reactions.insert("$chat/$id") { return }
+    let _ = w.senders.insert(sender.clone())
+    w.out.events.push(connector.Event.Message(connector.Message {
+        id: id,
+        chat_id: chat.clone(),
+        sender_id: sender.clone(),
+        from_me: from_me,
+        timestamp_s: date_s,
+        kind: "reaction",
+        text: e.text.clone(),
+        target_id: "$message_id",
+        raw: raw,
+    }))
+}
+
+/// A `MessageReactions` value. The server sends a snapshot: a removed reaction is not in it, and
+/// only the client's state could tell.
+priv fn reactions(ctx: Context, d: tg_tl.Doc, list: tg_tl.Ref, chat: str, message_id: i32, mut w: Walk) {
+    let me = user_chat_id(ctx.self_id) ?? ""
+    let recent = d.items(list, tg_tl.field.RECENT_REACTIONS)
+    for r in recent {
+        let sender = peer_field(d, r, tg_tl.field.PEER_ID)
+        if sender == "" { continue }
+        if emoji_of(d, r) is .Some(e) {
+            let mine = d.has(r, tg_tl.field.MY) || sender == me
+            reaction_row(chat, message_id, sender, mine, d.int(r, tg_tl.field.DATE).to_i64(), e, pack_raw(d.raw(r)), mut w)
+        }
+    }
+    // Without the list of senders: the account's own reaction is marked, and in a private chat
+    // every other one is the peer's. A `min` snapshot lacks the mark, so it says nothing of who.
+    let private_chat = parse_chat_id(chat) is .Some(.User(_)) && !d.has(list, tg_tl.field.MIN)
+    for r in d.items(list, tg_tl.field.RESULTS) {
+        let mine = d.has(r, tg_tl.field.CHOSEN_ORDER)
+        if emoji_of(d, r) is .Some(e) {
+            if mine && me != "" {
+                reaction_row(chat, message_id, me, true, 0, e, pack_raw(d.raw(r)), mut w)
+            }
+            let others = d.int(r, tg_tl.field.COUNT) - (if mine { 1 } else { 0 })
+            if private_chat && recent.len() == 0 && others > 0 && chat != me {
+                reaction_row(chat, message_id, chat, false, 0, e, pack_raw(d.raw(r)), mut w)
+            }
+        }
+    }
+}

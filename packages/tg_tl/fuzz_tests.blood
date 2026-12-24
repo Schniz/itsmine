@@ -2,6 +2,7 @@
 /// typed error, and never with a trap.
 namespace tg_tl;
 
+@derive(Copy)
 priv struct Rng {
     state: u64,
 }

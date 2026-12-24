@@ -1,0 +1,203 @@
+/// The kind and text of a message. The kinds are the ones of the WhatsApp connector, and "service"
+/// for what Telegram writes into a chat itself.
+namespace tg_events;
+
+priv struct Content {
+    kind: str,
+    text: str,
+}
+
+/// `head`, then `tail` on a line of its own. An empty part adds no line.
+priv fn lines(move head: str, tail: str) -> str {
+    if head == "" { return tail.clone() }
+    if tail == "" { return head }
+    "$head\n$tail"
+}
+
+/// The `text` of a `TextWithEntities` field.
+priv fn rich_text(d: tg_tl.Doc, r: tg_tl.Ref, name: u16) -> str {
+    match d.get(r, name) {
+        .Some(v) => d.str(v, tg_tl.field.TEXT),
+        .None => "",
+    }
+}
+
+/// The question and then one "- answer" line for each answer.
+priv fn poll_text(d: tg_tl.Doc, media: tg_tl.Ref) -> str {
+    let .Some(poll) = d.get(media, tg_tl.field.POLL) else { return "" }
+    let out = rich_text(d, poll, tg_tl.field.QUESTION)
+    for answer in d.items(poll, tg_tl.field.ANSWERS) {
+        let text = rich_text(d, answer, tg_tl.field.TEXT)
+        out = lines(move out, "- $text")
+    }
+    out
+}
+
+priv fn todo_text(d: tg_tl.Doc, media: tg_tl.Ref) -> str {
+    let .Some(todo) = d.get(media, tg_tl.field.TODO) else { return "" }
+    let out = rich_text(d, todo, tg_tl.field.TITLE)
+    for item in d.items(todo, tg_tl.field.LIST) {
+        let text = rich_text(d, item, tg_tl.field.TITLE)
+        out = lines(move out, "- $text")
+    }
+    out
+}
+
+/// "latitude,longitude". Empty when the point is unknown.
+priv fn coordinates(d: tg_tl.Doc, media: tg_tl.Ref) -> str {
+    let .Some(geo) = d.get(media, tg_tl.field.GEO) else { return "" }
+    if d.id(geo) != tg_tl.ctor.GEO_POINT { return "" }
+    let out: str = ""
+    std.text.push_f64_shortest(mut out, d.double(geo, tg_tl.field.LAT))
+    out.push(",")
+    std.text.push_f64_shortest(mut out, d.double(geo, tg_tl.field.LONG))
+    out
+}
+
+/// The kind of a `document`, from its attributes.
+priv fn document_kind(d: tg_tl.Doc, document: tg_tl.Ref) -> str {
+    let video = false
+    let audio = false
+    for a in d.items(document, tg_tl.field.ATTRIBUTES) {
+        let ctor = d.id(a)
+        match ctor {
+            tg_tl.ctor.DOCUMENT_ATTRIBUTE_STICKER => return "sticker",
+            tg_tl.ctor.DOCUMENT_ATTRIBUTE_VIDEO | tg_tl.ctor.DOCUMENT_ATTRIBUTE_ANIMATED => video = true,
+            tg_tl.ctor.DOCUMENT_ATTRIBUTE_AUDIO => audio = true,
+            _ => {},
+        }
+    }
+    if video { "video" } else if audio { "audio" } else { "document" }
+}
+
+/// A `message`: its media decides the kind, and its text is the caption.
+priv fn content_of(d: tg_tl.Doc, m: tg_tl.Ref) -> Content {
+    let caption = d.str(m, tg_tl.field.MESSAGE)
+    let .Some(media) = d.get(m, tg_tl.field.MEDIA) else {
+        let kind: str = if caption == "" { "other" } else { "text" }
+        return Content { kind: kind, text: caption }
+    }
+    let ctor = d.id(media)
+    let kind: str = "other"
+    let extra: str = ""
+    match ctor {
+        tg_tl.ctor.MESSAGE_MEDIA_EMPTY | tg_tl.ctor.MESSAGE_MEDIA_WEB_PAGE => kind = "text",
+        tg_tl.ctor.MESSAGE_MEDIA_PHOTO => kind = "image",
+        tg_tl.ctor.MESSAGE_MEDIA_DOCUMENT => {
+            if d.get(media, tg_tl.field.DOCUMENT) is .Some(doc) && d.id(doc) == tg_tl.ctor.DOCUMENT {
+                kind = document_kind(d, doc)
+            } else if d.has(media, tg_tl.field.VOICE) {
+                // The file is gone (it had a timer), the flags remain.
+                kind = "audio"
+            } else if d.has(media, tg_tl.field.VIDEO) || d.has(media, tg_tl.field.ROUND) {
+                kind = "video"
+            } else {
+                kind = "document"
+            }
+        },
+        tg_tl.ctor.MESSAGE_MEDIA_GEO => {
+            kind = "location"
+            extra = coordinates(d, media)
+        },
+        tg_tl.ctor.MESSAGE_MEDIA_GEO_LIVE => {
+            kind = "live_location"
+            extra = coordinates(d, media)
+        },
+        tg_tl.ctor.MESSAGE_MEDIA_VENUE => {
+            kind = "location"
+            extra = lines(lines(d.str(media, tg_tl.field.TITLE), d.str(media, tg_tl.field.ADDRESS)), coordinates(d, media))
+        },
+        tg_tl.ctor.MESSAGE_MEDIA_CONTACT => {
+            kind = "contact"
+            let name = full_name(d.str(media, tg_tl.field.FIRST_NAME), d.str(media, tg_tl.field.LAST_NAME))
+            extra = lines(move name, d.str(media, tg_tl.field.PHONE_NUMBER))
+        },
+        tg_tl.ctor.MESSAGE_MEDIA_POLL => {
+            kind = "poll"
+            extra = poll_text(d, media)
+        },
+        tg_tl.ctor.MESSAGE_MEDIA_TO_DO => extra = todo_text(d, media),
+        tg_tl.ctor.MESSAGE_MEDIA_DICE => extra = d.str(media, tg_tl.field.EMOTICON),
+        tg_tl.ctor.MESSAGE_MEDIA_INVOICE => extra = lines(d.str(media, tg_tl.field.TITLE), d.str(media, tg_tl.field.DESCRIPTION)),
+        tg_tl.ctor.MESSAGE_MEDIA_GAME => {
+            if d.get(media, tg_tl.field.GAME) is .Some(game) { extra = d.str(game, tg_tl.field.TITLE) }
+        },
+        _ => {},
+    }
+    Content { kind: kind, text: lines(move caption, extra) }
+}
+
+/// "messageActionChatEditTitle" as "chat_edit_title".
+priv fn action_name(name: str) -> str {
+    let bytes: [u8] = name
+    let out = std.bytes.Bytes.new()
+    let skip: u64 = if name.starts_with("messageAction") { 13 } else { 0 }
+    for i in skip..bytes.len() {
+        let b = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            if i > skip { out.push_byte('_') }
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// A `messageService`: the name of the action, and the title it sets.
+priv fn service_content(d: tg_tl.Doc, m: tg_tl.Ref) -> Content {
+    let .Some(action) = d.get(m, tg_tl.field.ACTION) else { return Content { kind: "service", text: "" } }
+    let text = action_name(d.name(action))
+    let title = d.str(action, tg_tl.field.TITLE)
+    if title != "" {
+        text.push(": ")
+        text.push(title)
+    }
+    Content { kind: "service", text: text }
+}
+
+/// A digest of what a user can edit: the text, its formatting and which media it is. Counters,
+/// file references and other things that the server changes on its own are left out, so that a
+/// redelivery of one edit gives one id.
+priv fn content_hash(d: tg_tl.Doc, m: tg_tl.Ref) -> str {
+    let h = std.hash.Fnv64.new()
+    hash_field(d, m, tg_tl.field.MESSAGE, mut h)
+    hash_field(d, m, tg_tl.field.ENTITIES, mut h)
+    if d.get(m, tg_tl.field.MEDIA) is .Some(media) {
+        let ctor = d.id(media)
+        let text: str = "$ctor;"
+        let b: [u8] = text
+        h.update(b)
+        hash_id(d, media, tg_tl.field.PHOTO, mut h)
+        hash_id(d, media, tg_tl.field.DOCUMENT, mut h)
+        if d.get(media, tg_tl.field.POLL) is .Some(poll) {
+            hash_id(d, media, tg_tl.field.POLL, mut h)
+            hash_field(d, poll, tg_tl.field.QUESTION, mut h)
+            hash_field(d, poll, tg_tl.field.ANSWERS, mut h)
+        }
+        if d.get(media, tg_tl.field.GEO) is .Some(geo) {
+            hash_field(d, geo, tg_tl.field.LAT, mut h)
+            hash_field(d, geo, tg_tl.field.LONG, mut h)
+        }
+        hash_field(d, media, tg_tl.field.PHONE_NUMBER, mut h)
+        hash_field(d, media, tg_tl.field.FIRST_NAME, mut h)
+        hash_field(d, media, tg_tl.field.LAST_NAME, mut h)
+        hash_field(d, media, tg_tl.field.TODO, mut h)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_hex(h.finish(), 16, std.enc.Case.Lower)
+    out.into_str_lossy()
+}
+
+priv fn hash_field(d: tg_tl.Doc, r: tg_tl.Ref, name: u16, mut h: std.hash.Fnv64) {
+    if d.get(r, name) is .Some(v) { h.update(d.raw(v)) }
+}
+
+priv fn hash_id(d: tg_tl.Doc, r: tg_tl.Ref, name: u16, mut h: std.hash.Fnv64) {
+    if d.get(r, name) is .Some(v) {
+        let id = d.long(v, tg_tl.field.ID)
+        let text: str = "$id;"
+        let b: [u8] = text
+        h.update(b)
+    }
+}

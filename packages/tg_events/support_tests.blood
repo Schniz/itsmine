@@ -1,0 +1,75 @@
+/// Helpers for the tests. They read `fixtures/telegram/events`, which gen/scenarios.mjs writes, so
+/// run the tests from the repository root.
+namespace tg_events;
+
+priv const SELF: i64 = 1000
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("fixtures/telegram/events/scenarios.tsv")?
+    let hex: str = ""
+    for line in text.trim().lines() {
+        let parts = line.split("\t")
+        if parts[0] == name { hex = parts[1].clone() }
+    }
+    std.enc.hex_decode_vec(hex)?
+}
+
+priv fn run(name: str) -> Output needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, tg_tl.TlError } {
+    collect(Context { self_id: SELF }, tg_tl.decode(fixture(name)?)?)
+}
+
+/// One message row: chat, id, sender, "me" or "-", time, kind, text and target.
+priv fn line_of(m: connector.Message) -> str {
+    let me: str = if m.from_me { "me" } else { "-" }
+    let text = m.text.replace("\n", "\\n")
+    "${m.chat_id} ${m.id} ${m.sender_id} ${me} ${m.timestamp_s} ${m.kind} [${text}] ${m.target_id}"
+}
+
+/// The message rows. The content hash of an edit id is written as "#".
+priv fn rows(out: Output) -> Vec<str> {
+    let lines: Vec<str> = []
+    for e in out.events {
+        if e is .Message(m) {
+            let line = line_of(m)
+            if m.kind == "edit" {
+                let stem = edit_stem(m.id)
+                lines.push(line.replace(m.id, stem))
+            } else {
+                lines.push(line)
+            }
+        }
+    }
+    lines
+}
+
+/// The id of an edit row without its content hash.
+priv fn edit_stem(id: str) -> str {
+    let parts = id.split(":")
+    "${parts[0]}:${parts[1]}:${parts[2]}:#"
+}
+
+priv fn chats(out: Output) -> Vec<str> {
+    let lines: Vec<str> = []
+    for e in out.events {
+        if e is .Chat(c) {
+            let group: str = if c.is_group { "group" } else { "-" }
+            lines.push("${c.id} [${c.name}] ${group} ${c.last_message_s}")
+        }
+    }
+    lines
+}
+
+priv fn contacts(out: Output) -> Vec<str> {
+    let lines: Vec<str> = []
+    for e in out.events {
+        if e is .Contact(c) { lines.push("${c.id} name=[${c.name}] push=[${c.push_name}]") }
+    }
+    lines
+}
+
+priv fn find(out: Output, chat: str, id: str) -> Option<connector.Message> {
+    for e in out.events {
+        if e is .Message(m) && m.chat_id == chat && m.id.starts_with(id) { return .Some(m.clone()) }
+    }
+    .None
+}

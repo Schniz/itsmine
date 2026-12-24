@@ -2,7 +2,7 @@
 namespace tg_tl;
 
 /// A peer as a request names it.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum InputPeer {
     Empty
     /// The account itself ("Saved Messages").
@@ -12,7 +12,7 @@ pub enum InputPeer {
     Channel { channel_id: i64, access_hash: i64 },
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum InputUser {
     Myself
     User { user_id: i64, access_hash: i64 },

@@ -86,7 +86,7 @@ priv fn built(name: str, want: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
         "auth_import_login_token" => auth_import_login_token(small().view_of()),
         "account_get_password" => account_get_password(),
         // id(4) input(4) srp_id(8) A(4 + 256) M1(1 + 32 + 3)
-        "auth_check_password" => auth_check_password(-5, slice_of(want.clone(), 20, 256).view_of(), slice_of(want, 277, 32).view_of()),
+        "auth_check_password" => auth_check_password(-5, slice_of(want, 20, 256).view_of(), slice_of(want, 277, 32).view_of()),
         "auth_export_authorization" => auth_export_authorization(4),
         // id(4) id(8) bytes(4 + 300)
         "auth_import_authorization" => auth_import_authorization(99, slice_of(want, 16, 300).view_of()),
@@ -119,7 +119,7 @@ test "every request is the bytes that mtcute writes" {
         for line in fixture_lines("requests.tsv")? {
             let parts = line.split("\t")
             let want = unhex(parts[1])?
-            let got = built(parts[0], want.clone())?
+            let got = built(parts[0], want)?
             if got != want { failures.push("${parts[0]}: ${std.enc.hex_str(got.view_of())}") }
             count += 1
         }

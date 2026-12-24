@@ -110,6 +110,7 @@ pub fn users_get_users(ids: [InputUser]) -> Vec<u8> {
 
 /// One page of the chat list. The next page takes the date, top message id and peer of the last
 /// dialog.
+@derive(Copy)
 pub struct DialogsQuery {
     pub exclude_pinned: bool,
     /// The folder: 0 is the main list, 1 the archive. None asks for both.
@@ -139,6 +140,7 @@ pub fn messages_get_dialogs(q: DialogsQuery) -> Vec<u8> {
 
 /// One page of a chat, newest first. `offset_id` is the oldest id of the page before; 0 starts at
 /// the newest message.
+@derive(Copy)
 pub struct HistoryQuery {
     pub peer: InputPeer,
     pub offset_id: i32,
@@ -200,6 +202,7 @@ pub fn updates_get_state() -> Vec<u8> {
 }
 
 /// The update state that the client already has.
+@derive(Copy)
 pub struct DifferenceQuery {
     pub pts: i32,
     /// Above this many missed updates the server answers `updates.differenceTooLong`.
