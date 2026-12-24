@@ -1,0 +1,140 @@
+/// The wire form of the protocol, with no I/O. A command goes out as
+/// `{"id","method","params","sessionId"}`. What comes back is a reply to an id, or an event. Sessions are
+/// flat: one connection carries all of them, told apart by `sessionId`.
+namespace cdp;
+
+/// The most bytes of one message, in either direction. A full page screenshot is a few MB.
+pub const MAX_MESSAGE_BYTES: u64 = 33554432
+
+/// The most commands that can wait for a reply at once.
+pub const MAX_PENDING: u64 = 1024
+
+/// The most headers kept from one request or response.
+priv const MAX_HEADERS: u64 = 256
+
+/// One command to send. An empty `session` speaks to the browser itself.
+pub struct Command {
+    pub method: str,
+    pub params: std.json.Value,
+    pub session: str,
+}
+
+/// One decoded message from the browser.
+pub enum Message {
+    Reply { id: u64, result: std.json.Value },
+    Failure { id: u64, code: i64, message: str },
+    Event { session: str, method: str, params: std.json.Value },
+}
+
+/// The bytes are not a protocol message.
+pub struct Malformed {
+    pub what: str,
+}
+
+/// The wire text of `command` under `id`.
+pub fn encode(id: u64, command: Command) -> str {
+    let fields: Vec<(str, std.json.Value)> = [("id", jn(id)), ("method", js(command.method)), ("params", command.params.clone())]
+    if command.session.len() > 0 {
+        fields.push(("sessionId", js(command.session)))
+    }
+    jobj(fields.view_of()).encode()
+}
+
+/// Reads one message.
+pub fn decode(text: str) -> Message fails { Malformed } {
+    if text.len() > MAX_MESSAGE_BYTES {
+        fail Malformed { what: "a message is too large" }
+    }
+    let value: std.json.Value = try { std.json.Value.parse(text)? } catch { _ => fail Malformed { what: "a message is not JSON" } }
+    if !value.is_object() {
+        fail Malformed { what: "a message is not an object" }
+    }
+    if value.get_view("id") is .Some(raw) {
+        let id: u64 = raw.as_u64() ?? fail Malformed { what: "a reply id is not a number" }
+        if value.get_view("error") is .Some(problem) {
+            let code: i64 = if problem.get_view("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }
+            return Message.Failure { id: id, code: code, message: clip(jstr(problem, "message")) }
+        }
+        return Message.Reply { id: id, result: jget(value, "result") }
+    }
+    let method: str = jstr(value, "method")
+    if method.len() == 0 {
+        fail Malformed { what: "a message has no id and no method" }
+    }
+    Message.Event { session: jstr(value, "sessionId"), method: method, params: jget(value, "params") }
+}
+
+/// The first line of a message from the browser, cut to 200 bytes.
+priv fn clip(text: str) -> str {
+    let end: u64 = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            end = i
+            break
+        }
+    }
+    if end > 200 {
+        end = text.floor_char_boundary(200)
+    }
+    text[0..end].clone()
+}
+
+/// Who waits for the reply to a command.
+@derive(std.Eq, Copy)
+pub enum Purpose {
+    /// An operation of the caller.
+    Caller,
+    /// The reply is the frame tree of a frame that moved into its own process.
+    FrameTree,
+    /// Nobody: the command was sent because of an event.
+    Nobody,
+}
+
+/// What a command in flight was.
+pub struct Pending {
+    pub id: u64,
+    pub method: str,
+    pub session: str,
+    pub purpose: Purpose,
+}
+
+/// Gives each command its id and matches each reply to its command.
+pub struct Rpc {
+    priv next: u64,
+    priv pending: Vec<Pending>,
+}
+
+pub fn Rpc.new() -> Rpc {
+    Rpc { next: 1, pending: [] }
+}
+
+/// A new id for `command`, and its wire text. Fails when too many commands wait, or the text is too large.
+pub fn Rpc.issue(mut rpc: Rpc, command: Command, purpose: Purpose) -> (u64, str) fails { Malformed } {
+    if rpc.pending.len() >= MAX_PENDING {
+        fail Malformed { what: "too many commands wait for a reply" }
+    }
+    let id: u64 = rpc.next
+    let text: str = encode(id, command)
+    if text.len() > MAX_MESSAGE_BYTES {
+        fail Malformed { what: "a command is too large" }
+    }
+    rpc.next += 1
+    rpc.pending.push(Pending { id: id, method: command.method.clone(), session: command.session.clone(), purpose: purpose })
+    (id, text)
+}
+
+/// Takes the command that `id` answers. `.None` for an id that nothing waits for, such as a command that
+/// was abandoned after its deadline.
+pub fn Rpc.settle(mut rpc: Rpc, id: u64) -> Option<Pending> {
+    for i in 0..rpc.pending.len() {
+        if rpc.pending[i].id == id {
+            return Option.Some(rpc.pending.swap_remove(i) ?? return Option.None)
+        }
+    }
+    Option.None
+}
+
+/// The number of commands that wait for a reply.
+pub fn Rpc.waiting(rpc: Rpc) -> u64 {
+    rpc.pending.len()
+}

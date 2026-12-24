@@ -1,0 +1,6 @@
+Package {
+    name: "cdp"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

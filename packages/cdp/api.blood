@@ -1,0 +1,295 @@
+/// The API that code calls: one function for each operation, on a [[Page]] or a [[Frame]]. Each one sends
+/// an [[Action]] to the [[Browser]] service. A function in a page is JavaScript source, and its arguments
+/// are JSON values that reach it as data.
+///
+/// A `timeout_ms` of 0 means the page's default.
+namespace cdp;
+
+/// The reply was not the kind that the action asks for. Only a fake browser can cause this.
+priv fn wrong_reply() -> Error {
+    Error.Protocol { method: "Browser.perform", code: 0, message: "the reply does not fit the action" }
+}
+
+priv fn done(action: Action) needs { Browser } fails { Error } {
+    let _ = Browser.perform(action)?
+}
+
+priv fn value_of(action: Action) -> std.json.Value needs { Browser } fails { Error } {
+    match Browser.perform(action)? {
+        Reply.Value(v) => v.clone(),
+        _ => fail wrong_reply(),
+    }
+}
+
+priv fn bytes_of(action: Action) -> Vec<u8> needs { Browser } fails { Error } {
+    match Browser.perform(action)? {
+        Reply.Bytes(b) => b.clone(),
+        _ => fail wrong_reply(),
+    }
+}
+
+priv fn navigated(action: Action) -> Option<Response> needs { Browser } fails { Error } {
+    match Browser.perform(action)? {
+        Reply.Navigated(r) => r.clone(),
+        _ => fail wrong_reply(),
+    }
+}
+
+/// A text argument for a script.
+pub fn arg(text: str) -> std.json.Value {
+    js(text)
+}
+
+/// Opens a page.
+pub fn new_page(options: PageOptions = PageOptions {}) -> Page needs { Browser } fails { Error } {
+    match Browser.perform(Action.NewPage { options: options })? {
+        Reply.Opened(page) => page,
+        _ => fail wrong_reply(),
+    }
+}
+
+/// A mark of this moment. Take it before an action whose effect you then wait for.
+pub fn mark() -> Mark needs { Browser } fails { Error } {
+    match Browser.perform(Action.CurrentMark)? {
+        Reply.Marked(m) => m,
+        _ => fail wrong_reply(),
+    }
+}
+
+/// Lets the browser work for `duration_ms`. Use this, not a sleep: requests that the page blocks are
+/// answered only while the client reads.
+pub fn idle(duration_ms: u64) needs { Browser } fails { Error } {
+    done(Action.Idle { duration_ms: duration_ms })?
+}
+
+pub fn Page.close(page: Page) needs { Browser } fails { Error } {
+    done(Action.ClosePage { page: page })?
+}
+
+/// Loads `url`. A status such as 500 is not a failure: look at the response. `.None` for a move inside
+/// the document.
+pub fn Page.goto(page: Page, url: str, until: WaitUntil = .Load, timeout_ms: u64 = 0) -> Option<Response> needs { Browser } fails { Error } {
+    navigated(Action.Goto { page: page, url: url.clone(), until: until, timeout_ms: timeout_ms })?
+}
+
+/// Waits for a navigation after `since`, which [[mark]] gave before the action that causes it.
+pub fn Page.wait_for_navigation(page: Page, since: Mark, until: WaitUntil = .Load, timeout_ms: u64 = 0) -> Option<Response> needs { Browser } fails { Error } {
+    navigated(Action.WaitForNavigation { page: page, since: since, until: until, timeout_ms: timeout_ms })?
+}
+
+/// The frames of the page, the main frame first. Frames of other origins are included.
+pub fn Page.frames(page: Page) -> Vec<FrameInfo> needs { Browser } fails { Error } {
+    match Browser.perform(Action.Frames { page: page })? {
+        Reply.Frames(f) => f.clone(),
+        _ => fail wrong_reply(),
+    }
+}
+
+/// Waits for a frame that passes `wanted`.
+pub fn Page.wait_for_frame(page: Page, wanted: |FrameInfo| -> bool, timeout_ms: u64 = 30000) -> Frame needs { Browser } fails { Error } {
+    let waited: u64 = 0
+    loop {
+        for info in page.frames()? {
+            if wanted(info) {
+                return Frame { page: info.frame.page, id: info.frame.id.clone() }
+            }
+        }
+        if waited >= timeout_ms {
+            fail Error.Timeout { step: "wait for a frame" }
+        }
+        idle(100)?
+        waited += 100
+    }
+}
+
+pub fn Page.press(page: Page, key: Key) needs { Browser } fails { Error } {
+    done(Action.Press { page: page, key: key })?
+}
+
+pub fn Page.set_viewport(page: Page, width: u64, height: u64) needs { Browser } fails { Error } {
+    done(Action.SetViewport { page: page, viewport: Viewport { width: width, height: height } })?
+}
+
+pub fn Page.set_user_agent(page: Page, user_agent: str) needs { Browser } fails { Error } {
+    done(Action.SetUserAgent { page: page, user_agent: user_agent.clone() })?
+}
+
+/// Replaces `HeadlessChrome` with `Chrome` in the user agent. As `maskHeadlessUserAgent` of
+/// israeli-bank-scrapers (MIT), `src/helpers/browser.ts`.
+pub fn Page.mask_headless_user_agent(page: Page) needs { Browser } fails { Error } {
+    let agent: std.json.Value = page.main_frame().evaluate("function () { return navigator.userAgent; }")?
+    let text: str = agent.as_str() ?? fail wrong_reply()
+    page.set_user_agent(text.replace("HeadlessChrome/", "Chrome/"))?
+}
+
+/// Headers that every request of the page carries from now on.
+pub fn Page.set_extra_headers(page: Page, headers: [Header]) needs { Browser } fails { Error } {
+    let kept: Vec<Header> = []
+    for h in headers {
+        kept.push(h.clone())
+    }
+    done(Action.SetHeaders { page: page, headers: kept })?
+}
+
+/// Aborts each request whose URL passes one of `rules`. An empty list removes the rules.
+pub fn Page.block_requests(page: Page, rules: [UrlMatch]) needs { Browser } fails { Error } {
+    let kept: Vec<UrlMatch> = []
+    for r in rules {
+        kept.push(r.clone())
+    }
+    done(Action.Block { page: page, rules: kept })?
+}
+
+/// The cookies of the current URL.
+pub fn Page.cookies(page: Page) -> Vec<Cookie> needs { Browser } fails { Error } {
+    match Browser.perform(Action.Cookies { page: page })? {
+        Reply.Cookies(c) => c.clone(),
+        _ => fail wrong_reply(),
+    }
+}
+
+pub fn Page.set_cookies(page: Page, cookies: [Cookie]) needs { Browser } fails { Error } {
+    let kept: Vec<Cookie> = []
+    for c in cookies {
+        kept.push(c.clone())
+    }
+    done(Action.SetCookies { page: page, cookies: kept })?
+}
+
+/// The first request after `since` that passes. An empty `method` is any method.
+pub fn Page.wait_for_request(page: Page, since: Mark, url: UrlMatch, method: str = "", timeout_ms: u64 = 0) -> Request needs { Browser } fails { Error } {
+    match Browser.perform(Action.WaitForRequest { page: page, since: since, url: url.clone(), method: method.clone(), timeout_ms: timeout_ms })? {
+        Reply.Requested(r) => r.clone(),
+        _ => fail wrong_reply(),
+    }
+}
+
+/// The first response after `since` that passes. Preflight requests are skipped.
+pub fn Page.wait_for_response(page: Page, since: Mark, url: UrlMatch, method: str = "", timeout_ms: u64 = 0) -> Response needs { Browser } fails { Error } {
+    match Browser.perform(Action.WaitForResponse { page: page, since: since, url: url.clone(), method: method.clone(), timeout_ms: timeout_ms })? {
+        Reply.Responded(r) => r.clone(),
+        _ => fail wrong_reply(),
+    }
+}
+
+/// The body of a response. Read it before the page navigates again.
+pub fn Page.response_body(page: Page, response: Response) -> Vec<u8> needs { Browser } fails { Error } {
+    bytes_of(Action.ResponseBody { page: page, exchange: response.id })?
+}
+
+/// A PNG of the view, or of the whole page.
+pub fn Page.screenshot(page: Page, full_page: bool = false) -> Vec<u8> needs { Browser } fails { Error } {
+    bytes_of(Action.Screenshot { page: page, full_page: full_page })?
+}
+
+/// Runs `function(...args)` in the frame and returns its result. A promise is awaited. `undefined` and
+/// values with no JSON form become null.
+pub fn Frame.evaluate(frame: Frame, function: str, args: Vec<std.json.Value> = []) -> std.json.Value needs { Browser } fails { Error } {
+    value_of(Action.Evaluate { frame: frame.clone(), function: function.clone(), args: args.clone() })?
+}
+
+/// Puppeteer's `$eval`: runs `function(element, ...args)` on the first match.
+pub fn Frame.eval_on(frame: Frame, selector: str, function: str, args: Vec<std.json.Value> = []) -> std.json.Value needs { Browser } fails { Error } {
+    value_of(Action.EvaluateOn { frame: frame.clone(), selector: selector.clone(), all: false, function: function.clone(), args: args.clone() })?
+}
+
+/// Puppeteer's `$$eval`: runs `function(elements, ...args)` on the array of all matches.
+pub fn Frame.eval_all(frame: Frame, selector: str, function: str, args: Vec<std.json.Value> = []) -> std.json.Value needs { Browser } fails { Error } {
+    value_of(Action.EvaluateOn { frame: frame.clone(), selector: selector.clone(), all: true, function: function.clone(), args: args.clone() })?
+}
+
+/// The number of matches now.
+pub fn Frame.count(frame: Frame, selector: str) -> u64 needs { Browser } fails { Error } {
+    let n: std.json.Value = frame.eval_all(selector, "function (elements) { return elements.length; }")?
+    n.as_u64() ?? fail wrong_reply()
+}
+
+/// Whether there is a match now.
+pub fn Frame.exists(frame: Frame, selector: str) -> bool needs { Browser } fails { Error } {
+    frame.count(selector)? > 0
+}
+
+pub fn Frame.wait_for_selector(frame: Frame, selector: str, state: SelectorState = .Present, timeout_ms: u64 = 0) needs { Browser } fails { Error } {
+    done(Action.WaitForSelector { frame: frame.clone(), selector: selector.clone(), state: state, timeout_ms: timeout_ms })?
+}
+
+/// Waits until `function(...args)` returns a truthy value, and returns it.
+pub fn Frame.wait_for_function(frame: Frame, function: str, args: Vec<std.json.Value> = [], timeout_ms: u64 = 0) -> std.json.Value needs { Browser } fails { Error } {
+    value_of(Action.WaitForFunction { frame: frame.clone(), function: function.clone(), args: args.clone(), timeout_ms: timeout_ms })?
+}
+
+pub fn Frame.wait_for_url(frame: Frame, url: UrlMatch, timeout_ms: u64 = 0) needs { Browser } fails { Error } {
+    done(Action.WaitForUrl { frame: frame.clone(), url: url.clone(), timeout_ms: timeout_ms })?
+}
+
+/// The URL of the frame now.
+pub fn Frame.url(frame: Frame) -> str needs { Browser } fails { Error } {
+    for info in (Page { id: frame.page }).frames()? {
+        if info.frame.id == frame.id {
+            return info.url.clone()
+        }
+    }
+    fail Error.NotFound { selector: "the frame is gone" }
+}
+
+/// Waits until `wanted` accepts the URL of the frame, for a test that [[UrlMatch]] cannot express.
+pub fn Frame.wait_for_url_where(frame: Frame, wanted: |str| -> bool, timeout_ms: u64 = 20000) needs { Browser } fails { Error } {
+    let waited: u64 = 0
+    loop {
+        let url: str = frame.url()?
+        if wanted(url) {
+            return
+        }
+        if waited >= timeout_ms {
+            fail Error.Timeout { step: "wait for the URL" }
+        }
+        idle(100)?
+        waited += 100
+    }
+}
+
+/// Clicks the `index`th match with the mouse.
+pub fn Frame.click(frame: Frame, selector: str, index: u64 = 0) needs { Browser } fails { Error } {
+    done(Action.Click { frame: frame.clone(), selector: selector.clone(), index: index })?
+}
+
+/// Calls `element.click()` in the page. It works for hidden elements, and its events are not trusted.
+pub fn Frame.dom_click(frame: Frame, selector: str) needs { Browser } fails { Error } {
+    let _ = frame.eval_on(selector, "function (element) { element.click(); }")?
+}
+
+pub fn Frame.focus(frame: Frame, selector: str) needs { Browser } fails { Error } {
+    done(Action.Focus { frame: frame.clone(), selector: selector.clone() })?
+}
+
+/// Focuses the element and types `text` one key at a time. It adds to what the field holds.
+pub fn Frame.type_text(frame: Frame, selector: str, text: str) needs { Browser } fails { Error } {
+    done(Action.TypeText { frame: frame.clone(), selector: selector.clone(), text: text.clone() })?
+}
+
+/// Sets the `value` property of the element, with no events.
+pub fn Frame.set_value(frame: Frame, selector: str, value: str) needs { Browser } fails { Error } {
+    let args: Vec<std.json.Value> = [js(value)]
+    let _ = frame.eval_on(selector, "function (element, value) { element.value = value; }", args)?
+}
+
+/// Selects the options of a `select` element that have these values, and returns what is selected.
+pub fn Frame.select(frame: Frame, selector: str, values: [str]) -> Vec<str> needs { Browser } fails { Error } {
+    let kept: Vec<str> = []
+    for v in values {
+        kept.push(v.clone())
+    }
+    let chosen: std.json.Value = value_of(Action.Select { frame: frame.clone(), selector: selector.clone(), values: kept })?
+    let out: Vec<str> = []
+    for item in jitems(chosen) {
+        out.push(item.as_str() ?? "")
+    }
+    out
+}
+
+/// The item of `localStorage` or `sessionStorage`, or `.None`.
+pub fn Frame.storage_item(frame: Frame, kind: StorageKind, key: str) -> Option<str> needs { Browser } fails { Error } {
+    let args: Vec<std.json.Value> = [js(if kind == StorageKind.Local { "local" } else { "session" }), js(key)]
+    let item: std.json.Value = frame.evaluate("function (kind, key) { return (kind === 'local' ? window.localStorage : window.sessionStorage).getItem(key); }", args)?
+    item.as_str()
+}

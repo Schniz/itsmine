@@ -1,0 +1,155 @@
+/// What the model learns from events, and what it asks the client to send.
+namespace cdp;
+
+priv fn event(mut m: Model, session: str, method: str, params: str) -> Vec<Reaction> {
+    let value: std.json.Value = try { std.json.Value.parse(params)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    m.apply(session, method, value)
+}
+
+priv fn quiet(mut m: Model, session: str, method: str, params: str) {
+    let _ = event(mut m, session, method, params)
+}
+
+priv fn one_page() -> Model {
+    let m: Model = Model.new()
+    let _ = m.add_page("T", "S", "C", PageOptions {})
+    m
+}
+
+priv fn methods(reactions: Vec<Reaction>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in reactions {
+        out.push(r.command.method.clone())
+    }
+    out
+}
+
+priv fn navigate(mut m: Model, session: str, frame: str, loader: str, url: str) {
+    quiet(mut m, session, "Page.frameNavigated", "{\"frame\":{\"id\":\"${frame}\",\"loaderId\":\"${loader}\",\"url\":\"${url}\"}}")
+}
+
+priv fn request(mut m: Model, id: str, url: str, extra: str) {
+    quiet(mut m, "S", "Network.requestWillBeSent", "{\"requestId\":\"${id}\",\"request\":{\"url\":\"${url}\",\"method\":\"POST\",\"headers\":{\"X-A\":\"1\"},\"postData\":\"p\"}${extra}}")
+}
+
+test "events of an unknown session change nothing" {
+    let m: Model = one_page()
+    assert event(mut m, "other", "Page.frameNavigated", "{\"frame\":{\"id\":\"F\"}}").len() == 0
+    assert event(mut m, "", "Target.attachedToTarget", "{}").len() == 0
+    assert m.frames.len() == 1
+}
+
+test "a redirect keeps both responses, and the newest one has the request id" {
+    let m: Model = one_page()
+    let before: Mark = m.mark()
+    request(mut m, "R", "http://x/a", "")
+    request(mut m, "R", "http://x/b", ",\"redirectResponse\":{\"status\":302,\"headers\":{}}")
+    quiet(mut m, "S", "Network.responseReceived", "{\"requestId\":\"R\",\"response\":{\"status\":200,\"headers\":{\"Content-Type\":\"text/html\"}}}")
+    quiet(mut m, "S", "Network.loadingFinished", "{\"requestId\":\"R\"}")
+    assert m.exchanges.len() == 2
+    assert m.exchanges[0].status == 302 && m.exchanges[0].finished
+    assert m.exchanges[1].status == 200 && m.exchanges[1].url == "http://x/b" && m.exchanges[1].finished
+    assert m.exchanges[0].sent_seq > before.seq && m.exchanges[1].response_seq > m.exchanges[1].sent_seq
+    assert header(m.exchanges[1].headers.view_of(), "x-a") == Option.Some("1")
+    assert m.exchanges[1].post_data == Option.Some("p")
+}
+
+test "old exchanges are dropped" {
+    let m: Model = one_page()
+    for i in 0..MAX_EXCHANGES + 5 {
+        request(mut m, "R${i}", "http://x/", "")
+    }
+    assert m.exchanges.len() == MAX_EXCHANGES
+    assert m.exchanges[0].request_id == "R5"
+}
+
+test "a lifecycle event counts only for the current document" {
+    let m: Model = one_page()
+    navigate(mut m, "S", "T", "L1", "http://x/")
+    quiet(mut m, "S", "Page.lifecycleEvent", "{\"frameId\":\"T\",\"loaderId\":\"L0\",\"name\":\"load\"}")
+    assert m.frames[0].life == 0
+    quiet(mut m, "S", "Page.lifecycleEvent", "{\"frameId\":\"T\",\"loaderId\":\"L1\",\"name\":\"load\"}")
+    assert (m.frames[0].life & life_bit(.Load)) != 0
+    assert (m.frames[0].life & life_bit(.NetworkIdle0)) == 0
+    quiet(mut m, "S", "Page.lifecycleEvent", "{\"frameId\":\"T\",\"loaderId\":\"L2\",\"name\":\"init\"}")
+    assert m.frames[0].life == 0
+}
+
+test "a new document drops the frames inside the old one" {
+    let m: Model = one_page()
+    quiet(mut m, "S", "Page.frameAttached", "{\"frameId\":\"A\",\"parentFrameId\":\"T\"}")
+    quiet(mut m, "S", "Page.frameAttached", "{\"frameId\":\"B\",\"parentFrameId\":\"A\"}")
+    assert m.frames.len() == 3
+    // A frame that moves to another process is still there.
+    quiet(mut m, "S", "Page.frameDetached", "{\"frameId\":\"A\",\"reason\":\"swap\"}")
+    assert m.frames.len() == 3
+    navigate(mut m, "S", "T", "L1", "http://x/")
+    assert m.frames.len() == 1 && m.frames[0].id == "T"
+    assert m.pages[0].document_seq > 0
+}
+
+test "script contexts come and go" {
+    let m: Model = one_page()
+    quiet(mut m, "S", "Runtime.executionContextCreated", "{\"context\":{\"id\":5,\"auxData\":{\"isDefault\":false,\"frameId\":\"T\"}}}")
+    assert m.frames[0].context == 0
+    quiet(mut m, "S", "Runtime.executionContextCreated", "{\"context\":{\"id\":6,\"auxData\":{\"isDefault\":true,\"frameId\":\"T\"}}}")
+    assert m.frames[0].context == 6
+    quiet(mut m, "S", "Runtime.executionContextDestroyed", "{\"executionContextId\":6}")
+    assert m.frames[0].context == 0
+}
+
+test "a frame in another process is set up before it runs" {
+    let m: Model = one_page()
+    let got: Vec<str> = methods(event(mut m, "S", "Target.attachedToTarget", "{\"sessionId\":\"K\",\"targetInfo\":{\"type\":\"iframe\",\"targetId\":\"F\"}}"))
+    assert got.contains("Network.enable") && got.contains("Runtime.enable") && got.contains("Page.getFrameTree")
+    assert got[got.len() - 1] == "Runtime.runIfWaitingForDebugger"
+    assert m.page_of("K") == Option.Some(1u64)
+    assert m.sessions(1).len() == 2
+    quiet(mut m, "S", "Target.detachedFromTarget", "{\"sessionId\":\"K\"}")
+    assert m.page_of("K") is .None
+    let at: u64 = m.frame_index(1, "F") ?? fail Malformed { what: "no frame" }
+    assert m.frames[at].session == "S"
+}
+
+test "a worker is let run and left alone" {
+    let m: Model = one_page()
+    let got: Vec<str> = methods(event(mut m, "S", "Target.attachedToTarget", "{\"sessionId\":\"W\",\"targetInfo\":{\"type\":\"worker\",\"targetId\":\"W\"}}"))
+    assert got.len() == 2 && got[0] == "Runtime.runIfWaitingForDebugger" && got[1] == "Target.detachFromTarget"
+    assert m.page_of("W") is .None
+}
+
+test "a dialog is closed, and only leaving a page is accepted" {
+    let m: Model = one_page()
+    let alert: Vec<Reaction> = event(mut m, "S", "Page.javascriptDialogOpening", "{\"type\":\"alert\"}")
+    assert alert.len() == 1 && alert[0].command.params.encode() == r#"{"accept":false}"#
+    let leave: Vec<Reaction> = event(mut m, "S", "Page.javascriptDialogOpening", "{\"type\":\"beforeunload\"}")
+    assert leave.len() == 1 && leave[0].command.params.encode() == r#"{"accept":true}"#
+}
+
+test "a paused request is failed only when a rule passes" {
+    let m: Model = one_page()
+    m.pages[0].settings.blocked = [UrlMatch.Contains("detector")]
+    let blocked: Vec<Reaction> = event(mut m, "S", "Fetch.requestPaused", "{\"requestId\":\"1\",\"request\":{\"url\":\"http://x/detector.js\"}}")
+    let passed: Vec<Reaction> = event(mut m, "S", "Fetch.requestPaused", "{\"requestId\":\"2\",\"request\":{\"url\":\"http://x/app.js\"}}")
+    assert methods(blocked)[0] == "Fetch.failRequest"
+    assert methods(passed)[0] == "Fetch.continueRequest"
+}
+
+test "a frame tree does not override what events said" {
+    let m: Model = one_page()
+    navigate(mut m, "S", "T", "L1", "http://x/new")
+    let tree: std.json.Value = std.json.Value.parse(r#"{"frameTree":{"frame":{"id":"T","url":"http://x/old"},"childFrames":[{"frame":{"id":"A","parentId":"T","name":"a","url":"http://x/a"}}]}}"#)?
+    m.apply_frame_tree("S", tree)
+    assert m.frames.len() == 2
+    assert m.frames[0].url == "http://x/new"
+    assert m.frames[1].name == "a" && m.frames[1].parent == "T"
+}
+
+test "fields of the wrong type are ignored" {
+    let m: Model = one_page()
+    for method in ["Page.frameAttached", "Page.frameNavigated", "Network.requestWillBeSent", "Network.responseReceived", "Runtime.executionContextCreated", "Target.attachedToTarget", "Page.lifecycleEvent"] {
+        quiet(mut m, "S", method, "{\"frameId\":1,\"frame\":[],\"requestId\":{},\"context\":\"x\",\"sessionId\":7}")
+        quiet(mut m, "S", method, "null")
+    }
+    assert m.frames.len() == 1 && m.exchanges.len() == 0
+}

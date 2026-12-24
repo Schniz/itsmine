@@ -1,0 +1,275 @@
+/// A Chrome DevTools Protocol client at the level of a browser page. These are the values that cross its
+/// API. The [[Browser]] service does the work, and `api.blood` has one function for each operation.
+namespace cdp;
+
+/// Why an operation failed. No variant holds typed text, a cookie or a body.
+pub enum Error {
+    /// The browser did not start, or its endpoint did not answer.
+    Launch { what: str },
+    /// The connection to the browser is gone, or the page crashed. Start a new browser.
+    ConnectionLost { what: str },
+    /// `step` did not finish in time.
+    Timeout { step: str },
+    /// The browser could not load `url`. The URL has no query and no fragment.
+    Navigation { url: str, reason: str },
+    /// A script threw. `message` is the first line of the exception, cut short. The page controls it and
+    /// it can repeat page data, so do not log it. Showing the error gives only the kind of the exception.
+    Script { message: str },
+    /// The browser refused a command, or sent something this client cannot read.
+    Protocol { method: str, code: i64, message: str },
+    /// No element matches `selector`, or the element cannot be used.
+    NotFound { selector: str },
+    /// The task scope was cancelled.
+    Cancelled,
+}
+
+/// The class of an exception, such as `TypeError`, from the text `TypeError: ...`. `exception` for text
+/// that does not start with one.
+priv fn exception_kind(message: str) -> str {
+    for i in 0..std.num.min(message.len(), 64) {
+        let c: u8 = message.byte(i)
+        if c == ':' {
+            if message[0..i].ends_with("Error") {
+                return message[0..i].clone()
+            }
+            break
+        }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            break
+        }
+    }
+    "exception"
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            Error.Launch { what } => s.push("browser did not start: ${what}"),
+            Error.ConnectionLost { what } => s.push("browser connection lost: ${what}"),
+            Error.Timeout { step } => s.push("timed out: ${step}"),
+            Error.Navigation { url, reason } => s.push("navigation to ${url} failed: ${reason}"),
+            Error.Script { message } => s.push("script failed: ${exception_kind(message)}"),
+            Error.Protocol { method, code, message } => s.push("protocol error in ${method} (${code}): ${message}"),
+            Error.NotFound { selector } => s.push("no element for selector: ${selector}"),
+            Error.Cancelled => s.push("cancelled"),
+        }
+    }
+}
+
+/// An open page (a tab).
+@derive(std.Eq, Copy)
+pub struct Page {
+    pub id: u64,
+}
+
+/// A frame of a page. An empty `id` is the main frame.
+@derive(std.Eq)
+pub struct Frame {
+    pub page: u64,
+    pub id: str,
+}
+
+/// The main frame of `page`.
+pub fn Page.main_frame(page: Page) -> Frame {
+    Frame { page: page.id, id: "" }
+}
+
+/// What is known about one frame.
+pub struct FrameInfo {
+    pub frame: Frame,
+    /// The id of the parent frame, or empty for the main frame.
+    pub parent: str,
+    /// The `name` or `id` attribute of the frame element.
+    pub name: str,
+    pub url: str,
+}
+
+/// A point in the history of a browser. Take one before an action, then wait for what happens after it.
+/// Then an event that arrives before the wait starts is not lost.
+@derive(std.Eq, Copy)
+pub struct Mark {
+    pub seq: u64,
+}
+
+/// A test of a URL.
+pub enum UrlMatch {
+    Exact(str),
+    Prefix(str),
+    Suffix(str),
+    Contains(str),
+}
+
+/// Whether `url` passes `m`.
+pub fn UrlMatch.matches(m: UrlMatch, url: str) -> bool {
+    match m {
+        UrlMatch.Exact(want) => url == want,
+        UrlMatch.Prefix(want) => url.starts_with(want),
+        UrlMatch.Suffix(want) => url.ends_with(want),
+        UrlMatch.Contains(want) => url.contains(want),
+    }
+}
+
+/// When a navigation counts as done. `NetworkIdle0` waits for half a second with no request, and
+/// `NetworkIdle2` for half a second with two requests or fewer.
+@derive(std.Eq, Copy)
+pub enum WaitUntil {
+    Load,
+    DomContentLoaded,
+    NetworkIdle0,
+    NetworkIdle2,
+}
+
+/// What `wait_for_selector` waits for. `Hidden` also passes when no element matches.
+@derive(std.Eq, Copy)
+pub enum SelectorState {
+    Present,
+    Visible,
+    Hidden,
+}
+
+@derive(std.Eq, Copy)
+pub enum StorageKind {
+    Local,
+    Session,
+}
+
+/// A key that `press` can send.
+@derive(std.Eq, Copy)
+pub enum Key {
+    Enter,
+    Tab,
+    Escape,
+    Backspace,
+    Delete,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+}
+
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// The value of the first header called `name`, ignoring ASCII case.
+pub fn header(headers: [Header], name: str) -> Option<str> {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(name) {
+            return Option.Some(h.value.clone())
+        }
+    }
+    Option.None
+}
+
+/// A request that a page sent.
+pub struct Request {
+    /// Names this exchange in the browser. `response_body` takes it.
+    pub id: u64,
+    pub url: str,
+    pub method: str,
+    pub headers: Vec<Header>,
+    pub post_data: Option<str>,
+}
+
+/// A response that a page received.
+pub struct Response {
+    /// Names this exchange in the browser. `response_body` takes it.
+    pub id: u64,
+    pub url: str,
+    /// The method of the request.
+    pub method: str,
+    pub status: u64,
+    pub headers: Vec<Header>,
+}
+
+/// Whether the status is in the 200 to 299 range.
+pub fn Response.ok(r: Response) -> bool {
+    r.status >= 200 && r.status <= 299
+}
+
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub path: str = "/",
+    /// Seconds since the Unix epoch. `.None` is a session cookie.
+    pub expires: Option<f64> = Option.None,
+    pub http_only: bool = false,
+    pub secure: bool = false,
+    /// `Strict`, `Lax`, `None`, or empty for the default.
+    pub same_site: str = "",
+}
+
+@derive(std.Eq, Copy)
+pub struct Viewport {
+    pub width: u64 = 1024,
+    pub height: u64 = 768,
+}
+
+@derive(Copy)
+pub struct PageOptions {
+    /// A fresh browser context: no cookies and no storage from other pages. Set it to false to use the
+    /// cookies of a persistent profile.
+    pub isolated: bool = true,
+    pub viewport: Viewport = Viewport {},
+    /// The limit of a wait that names no timeout of its own, in ms.
+    pub timeout_ms: u64 = 30000,
+    pub cache_disabled: bool = true,
+}
+
+/// How to start a local browser.
+pub struct LaunchOptions {
+    /// The path of Chrome or Chromium. `.None` looks in the usual places.
+    pub executable: Option<str> = Option.None,
+    /// A profile directory to keep. `.None` makes a private one and removes it at the end.
+    pub profile_dir: Option<str> = Option.None,
+    /// Where private profiles are made. `.None` is `/tmp`. Each profile is readable by this user only.
+    pub temp_root: Option<str> = Option.None,
+    pub headless: bool = true,
+    /// More command line switches.
+    pub args: Vec<str> = [],
+}
+
+/// Where the browser comes from.
+pub enum Source {
+    /// A browser that runs already. `endpoint` is `http://host:port` or a `ws://` or `wss://` URL.
+    /// DevTools has no authentication, so reach it only over a private network.
+    Connect { endpoint: str },
+    /// A local browser that lives as long as the [[Browser]] layer.
+    Launch { options: LaunchOptions },
+}
+
+pub struct Config {
+    pub source: Source,
+    /// The limit for the start of the browser and for one protocol command, in ms.
+    pub timeout_ms: u64 = 30000,
+}
+
+/// A URL without its query, fragment and user info, safe to put in an error.
+pub fn redact_url(url: str) -> str {
+    if url.starts_with("data:") {
+        return "data:"
+    }
+    let end: u64 = url.len()
+    for i in 0..url.len() {
+        let c: u8 = url.byte(i)
+        if c == '?' || c == '#' {
+            end = i
+            break
+        }
+    }
+    let cut: view str = url[0..end]
+    let found: Option<u64> = try cut.find("://")
+    let scheme: u64 = (found ?? return cut.to_owned()) + 3
+    for i in scheme..cut.len() {
+        let c: u8 = cut.byte(i)
+        if c == '/' {
+            break
+        }
+        if c == '@' {
+            return "${cut[0..scheme]}${cut[i + 1..]}"
+        }
+    }
+    cut.to_owned()
+}

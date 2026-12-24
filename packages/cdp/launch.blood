@@ -1,0 +1,243 @@
+/// Starts a local Chrome or Chromium on macOS and Linux. It listens on loopback only, on a port that the
+/// system picks.
+///
+/// The browser runs under a small shell script in its own process group. The script holds a pipe to this
+/// process. When the pipe closes, also because this process was killed, the script stops the browser and
+/// removes the private profile.
+namespace cdp;
+
+/// `0o700`.
+priv const PRIVATE_DIR: u32 = 448
+
+/// The arguments are data: `$1` is the private directory or empty, and the rest is the browser's command.
+/// The script writes a line when the browser exits, and then stays until the pipe closes, so the process
+/// group is still there to be killed.
+priv const WATCHDOG: str = """
+trap '' TERM HUP
+dir=$$1
+shift
+exec 3<&0
+( trap - TERM HUP; exec "$$@" </dev/null >/dev/null 2>&1 3<&- ) &
+browser=$$!
+( cat <&3 >/dev/null; kill -TERM 0; sleep 1; kill -KILL "$$browser"; if [ -n "$$dir" ]; then rm -rf -- "$$dir"; fi; kill -KILL 0 ) >/dev/null 2>&1 &
+exec 3<&-
+wait "$$browser"
+echo exited
+exec >/dev/null
+wait
+"""
+
+pub struct Launched {
+    pub child: std.sys.IoChild,
+    /// The private profile to remove, or empty.
+    pub temp_dir: str,
+}
+
+/// The first Chrome or Chromium in the system's usual places, or `.None`. For one in another place, such
+/// as a home directory, set `LaunchOptions.executable`. The environment is not read, because a task
+/// cannot read it safely.
+pub fn find_chrome() -> Option<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ]
+    for name in ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser"] {
+        paths.push("/usr/bin/${name}")
+        paths.push("/usr/local/bin/${name}")
+    }
+    paths.push("/snap/bin/chromium")
+    for path in paths {
+        if file_exists(path) {
+            return Option.Some(path.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The command line of the browser.
+pub fn chrome_args(options: LaunchOptions, profile: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--user-data-dir=${profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-sync",
+        "--disable-breakpad",
+        "--disable-crash-reporter",
+        "--disable-features=Translate,MediaRouter,OptimizationHints",
+        "--metrics-recording-only",
+        "--password-store=basic",
+        "--use-mock-keychain",
+    ]
+    if options.headless {
+        args.push("--headless=new")
+    }
+    for extra in options.args {
+        args.push(extra.clone())
+    }
+    args.push("about:blank")
+    args
+}
+
+/// A new directory that only this user can read.
+priv fn private_dir(root: Option<str>) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let base: str = root ?? "/tmp"
+    let random: Vec<u8> = try { std.sys.Random.bytes(12)? } catch { _ => fail Error.Launch { what: "no randomness" } }
+    let digits: str = "0123456789abcdef"
+    let name: str = ""
+    for b in random {
+        let hi: u64 = (b >> 4).to_u64()
+        let lo: u64 = (b & 15).to_u64()
+        name.push(digits[hi..hi + 1])
+        name.push(digits[lo..lo + 1])
+    }
+    let dir: str = std.path.join(base, "cdp-profile-${name}")
+    try { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)? } catch { _ => fail Error.Launch { what: "the profile directory could not be made" } }
+    dir
+}
+
+/// Removes a private profile. A browser that is going away can hold it for a moment.
+pub fn remove_profile(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if dir.len() == 0 {
+        return
+    }
+    for _ in 0..50 {
+        let command: std.sys.Command = std.sys.command("/bin/rm")
+        std.sys.arg(mut command, "-rf")
+        std.sys.arg(mut command, "--")
+        std.sys.arg(mut command, dir)
+        // The check below is what counts.
+        let _ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+        if !file_exists(dir) {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Whether the browser exited. Waits up to `wait_ms` for it.
+pub fn browser_exited(mut child: std.sys.IoChild, wait_ms: u64) -> bool {
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        let _ = std.sys.IoChild.read_stdout_within(mut child, mut line, wait_ms * NS_PER_MS)?
+        true
+    } catch { std.sys.IoError { kind, .. } => !(kind is std.sys.IoKind.TimedOut) && !std.tasks.scope_cancelled() }
+}
+
+/// Stops the browser and removes its private profile.
+pub fn Launched.stop(move l: Launched) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Launched { child, temp_dir } = move l
+    std.sys.IoChild.abort(move child)
+    remove_profile(temp_dir)
+}
+
+/// The URL of the browser's socket, from the two lines of `DevToolsActivePort`. `.None` while the file is
+/// not whole.
+pub fn active_port(text: str) -> Option<str> {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        lines.push(line.trim().clone())
+    }
+    if lines.len() < 2 || !lines[1].starts_with("/devtools/browser/") {
+        return Option.None
+    }
+    let number: Option<u64> = try std.num.parse_u64(lines[0])
+    let port: u64 = number ?? return Option.None
+    if port == 0 || port > 65535 {
+        return Option.None
+    }
+    Option.Some("ws://127.0.0.1:${port}${lines[1]}")
+}
+
+/// The URL in the port file, or `.None` while the browser has not written it.
+priv fn read_port(file: str) -> Option<str> needs { std.sys.Fs } {
+    try { active_port(std.sys.Fs.read_text(file)?) } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+/// Waits until the browser says where it listens.
+priv fn await_port(mut child: std.sys.IoChild, profile: str, timeout_ms: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let file: str = std.path.join(profile, "DevToolsActivePort")
+    let until: u64 = deadline_ns(timeout_ms)
+    loop {
+        check_cancel()?
+        if read_port(file) is .Some(url) {
+            return url.clone()
+        }
+        if browser_exited(mut child, 20) {
+            fail Error.Launch { what: "the browser exited before it listened: is the profile in use, or is there no sandbox for it?" }
+        }
+        if now_ns() >= until {
+            fail Error.Timeout { step: "start the browser" }
+        }
+    }
+}
+
+/// Starts the browser and waits until it listens. Returns it with the URL of its socket. Nothing is left
+/// behind on a failure or a cancellation.
+pub fn launch(options: LaunchOptions, timeout_ms: u64) -> (Launched, str) needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let executable: str = match options.executable {
+        Option.Some(path) => path.clone(),
+        Option.None => find_chrome() ?? fail Error.Launch { what: "no Chrome or Chromium was found" },
+    }
+    if !file_exists(executable) {
+        fail Error.Launch { what: "the browser executable does not exist" }
+    }
+    let temp_dir: str = ""
+    let profile: str = match options.profile_dir {
+        Option.Some(dir) => {
+            try {
+                if !std.sys.Fs.exists(dir)? {
+                    std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)?
+                }
+            } catch { _ => fail Error.Launch { what: "the profile directory could not be made" } }
+            // A file from an earlier run would name a port that is closed.
+            let _removed: Option<()> = try std.sys.Fs.remove(std.path.join(dir, "DevToolsActivePort"))
+            dir.clone()
+        },
+        Option.None => {
+            temp_dir = private_dir(options.temp_root)?
+            temp_dir.clone()
+        },
+    }
+    errdefer remove_profile(temp_dir)
+    let command: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, WATCHDOG)
+    std.sys.arg(mut command, "cdp-watchdog")
+    std.sys.arg(mut command, temp_dir)
+    std.sys.arg(mut command, executable)
+    for a in chrome_args(options, profile) {
+        std.sys.arg(mut command, a)
+    }
+    let spawn: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, spawn)
+    let child: std.sys.IoChild = match move started {
+        Result.Ok(c) => c,
+        Result.Err(_) => fail Error.Launch { what: "the browser process did not start" },
+    }
+    let waited: Result<str, Error> = try await_port(mut child, profile, timeout_ms)
+    match move waited {
+        Result.Ok(url) => (Launched { child: child, temp_dir: temp_dir.clone() }, url),
+        Result.Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        },
+    }
+}

@@ -1,0 +1,194 @@
+/// The browser process and its private profile are gone after every kind of end.
+namespace cdp;
+
+priv fn temp_root() -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    private_dir(Option.None)?
+}
+
+/// Starts a browser whose command never listens, so the start must fail.
+priv fn start_silent(root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    let options: LaunchOptions = LaunchOptions { executable: Option.Some("/usr/bin/yes"), temp_root: Option.Some(root.clone()) }
+    provide { Browser.Live(Config { source: Source.Launch { options: options }, timeout_ms: 1000 }) } {
+        idle(1)?
+    }
+}
+
+test "a browser that never listens fails the start and leaves nothing" {
+    provide { std.sys.Host } {
+        let root: str = temp_root()?
+        let started = try start_silent(root)
+        // BSD `yes` runs until it is stopped, and GNU `yes` rejects the switches and exits.
+        match started {
+            Result.Err(.Timeout { step: _ }) => (),
+            Result.Err(.Launch { what: _ }) => (),
+            _ => assert false,
+        }
+        assert_nothing_left(root)?
+        remove_profile(root)
+    }
+}
+
+test "a missing executable is a typed error" {
+    provide { std.sys.Host } {
+        let failed = try launch(LaunchOptions { executable: Option.Some("/nonexistent/chrome") }, 1000)
+        match move failed {
+            Result.Ok(pair) => {
+                let (process, _): (Launched, str) = pair
+                Launched.stop(move process)
+                assert false
+            },
+            Result.Err(e) => assert e is .Launch { what: _ },
+        }
+    }
+}
+
+priv fn fail_inside(root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    provide { Browser.Live(test_config(root)) } {
+        let page: Page = new_page()?
+        let _ = page.main_frame().evaluate("function () { throw new Error('stop here'); }")?
+    }
+}
+
+priv fn wait_forever(root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    provide { Browser.Live(test_config(root)) } {
+        let page: Page = new_page()?
+        page.main_frame().wait_for_selector("#never", .Present, 60000)?
+    }
+}
+
+priv fn wait_at_most(root: str, limit_ms: i64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.millis(limit_ms)) { wait_forever(root)? }
+        "finished"
+    } catch {
+        std.tasks.Timeout { .. } => "cancelled",
+        e => "failed: ${e}",
+    }
+}
+
+test "a failure inside the block leaves nothing" {
+    provide { std.sys.Host } {
+        if !chrome_here() {
+            return
+        }
+        let root: str = temp_root()?
+        let ran = try fail_inside(root)
+        assert ran is .Err(.Script { message: _ })
+        assert_nothing_left(root)?
+        remove_profile(root)
+    }
+}
+
+test "a cancellation ends the wait and leaves nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let root: str = temp_root()?
+        // Once while the browser starts, and once while a wait runs.
+        for limit_ms in [150i64, 3000i64] {
+            let began: u64 = std.sys.Clock.now()
+            let ended: str = wait_at_most(root, limit_ms)
+            assert ended == "cancelled"
+            assert std.sys.Clock.now() - began < 20000000000
+            assert_nothing_left(root)?
+        }
+        remove_profile(root)
+    }
+}
+
+priv fn keep_cookie(root: str, profile: str, base: str, write: bool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    let options: LaunchOptions = LaunchOptions { profile_dir: Option.Some(profile.clone()), temp_root: Option.Some(root.clone()) }
+    provide { Browser.Live(Config { source: Source.Launch { options: options } }) } {
+        let page: Page = new_page(PageOptions { isolated: false })?
+        let _ = page.goto("${base}/second")?
+        if write {
+            page.set_cookies([Cookie { name: "device", value: "trusted", domain: "127.0.0.1", expires: Option.Some(4000000000.0) }])?
+        }
+        page.cookies()?.len()
+    }
+}
+
+test "a given profile keeps its cookies and stays on disk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let root: str = temp_root()?
+        let profile: str = std.path.join(root, "profile")
+        let (listener, base): (std.os.Fd, str) = site_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let first: Result<u64, Error> = try keep_cookie(root, profile, base, true)
+            let second: Result<u64, Error> = try keep_cookie(root, profile, base, false)
+            token.cancel()
+            std.tasks.Task.join_ok(move server)
+            assert first is .Ok(1)
+            assert second is .Ok(1)
+        }
+        assert processes_with(profile)?.len() == 0
+        assert std.sys.Fs.exists(profile)?
+        remove_profile(root)
+    }
+}
+
+/// A resolver that knows the name of a sidecar.
+priv layer SidecarDns: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host == "chrome-sidecar" {
+            return ["127.0.0.1"]
+        }
+        fail std.sys.DnsError.NotFound { host: host.clone() }
+    }
+}
+
+priv fn use_remote(endpoint: str, base: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    provide { Browser.Live(Config { source: Source.Connect { endpoint: endpoint.clone() } }) } {
+        let page: Page = new_page()?
+        let _ = page.goto("${base}/second")?
+        let text: std.json.Value = page.main_frame().eval_on("#second", "function (e) { return e.textContent; }")?
+        text.as_str() ?? ""
+    }
+}
+
+priv fn each_endpoint(root: str, base: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+    let options: LaunchOptions = LaunchOptions { temp_root: Option.Some(root.clone()) }
+    let (process, url): (Launched, str) = provide { SidecarDns } { launch(options, 30000)? }
+    defer Launched.stop(move process)
+    let port: u16 = provide { SidecarDns } { parse_endpoint(url)?.port }
+    // The browser stays after each use, so the next one still finds it.
+    for endpoint in [url.clone(), "http://127.0.0.1:${port}", "http://localhost:${port}/", "http://chrome-sidecar:${port}"] {
+        let text: str = provide { SidecarDns } { use_remote(endpoint, base)? }
+        assert text == "second page"
+    }
+}
+
+test "a browser that runs already is used by its socket, its address and its name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let root: str = temp_root()?
+        let (listener, base): (std.os.Fd, str) = site_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let ran: Result<(), Error> = try each_endpoint(root, base)
+            token.cancel()
+            std.tasks.Task.join_ok(move server)
+            if ran is .Err(e) {
+                std.sys.Stdio.eprintln("${e}")
+            }
+            assert ran is .Ok(_)
+        }
+        assert_nothing_left(root)?
+        remove_profile(root)
+    }
+}
