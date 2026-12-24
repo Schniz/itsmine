@@ -2,11 +2,12 @@
 #
 # itsmine: a multi-stage image for linux/amd64 and linux/arm64.
 #
-#   toolchain  Debian, Clang, and Blood $BLOOD_VERSION. Changes rarely.
-#   deps       `blood pkg fetch`, from the manifests and lock only. Changes with dependencies.
-#   build      the release binary, from the full source.
-#   runtime    Debian slim with the binary, an entrypoint and tzdata. The same Debian release as
-#              the builder, so the glibc the binary links against is the one it runs on.
+#   toolchain  Debian, Clang, and Blood $BLOOD_VERSION. Runs on the build host. Changes rarely.
+#   deps       `blood pkg fetch`, from the manifests and lock only. Runs on the build host.
+#   build      the release binary, cross-compiled for $TARGETARCH on the build host.
+#   rootfs     the Debian data the runtime needs (tzdata, CA bundle, services). Runs on the build host.
+#   runtime    Debian slim with the binary and an entrypoint. Only COPY runs for the target platform,
+#              so no emulator is needed to build an image for another architecture.
 #
 # The pins below move together. $BLOOD_INSTALL_SHA256 is the SHA-256 of
 # tools/install/install.sh at tag v$BLOOD_VERSION. install.sh checks the archive against
@@ -17,18 +18,45 @@ ARG BLOOD_VERSION=0.0.20
 ARG BLOOD_INSTALL_SHA256=2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8
 
 # ---------------------------------------------------------------------------
-# toolchain
+# toolchain: runs on the build host ($BUILDPLATFORM), whatever the target is.
 # ---------------------------------------------------------------------------
-FROM ${DEBIAN_IMAGE} AS toolchain
+FROM --platform=$BUILDPLATFORM ${DEBIAN_IMAGE} AS toolchain
 ARG BLOOD_VERSION
 ARG BLOOD_INSTALL_SHA256
+ARG TARGETARCH
+ARG BUILDARCH
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Clang 16+ (trixie ships 19). binutils and libc6-dev are the linker and the C runtime.
+# Clang 16+ (trixie ships 19). lld links every target. binutils, libc6-dev and the CA bundle are
+# for the build host. netbase and tzdata are copied into the runtime, see the rootfs stage.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl git clang binutils libc6-dev \
+      ca-certificates curl git clang lld binutils libc6-dev netbase tzdata \
  && rm -rf /var/lib/apt/lists/*
+
+# A different target needs the C library and the GCC start files of that architecture. Only the
+# target's libc and libgcc are installed here: the host's own are already present.
+# The triple is the GNU spelling of the target, and it names the directory Debian uses.
+RUN set -eux; \
+    case "$TARGETARCH" in \
+      amd64) triple=x86_64-linux-gnu ;; \
+      arm64) triple=aarch64-linux-gnu ;; \
+      *) echo "unsupported target architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
+      case "$TARGETARCH" in amd64) deb=amd64 ;; arm64) deb=arm64 ;; esac; \
+      apt-get update; \
+      apt-get install -y --no-install-recommends "libc6-dev-${deb}-cross" "libgcc-14-dev-${deb}-cross"; \
+      rm -rf /var/lib/apt/lists/*; \
+      gcc_dir="$(dirname "$(ls /usr/lib/gcc-cross/$triple/*/crtbeginS.o | head -n 1)")"; \
+      printf '%s\n' '#!/bin/sh' \
+        '# Links the target with lld, against the cross C library and GCC start files.' \
+        "exec clang -fuse-ld=lld -B$gcc_dir -L/usr/$triple/lib \"\$@\"" \
+        > /usr/local/bin/blood-cc; \
+    else \
+      printf '%s\n' '#!/bin/sh' 'exec clang "$@"' > /usr/local/bin/blood-cc; \
+    fi; \
+    chmod 0755 /usr/local/bin/blood-cc
 
 RUN curl -fsSL -o /tmp/install.sh \
       "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" \
@@ -38,14 +66,14 @@ RUN curl -fsSL -o /tmp/install.sh \
 
 ENV BLOOD_HOME=/opt/blood \
     PATH=/opt/blood/bin:${PATH} \
-    BLOOD_CC=clang
+    BLOOD_CC=/usr/local/bin/blood-cc
 RUN blood --version && clang --version | head -n 1
 
 # ---------------------------------------------------------------------------
 # deps: the package layer. Only manifests are copied here, so editing source
 # does not refetch packages.
 # ---------------------------------------------------------------------------
-FROM toolchain AS deps
+FROM --platform=$BUILDPLATFORM toolchain AS deps
 ENV BLOOD_PKG_CACHE=/opt/blood-pkgs
 WORKDIR /src
 COPY workspace.blood package.lock ./
@@ -68,34 +96,51 @@ COPY packages/whatsapp/package.blood packages/whatsapp/
 RUN blood pkg fetch
 
 # ---------------------------------------------------------------------------
-# build
+# build: cross-compiles the release binary for $TARGETARCH. Nothing here runs the binary.
 # ---------------------------------------------------------------------------
-FROM deps AS build
-# Portable CPU target: see README, "Docker". Generic x86-64 (SSE2) and generic
-# arm64 (armv8-a) run on every CPU of that architecture.
+FROM --platform=$BUILDPLATFORM deps AS build
+ARG TARGETARCH
+# Portable CPU target: see docs/docker.md, "CPU target". Generic x86-64 is SSE2. The arm64 binary
+# still has LSE atomics, see docs/docker.md, "Not verified".
 ENV BLOOD_CPU=generic
 COPY . .
-# The committed schema must match what the binary prints. A stale one fails the build here.
-RUN blood build app -o /out/itsmine \
- && /out/itsmine --help \
- && /out/itsmine schema | cmp - itsmine.schema.json
+RUN set -eux; \
+    case "$TARGETARCH" in \
+      amd64) triple=x86_64-unknown-linux-gnu ;; \
+      arm64) triple=aarch64-unknown-linux-gnu ;; \
+      *) echo "unsupported target architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    blood build app --target "$triple" -o /out/itsmine
+
+# The binary alone, for `docker buildx build --target binary -o type=local,dest=...`.
+FROM scratch AS binary
+COPY --from=build /out/itsmine /itsmine
 
 # ---------------------------------------------------------------------------
-# runtime
+# rootfs: the files the runtime gets from the packages it does not install. All three packages are
+# `Architecture: all`, so the build host's copies are the target's. Runs on the build host.
+# ---------------------------------------------------------------------------
+FROM --platform=$BUILDPLATFORM toolchain AS rootfs
+RUN set -eux; \
+    mkdir -p /rootfs/config /rootfs/data /rootfs/state /rootfs/defaults; \
+    cp -a --parents \
+      /etc/localtime /etc/protocols /etc/services /etc/rpc \
+      /etc/ca-certificates.conf /etc/ssl/certs \
+      /usr/share/zoneinfo /usr/share/ca-certificates \
+      /rootfs/
+
+# ---------------------------------------------------------------------------
+# runtime: the only stage for the target platform. COPY only, no RUN.
 # ---------------------------------------------------------------------------
 FROM ${DEBIAN_IMAGE} AS runtime
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates netbase tzdata \
- && rm -rf /var/lib/apt/lists/* \
- && mkdir -p /config /data /state /defaults
+COPY --from=rootfs /rootfs/ /
 
 COPY --from=build --chmod=0555 /out/itsmine /usr/local/bin/itsmine
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/entrypoint
 COPY docker/itsmine.default.toml /defaults/itsmine.default.toml
 
 # Like linuxserver.io images: the entrypoint maps the volumes to PUID:PGID and applies UMASK.
-# The container starts as root so that it can do that. See README, "Docker".
+# The container starts as root so that it can do that. See docs/docker.md, "Behaviour".
 ENV PUID=911 \
     PGID=911 \
     UMASK=022
