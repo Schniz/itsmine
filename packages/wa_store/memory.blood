@@ -38,6 +38,7 @@ priv struct JobRec {
     state: JobState,
     claim: u64,
     attempts: u64,
+    refusals: u64,
     next_ms: i64,
     lease_until_ms: i64,
     cursor: u64,
@@ -164,6 +165,7 @@ priv fn job_of_rec(move rec: JobRec) -> Job {
         sort_s: rec.sort_s,
         claim: rec.claim,
         attempts: rec.attempts,
+        refusals: rec.refusals,
         cursor: rec.cursor,
         payload: rec.payload,
     }
@@ -191,10 +193,23 @@ priv fn settle_mem(mut st: MemState, id: u64, claim: u64, move outcome: Settle) 
                     st.jobs[i].next_ms = next_ms
                     st.jobs[i].error = error
                 },
+                Settle.Refused { next_ms, error } => {
+                    st.jobs[i].attempts = st.jobs[i].attempts + 1u64
+                    st.jobs[i].refusals = st.jobs[i].refusals + 1u64
+                    st.jobs[i].error = error
+                    match next_ms {
+                        Option.Some(at) => {
+                            st.jobs[i].state = JobState.Pending
+                            st.jobs[i].next_ms = at
+                        },
+                        Option.None => {
+                            st.jobs[i].state = JobState.Failed
+                        },
+                    }
+                },
                 Settle.Failed { error } => {
                     st.jobs[i].state = JobState.Failed
                     st.jobs[i].attempts = st.jobs[i].attempts + 1u64
-                    st.jobs[i].payload = []
                     st.jobs[i].error = error
                 },
             }
@@ -211,6 +226,25 @@ priv fn requeue_mem(mut st: MemState) -> () {
             st.jobs[i].next_ms = 0i64
             st.jobs[i].lease_until_ms = 0i64
         }
+    }
+}
+
+/// Makes the failed job `key` due again with its counts reset. Its payload stays. `false`, and nothing changes,
+/// when no job with `key` failed.
+priv fn requeue_failed_mem(mut st: MemState, key: str) -> bool {
+    match index_of_key(st, key) {
+        Option.None => false,
+        Option.Some(i) => {
+            if st.jobs[i].state != JobState.Failed {
+                return false
+            }
+            st.jobs[i].state = JobState.Pending
+            st.jobs[i].next_ms = 0i64
+            st.jobs[i].attempts = 0u64
+            st.jobs[i].refusals = 0u64
+            st.jobs[i].lease_until_ms = 0i64
+            true
+        },
     }
 }
 
@@ -305,6 +339,17 @@ priv fn apply_commit(mut st: MemState, changes: Commit) -> () fails { StoreError
         },
         Option.None => (),
     }
+    // Every payload's claim is checked before any field changes, as the progress is.
+    for i in 0u64..changes.payloads.len() {
+        match index_of_id(st, changes.payloads[i].id) {
+            Option.None => fail StoreError.Invalid { what: "job is not claimed" },
+            Option.Some(j) => {
+                if st.jobs[j].state != JobState.Claimed || st.jobs[j].claim != changes.payloads[i].claim {
+                    fail StoreError.Invalid { what: "job is not claimed" }
+                }
+            },
+        }
+    }
     match changes.credentials {
         Option.Some(c) => {
             st.pinned = pin_after(st.pinned.clone(), c.own_jid)?
@@ -371,6 +416,7 @@ priv fn apply_commit(mut st: MemState, changes: Commit) -> () fails { StoreError
                     state: JobState.Pending,
                     claim: 0u64,
                     attempts: 0u64,
+                    refusals: 0u64,
                     next_ms: 0i64,
                     lease_until_ms: 0i64,
                     cursor: 0u64,
@@ -394,6 +440,14 @@ priv fn apply_commit(mut st: MemState, changes: Commit) -> () fails { StoreError
             }
         },
         Option.None => (),
+    }
+    for p in changes.payloads {
+        match index_of_id(st, p.id) {
+            Option.None => (),
+            Option.Some(i) => {
+                st.jobs[i].payload = p.payload.clone()
+            },
+        }
     }
 }
 
@@ -464,6 +518,13 @@ pub layer Store.Memory: Store {
     fn requeue_claimed() {
         std.sync.Shared.with_mutex<MemState, ()>(state, |mut st: MemState| {
             requeue_mem(mut st)
+        })
+    }
+
+    fn requeue_failed(key: str) -> bool fails { StoreError } {
+        check_id("job key", key)?
+        std.sync.Shared.with_mutex<MemState, bool>(state, |mut st: MemState| {
+            requeue_failed_mem(mut st, key)
         })
     }
 }

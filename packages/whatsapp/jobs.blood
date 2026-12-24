@@ -8,10 +8,13 @@ namespace whatsapp;
 /// How long a claimed media job may run before another claim may take it, in ms. A download is bounded by
 /// its own timeouts and attempts, so this is the outer bound.
 pub const MEDIA_LEASE_MS: i64 = 600000
-/// How long a claimed history bundle may go between two batch commits, in ms.
-pub const HISTORY_LEASE_MS: i64 = 120000
+/// How long a claimed history bundle may go without a batch commit, in ms. The bundle's download runs before
+/// its first commit and has the same outer bound as a media download, so the lease must cover it.
+pub const HISTORY_LEASE_MS: i64 = 600000
 /// Failed attempts before a job is given up for good.
 pub const JOB_MAX_ATTEMPTS: u64 = 8
+/// Refusals before a job is given up for good. Each refusal asks for fresh media hosts, and waits before the next try.
+pub const REFUSAL_MAX_ATTEMPTS: u64 = 3
 /// The wait before the first retry, in ms. Each later retry waits twice as long, up to the cap.
 pub const JOB_BACKOFF_BASE_MS: i64 = 30000
 pub const JOB_BACKOFF_CAP_MS: i64 = 3600000
@@ -28,6 +31,9 @@ pub enum CodecError {
 pub enum JobFault {
     /// Another attempt may succeed.
     Transient { error: str },
+    /// The host turned the request away (401 or 403). The media link may be stale, so the job asks for fresh hosts
+    /// and waits. Refusals are counted apart from other failures.
+    Refused { error: str },
     /// No attempt will succeed.
     Permanent { error: str },
 }
@@ -322,19 +328,34 @@ priv fn status_transient(status: u16) -> bool {
     status == 408u16 || status == 425u16 || status == 429u16 || status >= 500u16
 }
 
-/// The class of a media download or decrypt failure.
+/// Whether an HTTP status is a refusal: unauthorized or forbidden. The retry asks for fresh media hosts first, since
+/// the refusal may come from stale auth on the current ones.
+priv fn status_refused(status: u16) -> bool {
+    status == 401u16 || status == 403u16
+}
+
+/// The class of a media download or decrypt failure. A 401 or 403 is a refusal, and a 404 or 410 is final.
 pub fn media_fault(e: wa_media.MediaError) -> JobFault {
     match e {
         wa_media.MediaError.Unavailable => JobFault.Transient { error: "the download failed on the network" },
         wa_media.MediaError.EncHashMismatch => JobFault.Transient { error: "the download does not match its hash" },
         wa_media.MediaError.Http { status } => {
-            if status_transient(status) {
+            if status_refused(status) {
+                JobFault.Refused { error: "the host refused the request (${status})" }
+            } else if status_transient(status) {
                 JobFault.Transient { error: "the server answered ${status}" }
             } else {
                 JobFault.Permanent { error: "the server answered ${status}" }
             }
         },
-        wa_media.MediaError.Expired { status } => JobFault.Permanent { error: "the link expired (${status})" },
+        wa_media.MediaError.Expired { status } => {
+            // `wa_media` reports a 403 as expired, so a refusal is checked here too.
+            if status_refused(status) {
+                JobFault.Refused { error: "the host refused the request (${status})" }
+            } else {
+                JobFault.Permanent { error: "the link expired (${status})" }
+            }
+        },
         wa_media.MediaError.Malformed => JobFault.Permanent { error: "the media request is malformed" },
         wa_media.MediaError.UntrustedHost => JobFault.Permanent { error: "the media host is not trusted" },
         wa_media.MediaError.TooLarge { max } => JobFault.Permanent { error: "the file is larger than ${max} bytes" },
@@ -355,9 +376,10 @@ pub fn job_backoff_ms(failed: u64) -> i64 {
     if wait > JOB_BACKOFF_CAP_MS { JOB_BACKOFF_CAP_MS } else { wait }
 }
 
-/// How a worker ends a claim whose step failed. A transient failure waits and is claimed again, until the
-/// attempts are used up. `attempts` is the count the job held before this failure.
-pub fn settle_for(attempts: u64, move fault: JobFault, now_ms: i64) -> wa_store.Settle {
+/// The settle for a failure that may be tried again: `attempts` and `refusals` are the counts the job held before
+/// this failure. A transient failure waits and is claimed again, until the attempts are used up. A refusal waits
+/// the same way, and is final on the last of `REFUSAL_MAX_ATTEMPTS`, so the link is tried that many times.
+pub fn settle_for(attempts: u64, refusals: u64, move fault: JobFault, now_ms: i64) -> wa_store.Settle {
     match move fault {
         JobFault.Permanent { error } => wa_store.Settle.Failed { error: error },
         JobFault.Transient { error } => {
@@ -367,5 +389,22 @@ pub fn settle_for(attempts: u64, move fault: JobFault, now_ms: i64) -> wa_store.
                 wa_store.Settle.Retry { next_ms: now_ms + job_backoff_ms(attempts + 1u64), error: error }
             }
         },
+        JobFault.Refused { error } => {
+            let last: bool = refusals + 1u64 >= REFUSAL_MAX_ATTEMPTS || attempts + 1u64 >= JOB_MAX_ATTEMPTS
+            if last {
+                wa_store.Settle.Refused { next_ms: Option.None, error: error }
+            } else {
+                wa_store.Settle.Refused { next_ms: Option.Some(now_ms + job_backoff_ms(refusals + 1u64)), error: error }
+            }
+        },
     }
+}
+
+/// The bytes an inline history payload adds to its bundle: the tag, then the length.
+priv const INLINE_HISTORY_HEADER_BYTES: u64 = 5
+
+/// Whether a bundle of `n` bytes fits in a job payload once it is stored inline. A bundle that does not fit keeps
+/// its link, so a resume downloads it again.
+pub fn inline_history_fits(n: u64) -> bool {
+    n + INLINE_HISTORY_HEADER_BYTES <= wa_store.MAX_PAYLOAD_BYTES
 }

@@ -1,9 +1,11 @@
 /// The media hosts the workers download from. The protocol loop keeps them current. A worker reads them when it
-/// downloads, and asks for a refresh when they have run out. One cell is shared by the loop and the workers,
-/// behind a mutex. Every call takes the lock for a short, fixed piece of work and never waits on anything else.
+/// downloads, and asks for a refresh when they have run out or a host refused it. One cell is shared by the loop
+/// and the workers, behind a mutex. Every call takes the lock for a short, fixed piece of work and never waits on
+/// anything else.
 namespace whatsapp;
 
-/// What the cell holds. `refresh` is set by a worker and cleared by the loop when it sends the query.
+/// What the cell holds. `refresh` is set by a worker. The loop takes it, and sets it again when its tick does not
+/// send the query.
 pub struct MediaView {
     pub hosts: Vec<str>,
     /// When the hosts run out, in ms on the monotonic clock. A worker that reads after this asks for a refresh.
@@ -40,5 +42,13 @@ pub fn media_cell_take_refresh(cell: std.sync.Shared<std.sync.Mutex<MediaView>>)
         let asked: bool = v.refresh
         v.refresh = false
         asked
+    })
+}
+
+/// Asks for fresh hosts at the next tick that can send the query, whatever the age of the current ones. A worker
+/// calls it when a host refused its request.
+pub fn media_cell_refresh(cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> () {
+    std.sync.Shared.with_mutex<MediaView, ()>(cell, |mut v: MediaView| {
+        v.refresh = true
     })
 }

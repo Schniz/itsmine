@@ -53,7 +53,17 @@ fn settle_job(name: str, job: wa_store.Job, move outcome: wa_store.Settle) -> ()
 
 /// The settle for a step that failed in a way another attempt may fix.
 fn retry_later(job: wa_store.Job, move error: str) -> wa_store.Settle needs { std.sys.Clock } {
-    settle_for(job.attempts, JobFault.Transient { error: error }, wall_ms())
+    settle_for(job.attempts, job.refusals, JobFault.Transient { error: error }, wall_ms())
+}
+
+/// Ends a claim whose download or decrypt failed. A refusal also asks for fresh media hosts, so the retry uses
+/// them and not the hosts that refused it.
+fn settle_download_fault(name: str, job: wa_store.Job, cell: std.sync.Shared<std.sync.Mutex<MediaView>>, move fault: JobFault) -> () needs { wa_store.Store, std.sys.Clock, std.sys.Stdio } {
+    match fault {
+        JobFault.Refused { error: _ } => media_cell_refresh(cell),
+        _ => (),
+    }
+    settle_job(name, job, settle_for(job.attempts, job.refusals, move fault, wall_ms()))
 }
 
 /// Downloads `request` and decrypts it. A failure is classed for its job, so the job knows whether to retry.
@@ -96,7 +106,7 @@ fn media_job_run(name: str, job: wa_store.Job, cell: std.sync.Shared<std.sync.Mu
     let data: Vec<u8> = match move fetched {
         Result.Ok(bytes) => bytes,
         Result.Err(fault) => {
-            settle_job(name, job, settle_for(job.attempts, move fault, wall_ms()))
+            settle_download_fault(name, job, cell, move fault)
             return
         },
     }
@@ -142,6 +152,8 @@ pub fn media_worker(name: str, workers: u64, wake: std.sync.Channel<u8>, move ce
 
 /// Imports one claimed bundle, one batch at a time. A batch goes to the sink first, then its state, its media
 /// jobs and the progress go to the store in one commit. A bundle resumes after the batches it already committed.
+/// A bundle that came by its link is stored inline with its first batch, when it fits, so a resume reads the
+/// stored copy and does not download it again.
 fn history_job_run(name: str, job: wa_store.Job, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>, cancel: std.tasks.CancelToken) -> () needs { wa_store.Store, connector.Sink, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if job.attempts >= JOB_MAX_ATTEMPTS {
         settle_job(name, job, wa_store.Settle.Failed { error: "gave up after ${job.attempts} attempts" })
@@ -169,6 +181,10 @@ fn history_job_run(name: str, job: wa_store.Job, wake: std.sync.Channel<u8>, cel
             return
         },
     }
+    let by_link: bool = match source {
+        HistoryPayload.Remote { request: _ } => true,
+        HistoryPayload.Inline { bytes: _ } => false,
+    }
     let bundle: Result<Vec<u8>, JobFault> = match move source {
         HistoryPayload.Inline { bytes } => Result.Ok(bytes),
         HistoryPayload.Remote { request } => {
@@ -179,10 +195,12 @@ fn history_job_run(name: str, job: wa_store.Job, wake: std.sync.Channel<u8>, cel
     let data: Vec<u8> = match move bundle {
         Result.Ok(b) => b,
         Result.Err(fault) => {
-            settle_job(name, job, settle_for(job.attempts, move fault, wall_ms()))
+            settle_download_fault(name, job, cell, move fault)
             return
         },
     }
+    // Still by its link until a commit stores it. Only a bundle that fits in a payload is stored.
+    let persist: bool = by_link && inline_history_fits(data.len())
     let opened: Result<wa_events.History, wa_events.Fault> = try wa_events.History.open(data.view_of(), me, HISTORY_MAX_BYTES)
     let h: wa_events.History = match move opened {
         Result.Ok(x) => x,
@@ -230,10 +248,19 @@ fn history_job_run(name: str, job: wa_store.Job, wake: std.sync.Channel<u8>, cel
             cursor: committed + 1u64,
             lease_until_ms: wall_ms() + HISTORY_LEASE_MS,
         }
+        let replaced: Vec<wa_store.JobPayload> = []
+        if persist {
+            replaced.push(wa_store.JobPayload {
+                id: job.id,
+                claim: job.claim,
+                payload: history_payload(HistoryPayload.Inline { bytes: data.clone() }),
+            })
+        }
         let saved: Result<(), wa_store.StoreError> = try wa_store.Store.commit(wa_store.Commit {
             app_state_keys: keys,
             jobs: jobs,
             progress: Option.Some(progress),
+            payloads: replaced,
         })
         match move saved {
             Result.Ok(_) => (),
@@ -251,6 +278,7 @@ fn history_job_run(name: str, job: wa_store.Job, wake: std.sync.Channel<u8>, cel
             },
         }
         committed = committed + 1u64
+        persist = false
         if queued > 0u64 {
             wake_workers(wake)
         }

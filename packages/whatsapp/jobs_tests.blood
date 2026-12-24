@@ -151,34 +151,70 @@ test "the retry wait doubles from the base and stops at the cap" {
 }
 
 test "a transient failure waits and retries, and a permanent one fails at once" {
-    match settle_for(0u64, JobFault.Transient { error: "network" }, 1000i64) {
+    match settle_for(0u64, 0u64, JobFault.Transient { error: "network" }, 1000i64) {
         wa_store.Settle.Retry { next_ms, error } => {
             assert next_ms == 1000i64 + JOB_BACKOFF_BASE_MS
             assert error == "network"
         },
         _ => assert false,
     }
-    match settle_for(0u64, JobFault.Permanent { error: "expired" }, 1000i64) {
+    match settle_for(0u64, 0u64, JobFault.Permanent { error: "expired" }, 1000i64) {
         wa_store.Settle.Failed { error } => assert error == "expired",
         _ => assert false,
     }
 }
 
 test "a transient failure gives up once the attempts are used up" {
-    let retry: wa_store.Settle = settle_for(JOB_MAX_ATTEMPTS - 2u64, JobFault.Transient { error: "x" }, 0i64)
+    let retry: wa_store.Settle = settle_for(JOB_MAX_ATTEMPTS - 2u64, 0u64, JobFault.Transient { error: "x" }, 0i64)
     assert retry is wa_store.Settle.Retry { next_ms: _, error: _ }
-    let last: wa_store.Settle = settle_for(JOB_MAX_ATTEMPTS - 1u64, JobFault.Transient { error: "x" }, 0i64)
+    let last: wa_store.Settle = settle_for(JOB_MAX_ATTEMPTS - 1u64, 0u64, JobFault.Transient { error: "x" }, 0i64)
     assert last is wa_store.Settle.Failed { error: _ }
+}
+
+/// The time a refusal settle waits until. -1 when the settle is final, or is not a refusal.
+priv fn jobs_tests_refusal_at(move s: wa_store.Settle) -> i64 {
+    match s {
+        wa_store.Settle.Refused { next_ms, error: _ } => match next_ms {
+            Option.Some(t) => t,
+            Option.None => -1i64,
+        },
+        _ => -1i64,
+    }
+}
+
+test "a refusal waits and asks again, and the last of its tries fails the job" {
+    assert jobs_tests_refusal_at(settle_for(0u64, 0u64, JobFault.Refused { error: "401" }, 1000i64)) == 1000i64 + JOB_BACKOFF_BASE_MS
+    assert jobs_tests_refusal_at(settle_for(0u64, 1u64, JobFault.Refused { error: "401" }, 1000i64)) == 1000i64 + JOB_BACKOFF_BASE_MS * 2i64
+    // The last refusal is final, and so is one that uses up the attempts.
+    assert jobs_tests_refusal_at(settle_for(0u64, REFUSAL_MAX_ATTEMPTS - 1u64, JobFault.Refused { error: "403" }, 1000i64)) == -1i64
+    assert jobs_tests_refusal_at(settle_for(JOB_MAX_ATTEMPTS - 1u64, 0u64, JobFault.Refused { error: "401" }, 1000i64)) == -1i64
+    assert settle_for(0u64, REFUSAL_MAX_ATTEMPTS - 1u64, JobFault.Refused { error: "403" }, 0i64) is wa_store.Settle.Refused { next_ms: Option.None, error: _ }
+    // A refusal is not a transient failure, so it does not count toward the attempts' retry wait.
+    assert jobs_tests_refusal_at(settle_for(0u64, 0u64, JobFault.Transient { error: "x" }, 1000i64)) == -1i64
 }
 
 test "download failures are classed by whether another attempt can help" {
     assert media_fault(wa_media.MediaError.Unavailable) is JobFault.Transient { error: _ }
     assert media_fault(wa_media.MediaError.Http { status: 503u16 }) is JobFault.Transient { error: _ }
     assert media_fault(wa_media.MediaError.Http { status: 429u16 }) is JobFault.Transient { error: _ }
+    assert media_fault(wa_media.MediaError.Http { status: 400u16 }) is JobFault.Permanent { error: _ }
     assert media_fault(wa_media.MediaError.Http { status: 404u16 }) is JobFault.Permanent { error: _ }
+    assert media_fault(wa_media.MediaError.Expired { status: 404u16 }) is JobFault.Permanent { error: _ }
     assert media_fault(wa_media.MediaError.Expired { status: 410u16 }) is JobFault.Permanent { error: _ }
     assert media_fault(wa_media.MediaError.MacMismatch) is JobFault.Permanent { error: _ }
     assert media_fault(wa_media.MediaError.TooLarge { max: 1u64 }) is JobFault.Permanent { error: _ }
+}
+
+test "a 401 or 403 is a refusal, whether the media layer reports it as a status or as expired" {
+    assert media_fault(wa_media.MediaError.Http { status: 401u16 }) is JobFault.Refused { error: _ }
+    assert media_fault(wa_media.MediaError.Http { status: 403u16 }) is JobFault.Refused { error: _ }
+    assert media_fault(wa_media.MediaError.Expired { status: 403u16 }) is JobFault.Refused { error: _ }
+}
+
+test "an inline history payload is its bundle with five bytes of header, and a bundle fits up to the store's cap" {
+    assert history_payload(HistoryPayload.Inline { bytes: jobs_tests_bytes(10u64, 1u8) }).len() == 15u64
+    assert inline_history_fits(wa_store.MAX_PAYLOAD_BYTES - 5u64)
+    assert !inline_history_fits(wa_store.MAX_PAYLOAD_BYTES - 4u64)
 }
 
 test "a history notification with an inline bundle queues a backfill job keyed by its digest" {

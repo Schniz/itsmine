@@ -377,6 +377,12 @@ priv fn write_changes(tx: sql.Tx, changes: Commit) -> () needs { sql.Db } fails 
         },
         Option.None => (),
     }
+    for p in changes.payloads {
+        let moved: i64 = tx.exec(sql"UPDATE jobs SET payload = ${p.payload} WHERE id = ${p.id} AND claim = ${p.claim} AND state = 1")?
+        if moved != 1 {
+            fail StoreError.Invalid { what: "job is not claimed" }
+        }
+    }
 }
 
 /// One row of `jobs`, as a claim reads it, before the claim is counted. Field names match the columns.
@@ -389,6 +395,7 @@ priv struct JobRow {
     sort_s: i64,
     claim: u64,
     attempts: u64,
+    refusals: u64,
     cursor: u64,
     payload: Vec<u8>,
 }
@@ -403,6 +410,7 @@ priv fn job_of(move row: JobRow) -> Job {
         sort_s: row.sort_s,
         claim: row.claim + 1u64,
         attempts: row.attempts,
+        refusals: row.refusals,
         cursor: row.cursor,
         payload: row.payload,
     }
@@ -410,7 +418,7 @@ priv fn job_of(move row: JobRow) -> Job {
 
 /// The newest live media job that is due.
 priv fn live_media(tx: sql.Tx, kind: str, now: i64) -> Option<JobRow> needs { sql.Db } fails { sql.Error } {
-    tx.query_opt<JobRow>(sql"SELECT id, job_key, kind, lane, sort_s, claim, attempts, cursor, payload FROM jobs WHERE kind = ${kind} AND lane = 0 AND state = 0 AND next_ms <= ${now} ORDER BY sort_s DESC, id DESC LIMIT 1")?
+    tx.query_opt<JobRow>(sql"SELECT id, job_key, kind, lane, sort_s, claim, attempts, refusals, cursor, payload FROM jobs WHERE kind = ${kind} AND lane = 0 AND state = 0 AND next_ms <= ${now} ORDER BY sort_s DESC, id DESC LIMIT 1")?
 }
 
 /// The newest backfill media job that is due, when fewer than `limit` backfill media jobs are held.
@@ -419,7 +427,7 @@ priv fn backfill_media(tx: sql.Tx, kind: str, now: i64, limit: u64) -> Option<Jo
     if held.to_u64() >= limit {
         return Option.None
     }
-    tx.query_opt<JobRow>(sql"SELECT id, job_key, kind, lane, sort_s, claim, attempts, cursor, payload FROM jobs WHERE kind = ${kind} AND lane = 1 AND state = 0 AND next_ms <= ${now} ORDER BY sort_s DESC, id DESC LIMIT 1")?
+    tx.query_opt<JobRow>(sql"SELECT id, job_key, kind, lane, sort_s, claim, attempts, refusals, cursor, payload FROM jobs WHERE kind = ${kind} AND lane = 1 AND state = 0 AND next_ms <= ${now} ORDER BY sort_s DESC, id DESC LIMIT 1")?
 }
 
 /// Makes every expired lease due again, then holds the next job `request` allows, in the open transaction.
@@ -437,7 +445,7 @@ priv fn claim_in(tx: sql.Tx, request: ClaimRequest) -> Option<Job> needs { sql.D
                 Option.None => backfill_media(tx, kind, now, request.backfill_limit)?,
             }
         },
-        JobKind.History => tx.query_opt<JobRow>(sql"SELECT id, job_key, kind, lane, sort_s, claim, attempts, cursor, payload FROM jobs WHERE kind = ${kind} AND state = 0 AND next_ms <= ${now} ORDER BY id ASC LIMIT 1")?,
+        JobKind.History => tx.query_opt<JobRow>(sql"SELECT id, job_key, kind, lane, sort_s, claim, attempts, refusals, cursor, payload FROM jobs WHERE kind = ${kind} AND state = 0 AND next_ms <= ${now} ORDER BY id ASC LIMIT 1")?,
     }
     match move found {
         Option.None => Option.None,
@@ -456,7 +464,11 @@ priv fn settle_in(tx: sql.Tx, id: u64, claim: u64, move outcome: Settle) -> bool
     let moved: i64 = match move outcome {
         Settle.Done => tx.exec(sql"UPDATE jobs SET state = 2, payload = ${empty}, last_error = '', lease_until_ms = 0 WHERE id = ${id} AND claim = ${claim} AND state = 1")?,
         Settle.Retry { next_ms, error } => tx.exec(sql"UPDATE jobs SET state = 0, next_ms = ${next_ms}, attempts = attempts + 1, last_error = ${error}, lease_until_ms = 0 WHERE id = ${id} AND claim = ${claim} AND state = 1")?,
-        Settle.Failed { error } => tx.exec(sql"UPDATE jobs SET state = 3, attempts = attempts + 1, payload = ${empty}, last_error = ${error}, lease_until_ms = 0 WHERE id = ${id} AND claim = ${claim} AND state = 1")?,
+        Settle.Refused { next_ms, error } => match next_ms {
+            Option.Some(at) => tx.exec(sql"UPDATE jobs SET state = 0, next_ms = ${at}, attempts = attempts + 1, refusals = refusals + 1, last_error = ${error}, lease_until_ms = 0 WHERE id = ${id} AND claim = ${claim} AND state = 1")?,
+            Option.None => tx.exec(sql"UPDATE jobs SET state = 3, attempts = attempts + 1, refusals = refusals + 1, last_error = ${error}, lease_until_ms = 0 WHERE id = ${id} AND claim = ${claim} AND state = 1")?,
+        },
+        Settle.Failed { error } => tx.exec(sql"UPDATE jobs SET state = 3, attempts = attempts + 1, last_error = ${error}, lease_until_ms = 0 WHERE id = ${id} AND claim = ${claim} AND state = 1")?,
     }
     moved == 1
 }
@@ -464,6 +476,12 @@ priv fn settle_in(tx: sql.Tx, id: u64, claim: u64, move outcome: Settle) -> bool
 /// Makes every held job due again, in the open transaction.
 priv fn requeue_in(tx: sql.Tx) -> () needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"UPDATE jobs SET state = 0, next_ms = 0, lease_until_ms = 0 WHERE state = 1")?
+}
+
+/// Makes the failed job `key` due again with its counts reset, in the open transaction. Its payload stays.
+priv fn requeue_failed_in(tx: sql.Tx, key: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let moved: i64 = tx.exec(sql"UPDATE jobs SET state = 0, next_ms = 0, attempts = 0, refusals = 0, lease_until_ms = 0 WHERE job_key = ${key} AND state = 3")?
+    moved == 1
 }
 
 /// Holds the next job `request` allows, in one immediate transaction.
@@ -510,6 +528,22 @@ priv fn requeue_sqlite(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fail
     } catch {
         _ => fail storage_error("requeue"),
     }
+}
+
+/// Makes the failed job `key` due again, in one immediate transaction. `false` when no job with `key` failed.
+priv fn requeue_failed_sqlite(path: str, key: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    check_id("job key", key)?
+    let moved: bool = try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            sql.tx_write({ mut tx: sql.Tx =>
+                requeue_failed_in(tx, key)?
+            })?
+        }
+    } catch {
+        _ => fail storage_error("requeue failed"),
+    }
+    moved
 }
 
 /// Deletes all device state, and keeps `account_pin`.
@@ -618,6 +652,13 @@ pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } fai
         std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
             ensure_side_files(path)?
             requeue_sqlite(path)?
+        })
+    }
+
+    fn requeue_failed(key: str) -> bool fails { StoreError } {
+        std.sync.Shared.with_mutex<(), bool>(gate, |mut _g: ()| {
+            ensure_side_files(path)?
+            requeue_failed_sqlite(path, key)?
         })
     }
 }

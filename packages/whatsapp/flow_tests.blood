@@ -2,8 +2,9 @@
 /// client that waits stands for a download that hangs. The cases show that a slow download holds up neither the
 /// ping, the ack nor the stored message; that downloads never run more than the workers allow, and backfill never
 /// takes every worker; that a failed download is claimed again only after its backoff; that stale media hosts are
-/// asked for again, but not more often than the wait allows; that inbound media and history are queued with their
-/// state; and that a recorded job is still there after a restart.
+/// asked for again, but not more often than the wait allows; that a refusal asks for fresh hosts, and the third one
+/// fails the job; that a bundle stored inline resumes without its link; that inbound media and history are queued
+/// with their state; and that a recorded job is still there after a restart.
 namespace whatsapp;
 
 /// The longest a case waits for one node or signal, in ns.
@@ -371,6 +372,15 @@ test "a permanent download failure is never claimed again" {
             flow_tests_worker_for(300u64)
             let far: Option<wa_store.Job> = flow_tests_claim(wall_ms() + 31536000000i64, 2u64)?
             assert far is .None
+            // The failed job kept its payload, so a requeue makes it due again with the same request.
+            let requeued: bool = wa_store.Store.requeue_failed(media_key("c-1", "M-1"))?
+            let back: Option<wa_store.Job> = flow_tests_claim(wall_ms(), 2u64)?
+            let kept: bool = match back {
+                Option.Some(job) => job.payload.len() > 0u64,
+                Option.None => false,
+            }
+            assert requeued
+            assert kept
         }
     }
 }
@@ -572,5 +582,379 @@ test "a media job recorded before a restart is still there, and due, after it" {
             }
             assert same_job
         }
+    }
+}
+
+/// Runs one media worker on `cell` for `ms`, then stops it. The caller keeps its handle to `cell`, so it can read
+/// what the worker left in it.
+priv fn flow_tests_worker_on(ms: u64, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> () needs { wa_store.Store, connector.Sink, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+        let wake: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WAKE_TOKENS)
+        let worker: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker("flow", 2u64, wake, std.sync.Shared.share(cell), cancel) }
+        wake_workers(wake)
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        std.tasks.CancelToken.cancel(cancel)
+        std.sync.Channel.close<u8>(wake)
+        let _ = std.tasks.Task.join_ok(move worker)
+        std.sync.Channel.release<u8>(move wake)
+    }
+}
+
+/// Runs one history worker for `ms`, then stops it.
+priv fn flow_tests_history_for(ms: u64) -> () needs { wa_store.Store, connector.Sink, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+        let wake: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WAKE_TOKENS)
+        let cell: std.sync.Shared<std.sync.Mutex<MediaView>> = media_cell_new()
+        let worker: std.tasks.Task<(), std.tasks.NoError> = fork { history_worker("flow", wake, std.sync.Shared.share(cell), cancel) }
+        wake_workers(wake)
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        std.tasks.CancelToken.cancel(cancel)
+        std.sync.Channel.close<u8>(wake)
+        let _ = std.tasks.Task.join_ok(move worker)
+        std.sync.Channel.release<u8>(move wake)
+        std.sync.Shared.release_mutex(move cell)
+    }
+}
+
+/// The media request for message `message`, at `path`. The path is the one a stub route matches.
+priv fn flow_tests_request_at(move message: str, move path: str) -> wa_events.MediaRequest {
+    wa_events.MediaRequest {
+        chat_id: "c-1",
+        message_id: message,
+        kind: wa_events.MediaKind.Image,
+        mime: "image/jpeg",
+        file_name: "",
+        url: "",
+        direct_path: path,
+        media_key: flow_tests_bytes(32u64, 3u8),
+        file_enc_sha256: flow_tests_bytes(32u64, 4u8),
+        file_sha256: flow_tests_bytes(32u64, 5u8),
+        file_length: 100u64,
+    }
+}
+
+/// Records one refusal of a claimed job, due at once, as a worker records it. An empty claim fails the case.
+priv fn flow_tests_refuse_now(move claimed: Option<wa_store.Job>) -> () needs { wa_store.Store } fails { wa_store.StoreError } {
+    match claimed {
+        Option.Some(job) => {
+            let _ = wa_store.Store.settle(job.id, job.claim, wa_store.Settle.Refused { next_ms: Option.Some(0i64), error: "set up by the case" })?
+        },
+        Option.None => assert false,
+    }
+}
+
+test "a refused download asks for fresh hosts, and is claimed again only after its backoff" {
+    let config: http.ClientStubConfig = flow_tests_stub(401u16)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, wa_store.Store.Memory, connector.Sink = FlowTestsSink } {
+        provide { http.Client.Stub(move config) } {
+            wa_store.Store.commit(wa_store.Commit { jobs: [media_job(flow_tests_request_for("M-1"), wa_store.Lane.Live, 1i64)] })?
+            let cell: std.sync.Shared<std.sync.Mutex<MediaView>> = media_cell_new()
+            defer std.sync.Shared.release_mutex(move cell)
+            // The hosts are fresh, so a refresh request can only come from the refusal.
+            let hosts: Vec<str> = ["mmg.whatsapp.net"]
+            media_cell_publish(cell, hosts, 100000000000u64)
+            flow_tests_worker_on(300u64, cell)
+            let asked: bool = media_cell_take_refresh(cell)
+            let now: i64 = wall_ms()
+            let soon: Option<wa_store.Job> = flow_tests_claim(now, 2u64)?
+            assert soon is .None
+            let later: Option<wa_store.Job> = flow_tests_claim(now + JOB_BACKOFF_BASE_MS + 1000i64, 2u64)?
+            let refusals: u64 = match later {
+                Option.Some(job) => job.refusals,
+                Option.None => 99u64,
+            }
+            assert asked
+            assert refusals == 1u64
+        }
+    }
+}
+
+test "the third refusal fails the job, and a failed job keeps its payload for a requeue" {
+    let config: http.ClientStubConfig = flow_tests_stub(403u16)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, wa_store.Store.Memory, connector.Sink = FlowTestsSink } {
+        provide { http.Client.Stub(move config) } {
+            wa_store.Store.commit(wa_store.Commit { jobs: [media_job(flow_tests_request_for("M-1"), wa_store.Lane.Live, 1i64)] })?
+            // Two refusals are on record, each due at once, so the worker's attempt is the third.
+            flow_tests_refuse_now(flow_tests_claim(wall_ms(), 2u64)?)?
+            flow_tests_refuse_now(flow_tests_claim(wall_ms(), 2u64)?)?
+            let cell: std.sync.Shared<std.sync.Mutex<MediaView>> = media_cell_new()
+            defer std.sync.Shared.release_mutex(move cell)
+            flow_tests_worker_on(300u64, cell)
+            // The third refusal failed the job, so it is not claimed, even far later.
+            let far: Option<wa_store.Job> = flow_tests_claim(wall_ms() + 31536000000i64, 2u64)?
+            assert far is .None
+            // The payload was kept, so a requeue makes the job due again with its counts reset.
+            let requeued: bool = wa_store.Store.requeue_failed(media_key("c-1", "M-1"))?
+            let back: Option<wa_store.Job> = flow_tests_claim(wall_ms(), 2u64)?
+            let reset: bool = match back {
+                Option.Some(job) => job.attempts == 0u64 && job.refusals == 0u64 && job.payload.len() > 0u64,
+                Option.None => false,
+            }
+            assert requeued
+            assert reset
+        }
+    }
+}
+
+test "a permanent failure of one media item does not stop another item, which is still tried again" {
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/v/bad.enc" }, 404u16, "gone"))
+        .with_default_reply(http.StubReply.Ok { status: 401u16 })
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, wa_store.Store.Memory, connector.Sink = FlowTestsSink } {
+        provide { http.Client.Stub(move config) } {
+            wa_store.Store.commit(wa_store.Commit {
+                jobs: [
+                    media_job(flow_tests_request_at("BAD-1", "/v/bad.enc"), wa_store.Lane.Live, 2i64),
+                    media_job(flow_tests_request_at("OK-1", "/v/ok.enc"), wa_store.Lane.Live, 1i64),
+                ],
+            })?
+            flow_tests_worker_for(300u64)
+            // The 404 failed its item at once. The 401 on the other item is a refusal, so that item waits for its
+            // backoff, and is due after it.
+            let later: Option<wa_store.Job> = flow_tests_claim(wall_ms() + JOB_BACKOFF_BASE_MS + 1000i64, 2u64)?
+            let tried_again: bool = match later {
+                Option.Some(job) => job.key == media_key("c-1", "OK-1") && job.refusals == 1u64,
+                Option.None => false,
+            }
+            let failed: bool = wa_store.Store.requeue_failed(media_key("c-1", "BAD-1"))?
+            assert tried_again
+            assert failed
+        }
+    }
+}
+
+test "a refresh request waits for a tick that can send it, and is not lost between them" {
+    let creds: wa_store.Credentials = session_tests_creds()?
+    let cell: std.sync.Shared<std.sync.Mutex<MediaView>> = media_cell_new()
+    let t0: u64 = 100000u64
+    let s: Session = Session.start(creds, t0)
+    s.logged_in = true
+    // A tick that can ask sends the query, and the request is used up.
+    media_cell_refresh(cell)
+    let _ = link_tick(mut s, cell, t0)
+    assert s.pending.len() == 1u64
+    assert !media_cell_take_refresh(cell)
+    // An answer is still out, so a request made now is not sent, and it is kept for the next tick.
+    media_cell_refresh(cell)
+    let _ = link_tick(mut s, cell, t0 + 1000u64)
+    assert s.pending.len() == 1u64
+    assert media_cell_take_refresh(cell)
+    // The answer comes back, but the ask is still inside its wait, so the request is kept again.
+    s.pending = []
+    media_cell_refresh(cell)
+    let _ = link_tick(mut s, cell, t0 + 1000u64)
+    assert s.pending.len() == 0u64
+    assert media_cell_take_refresh(cell)
+    // Once the wait has passed, the kept request is sent.
+    media_cell_refresh(cell)
+    let _ = link_tick(mut s, cell, t0 + MEDIA_ASK_MIN_MS)
+    assert s.pending.len() == 1u64
+    assert !media_cell_take_refresh(cell)
+    std.sync.Shared.release_mutex(move cell)
+}
+
+/// A history bundle of `n` conversations, each with an id only, as the protobuf it decodes from. Each conversation
+/// is field 2 of the sync, and its id is field 1 of the conversation. Every length is under 128, so one byte holds it.
+priv fn flow_tests_bundle(n: u64) -> Vec<u8> {
+    let bundle: Vec<u8> = []
+    for i in 0u64..n {
+        let id: Vec<u8> = std.bytes.of_str("c-${i}@s.whatsapp.net")
+        let inner: Vec<u8> = []
+        inner.push(10u8)
+        inner.push(id.len().to_u8())
+        for k in 0u64..id.len() {
+            inner.push(id[k])
+        }
+        bundle.push(18u8)
+        bundle.push(inner.len().to_u8())
+        for k in 0u64..inner.len() {
+            bundle.push(inner[k])
+        }
+    }
+    bundle
+}
+
+/// `n` bytes of `src` from `from`, as a fixed-size array. Like `wa_media`'s copies, it is for keys in a known layout.
+priv fn flow_tests_copy_16(src: [u8], from: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        out[i] = src[from + i]
+    }
+    out
+}
+
+priv fn flow_tests_copy_32(src: [u8], from: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = src[from + i]
+    }
+    out
+}
+
+/// The 112 bytes a media key expands to for a history bundle, as `wa_media` expands them.
+priv fn flow_tests_history_keys(media_key: [u8]) -> Vec<u8> fails { std.crypto.HkdfError } {
+    let no_salt: Vec<u8> = []
+    let prk = std.crypto.hkdf_sha256_extract(no_salt.view_of(), media_key)
+    let info: Vec<u8> = std.bytes.of_str(wa_media.MediaType.hkdf_info(wa_media.MediaType.MdMsgHist))
+    std.crypto.hkdf_sha256_expand(prk, info.view_of(), 112)?
+}
+
+/// Encrypts `plain` the way `wa_media` decrypts it: AES-256-CBC, then the first 10 bytes of HMAC-SHA256 over the
+/// IV and the ciphertext, appended.
+priv fn flow_tests_encrypt_bundle(plain: [u8], media_key: [u8]) -> Vec<u8> fails { std.crypto.HkdfError } {
+    let keys: Vec<u8> = flow_tests_history_keys(media_key)?
+    let iv: [u8; 16] = flow_tests_copy_16(keys.view_of(), 0u64)
+    let cipher_key: [u8; 32] = flow_tests_copy_32(keys.view_of(), 16u64)
+    let mac_key: [u8; 32] = flow_tests_copy_32(keys.view_of(), 48u64)
+    let ciphertext: Vec<u8> = wa_signal.aes256_cbc_encrypt(cipher_key, iv, plain)
+    let signed: Vec<u8> = []
+    for i in 0..16 {
+        signed.push(iv[i])
+    }
+    for i in 0u64..ciphertext.len() {
+        signed.push(ciphertext[i])
+    }
+    let tag: [u8; 32] = std.crypto.hmac_sha256(mac_key, signed.view_of())
+    let out: Vec<u8> = ciphertext
+    for i in 0..10 {
+        out.push(tag[i])
+    }
+    out
+}
+
+/// A copy of a digest, as the bytes a media request holds.
+priv fn flow_tests_copy_of(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// A sink that takes every event, and sends the size of each batch on `counts`.
+priv layer FlowTestsCounting(counts: std.sync.Channel<u64>): connector.Sink {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        let _ = counts.send(events.len())
+        events.len()
+    }
+}
+
+/// A sink that sends the size of its batch on `counts`, then cancels `cancel`. The history worker stops at its next
+/// batch, so one run imports only the first batch, and the bundle is left as the run committed it.
+priv layer FlowTestsCancelAfterFirst(counts: std.sync.Channel<u64>, cancel: std.tasks.CancelToken): connector.Sink needs { std.tasks.Tasks } {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        let _ = counts.send(events.len())
+        std.tasks.CancelToken.cancel(cancel)
+        events.len()
+    }
+}
+
+/// Claims the next history job and imports it, as the worker does, on a run that `cancel` ends.
+priv fn flow_tests_history_once(cancel: std.tasks.CancelToken) -> () needs { wa_store.Store, connector.Sink, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { wa_store.StoreError } {
+    let claimed: Option<wa_store.Job> = wa_store.Store.claim(wa_store.ClaimRequest {
+        kind: wa_store.JobKind.History,
+        now_ms: wall_ms(),
+        lease_ms: HISTORY_LEASE_MS,
+        backfill_limit: 0u64,
+    })?
+    let cell: std.sync.Shared<std.sync.Mutex<MediaView>> = media_cell_new()
+    let wake: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WAKE_TOKENS)
+    match claimed {
+        Option.Some(job) => history_job_run("flow", job, wake, cell, cancel),
+        Option.None => (),
+    }
+    std.sync.Shared.release_mutex(move cell)
+    std.sync.Channel.release<u8>(move wake)
+}
+
+/// The sum of every count still on `counts`. The sends are all made before this runs, so each read finds its count at
+/// once, and the first read that waits ends the sum.
+priv fn flow_tests_drain(counts: std.sync.Channel<u64>) -> u64 {
+    let total: u64 = 0u64
+    loop {
+        match counts.recv_timeout(50000000u64) {
+            Result.Ok(n) => total = total + n,
+            Result.Err(_) => break,
+        }
+    }
+    total
+}
+
+test "a bundle that the first batch stored inline resumes from that copy, not from its link" {
+    // 150 conversations are more than one batch, so a run that stops after the first batch leaves some for later.
+    let media_key: Vec<u8> = flow_tests_bytes(32u64, 9u8)
+    let plain: Vec<u8> = std.compress.deflate.deflate_zlib(flow_tests_bundle(150u64).view_of())
+    let enc: Vec<u8> = flow_tests_encrypt_bundle(plain.view_of(), media_key.view_of())?
+    let enc_sha: [u8; 32] = std.crypto.sha256(enc.view_of())
+    let plain_sha: [u8; 32] = std.crypto.sha256(plain.view_of())
+    let request: wa_events.MediaRequest = wa_events.MediaRequest {
+        chat_id: "",
+        message_id: "",
+        kind: wa_events.MediaKind.History,
+        mime: "",
+        file_name: "",
+        url: "",
+        direct_path: "/v/bundle.enc",
+        media_key: media_key,
+        file_enc_sha256: flow_tests_copy_of(enc_sha),
+        file_sha256: flow_tests_copy_of(plain_sha),
+        file_length: plain.len(),
+    }
+    let good: http.ClientStubConfig = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200u16, body: enc })
+    let gone: http.ClientStubConfig = flow_tests_stub(404u16)
+    let creds: wa_store.Credentials = session_tests_creds()?
+    let counts: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release<u64>(move counts)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, wa_store.Store.Memory } {
+        wa_store.Store.commit(wa_store.Commit { credentials: Option.Some(creds.clone()) })?
+        wa_store.Store.commit(wa_store.Commit {
+            jobs: [
+                wa_store.JobSpec {
+                    kind: wa_store.JobKind.History,
+                    lane: wa_store.Lane.Backfill,
+                    key: "history:bundle-2",
+                    sort_s: 0i64,
+                    payload: history_payload(HistoryPayload.Remote { request: request }),
+                },
+            ],
+        })?
+        // The first run downloads the bundle and imports its first batch, then it is cancelled. The batch commit
+        // stores the bundle inline with its cursor.
+        scope {
+            let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+            provide { FlowTestsCancelAfterFirst(counts, cancel) } {
+                provide { http.Client.Stub(move good) } {
+                    flow_tests_history_once(cancel)?
+                }
+            }
+        }
+        // The link answers 404 now. The resumed run imports the second batch from the stored copy, so it never asks
+        // the link, and the bundle does not fail.
+        provide { FlowTestsCounting(counts) } {
+            provide { http.Client.Stub(move gone) } {
+                wa_store.Store.requeue_claimed()?
+                flow_tests_history_for(300u64)
+            }
+        }
+        // The first run sent one batch. The resumed run sent the rest, and every send is in by now.
+        let first: u64 = match counts.recv_timeout(FLOW_WAIT_NS) {
+            Result.Ok(n) => n,
+            Result.Err(_) => 0u64,
+        }
+        let second: u64 = flow_tests_drain(counts)
+        let again: Option<wa_store.Job> = wa_store.Store.claim(wa_store.ClaimRequest {
+            kind: wa_store.JobKind.History,
+            now_ms: wall_ms() + 3600000i64,
+            lease_ms: HISTORY_LEASE_MS,
+            backfill_limit: 0u64,
+        })?
+        // The first run stopped early, and the two runs together imported every conversation once.
+        assert first > 0u64
+        assert first < 150u64
+        assert first + second == 150u64
+        assert again is .None
+        assert !wa_store.Store.requeue_failed("history:bundle-2")?
     }
 }
