@@ -22,6 +22,9 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 | `packages/wa_store` | Session state (keys, Signal sessions) in its own SQLite file |
 | `packages/wa_inbound` | `<message>` stanza to events, state changes and replies. Never writes. |
 | `packages/whatsapp` | The connector: socket loop, pairing, login, history |
+| `packages/tg_crypto` | MTProto 2.0 cryptography and the SRP proof. Sans-I/O. |
+| `packages/tg_mtproto` | MTProto key exchange, transport and encrypted session. Sans-I/O. |
+| `packages/tg_live` | Manual check of `tg_mtproto` against a Telegram test server |
 | `app` | TOML config, connector wiring, `main` |
 
 The WhatsApp connector is receive-only: it never sends user messages.
@@ -33,6 +36,7 @@ Clone into `.tmp.dontcommit/`:
 - `baileys`: https://github.com/WhiskeySockets/Baileys
 - `whatsapp-rust`: https://github.com/oxidezap/whatsapp-rust at `ec30606e790b56e357213901eab07a3e2ebf18f4`
 - `blood-src`: https://github.com/anomalyco/blood
+- `mtcute`: https://github.com/mtcute/mtcute at `caa94e8379d9fb15ac5f02603b6c12cc00cae829` (`packages/tg_crypto` and `packages/tg_mtproto` are ported from it)
 
 Test vectors are in `fixtures/`.
 
