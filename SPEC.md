@@ -58,6 +58,8 @@ MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog �
 | `qr` | Terminal QR code | ✅ |
 | `tg_crypto` | MTProto 2.0 cryptography, SRP proof | ✅ |
 | `tg_mtproto` | MTProto key exchange, transport, encrypted session | ✅ (key exchange and ping are 🟢, test DC) |
+| `tg_tl` | Telegram TL codec, API layer 236 | ✅ |
+| `tg_events` | Telegram API values to events | ✅ |
 | `app` | TOML config, wiring, `main` | ✅ |
 
 **A new source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change.
@@ -137,6 +139,14 @@ There is no Telegram connector yet. The parts below are built and tested offline
 | Login and the SRP proof against a real server. Production data centres | ❌ not verified |
 | Timing properties of the cryptography. Source review only, no audit | 🟡 |
 | PFS, MTProxy, WebSocket, CDN data centres | ❌ |
+| Decode every type of the API schema (TDLib, layer 236). Request encoders for receive-only methods | ✅ |
+| Messages, captions, service messages, replies, edits, deletions, reactions, polls, contacts, locations to events | ✅ |
+| Names of users, groups and channels. Media descriptors | ✅ |
+| Forward and album details. Kept in `raw` only | 🟡 |
+| A removed reaction | ❌ not detected |
+| Files inside polls, stories, paid media and web previews. Video of a live photo | ❌ |
+| Text inside rich messages. Kept in `raw` only | ❌ |
+| Secret chats, scheduled messages, poll votes | ❌ |
 
 ## 5. Storage
 

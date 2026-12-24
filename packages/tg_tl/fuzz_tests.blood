@@ -1,0 +1,172 @@
+/// Hostile input: random bytes, mutated values and the bounds. A decode must end with a value or a
+/// typed error, and never with a trap.
+namespace tg_tl;
+
+@derive(Copy)
+priv struct Rng {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn below(mut r: Rng, n: u64) -> u64 {
+    next(mut r) % n
+}
+
+priv fn push_word(mut out: Vec<u8>, v: u32) {
+    for i in 0..4u32 { out.push(((v >> (i * 8)) & 255).to_u8()) }
+}
+
+/// Reads every value of a decoded tree through the public accessors.
+priv fn walk(d: Doc, r: Ref) -> u64 {
+    let n = node_of(d, r)
+    let count: u64 = 1
+    if n.tag < TAG_VALUE {
+        let _ = d.name(r).len() + d.raw(r).len()
+        let ctor = n.tag.to_u64()
+        for i in CTOR_STARTS[ctor].to_u64()..CTOR_STARTS[ctor + 1].to_u64() {
+            let name = (FIELDS[i] & 0xffff).to_u16()
+            let _ = d.has(r, name)
+            if d.get(r, name) is .Some(v) { count += walk(d, v) }
+        }
+    } else {
+        let _ = d.as_int(r).to_i64() + d.as_str(r).len().to_i64()
+        let _ = d.as_long(r)
+        let _ = d.as_double(r)
+        for e in d.elements(r) { count += walk(d, e) }
+    }
+    count
+}
+
+priv fn attempt(move data: Vec<u8>) {
+    let limit = data.len() / 4 + 1
+    let decoded = try decode(move data)
+    match decoded {
+        .Ok(d) => {
+            // Memory is proportional to the input.
+            assert d.nodes.len() <= limit
+            let _ = walk(d, d.root())
+        },
+        .Err(_) => {},
+    }
+}
+
+priv fn mutate(mut r: Rng, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..data.len() { out.push(data[i]) }
+    for _round in 0..1 + below(mut r, 4) {
+        if out.len() == 0 { break }
+        let at = below(mut r, out.len())
+        match below(mut r, 6) {
+            0 => out[at] = below(mut r, 256).to_u8(),
+            1 => out[at] = out[at] ^ (1u32 << below(mut r, 8).to_u32()).to_u8(),
+            2 => out.truncate(at),
+            // A length or a count that is too large.
+            3 => out[at] = 0xff,
+            4 => out[at] = 0xfe,
+            // Another constructor in place of a word.
+            _ => {
+                let word = at / 4 * 4
+                if word + 4 <= out.len() {
+                    let id = CTOR_IDS[below(mut r, CTOR_IDS.len())]
+                    for i in 0..4u64 { out[word + i] = ((id >> (i.to_u32() * 8)) & 255).to_u8() }
+                }
+            },
+        }
+    }
+    out
+}
+
+test "mutated values never trap" {
+    provide { std.sys.Host } {
+        let r = Rng { state: 1 }
+        for line in fixture_lines("constructors.tsv")? {
+            let parts = line.split("\t")
+            let data = unhex(parts[1])?
+            for _i in 0..40 { attempt(mutate(mut r, data.view_of())) }
+        }
+    }
+}
+
+test "random fields after every constructor id never trap" {
+    let r = Rng { state: 2 }
+    for i in 0..CTOR_IDS.len() {
+        for _round in 0..60 {
+            let data: Vec<u8> = []
+            push_word(mut data, CTOR_IDS[i])
+            for _w in 0..below(mut r, 40) {
+                let v: u32 = match below(mut r, 5) {
+                    0 => 0,
+                    1 => 0xffff_ffff,
+                    2 => VECTOR_ID,
+                    3 => CTOR_IDS[below(mut r, CTOR_IDS.len())],
+                    _ => (next(mut r) & 0xff).to_u32(),
+                }
+                push_word(mut data, v)
+            }
+            attempt(move data)
+        }
+    }
+}
+
+test "random bytes never trap" {
+    let r = Rng { state: 3 }
+    for _round in 0..20000 {
+        let data: Vec<u8> = []
+        for _i in 0..below(mut r, 64) { data.push(below(mut r, 256).to_u8()) }
+        attempt(move data)
+    }
+}
+
+priv fn words(values: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values { push_word(mut out, v) }
+    out
+}
+
+priv fn refusal(move data: Vec<u8>) -> TlError {
+    let decoded = try decode(move data)
+    match decoded {
+        .Ok(_) => TlError.Trailing { at: 0 },
+        .Err(e) => e,
+    }
+}
+
+test "an unknown constructor is named" {
+    assert refusal(words([0xdeadbeef])) == TlError.UnknownConstructor { id: 0xdeadbeef, at: 0 }
+    assert refusal(words([VECTOR_ID, 1, 0xdeadbeef])) == TlError.UnknownConstructor { id: 0xdeadbeef, at: 8 }
+}
+
+test "a constructor of another type is refused" {
+    // updateUserTyping: flags, user_id and then a SendMessageAction, where a Bool cannot stand.
+    let data = words([ctor.UPDATE_USER_TYPING, 0, 0, 0, ctor.BOOL_TRUE])
+    assert refusal(move data) == TlError.UnexpectedConstructor { id: ctor.BOOL_TRUE, at: 16 }
+}
+
+test "a vector count past the input is refused before it allocates" {
+    assert refusal(words([VECTOR_ID, 0xffff_ffff])) == TlError.BadVector { count: 0xffff_ffff, at: 0 }
+    assert refusal(words([VECTOR_ID, 2, ctor.BOOL_TRUE])) == TlError.BadVector { count: 2, at: 0 }
+}
+
+test "nesting past the limit is refused" {
+    // textBold text:RichText, again and again.
+    let data: Vec<u8> = []
+    for _i in 0..100000 { push_word(mut data, ctor.TEXT_BOLD) }
+    push_word(mut data, ctor.TEXT_EMPTY)
+    assert refusal(move data) == TlError.TooDeep { at: 512 }
+    let shallow: Vec<u8> = []
+    for _i in 0..100 { push_word(mut shallow, ctor.TEXT_BOLD) }
+    push_word(mut shallow, ctor.TEXT_EMPTY)
+    assert (try decode(move shallow)).is_ok()
+}
+
+test "bytes after the value are refused" {
+    assert refusal(words([ctor.BOOL_TRUE, 0])) == TlError.Trailing { at: 4 }
+}

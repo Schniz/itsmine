@@ -1,0 +1,254 @@
+/// Ids, peers and the chat and contact events that carry their names.
+namespace tg_events;
+
+priv const CHANNEL_ZERO: i64 = 1_000_000_000_000
+// The ranges of TDLib (UserId.h, ChatId.h, ChannelId.h). Inside them the marked ids cannot collide
+// with each other or with secret chats.
+priv const MAX_USER_ID: i64 = 1_099_511_627_775
+priv const MAX_GROUP_ID: i64 = 999_999_999_999
+priv const END_CHANNEL_ID: i64 = 997_852_516_352
+priv const MIN_MONOFORUM_ID: i64 = 1_002_147_483_649
+priv const END_MONOFORUM_ID: i64 = 3_000_000_000_000
+
+/// A chat id taken apart. The number is the id without the marking.
+@derive(Copy, Eq, Show)
+pub enum ChatRef {
+    User(i64),
+    Group(i64),
+    Channel(i64),
+}
+
+priv fn is_channel_id(id: i64) -> bool {
+    (id > 0 && id < END_CHANNEL_ID) || (id >= MIN_MONOFORUM_ID && id < END_MONOFORUM_ID)
+}
+
+/// None when `id` is not a user id.
+pub fn user_chat_id(id: i64) -> Option<str> {
+    if id > 0 && id <= MAX_USER_ID { .Some("$id") } else { .None }
+}
+
+/// The chat id of a basic group. None when `id` is not one.
+pub fn group_chat_id(id: i64) -> Option<str> {
+    if id > 0 && id <= MAX_GROUP_ID {
+        let marked = -id
+        .Some("$marked")
+    } else {
+        .None
+    }
+}
+
+/// The chat id of a channel or supergroup. None when `id` is not one.
+pub fn channel_chat_id(id: i64) -> Option<str> {
+    if is_channel_id(id) {
+        let marked = -(CHANNEL_ZERO + id)
+        .Some("$marked")
+    } else {
+        .None
+    }
+}
+
+/// The kind and id behind a chat id of this package. None for other text.
+pub fn parse_chat_id(chat_id: str) -> Option<ChatRef> {
+    let parsed: Option<i64> = try std.num.parse_i64(chat_id)
+    let .Some(v) = parsed else { return .None }
+    if v > 0 {
+        if v <= MAX_USER_ID { .Some(.User(v)) } else { .None }
+    } else if v >= -MAX_GROUP_ID {
+        if v < 0 { .Some(.Group(-v)) } else { .None }
+    } else if v >= -(CHANNEL_ZERO + END_MONOFORUM_ID) && is_channel_id(-v - CHANNEL_ZERO) {
+        .Some(.Channel(-v - CHANNEL_ZERO))
+    } else {
+        .None
+    }
+}
+
+/// The chat id of a `Peer` value. Empty when it is not one or its id is out of range.
+priv fn peer_chat_id(d: tg_tl.Doc, peer: tg_tl.Ref) -> str {
+    let id = d.id(peer)
+    let chat: Option<str> = match id {
+        tg_tl.ctor.PEER_USER => user_chat_id(d.long(peer, tg_tl.field.USER_ID)),
+        tg_tl.ctor.PEER_CHAT => group_chat_id(d.long(peer, tg_tl.field.CHAT_ID)),
+        tg_tl.ctor.PEER_CHANNEL => channel_chat_id(d.long(peer, tg_tl.field.CHANNEL_ID)),
+        _ => .None,
+    }
+    chat ?? ""
+}
+
+/// The chat id of the `Peer` field `name`. Empty when it is absent.
+priv fn peer_field(d: tg_tl.Doc, r: tg_tl.Ref, name: u16) -> str {
+    match d.get(r, name) {
+        .Some(peer) => peer_chat_id(d, peer),
+        .None => "",
+    }
+}
+
+/// The `users` and `chats` vectors of a response.
+priv fn peers(ctx: Context, d: tg_tl.Doc, r: tg_tl.Ref, mut w: Walk) {
+    for e in d.items(r, tg_tl.field.USERS) { add_peer(ctx, d, e, mut w) }
+    for e in d.items(r, tg_tl.field.CHATS) { add_peer(ctx, d, e, mut w) }
+}
+
+/// "first last", or the one that is set.
+priv fn full_name(first: str, last: str) -> str {
+    let a = first.trim()
+    let b = last.trim()
+    if a.len() == 0 { b.clone() } else if b.len() == 0 { a.clone() } else { "$a $b" }
+}
+
+priv fn username_of(d: tg_tl.Doc, r: tg_tl.Ref) -> str {
+    let main = d.str(r, tg_tl.field.USERNAME)
+    if main != "" { return main }
+    for u in d.items(r, tg_tl.field.USERNAMES) {
+        if d.has(u, tg_tl.field.ACTIVE) { return d.str(u, tg_tl.field.USERNAME) }
+    }
+    ""
+}
+
+priv fn access_hash_of(d: tg_tl.Doc, r: tg_tl.Ref) -> Option<i64> {
+    match d.get(r, tg_tl.field.ACCESS_HASH) {
+        .Some(v) => .Some(d.as_long(v)),
+        .None => .None,
+    }
+}
+
+/// A `User` or `Chat` value. `userEmpty`, `chatEmpty` and other values say nothing and are skipped.
+priv fn add_peer(ctx: Context, d: tg_tl.Doc, r: tg_tl.Ref, mut w: Walk) {
+    let ctor = d.id(r)
+    let id = d.long(r, tg_tl.field.ID)
+    let min = d.has(r, tg_tl.field.MIN)
+    let peer: Peer = match ctor {
+        tg_tl.ctor.USER => {
+            let is_self = d.has(r, tg_tl.field.SELF) || id == ctx.self_id
+            let name: str = if d.has(r, tg_tl.field.DELETED) {
+                ""
+            } else {
+                full_name(d.str(r, tg_tl.field.FIRST_NAME), d.str(r, tg_tl.field.LAST_NAME))
+            }
+            Peer {
+                chat_id: user_chat_id(id) ?? "",
+                kind: .User,
+                id: id,
+                access_hash: access_hash_of(d, r),
+                min: min,
+                name: name,
+                username: username_of(d, r),
+                is_group: false,
+                is_self: is_self,
+                is_contact: d.has(r, tg_tl.field.CONTACT),
+                left: false,
+                migrated_to: "",
+            }
+        },
+        tg_tl.ctor.CHAT | tg_tl.ctor.CHAT_FORBIDDEN => {
+            let migrated: str = ""
+            if d.get(r, tg_tl.field.MIGRATED_TO) is .Some(to) {
+                migrated = channel_chat_id(d.long(to, tg_tl.field.CHANNEL_ID)) ?? ""
+            }
+            Peer {
+                chat_id: group_chat_id(id) ?? "",
+                kind: .Group,
+                id: id,
+                access_hash: .None,
+                min: false,
+                name: d.str(r, tg_tl.field.TITLE),
+                username: "",
+                is_group: true,
+                is_self: false,
+                is_contact: false,
+                left: ctor == tg_tl.ctor.CHAT_FORBIDDEN || d.has(r, tg_tl.field.LEFT),
+                migrated_to: migrated,
+            }
+        },
+        tg_tl.ctor.CHANNEL | tg_tl.ctor.CHANNEL_FORBIDDEN => Peer {
+            chat_id: channel_chat_id(id) ?? "",
+            kind: .Channel,
+            id: id,
+            access_hash: access_hash_of(d, r),
+            min: min,
+            name: d.str(r, tg_tl.field.TITLE),
+            username: username_of(d, r),
+            is_group: d.has(r, tg_tl.field.MEGAGROUP) || d.has(r, tg_tl.field.GIGAGROUP),
+            is_self: false,
+            is_contact: false,
+            left: ctor == tg_tl.ctor.CHANNEL_FORBIDDEN || d.has(r, tg_tl.field.LEFT),
+            migrated_to: "",
+        },
+        _ => return,
+    }
+    if peer.chat_id == "" {
+        w.out.faults.push(Fault.BadPeer)
+        return
+    }
+    let key = peer.chat_id.clone()
+    if w.known.lookup(key.clone()) is .Some(at) {
+        // A full description replaces a reduced one.
+        if w.out.peers[at].min && !peer.min { w.out.peers[at] = move peer }
+    } else {
+        w.known.insert(key, w.out.peers.len())
+        w.out.peers.push(move peer)
+    }
+}
+
+/// The name a person chose, from `updateUserName`.
+priv fn user_name(d: tg_tl.Doc, u: tg_tl.Ref, mut w: Walk) {
+    let .Some(chat) = user_chat_id(d.long(u, tg_tl.field.USER_ID)) else {
+        w.out.faults.push(Fault.BadPeer)
+        return
+    }
+    let name = full_name(d.str(u, tg_tl.field.FIRST_NAME), d.str(u, tg_tl.field.LAST_NAME))
+    if name != "" {
+        w.out.events.push(connector.Event.Contact(connector.Contact { id: chat, name: "", push_name: name }))
+    }
+}
+
+/// The contact event of a user, or of a group or channel that sent a message.
+///
+/// For a contact of the account, Telegram's first and last name are the ones in the address book;
+/// for everyone else they are the ones the person chose. A reduced description never gives the
+/// address book name. An empty name is not written over a known one (`connector.Contact`).
+priv fn contact_of(p: Peer, sent: bool) -> Option<connector.Contact> {
+    if p.kind != .User {
+        if !sent || p.name == "" { return .None }
+        return .Some(connector.Contact { id: p.chat_id.clone(), name: "", push_name: p.name.clone() })
+    }
+    let saved = p.is_contact && !p.min && !p.is_self
+    let name: str = if saved { p.name.clone() } else { "" }
+    let push: str = if saved { "" } else { p.name.clone() }
+    if p.name == "" && !p.min && p.username != "" {
+        push = "@${p.username}"
+    }
+    if name == "" && push == "" { return .None }
+    .Some(connector.Contact { id: p.chat_id.clone(), name: name, push_name: push })
+}
+
+/// The chat event of a chat that has a message or a dialog. None when nothing is known about it: an
+/// event would claim that it is not a group.
+priv fn chat_of(ctx: Context, w: Walk, chat_id: str, last_s: i64) -> Option<connector.Chat> {
+    if w.known.lookup(chat_id.clone()) is .Some(at) {
+        let p = w.out.peers[at]
+        let name: str = if p.kind == .User && p.id == ctx.self_id { "Saved Messages" } else { p.name.clone() }
+        return .Some(connector.Chat { id: chat_id.clone(), name: name, is_group: p.is_group, last_message_s: last_s })
+    }
+    match parse_chat_id(chat_id) {
+        .Some(.User(_)) => .Some(connector.Chat { id: chat_id.clone(), name: "", is_group: false, last_message_s: last_s }),
+        .Some(.Group(_)) => .Some(connector.Chat { id: chat_id.clone(), name: "", is_group: true, last_message_s: last_s }),
+        _ => .None,
+    }
+}
+
+priv fn name_events(ctx: Context, mut w: Walk) {
+    let contacts: Vec<connector.Contact> = []
+    for p in w.out.peers {
+        if contact_of(p, w.senders.contains(p.chat_id.clone())) is .Some(c) { contacts.push(c.clone()) }
+    }
+    for c in contacts { w.out.events.push(connector.Event.Contact(c.clone())) }
+    let chats: Vec<str> = []
+    let dates: Vec<i64> = []
+    for chat_id in w.chats.keys_view() {
+        chats.push(chat_id.clone())
+        dates.push(w.chats.lookup(chat_id.clone()) ?? 0)
+    }
+    for i in 0..chats.len() {
+        if chat_of(ctx, w, chats[i], dates[i]) is .Some(c) { w.out.events.push(connector.Event.Chat(c.clone())) }
+    }
+}

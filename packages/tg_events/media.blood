@@ -1,0 +1,144 @@
+/// What the client needs to download a file.
+namespace tg_events;
+
+/// The `ttl_seconds` of media that can be opened once.
+priv const VIEW_ONCE_TTL: i32 = 0x7fff_ffff
+
+/// A file of one row. Download it from `dc_id` with `upload.getFile`, and write the result as a
+/// `connector.Media` with `chat_id` and `message_id`.
+///
+/// `location` holds a file reference that expires. On `FILE_REFERENCE_EXPIRED`, get message `msg_id`
+/// of `chat_id` again (`channels.getMessages` for a channel, else `messages.getMessages`) and take
+/// the location with the same `file_id` from its `Output.media`.
+pub struct MediaRef {
+    pub chat_id: str,
+    /// The row that the file belongs to.
+    pub message_id: str,
+    /// The Telegram message that carries it.
+    pub msg_id: i32,
+    /// The kind of the message: "image", "video", "audio", "document" or "sticker".
+    pub kind: str,
+    pub mime: str,
+    pub file_name: str,
+    /// Bytes. 0 when unknown.
+    pub size: u64,
+    pub dc_id: i32,
+    /// The id of the photo or document.
+    pub file_id: i64,
+    pub location: tg_tl.FileLocation,
+    /// The sender allows one view. The server gave the file, so it is archived.
+    pub view_once: bool,
+    /// Seconds after opening that Telegram's clients remove it. 0 when it stays.
+    pub ttl_s: i32,
+    /// Messages of one album share this. 0 when there is none.
+    pub grouped_id: i64,
+}
+
+/// The largest size of a photo that the server can send.
+priv struct PhotoSize {
+    letter: str,
+    area: i64,
+    bytes: u64,
+}
+
+priv fn non_negative(v: i32) -> u64 {
+    if v > 0 { v.to_u64() } else { 0 }
+}
+
+priv fn best_size(d: tg_tl.Doc, photo: tg_tl.Ref) -> Option<PhotoSize> {
+    let best: Option<PhotoSize> = .None
+    for s in d.items(photo, tg_tl.field.SIZES) {
+        let ctor = d.id(s)
+        let bytes: u64 = match ctor {
+            tg_tl.ctor.PHOTO_SIZE => non_negative(d.int(s, tg_tl.field.SIZE)),
+            tg_tl.ctor.PHOTO_CACHED_SIZE => match d.get(s, tg_tl.field.BYTES) {
+                .Some(b) => d.as_bytes(b).len(),
+                .None => 0,
+            },
+            tg_tl.ctor.PHOTO_SIZE_PROGRESSIVE => {
+                let most: u64 = 0
+                for n in d.items(s, tg_tl.field.SIZES) {
+                    let v = non_negative(d.as_int(n))
+                    if v > most { most = v }
+                }
+                most
+            },
+            // Stripped and path sizes are previews, not files.
+            _ => continue,
+        }
+        let area = d.int(s, tg_tl.field.W).to_i64() * d.int(s, tg_tl.field.H).to_i64()
+        let better: bool = match best {
+            .Some(b) => area > b.area || (area == b.area && bytes > b.bytes),
+            .None => true,
+        }
+        if better { best = .Some(PhotoSize { letter: d.str(s, tg_tl.field.TYPE), area: area, bytes: bytes }) }
+    }
+    best
+}
+
+priv fn file_name_of(d: tg_tl.Doc, document: tg_tl.Ref) -> str {
+    for a in d.items(document, tg_tl.field.ATTRIBUTES) {
+        if d.id(a) == tg_tl.ctor.DOCUMENT_ATTRIBUTE_FILENAME { return d.str(a, tg_tl.field.FILE_NAME) }
+    }
+    ""
+}
+
+/// Adds the file of a `message`, if it has one that can be downloaded. Previews of web pages and
+/// files inside polls, stories and paid media are not downloaded; `raw` keeps their descriptions.
+priv fn media_of(d: tg_tl.Doc, m: tg_tl.Ref, chat: str, row_id: str, msg_id: i32, kind: str, mut w: Walk) {
+    let .Some(media) = d.get(m, tg_tl.field.MEDIA) else { return }
+    let ctor = d.id(media)
+    let ttl = d.int(media, tg_tl.field.TTL_SECONDS)
+    let grouped = d.long(m, tg_tl.field.GROUPED_ID)
+    if ctor == tg_tl.ctor.MESSAGE_MEDIA_PHOTO {
+        let .Some(photo) = d.get(media, tg_tl.field.PHOTO) else { return }
+        if d.id(photo) != tg_tl.ctor.PHOTO { return }
+        let .Some(size) = best_size(d, photo) else { return }
+        let id = d.long(photo, tg_tl.field.ID)
+        w.out.media.push(MediaRef {
+            chat_id: chat.clone(),
+            message_id: row_id.clone(),
+            msg_id: msg_id,
+            kind: kind.clone(),
+            mime: "image/jpeg",
+            file_name: "",
+            size: size.bytes,
+            dc_id: d.int(photo, tg_tl.field.DC_ID),
+            file_id: id,
+            location: .Photo {
+                id: id,
+                access_hash: d.long(photo, tg_tl.field.ACCESS_HASH),
+                file_reference: d.bytes(photo, tg_tl.field.FILE_REFERENCE),
+                thumb_size: size.letter.clone(),
+            },
+            view_once: ttl == VIEW_ONCE_TTL,
+            ttl_s: ttl,
+            grouped_id: grouped,
+        })
+    } else if ctor == tg_tl.ctor.MESSAGE_MEDIA_DOCUMENT {
+        let .Some(document) = d.get(media, tg_tl.field.DOCUMENT) else { return }
+        if d.id(document) != tg_tl.ctor.DOCUMENT { return }
+        let id = d.long(document, tg_tl.field.ID)
+        let size = d.long(document, tg_tl.field.SIZE)
+        w.out.media.push(MediaRef {
+            chat_id: chat.clone(),
+            message_id: row_id.clone(),
+            msg_id: msg_id,
+            kind: kind.clone(),
+            mime: d.str(document, tg_tl.field.MIME_TYPE),
+            file_name: file_name_of(d, document),
+            size: if size > 0 { size.cast_unsigned() } else { 0 },
+            dc_id: d.int(document, tg_tl.field.DC_ID),
+            file_id: id,
+            location: .Document {
+                id: id,
+                access_hash: d.long(document, tg_tl.field.ACCESS_HASH),
+                file_reference: d.bytes(document, tg_tl.field.FILE_REFERENCE),
+                thumb_size: "",
+            },
+            view_once: ttl == VIEW_ONCE_TTL,
+            ttl_s: ttl,
+            grouped_id: grouped,
+        })
+    }
+}

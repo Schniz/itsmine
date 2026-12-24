@@ -1,0 +1,7 @@
+Package {
+    name: "tg_events"
+    deps: [
+        Dep { name: "connector" }
+        Dep { name: "tg_tl" }
+    ]
+}
