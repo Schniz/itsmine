@@ -144,64 +144,13 @@ docker compose -f compose.yaml -f docker/compose.browser.yaml up -d
 
 The endpoint for the client is `http://chrome-gate:9222`.
 
-`docker/compose.browser.yaml`:
+The services are in [`docker/compose.browser.yaml`](../docker/compose.browser.yaml).
 
-```yaml
-services:
-  itsmine:
-    networks:
-      - default
-      - browser-access
+**Networks.** The app reaches `chrome-gate`, and `chrome-gate` reaches `chrome`. The app and `chrome` share no network. On Docker Engine, `chrome` therefore cannot open the app at its container address.
 
-  # Forwards the app to Chrome. Chrome is not on a network of the app, so a page that takes over Chrome
-  # cannot open the MCP port, which has no authentication. OrbStack does not keep networks apart, so
-  # there it can. The keepalive closes the connection of an app that vanished, and Chrome then drops its
-  # pages.
-  chrome-gate:
-    image: chromedp/headless-shell:160.0.8195.45@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
-    entrypoint: ["socat"]
-    command: ["TCP4-LISTEN:9222,fork,reuseaddr,keepalive,keepidle=30,keepintvl=10,keepcnt=3", "TCP4:chrome:9222"]
-    user: "65534:65534"
-    networks:
-      - browser-access
-      - browser
-    restart: unless-stopped
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-
-  # The image starts Chromium with --no-sandbox, so the container is the sandbox.
-  chrome:
-    image: chromedp/headless-shell:160.0.8195.45@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
-    user: "65534:65534"
-    environment:
-      - HOME=/tmp
-    init: true
-    shm_size: 1g
-    networks:
-      - browser
-    restart: unless-stopped
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-
-networks:
-  # The app and the gate only. No route out.
-  browser-access:
-    internal: true
-  # The gate and Chrome. Chrome needs a route out to reach the banks.
-  browser:
-```
-
-**Networks.** The app reaches `chrome-gate`, and `chrome-gate` reaches `chrome`. The app and `chrome` share no network. This matters because the MCP port has no authentication, and `chrome` runs without its own sandbox: a page that takes it over must not reach the archive.
-
-> **OrbStack does not keep bridge networks apart.** There, `chrome` can open the MCP port of the app by its IP address. Docker Engine 29.10 blocks it. Docker Desktop is not tested.
+> **Warning. The separate networks do not protect a published MCP port.** `chrome` has a route out. If you publish MCP on a host address that is not loopback, such as `192.168.1.10:8765:8765` or `8765:8765`, `chrome` can open it at that address. MCP has no authentication, and `chrome` runs without its own sandbox, so a page that takes it over can read the archive. A port published on `127.0.0.1`, as in `compose.yaml`, was not reachable from `chrome`. Tested on Docker Engine 29.10.
+>
+> **OrbStack does not keep bridge networks apart.** There, `chrome` can also open the app at its container address. Docker Desktop is not tested.
 
 **Image.** [`chromedp/headless-shell`](https://github.com/chromedp/docker-headless-shell), for `linux/amd64` and `linux/arm64`, pinned by the digest of its multi-arch index. The packaging is MIT (Kenneth Shaw). Inside are Chromium (BSD-3-Clause and the licences of its parts), socat (GPL-2.0) and Debian packages. This project does not redistribute the image. To update it, change the tag and digest in both services, and in `packages/cdp/sidecar/compose.test.yaml`.
 
@@ -218,4 +167,4 @@ networks:
 - A client that vanishes without closing its connection is found by the keepalive of `chrome-gate`, in about a minute.
 - Chrome keeps no profile across restarts.
 
-**Test.** `packages/cdp/sidecar/test.sh` runs these services with a test client and a test web site, and checks each point above. It needs Docker. It was run on arm64 only.
+**Test.** `packages/cdp/sidecar/test.sh` runs these services with a test client and a test web site. It checks the behaviour above, and that `chrome` cannot open the app at its container address. It does not test a published port. It needs Docker. It was run on arm64 only.

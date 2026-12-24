@@ -61,7 +61,7 @@ compose run --rm -T client sh -c '
     curl -sS http://chrome-gate:9222/json/version; echo
     curl -sS "http://$(getent ahostsv4 chrome-gate | head -n 1 | cut -d" " -f1):9222/json/version" | grep webSocketDebuggerUrl' 2>&1
 
-echo "== the browser cannot open the app"
+echo "== the browser cannot open the app at its container address"
 opens chrome-gate chrome:9222 || { echo "FAIL: the gate cannot reach chrome"; exit 1; }
 # A failure here does not stop the other checks. OrbStack does not keep bridge networks apart.
 for address in itsmine $(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(compose ps -q itsmine)"); do

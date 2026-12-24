@@ -65,6 +65,7 @@ MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog �
 
 - A locally launched Chrome has a DevTools port on loopback with no authentication. Other local processes, of any user, can connect to it while it runs. They then control the browser and can read its cookies and what is typed.
 - A Chrome sidecar has the same port on its Docker network. See [docs/docker.md](docs/docker.md#browser-sidecar-optional).
+- The sidecar's Chrome has a route out. It can open an MCP port that is published on a host address other than loopback, and MCP has no authentication. The separate networks do not stop this. On OrbStack, they also do not stop a connection to the app's container address.
 - No popups or new tabs, downloads, request rewriting, or worker traffic.
 - JavaScript dialogs close at once. The caller cannot handle them.
 - A click does not check whether another element covers the target.

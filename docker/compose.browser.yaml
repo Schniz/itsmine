@@ -12,10 +12,11 @@ services:
       - default
       - browser-access
 
-  # Forwards the app to Chrome. Chrome is not on a network of the app, so a page that takes over Chrome
-  # cannot open the MCP port, which has no authentication. OrbStack does not keep networks apart, so
-  # there it can. The keepalive closes the connection of an app that vanished, and Chrome then drops its
-  # pages.
+  # Forwards the app to Chrome, so that the two share no network. On Docker Engine, Chrome then cannot
+  # open the app at its container address. OrbStack does not keep networks apart, so there it can.
+  # WARNING: this does not protect an MCP port that is published on a host address other than loopback.
+  # Chrome has a route out and can open it there, and MCP has no authentication.
+  # The keepalive closes the connection of an app that vanished, and Chrome then drops its pages.
   chrome-gate:
     image: chromedp/headless-shell:160.0.8195.45@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
     entrypoint: ["socat"]
