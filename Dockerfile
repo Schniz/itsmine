@@ -85,6 +85,8 @@ COPY workspace.blood package.lock ./
 COPY app/package.blood app/
 COPY packages/archive/package.blood packages/archive/
 COPY packages/connector/package.blood packages/connector/
+COPY packages/ledger/package.blood packages/ledger/
+COPY packages/ledger_archive/package.blood packages/ledger_archive/
 COPY packages/mcp/package.blood packages/mcp/
 COPY packages/qr/package.blood packages/qr/
 COPY packages/wa_binary/package.blood packages/wa_binary/

@@ -1,0 +1,244 @@
+/// The bank and credit card tools: `list_accounts` and `search_transactions`. Amounts leave as
+/// exact decimal strings, never as JSON numbers. The raw source JSON is not served.
+namespace mcp;
+
+/// Arguments of both ledger tools. Unknown keys are refused.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct LedgerArgs {
+    source: Option<str> = .None,
+    account: Option<str> = .None,
+    contains: Option<str> = .None,
+    from_date: Option<str> = .None,
+    to_date: Option<str> = .None,
+    min_amount: Option<str> = .None,
+    max_amount: Option<str> = .None,
+    status: Option<str> = .None,
+    limit: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct LedgerCallParams {
+    arguments: Option<LedgerArgs> = .None,
+}
+
+@derive(std.Json)
+priv struct BalanceOut {
+    amount: str,
+    currency: str,
+    read_at_s: i64,
+    stated_date: Option<str>,
+}
+
+@derive(std.Json)
+priv struct AccountOut {
+    id: str,
+    institution: str,
+    currency: str,
+    balance: Option<BalanceOut>,
+}
+
+@derive(std.Json)
+priv struct AccountsOut {
+    accounts: Vec<AccountOut>,
+}
+
+@derive(std.Json)
+priv struct TransactionOut {
+    account_id: str,
+    institution: str,
+    date: str,
+    processed_date: str,
+    original_amount: str,
+    original_currency: str,
+    charged_amount: str,
+    charged_currency: str,
+    description: str,
+    memo: str,
+    status: str,
+    kind: str,
+    installment_number: Option<u32>,
+    installment_total: Option<u32>,
+    identifier: str,
+    category: str,
+}
+
+@derive(std.Json)
+priv struct TransactionsOut {
+    transactions: Vec<TransactionOut>,
+}
+
+priv fn call_ledger_tool(name: str, params: str) -> Result<str, jsonrpc.RpcError> needs { connector.Catalog, ledger.LedgerCatalog } {
+    let call: LedgerCallParams = try {
+        std.json.decode<LedgerCallParams>(params)?
+    } catch {
+        _ => return .Err(invalid_call()),
+    }
+    let LedgerCallParams { arguments } = move call
+    let args: LedgerArgs = match arguments {
+        .Some(a) => a,
+        .None => LedgerArgs {},
+    }
+    let source: str = required(args.source.clone(), "source")?
+    if chat_only(source) {
+        return .Ok(tool_error("${source} is a chat source: use list_chats, list_contacts or search_messages"))
+    }
+    if name == "list_accounts" {
+        return list_accounts(source)
+    }
+    search_transactions(source, args)
+}
+
+priv fn chat_only(source: str) -> bool needs { connector.Catalog, ledger.LedgerCatalog } {
+    let bank: bool = try { ledger.LedgerCatalog.sources()?.contains(source.clone()) } catch { ledger.CatalogError { .. } => false }
+    !bank && try { connector.Catalog.sources()?.contains(source.clone()) } catch { connector.CatalogError { .. } => false }
+}
+
+priv fn list_accounts(source: str) -> Result<str, jsonrpc.RpcError> needs { ledger.LedgerCatalog } {
+    try {
+        let accounts: Vec<ledger.Account> = ledger.LedgerCatalog.accounts(source)?
+        let out: Vec<AccountOut> = []
+        for a in accounts {
+            let balance: Option<BalanceOut> = .None
+            if a.balance is .Some(b) {
+                balance = .Some(BalanceOut {
+                    amount: ledger.Money.to_decimal(b.amount)?,
+                    currency: b.amount.currency.clone(),
+                    read_at_s: b.read_at_s,
+                    stated_date: date_text(b.stated_date),
+                })
+            }
+            out.push(AccountOut { id: a.id.clone(), institution: a.institution.clone(), currency: a.currency.clone(), balance: move balance })
+        }
+        .Ok(tool_ok(AccountsOut { accounts: out }))
+    } catch {
+        ledger.CatalogError { message } => .Ok(tool_error(message)),
+        ledger.MoneyError.Malformed
+        | ledger.MoneyError.TooPrecise
+        | ledger.MoneyError.Overflow
+        | ledger.MoneyError.UnknownCurrency
+        | ledger.MoneyError.CurrencyMismatch => .Ok(tool_error("a stored amount is invalid")),
+    }
+}
+
+priv fn date_text(date: Option<ledger.Date>) -> Option<str> {
+    match date {
+        .Some(d) => .Some(ledger.Date.to_text(d)),
+        .None => .None,
+    }
+}
+
+priv fn date_bound(text: Option<str>, field: str) -> Result<Option<ledger.Date>, jsonrpc.RpcError> {
+    match text {
+        .Some(t) => try {
+            .Ok(.Some(ledger.Date.parse(t)?))
+        } catch {
+            ledger.DateError.Invalid => .Err(jsonrpc.RpcError.invalid_params("${field} must be a date as YYYY-MM-DD")),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn amount_bound(text: Option<str>, field: str) -> Result<Option<i64>, jsonrpc.RpcError> {
+    match text {
+        .Some(t) => {
+            let parsed: Result<i64, ledger.MoneyError> = try ledger.amount_e4(t)
+            match parsed {
+                .Ok(value) => .Ok(.Some(value)),
+                .Err(_) => .Err(jsonrpc.RpcError.invalid_params("${field} must be decimal text such as -250.00")),
+            }
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn status_filter(text: Option<str>) -> Result<Option<ledger.Status>, jsonrpc.RpcError> {
+    match text {
+        .Some(t) => {
+            if t == "pending" {
+                .Ok(.Some(ledger.Status.Pending))
+            } else if t == "completed" {
+                .Ok(.Some(ledger.Status.Completed))
+            } else {
+                .Err(jsonrpc.RpcError.invalid_params("status must be pending or completed"))
+            }
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn search_transactions(source: str, args: LedgerArgs) -> Result<str, jsonrpc.RpcError> needs { ledger.LedgerCatalog } {
+    let from_date: Option<ledger.Date> = date_bound(args.from_date, "from_date")?
+    let to_date: Option<ledger.Date> = date_bound(args.to_date, "to_date")?
+    if from_date is .Some(from) {
+        if to_date is .Some(to) {
+            if from > to {
+                return .Err(jsonrpc.RpcError.invalid_params("from_date must not be after to_date"))
+            }
+        }
+    }
+    let min_amount: Option<i64> = amount_bound(args.min_amount, "min_amount")?
+    let max_amount: Option<i64> = amount_bound(args.max_amount, "max_amount")?
+    if min_amount is .Some(low) {
+        if max_amount is .Some(high) {
+            if low > high {
+                return .Err(jsonrpc.RpcError.invalid_params("min_amount must not be above max_amount"))
+            }
+        }
+    }
+    let query: ledger.TransactionQuery = ledger.TransactionQuery {
+        account_id: args.account.clone() ?? "",
+        contains: args.contains.clone() ?? "",
+        from_date,
+        to_date,
+        min_amount,
+        max_amount,
+        status: status_filter(args.status)?,
+        limit: clamp_limit(args.limit),
+    }
+    try {
+        let rows: Vec<ledger.StoredTransaction> = ledger.LedgerCatalog.transactions(source, query)?
+        let out: Vec<TransactionOut> = []
+        for row in rows {
+            out.push(transaction_out(row)?)
+        }
+        .Ok(tool_ok(TransactionsOut { transactions: out }))
+    } catch {
+        ledger.CatalogError { message } => .Ok(tool_error(message)),
+        ledger.MoneyError.Malformed
+        | ledger.MoneyError.TooPrecise
+        | ledger.MoneyError.Overflow
+        | ledger.MoneyError.UnknownCurrency
+        | ledger.MoneyError.CurrencyMismatch => .Ok(tool_error("a stored amount is invalid")),
+    }
+}
+
+priv fn transaction_out(row: ledger.StoredTransaction) -> TransactionOut fails { ledger.MoneyError } {
+    let t = row.transaction
+    let number: Option<u32> = .None
+    let total: Option<u32> = .None
+    if t.installment is .Some(i) {
+        number = .Some(i.number)
+        total = .Some(i.total)
+    }
+    let status: str = if t.status == ledger.Status.Pending { "pending" } else { "completed" }
+    let kind: str = if t.kind == ledger.Kind.Installments { "installments" } else { "normal" }
+    TransactionOut {
+        account_id: row.account_id.clone(),
+        institution: row.institution.clone(),
+        date: ledger.Date.to_text(t.date),
+        processed_date: ledger.Date.to_text(t.processed_date),
+        original_amount: ledger.Money.to_decimal(t.original)?,
+        original_currency: t.original.currency.clone(),
+        charged_amount: ledger.Money.to_decimal(t.charged)?,
+        charged_currency: t.charged.currency.clone(),
+        description: t.description.clone(),
+        memo: t.memo.clone(),
+        status,
+        kind,
+        installment_number: number,
+        installment_total: total,
+        identifier: t.identifier.clone(),
+        category: t.category.clone(),
+    }
+}

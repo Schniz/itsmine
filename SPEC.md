@@ -1,6 +1,6 @@
 # itsmine: specification
 
-Keep a private, queryable copy of your own chat data. Source connectors write it to SQLite and files. MCP serves it.
+Keep a private, queryable copy of your own chat data. Source connectors write it to SQLite and files. MCP serves it. A second contract stores bank and credit card data; no connector writes to it yet.
 
 **Status key**
 
@@ -20,6 +20,7 @@ Keep a private, queryable copy of your own chat data. Source connectors write it
 - Append to the same SQLite file on each run. A redelivered message adds nothing.
 - Support more than one account, and later more than one source type.
 - Serve the archive to AI clients with MCP over HTTP.
+- Store bank and credit card data as exact amounts, and serve it with MCP.
 - Write it in Blood. No FFI. No `unsafe`.
 
 **Non-goals**
@@ -39,12 +40,17 @@ WhatsApp ──WebSocket──▶ socket actor ──▶ connector.Sink ──�
              history worker + media workers ──HTTPS──▶ media files
 
 MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog ──▶ archive (read)
+                                  └──▶ ledger.LedgerCatalog ──▶ ledger_archive (read)
+
+bank connector (not built) ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 ```
 
 | Package | Responsibility | Status |
 |---|---|---|
 | `connector` | Contract: events, `Sink`, `Catalog` | ✅ |
 | `archive` | SQLite store and media files | ✅ |
+| `ledger` | Contract for bank and card data | ✅ |
+| `ledger_archive` | SQLite store of one bank login | ✅ |
 | `mcp` | MCP Streamable HTTP server, `Auth` service | ✅ |
 | `wa_noise` | Noise XX handshake and framing | 🟢 |
 | `wa_binary` | Binary XML nodes and JIDs | 🟢 handshake path only |
@@ -62,7 +68,9 @@ MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog �
 | `tg_events` | Telegram API values to events | ✅ |
 | `app` | TOML config, wiring, `main` | ✅ |
 
-**A new source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change.
+**A new chat source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change.
+
+**Bank and card sources** use `ledger.LedgerSink` (see 5.1). The app serves an empty ledger catalog until a connector and its config exist.
 
 ## 3. Configuration
 
@@ -163,10 +171,46 @@ Media files are `media_dir/<2 hex>/<sha256>.<ext>`.
 
 **Session** (one for each account): device keys, pre-keys, Signal sessions, sender keys, account pin, job queue. MCP never reads it.
 
+### 5.1 Ledger (bank and credit card data)
+
+Built and tested offline. No connector uses it yet, and it has not seen real bank data.
+
+**Contract** (`ledger`)
+
+- Money is integer minor units, an ISO 4217 code and the ISO exponent. Never a float. Parsers refuse to round, except that one repairs binary float noise such as `12.299999999999999`. ✅
+- A charge is negative. Dates are calendar dates in Israel. ✅
+- A connector writes a `Snapshot`: all that one account lists from a date to now, and whether that list is complete. ✅
+
+**Storage** (`ledger_archive`): one SQLite file for each bank login. The accounts of one login share it. The database, WAL and shared memory files are owner-only. ✅
+
+| Table | Key | Content |
+|---|---|---|
+| `accounts` | institution, account id | currency, latest balance and its read time |
+| `balance_history` | account, read time | one row for each change of the balance |
+| `transactions` | row id | dates, original and charged amounts, text, status, installments, identifier, raw source |
+
+**Identity.** Scrapes overlap, and an identifier can be absent or reused. The full rule is in the `ledger` package doc.
+
+- Completed rows are never deleted. Equal transactions are counted, so two equal purchases are two rows. ✅
+- A complete snapshot replaces the pending rows of the account. ✅
+- A complete snapshot can rewrite a completed row that the bank renamed, or that settled at another rate. ✅
+- An incomplete snapshot deletes and rewrites nothing. ✅
+
+**Known gaps**
+
+- A completed row whose date or original amount changes becomes a second row.
+- A change of identifier format makes a second copy of each row.
+- After an incomplete scrape, a transaction can show as pending and completed until the next complete scrape.
+- Amount filters compare currencies without conversion.
+- Balance history has no MCP tool.
+- Not tested: a writer and a reader at the same time, performance.
+
 ## 6. MCP
 
 - `POST /mcp`, protocol `2025-06-18`. ✅
 - Tools: `list_sources`, `list_chats`, `list_contacts`, `search_messages`. ✅
+- Ledger tools: `list_accounts`, `search_transactions`. Amounts are decimal strings. The raw source JSON is not served. ✅
+- `list_sources` gives the kind of each source, `chat` or `ledger`. A tool on the wrong kind returns an error. ✅
 - Read media files. ❌
 - Full-text search. ❌ (substring only, case folding for ASCII only)
 - `Auth` service decides each request. The only layer allows all. ✅
@@ -184,7 +228,7 @@ Media files are `media_dir/<2 hex>/<sha256>.<ext>`.
 
 - Untrusted input never stops the process. ✅
 - Protocol code has no I/O and is verified against upstream vectors. ✅
-- Session files are owner-only. ✅ Media files are owner-only. ✅
+- Session files are owner-only. ✅ Media files are owner-only. ✅ Ledger files are owner-only. ✅
 - Archive database is owner-only. ❌
 - Constant-time secret handling: source review only. No timing test. 🟡
 - Blood cryptography and TLS are pre-alpha and not audited. Accepted risk.

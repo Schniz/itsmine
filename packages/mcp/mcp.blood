@@ -1,8 +1,8 @@
 /// Remote MCP server over Streamable HTTP (spec revision 2025-06-18), reading archived chats
-/// through `connector.Catalog`.
+/// through `connector.Catalog` and bank data through `ledger.LedgerCatalog`.
 ///
 /// Layout: `config` (settings and their checks), `auth` (who may call: the `Auth` service and its
 /// layers), `protocol` (the pure request -> response function: transport checks and JSON-RPC
-/// dispatch), `tools` (the tool list and its calls), `serve` (the socket loop and the `http.App`
+/// dispatch), `tools` (the tool list and the chat calls), `ledger_tools` (the ledger calls), `serve` (the socket loop and the `http.App`
 /// layer that adapts requests to `protocol`).
 namespace mcp;

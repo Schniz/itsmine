@@ -1,0 +1,281 @@
+/// Money as an exact integer count of minor units plus an ISO 4217 code. No floats anywhere.
+///
+/// Exponent rule, from ISO 4217 "minor unit": the codes in `currency_exponent` have 0, 3 or 4
+/// decimals. Every other three-letter code has 2. Codes that ISO gives no minor unit (metals,
+/// funds, `XXX`) are refused.
+namespace ledger;
+
+/// Largest magnitude of `Money.minor`. It is 10^14, so that `minor * 10^4` fits an `i64`.
+pub const MAX_MINOR: i64 = 100000000000000
+
+/// Longest amount text that the parsers read.
+priv const MAX_AMOUNT_TEXT: u64 = 64
+
+/// Fewest digits past the currency exponent before `Money.from_json_float` treats them as noise.
+priv const NOISE_DIGITS: u64 = 6
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MoneyError {
+    /// The text is not a number in the accepted grammar.
+    Malformed,
+    /// The number has more non-zero decimals than the currency has.
+    TooPrecise,
+    /// The magnitude is above `MAX_MINOR`.
+    Overflow,
+    /// Not a three-letter upper-case code, or a code with no minor unit.
+    UnknownCurrency,
+    /// Arithmetic on two different currencies.
+    CurrencyMismatch,
+}
+
+/// An amount. A charge is negative and a refund or income is positive, as in
+/// `israeli-bank-scrapers`.
+pub struct Money {
+    /// In units of 10^-`currency_exponent(currency)`: agorot for ILS, yen for JPY.
+    pub minor: i64,
+    /// ISO 4217, upper case. `NIS` is not a code: use `ILS`.
+    pub currency: str,
+}
+
+/// Number of decimals of `code`.
+pub fn currency_exponent(code: str) -> u32 fails { MoneyError } {
+    if code.len() != 3 {
+        fail MoneyError.UnknownCurrency
+    }
+    for i in 0..3 {
+        let b: u8 = code.byte(i)
+        if b < 65 || b > 90 {
+            fail MoneyError.UnknownCurrency
+        }
+    }
+    let spaced: str = " ${code} "
+    if " BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF ".contains(spaced) {
+        return 0
+    }
+    if " BHD IQD JOD KWD LYD OMR TND ".contains(spaced) {
+        return 3
+    }
+    if " CLF UYW ".contains(spaced) {
+        return 4
+    }
+    if " XAG XAU XBA XBB XBC XBD XDR XPD XPT XSU XTS XUA XXX ".contains(spaced) {
+        fail MoneyError.UnknownCurrency
+    }
+    2
+}
+
+/// An amount from minor units, checked.
+pub fn Money.new(minor: i64, currency: str) -> Money fails { MoneyError } {
+    let _ = currency_exponent(currency)?
+    if minor > MAX_MINOR || minor < 0 - MAX_MINOR {
+        fail MoneyError.Overflow
+    }
+    Money { minor, currency: currency.clone() }
+}
+
+/// Strict parse of decimal text: `-?[0-9]+(\.[0-9]+)?`. No sign `+`, spaces, separators,
+/// exponent or currency symbol. Extra decimals are accepted only when they are all zeros.
+pub fn Money.from_decimal(text: str, currency: str) -> Money fails { MoneyError } {
+    let exponent: u32 = currency_exponent(currency)?
+    let number: Number = scan(text, false)?
+    Money.new(scale(number, exponent.to_i64(), false)?, currency)?
+}
+
+/// Strict parse of the source text of a JSON number, exponent form included. Never rounds.
+/// Read the number's text from the response body. Do not decode it to a float first.
+pub fn Money.from_json_number(text: str, currency: str) -> Money fails { MoneyError } {
+    let exponent: u32 = currency_exponent(currency)?
+    let number: Number = scan(text, true)?
+    Money.new(scale(number, exponent.to_i64(), false)?, currency)?
+}
+
+/// Like `from_json_number`, for a server that serializes binary floats, such as
+/// `12.299999999999999`. When at least 6 digits follow the currency's last decimal and the first
+/// 6 of them are all `0` or all `9`, the amount is rounded to the nearest minor unit. Anything
+/// else is `TooPrecise`.
+pub fn Money.from_json_float(text: str, currency: str) -> Money fails { MoneyError } {
+    let exponent: u32 = currency_exponent(currency)?
+    let number: Number = scan(text, true)?
+    Money.new(scale(number, exponent.to_i64(), true)?, currency)?
+}
+
+/// Decimal text with exactly the currency's number of decimals, such as `-12.30` or `500`.
+pub fn Money.to_decimal(m: Money) -> str fails { MoneyError } {
+    let exponent: u64 = currency_exponent(m.currency)?.to_u64()
+    if m.minor > MAX_MINOR || m.minor < 0 - MAX_MINOR {
+        fail MoneyError.Overflow
+    }
+    let sign: str = if m.minor < 0 { "-" } else { "" }
+    let magnitude: i64 = if m.minor < 0 { 0 - m.minor } else { m.minor }
+    let digits: str = "${magnitude}"
+    if exponent == 0 {
+        return "${sign}${digits}"
+    }
+    while digits.len() <= exponent {
+        digits = "0${digits}"
+    }
+    let cut: u64 = digits.len() - exponent
+    "${sign}${digits[0..cut]}.${digits[cut..]}"
+}
+
+pub fn Money.negate(m: Money) -> Money fails { MoneyError } {
+    if m.minor > MAX_MINOR || m.minor < 0 - MAX_MINOR {
+        fail MoneyError.Overflow
+    }
+    Money.new(0 - m.minor, m.currency)?
+}
+
+pub fn Money.add(a: Money, b: Money) -> Money fails { MoneyError } {
+    if a.currency != b.currency {
+        fail MoneyError.CurrencyMismatch
+    }
+    let x = Money.new(a.minor, a.currency)?
+    let y = Money.new(b.minor, b.currency)?
+    Money.new(x.minor + y.minor, a.currency)?
+}
+
+pub fn Money.subtract(a: Money, b: Money) -> Money fails { MoneyError } {
+    let negated = Money.negate(b)?
+    Money.add(a, negated)?
+}
+
+/// A bound for `TransactionQuery`: decimal text to ten-thousandths of the major unit, which is
+/// fine enough for every currency. `12.5` is 125000.
+pub fn amount_e4(text: str) -> i64 fails { MoneyError } {
+    let number: Number = scan(text, false)?
+    let value: i64 = scale(number, 4, false)?
+    value
+}
+
+/// A scanned number: `-1^negative * digits * 10^power`.
+priv struct Number {
+    negative: bool,
+    digits: Vec<u8>,
+    power: i64,
+}
+
+priv fn scan(text: str, json: bool) -> Number fails { MoneyError } {
+    let n: u64 = text.len()
+    if n == 0 || n > MAX_AMOUNT_TEXT {
+        fail MoneyError.Malformed
+    }
+    let at: u64 = 0
+    let negative: bool = text.byte(0) == '-'
+    if negative {
+        at = 1
+    }
+    let digits: Vec<u8> = []
+    let whole: u64 = scan_digits(text, mut at, mut digits)
+    if whole == 0 || (json && whole > 1 && digits[0] == 0) {
+        fail MoneyError.Malformed
+    }
+    let fraction: u64 = 0
+    if at < n && text.byte(at) == '.' {
+        at += 1
+        fraction = scan_digits(text, mut at, mut digits)
+        if fraction == 0 {
+            fail MoneyError.Malformed
+        }
+    }
+    let power: i64 = 0 - fraction.to_i64()
+    if json && at < n && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+        at += 1
+        let down: bool = at < n && text.byte(at) == '-'
+        if at < n && (text.byte(at) == '-' || text.byte(at) == '+') {
+            at += 1
+        }
+        let exponent: Vec<u8> = []
+        if scan_digits(text, mut at, mut exponent) == 0 {
+            fail MoneyError.Malformed
+        }
+        let value: i64 = 0
+        for d in exponent {
+            if value < 1000 {
+                value = value * 10 + d.to_i64()
+            }
+        }
+        power += if down { 0 - value } else { value }
+    }
+    if at != n {
+        fail MoneyError.Malformed
+    }
+    Number { negative, digits, power }
+}
+
+/// Appends the digit values at `at` to `digits`, moves `at` past them, and returns their count.
+priv fn scan_digits(text: str, mut at: u64, mut digits: Vec<u8>) -> u64 {
+    let count: u64 = 0
+    while at < text.len() {
+        let b: u8 = text.byte(at)
+        if b < 48 || b > 57 {
+            break
+        }
+        digits.push(b - 48)
+        at += 1
+        count += 1
+    }
+    count
+}
+
+/// `number` as an integer count of 10^-`exponent`.
+priv fn scale(number: Number, exponent: i64, repair_noise: bool) -> i64 fails { MoneyError } {
+    let shift: i64 = number.power + exponent
+    let count: u64 = number.digits.len()
+    let dropped: u64 = if shift < 0 { (0 - shift).to_u64() } else { 0 }
+    let kept: u64 = if dropped >= count { 0 } else { count - dropped }
+    let value: i64 = 0
+    for i in 0..kept {
+        value = times_ten(value, number.digits[i])?
+    }
+    if shift > 0 && value != 0 {
+        for _i in 0..shift.to_u64() {
+            value = times_ten(value, 0)?
+        }
+    }
+    if dropped > 0 && !all_dropped(number.digits.view_of(), dropped, dropped, 0) {
+        if !repair_noise || dropped < NOISE_DIGITS {
+            fail MoneyError.TooPrecise
+        }
+        if all_dropped(number.digits.view_of(), dropped, NOISE_DIGITS, 9) {
+            if value >= MAX_MINOR {
+                fail MoneyError.Overflow
+            }
+            value += 1
+        } else if !all_dropped(number.digits.view_of(), dropped, NOISE_DIGITS, 0) {
+            fail MoneyError.TooPrecise
+        }
+    }
+    if number.negative { 0 - value } else { value }
+}
+
+priv fn times_ten(value: i64, digit: u8) -> i64 fails { MoneyError } {
+    if value > MAX_MINOR / 10 {
+        fail MoneyError.Overflow
+    }
+    let next: i64 = value * 10 + digit.to_i64()
+    if next > MAX_MINOR {
+        fail MoneyError.Overflow
+    }
+    next
+}
+
+/// Whether the first `look` of the last `dropped` digit places all equal `want`. Places before the
+/// first digit hold zero.
+priv fn all_dropped(digits: [u8], dropped: u64, look: u64, want: u8) -> bool {
+    let count: u64 = digits.len()
+    let padding: u64 = if dropped > count { dropped - count } else { 0 }
+    if padding > 0 && want != 0 {
+        return false
+    }
+    let first: u64 = if dropped > count { 0 } else { count - dropped }
+    let places: u64 = if look > padding { look - padding } else { 0 }
+    for i in first..count {
+        if i - first >= places {
+            break
+        }
+        if digits[i] != want {
+            return false
+        }
+    }
+    true
+}

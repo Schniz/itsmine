@@ -10,7 +10,7 @@ priv fn app_headers(extra: str) -> str {
 }
 
 test "a POST to the endpoint runs the protocol through the App layer" {
-    provide { FakeCatalog, Auth.Open, McpApp(move test_config()) } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open, McpApp(move test_config()) } {
         let res = http.call(.Post, ENDPOINT, app_headers(""), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
         assert res.status == 200
         let text: str = body_of(res)
@@ -20,7 +20,7 @@ test "a POST to the endpoint runs the protocol through the App layer" {
 }
 
 test "a tool call through the App layer reaches the catalog" {
-    provide { FakeCatalog, Auth.Open, McpApp(move test_config()) } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open, McpApp(move test_config()) } {
         let body = call_tool_body("list_sources", "{}")
         let res = http.call(.Post, ENDPOINT, app_headers(""), body)
         assert res.status == 200
@@ -29,21 +29,21 @@ test "a tool call through the App layer reaches the catalog" {
 }
 
 test "the App layer reads the Origin header and refuses a foreign page" {
-    provide { FakeCatalog, Auth.Open, McpApp(move test_config()) } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open, McpApp(move test_config()) } {
         let res = http.call(.Post, ENDPOINT, app_headers("Origin: https://evil.example\r\n"), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
         assert res.status == 403
     }
 }
 
 test "the App layer reads the Host header and refuses a foreign name" {
-    provide { FakeCatalog, Auth.Open, McpApp(move test_config()) } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open, McpApp(move test_config()) } {
         let res = http.call(.Post, ENDPOINT, "Host: evil.example:8765\r\nContent-Type: application/json\r\n", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
         assert res.status == 403
     }
 }
 
 test "the App layer hands the Authorization header to the layer and answers its refusal with 401" {
-    provide { FakeCatalog, DenyAll, McpApp(move test_config()) } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, DenyAll, McpApp(move test_config()) } {
         let res = http.call(.Post, ENDPOINT, app_headers("Authorization: Bearer good\r\n"), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
         assert res.status == 401
         assert res.headers.contains("WWW-Authenticate: Bearer realm=\"itsmine\"")
@@ -51,7 +51,7 @@ test "the App layer hands the Authorization header to the layer and answers its 
 }
 
 test "the App layer admits a POST that a HeaderGate admits, and passes the header through" {
-    provide { FakeCatalog, HeaderGate, McpApp(move test_config()) } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, HeaderGate, McpApp(move test_config()) } {
         let ok = http.call(.Post, ENDPOINT, app_headers("Authorization: Bearer good\r\n"), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
         assert ok.status == 200
         let no = http.call(.Post, ENDPOINT, app_headers(""), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
@@ -60,7 +60,7 @@ test "the App layer admits a POST that a HeaderGate admits, and passes the heade
 }
 
 test "the App layer answers GET on the endpoint with 405 and Allow POST" {
-    provide { FakeCatalog, Auth.Open, McpApp(move test_config()) } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open, McpApp(move test_config()) } {
         let res = http.call(.Get, ENDPOINT, app_headers(""), "")
         assert res.status == 405
         assert res.headers.contains("Allow: POST")
@@ -68,14 +68,14 @@ test "the App layer answers GET on the endpoint with 405 and Allow POST" {
 }
 
 test "the App layer answers any other path with 404" {
-    provide { FakeCatalog, Auth.Open, McpApp(move test_config()) } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open, McpApp(move test_config()) } {
         let res = http.call(.Post, "/elsewhere", app_headers(""), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
         assert res.status == 404
     }
 }
 
 test "the App layer's notification answer is 202 with no body" {
-    provide { FakeCatalog, Auth.Open, McpApp(move test_config()) } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open, McpApp(move test_config()) } {
         let res = http.call(.Post, ENDPOINT, app_headers(""), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         assert res.status == 202
         assert body_of(res) == ""

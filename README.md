@@ -65,6 +65,7 @@ Run these from the repository root. [AGENTS.md](AGENTS.md) has the layout and ru
 - [curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek), by way of whatsapp-rust.
 - [TDLib](https://github.com/tdlib/td) (Aliaksei Levin, Arseny Smirnov and contributors). The Telegram API schema.
 - [mtcute](https://github.com/mtcute/mtcute) (alina sireneva). The Telegram MTProto packages are a port of it, and its packages produced our Telegram test vectors.
+- [israeli-bank-scrapers](https://github.com/eshaham/israeli-bank-scrapers) (Elad Shaham and contributors). The bank transaction model follows it.
 - [Blood](https://github.com/anomalyco/blood) (Anomaly).
 
 Licences are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
