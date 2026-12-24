@@ -114,7 +114,8 @@ pub fn Page.set_user_agent(page: Page, user_agent: str) needs { Browser } fails 
     done(Action.SetUserAgent { page: page, user_agent: user_agent.clone() })?
 }
 
-/// Replaces `HeadlessChrome` with `Chrome` in the user agent.
+/// Replaces `HeadlessChrome` with `Chrome` in the user agent. As `maskHeadlessUserAgent` of
+/// israeli-bank-scrapers (MIT), `src/helpers/browser.ts`.
 pub fn Page.mask_headless_user_agent(page: Page) needs { Browser } fails { Error } {
     let agent: std.json.Value = page.main_frame().evaluate("function () { return navigator.userAgent; }")?
     let text: str = agent.as_str() ?? fail wrong_reply()

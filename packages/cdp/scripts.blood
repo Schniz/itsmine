@@ -64,6 +64,7 @@ function () {
 
 priv const FOCUS_JS: str = "function () { this.focus(); }"
 
+/// As `Frame.select` of Puppeteer (Apache-2.0), `packages/puppeteer-core/src/api/Frame.ts`.
 priv const SELECT_JS: str = """
 function (values) {
   if (this.nodeName.toLowerCase() !== 'select') throw new Error('the element is not a select');
