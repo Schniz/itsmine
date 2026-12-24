@@ -105,8 +105,8 @@ pub fn Session.new_id(mut s: Session) -> str {
 }
 
 /// Runs what is due at `now_ms`: the keepalive, the QR refs, the media hosts and the offline batch request.
-/// `refresh_media` is set when a download found the hosts stale, so they are asked for again now, not when
-/// the answer runs out.
+/// `refresh_media` is set when a download found the hosts stale, or a host refused it, so they are asked for
+/// again now, not when the answer runs out.
 pub fn Session.on_tick(mut s: Session, now_ms: u64, refresh_media: bool) -> Vec<Action> {
     let out: Vec<Action> = []
     if now_ms >= s.last_received_ms + KEEPALIVE_DEAD_MS {

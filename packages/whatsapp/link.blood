@@ -532,6 +532,19 @@ priv fn link_run(mut st: LinkState, acts: Vec<Action>, outbound: std.sync.Channe
     Flow.Continue
 }
 
+/// One tick of the session's timers. A refresh that a worker asked for is taken from the cell here. When this tick
+/// does not send the query (the ask is throttled, or an answer is still out), the request is put back, so the next
+/// tick that can send it does.
+priv fn link_tick(mut s: Session, cell: std.sync.Shared<std.sync.Mutex<MediaView>>, now_ms: u64) -> Vec<Action> {
+    let refresh: bool = media_cell_take_refresh(cell)
+    let asked_before: u64 = s.media_asked_ms
+    let due: Vec<Action> = Session.on_tick(mut s, now_ms, refresh)
+    if refresh && s.media_asked_ms == asked_before {
+        media_cell_refresh(cell)
+    }
+    due
+}
+
 /// The protocol's loop: the session's timers and actions, then one wait for the next node from the pump, until
 /// the link ends or the run is cancelled. The wait is a slice, so the timers run at least that often.
 priv fn protocol_loop(mut st: LinkState, inbound: std.sync.Channel<wa_binary.Node>, outbound: std.sync.Channel<wa_binary.Node>, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>, cancel: std.tasks.CancelToken) -> LinkEnd needs { connector.Sink, wa_store.Store, Inbound, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
@@ -540,8 +553,7 @@ priv fn protocol_loop(mut st: LinkState, inbound: std.sync.Channel<wa_binary.Nod
         if cancel.is_cancelled() {
             return LinkEnd.Cancelled
         }
-        let refresh: bool = media_cell_take_refresh(cell)
-        let due: Vec<Action> = Session.on_tick(mut st.session, link_now_ms(), refresh)
+        let due: Vec<Action> = link_tick(mut st.session, cell, link_now_ms())
         let flow: Flow = link_run(mut st, due, outbound, wake, cell)
         let stop: Option<LinkEnd> = link_end_of(move flow, reached)
         if stop is .Some(end) {
