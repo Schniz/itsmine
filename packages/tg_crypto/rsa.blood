@@ -1,7 +1,7 @@
 /// The built-in Telegram server keys and `RSA_PAD`
-/// (https://core.telegram.org/mtproto/auth_key, step 4.1). The keys are the current ones of
-/// Telegram Desktop (`kPublicRSAKeys`, `kTestPublicRSAKeys`). `rsa_pad` is ported from mtcute
-/// `packages/core/src/network/authorization.ts` (MIT).
+/// (https://core.telegram.org/mtproto/auth_key, step 4.1). The keys are the two current public
+/// keys, as listed in mtcute `packages/core/src/tl/binary/rsa-keys.js` (MIT). `rsa_pad` is ported
+/// from mtcute `packages/core/src/network/authorization.ts` (MIT).
 namespace tg_crypto;
 
 /// Most bytes `rsa_pad` can protect.
