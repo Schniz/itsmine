@@ -1,0 +1,142 @@
+/// The TCP transport: the intermediate framing inside the obfuscation of
+/// https://core.telegram.org/mtproto/mtproto-transports (`obfuscated2`). Ported from mtcute
+/// `packages/core/src/network/transports` (MIT).
+///
+/// One `Transport` belongs to one TCP connection. The obfuscation hides the protocol from
+/// simple filters. It is not a security layer.
+namespace tg_mtproto;
+
+/// Length of the header that opens a connection.
+priv const HEADER_LEN: u64 = 64
+/// The intermediate framing tag, four times `0xee`.
+priv const INTERMEDIATE_TAG: u32 = 0xeeeeeeee
+/// Largest packet accepted from the server.
+pub const PACKET_MAX_LEN: u64 = 17825792
+/// Draws of a header before giving up. A draw is refused with a probability below 1 percent.
+priv const HEADER_DRAWS: u64 = 16
+
+/// One thing the server sent.
+pub enum Frame {
+    /// An MTProto message, for `Handshake.receive` or `Session.receive`.
+    Packet(Vec<u8>),
+    /// A transport error, as a positive number: 404 (the server does not know the key), 429 (too
+    /// many connections or requests), 444 (wrong data centre). The server then closes.
+    Error(u64),
+}
+
+/// The state of one connection.
+pub struct Transport {
+    priv encrypt: tg_crypto.Ctr,
+    priv decrypt: tg_crypto.Ctr,
+    /// The header, until the first `encode` sends it.
+    priv header: Vec<u8>,
+    /// Bytes received and not yet parsed, decrypted.
+    priv pending: Vec<u8>,
+    priv broken: bool,
+}
+
+/// Whether the first bytes of a header could be another protocol.
+priv fn header_taken(random: [u8]) -> bool requires random.len >= 8 {
+    let first = std.bytes.load_u32_le(random, 0)
+    random[0] == 0xef
+        || first == 0x44414548 // HEAD
+        || first == 0x54534f50 // POST
+        || first == 0x20544547 // GET
+        || first == 0x4954504f // OPTI
+        || first == 0xdddddddd
+        || first == 0xeeeeeeee
+        || first == 0x02010316 // TLS
+        || std.bytes.load_u32_le(random, 4) == 0
+}
+
+/// A transport for a new connection.
+pub fn Transport.new() -> Transport needs { std.sys.Random } fails { MtError } {
+    let random: Vec<u8> = []
+    for _i in 0..HEADER_DRAWS {
+        random = random_bytes(HEADER_LEN)?
+        if !header_taken(random.view_of()) {
+            break
+        }
+        random = []
+    }
+    if random.is_empty() {
+        fail MtError.NoRandom
+    }
+    for i in 0u64..4 {
+        random[56 + i] = ((INTERMEDIATE_TAG >> (8 * i.to_u32())) & 0xff).to_u8()
+    }
+
+    // The server reads this direction from bytes 8..56 reversed.
+    let reversed: Vec<u8> = Vec.with_capacity(48)
+    for i in 0u64..48 {
+        reversed.push(random[55 - i])
+    }
+    let encrypt = tg_crypto.Ctr.new(random[8..40], random[40..56])
+    let decrypt = tg_crypto.Ctr.new(reversed[0..32], reversed[32..48])
+
+    // The tag and the last bytes go out encrypted. The keys go out as they are.
+    let sealed = encrypt.apply(random.view_of())
+    for i in 56u64..HEADER_LEN {
+        random[i] = sealed[i]
+    }
+    Transport { encrypt: encrypt, decrypt: decrypt, header: random, pending: [], broken: false }
+}
+
+/// The bytes to write for one message. The first call also opens the connection.
+pub fn Transport.encode(mut t: Transport, payload: [u8]) -> Vec<u8> fails { MtError } {
+    if payload.len == 0 || payload.len > PACKET_MAX_LEN || payload.len % 4 != 0 {
+        fail MtError.BadFrame
+    }
+    let plain = std.bytes.Bytes.with_capacity(4 + payload.len)
+    plain.push_u32_le(payload.len.to_u32())
+    plain.push_bytes(payload)
+    let sealed = t.encrypt.apply(plain.view_of())
+    if t.header.is_empty() {
+        return sealed
+    }
+    let out = std.mem.replace(mut t.header, [])
+    for i in 0..sealed.len() {
+        out.push(sealed[i])
+    }
+    out
+}
+
+/// Takes bytes from the socket, in any chunks, and returns the complete frames in them.
+///
+/// Fails `BadFrame` on an impossible length. The transport is then dead. Memory grows with the
+/// bytes received, never with a length that the server declares.
+pub fn Transport.receive(mut t: Transport, chunk: [u8]) -> Vec<Frame> fails { MtError } {
+    if t.broken {
+        fail MtError.BadFrame
+    }
+    let plain = t.decrypt.apply(chunk)
+    for i in 0..plain.len() {
+        t.pending.push(plain[i])
+    }
+    let out: Vec<Frame> = []
+    let at: u64 = 0
+    while t.pending.len() - at >= 4 {
+        let len = std.bytes.load_u32_le(t.pending.view_of(), at).to_u64()
+        if len < 4 || len > PACKET_MAX_LEN {
+            t.broken = true
+            t.pending = []
+            fail MtError.BadFrame
+        }
+        if t.pending.len() - at - 4 < len {
+            break
+        }
+        let body = copy_bytes(t.pending[(at + 4)..(at + 4 + len)])
+        at += 4 + len
+        if len == 4 {
+            // A negative HTTP-like code.
+            let code = std.bytes.load_u32_le(body.view_of(), 0)
+            out.push(Frame.Error(0u32.wrapping_sub(code).to_u64()))
+        } else {
+            out.push(Frame.Packet(body))
+        }
+    }
+    if at > 0 {
+        t.pending = copy_bytes(t.pending[at..t.pending.len()])
+    }
+    out
+}

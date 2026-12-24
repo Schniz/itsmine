@@ -1,0 +1,98 @@
+/// MTProto 2.0, the protocol between a Telegram client and a data centre
+/// (https://core.telegram.org/mtproto): the authorization key exchange, the obfuscated TCP
+/// transport and the encrypted session. Ported from mtcute `packages/core/src/network` (MIT).
+///
+/// Sans-I/O: bytes in, bytes and typed events out. The caller owns the sockets and the timers.
+/// Time comes from `std.sys.Clock` and random bytes from `std.sys.Random`. API objects are
+/// opaque bytes in both directions.
+///
+/// The connector drives it like this, for one data centre:
+///
+/// 1. Without a saved `AuthState`, run a `Handshake`: send each message it returns through a
+///    `Transport`, and give it each packet that comes back, until it returns `Done`. Save the
+///    state.
+/// 2. Make a `Session` from the state. `send` queues a request. `flush` returns the packets to
+///    send now. `receive` takes a packet and returns events. Call `flush` after each `send` and
+///    `receive`, and again after `wait_ms`.
+/// 3. After a new TCP connection, make a new `Transport`, keep the `Session` and call
+///    `reconnected`. Reconnect when `receive` fails or `is_stale` is true.
+namespace tg_mtproto;
+
+/// Why a step failed. No case carries a key or a message.
+@derive(Eq, Show, Copy)
+pub enum MtError {
+    /// A message from the server failed a security check. Nothing of it was used. Close the
+    /// connection, and open a new one. After a failed handshake, start a new handshake.
+    Rejected,
+    /// The server offers no key that this client has.
+    UnknownServerKey,
+    /// The server refused to make a key, or asked for too many retries.
+    HandshakeFailed,
+    /// The operating system gave no random bytes.
+    NoRandom,
+    /// The bytes of the transport are not a valid stream. Close the connection.
+    BadFrame,
+    /// A request is empty, not a multiple of 4 bytes, or too large.
+    BadRequest,
+    /// Too many requests are pending.
+    Busy,
+    /// A pending request already has this token.
+    DuplicateToken,
+    /// The saved state is not usable: the key is not 256 bytes.
+    BadState,
+}
+
+/// Everything that must survive a restart, for one data centre. `auth_key` is a secret: it
+/// gives full access to the account after a login.
+pub struct AuthState {
+    /// 256 bytes.
+    pub auth_key: Vec<u8>,
+    /// The last salt the server gave. A stale salt only costs one resend.
+    pub server_salt: u64,
+    /// Server time minus local time, in seconds.
+    pub time_offset: i64,
+}
+
+priv const NS_PER_S: i64 = 1000000000
+priv const NS_PER_MS: u64 = 1000000
+
+/// `n` random bytes.
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { MtError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(n)? } catch { _ => fail MtError.NoRandom }
+    if raw.len() != n {
+        fail MtError.NoRandom
+    }
+    raw
+}
+
+priv fn random_u64() -> u64 needs { std.sys.Random } fails { MtError } {
+    let raw = random_bytes(8)?
+    std.bytes.load_u64_le(raw.view_of(), 0)
+}
+
+/// The local wall clock in seconds since the Unix epoch.
+priv fn local_seconds() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / NS_PER_S
+}
+
+/// The monotonic clock in milliseconds.
+priv fn mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / NS_PER_MS
+}
+
+/// A new client message id: about `server_time * 2^32`, a multiple of 4, with a low half that
+/// is not zero, and above `last`.
+priv fn next_msg_id(mut last: u64, time_offset: i64) -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let seconds = ns / NS_PER_S + time_offset
+    let secs: u64 = if seconds > 0 && seconds < 0xffffffff { seconds.to_u64() } else { 0 }
+    let part = ns % NS_PER_S
+    let nanos: u64 = if part > 0 { part.to_u64() } else { 0 }
+    let fraction = ((nanos << 32) / 1000000000) & 0xfffffffc
+    let id = (secs << 32) | (if fraction == 0 { 4 } else { fraction })
+    if id <= last {
+        id = last + 4
+    }
+    last = id
+    id
+}

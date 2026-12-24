@@ -1,0 +1,147 @@
+/// Vectors from mtcute (MIT) `packages/core/src/network/transports/obfuscated.test.ts` and
+/// `intermediate.test.ts`, with the random bytes of its test crypto provider.
+namespace tg_mtproto;
+
+priv fn default_header() -> Vec<u8> {
+    unhex("29afd26df40fb8ed10b6b4ad6d56ef5df9453f88e6ee6adb6e0544ba635dc6a8a990c9b8b980c343936b33fa7f97bae025102532233abb269c489920ef99021b")
+}
+
+/// The cipher of the server to client direction, for a header with these random bytes.
+priv fn server_cipher(random: [u8]) -> tg_crypto.Ctr {
+    let reversed: Vec<u8> = []
+    for i in 0u64..48 { reversed.push(random[55 - i]) }
+    tg_crypto.Ctr.new(reversed[0..32], reversed[32..48])
+}
+
+priv fn framed(move frames: Vec<Frame>) -> str {
+    let out = ""
+    for f in frames {
+        match f {
+            Frame.Packet(p) => out.push("packet ${hex(p.view_of())};"),
+            Frame.Error(code) => out.push("error ${code};"),
+        }
+    }
+    out
+}
+
+test "transport: mtcute, the header of an all-ones draw" {
+    let ones: Vec<u8> = []
+    for _i in 0..64 { ones.push(0xff) }
+    let script: Vec<Vec<u8>> = [ones]
+    provide { Script(script) } {
+        let t = Transport.new()?
+        let payload = unhex("6cfeffff")
+        let wire = t.encode(payload.view_of())?
+        assert wire.len() == 72
+        assert hex(wire[0..56]) == "${"ff".repeat(56)}"
+        assert hex(wire[56..64]) == "fce8ab2203db2bff"
+    }
+}
+
+test "transport: a draw that looks like another protocol is drawn again" {
+    let prefixes: Vec<str> = ["ef", "48454144", "504f5354", "47455420", "4f505449", "dddddddd", "eeeeeeee", "16030102", "1122334400000000"]
+    for prefix in prefixes {
+        let bad = unhex(prefix)
+        while bad.len() < 64 { bad.push(0x11) }
+        let script: Vec<Vec<u8>> = [bad, default_header()]
+        provide { Script(script) } {
+            let t = Transport.new()?
+            let payload = unhex("6cfeffff")
+            let wire = t.encode(payload.view_of())?
+            let want = default_header()
+            assert hex(wire[0..56]) == hex(want[0..56])
+        }
+    }
+}
+
+test "transport: mtcute, encrypt" {
+    let script: Vec<Vec<u8>> = [default_header()]
+    provide { Script(script) } {
+        let t = Transport.new()?
+        // mtcute passes the 4 bytes to the intermediate codec, which adds the length.
+        let payload = unhex("6cfeffff")
+        let first = t.encode(payload.view_of())?
+        let second = t.encode(payload.view_of())?
+        assert first.len() == 72
+        assert hex(first[64..72]) == "a1020630a410e940"
+        assert hex(second.view_of()) == "f53ff53f371db495"
+    }
+}
+
+test "transport: mtcute, decrypt two transport errors" {
+    let script: Vec<Vec<u8>> = [default_header()]
+    provide { Script(script) } {
+        let t = Transport.new()?
+        let one = unhex("e8027df708ab3b5c")
+        let two = unhex("1854be76d2df4949")
+        assert framed(t.receive(one.view_of())?) == "error 404;"
+        assert framed(t.receive(two.view_of())?) == "error 404;"
+    }
+}
+
+test "transport: mtcute intermediate framing, in chunks of every size" {
+    let plain = unhex("080000000501020304050607040000006cfeffff0c000000030102030103010203010203")
+    for size in 1u64..(plain.len() + 1) {
+        let script: Vec<Vec<u8>> = [default_header()]
+        provide { Script(script) } {
+            let t = Transport.new()?
+            let random = default_header()
+            let server = server_cipher(random.view_of())
+            let wire = server.apply(plain.view_of())
+            let got = ""
+            let at: u64 = 0
+            while at < wire.len() {
+                let end = if at + size < wire.len() { at + size } else { wire.len() }
+                got.push(framed(t.receive(wire[at..end])?))
+                at = end
+            }
+            assert got == "packet 0501020304050607;error 404;packet 030102030103010203010203;"
+        }
+    }
+}
+
+test "transport: an impossible length closes it" {
+    let cases: Vec<str> = ["00000000", "01000000", "ffffffff", "01001001", "03000000"]
+    for c in cases {
+        let script: Vec<Vec<u8>> = [default_header()]
+        provide { Script(script) } {
+            let t = Transport.new()?
+            let random = default_header()
+            let server = server_cipher(random.view_of())
+            let plain = unhex(c)
+            let wire = server.apply(plain.view_of())
+            assert receive_fails(mut t, wire.view_of())
+            assert receive_fails(mut t, [])
+        }
+    }
+}
+
+priv fn receive_fails(mut t: Transport, chunk: [u8]) -> bool {
+    let out = try t.receive(chunk)
+    out is .Err(_)
+}
+
+priv fn encode_fails(mut t: Transport, payload: [u8]) -> bool {
+    let out = try t.encode(payload)
+    out is .Err(_)
+}
+
+test "transport: refuses to send an empty or unaligned packet" {
+    provide { std.sys.Random.Fixed } {
+        let t = Transport.new()?
+        assert encode_fails(mut t, [])
+        let odd = unhex("010203")
+        assert encode_fails(mut t, odd.view_of())
+    }
+}
+
+test "transport: random bytes never trap" {
+    for seed in 0u64..200 {
+        provide { std.sys.Random.Fixed } {
+            let t = Transport.new()?
+            let junk = std.rand.stream_bytes(seed, seed * 3)
+            let _ = receive_fails(mut t, junk.view_of())
+            let _ = receive_fails(mut t, junk.view_of())
+        }
+    }
+}
