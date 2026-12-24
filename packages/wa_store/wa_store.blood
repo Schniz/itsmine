@@ -19,6 +19,10 @@ pub const MAX_ID_BYTES: u64 = 512
 /// several calls.
 pub const MAX_BATCH: u64 = 1_000
 
+/// Largest job payload, in bytes. A job holds what its worker needs, so the bound is the largest
+/// inline history bundle, not a media file.
+pub const MAX_PAYLOAD_BYTES: u64 = 67108864
+
 /// Why a call failed. No variant carries key material, an account number or a path.
 @derive(Eq, Show)
 pub enum StoreError {
@@ -151,6 +155,87 @@ pub struct Commit {
     pub lid_mappings: Vec<LidMapping> = [],
     pub app_state_keys: Vec<AppStateKey> = [],
     pub history_markers: Vec<str> = [],
+    /// Jobs to record. A job whose `key` is already recorded is ignored, even after it finished, so the
+    /// same message or bundle makes one job.
+    pub jobs: Vec<JobSpec> = [],
+    /// Progress of a claimed history job. It is saved in the same transaction as the rest.
+    pub progress: Option<JobProgress> = .None,
+}
+
+/// Which work a job does. Each kind has its own worker.
+@derive(Eq, Show, Copy)
+pub enum JobKind {
+    /// Download, decrypt and store one media file.
+    Media,
+    /// Import one history bundle, one batch at a time.
+    History,
+}
+
+/// Live jobs come from messages as they arrive. Backfill jobs come from history bundles.
+@derive(Eq, Show, Copy)
+pub enum Lane {
+    Live,
+    Backfill,
+}
+
+/// One job to record. `key` names the work, and it is taken for good: a second job with the same key is
+/// ignored, whatever state the first one is in.
+pub struct JobSpec {
+    pub kind: JobKind,
+    pub lane: Lane,
+    pub key: str,
+    /// Message time in Unix seconds, or 0 when unknown. Media is claimed newest first within its lane.
+    pub sort_s: i64,
+    /// What the worker needs to do the job. This package stores it and never reads it.
+    pub payload: Vec<u8>,
+}
+
+/// A job a worker holds. `claim` is this claim's token: `Store.settle` needs it back, so a claim whose lease
+/// ran out cannot settle a job that another claim now holds. `attempts` counts the failures so far, and this
+/// claim is not one of them. A restart does not count, so a long backfill survives any number of restarts.
+pub struct Job {
+    pub id: u64,
+    pub key: str,
+    pub kind: JobKind,
+    pub lane: Lane,
+    pub sort_s: i64,
+    pub claim: u64,
+    pub attempts: u64,
+    /// For a history job: the batches already imported. Zero for a new job.
+    pub cursor: u64,
+    pub payload: Vec<u8>,
+}
+
+/// What one `Store.claim` may take.
+@derive(Copy)
+pub struct ClaimRequest {
+    pub kind: JobKind,
+    /// The wall clock, in ms since the Unix epoch. A job is due when its retry time has passed.
+    pub now_ms: i64,
+    /// How long the claim holds the job, in ms. When the lease runs out, the job is due again.
+    pub lease_ms: i64,
+    /// Most backfill jobs of this kind held at once. Media takes a live job first, and a backfill job only
+    /// while fewer than this many are held, so live work always has a worker. History ignores it.
+    pub backfill_limit: u64,
+}
+
+/// How a worker ends its claim.
+pub enum Settle {
+    /// The work is finished. The job stays recorded, so its key stays taken.
+    Done,
+    /// Try again no earlier than `next_ms`. `error` says why, in words that hold no secret.
+    Retry { next_ms: i64, error: str },
+    /// Never try again. `error` says why, in words that hold no secret.
+    Failed { error: str },
+}
+
+/// Progress of one claimed history job. It is saved with the batch it belongs to, and it renews the lease.
+@derive(Copy)
+pub struct JobProgress {
+    pub id: u64,
+    pub claim: u64,
+    pub cursor: u64,
+    pub lease_until_ms: i64,
 }
 
 /// Persistent state of one linked device. A call reads or changes one consistent state.
@@ -168,6 +253,15 @@ pub service Store {
     /// Deletes the credentials and all Signal state, app state keys and history markers. Keeps the
     /// account pin, so this file can pair again only with the same account.
     fn reset_after_logout() fails { StoreError }
+    /// Holds the next job `request` allows under a lease, and counts the claim. `.None` when none is due.
+    /// A media claim takes a live job before a backfill job.
+    fn claim(request: ClaimRequest) -> Option<Job> fails { StoreError }
+    /// Ends the claim `claim` of job `id`. Returns false, and changes nothing, when that claim no longer holds
+    /// the job.
+    fn settle(id: u64, claim: u64, move outcome: Settle) -> bool fails { StoreError }
+    /// Makes every held job due again, without counting a failure. Call it before the first claim of a run: a
+    /// claim still held when the process stopped has no worker now.
+    fn requeue_claimed() fails { StoreError }
 }
 
 /// The account a JID belongs to: its user part, without the device (`:7`) and the server (`@...`).
@@ -325,4 +419,64 @@ priv fn check_commit(changes: Commit) -> () fails { StoreError } {
         check_record("app state key data", k.data)?
     }
     check_ids("history markers", changes.history_markers)?
+    check_batch("jobs", changes.jobs.len())?
+    for j in changes.jobs {
+        check_job(j)?
+    }
+    match changes.progress {
+        Option.Some(p) => check_progress(p)?,
+        Option.None => (),
+    }
+}
+
+/// Fails `Invalid` when a job's key is out of bounds or its payload is too large.
+priv fn check_job(j: JobSpec) -> () fails { StoreError } {
+    check_id("job key", j.key)?
+    if j.payload.len() > MAX_PAYLOAD_BYTES {
+        fail StoreError.Invalid { what: "job payload" }
+    }
+}
+
+/// Fails `Invalid` when a progress report has a negative lease time.
+priv fn check_progress(p: JobProgress) -> () fails { StoreError } {
+    if p.lease_until_ms < 0 {
+        fail StoreError.Invalid { what: "job progress" }
+    }
+}
+
+/// Fails `Invalid` when a claim has no lease or a time before the epoch.
+priv fn check_claim(request: ClaimRequest) -> () fails { StoreError } {
+    if request.now_ms < 0 || request.lease_ms <= 0 {
+        fail StoreError.Invalid { what: "claim time" }
+    }
+}
+
+/// Fails `Invalid` when a settle has a negative retry time or an error text that is too long.
+priv fn check_settle(outcome: Settle) -> () fails { StoreError } {
+    match outcome {
+        Settle.Done => (),
+        Settle.Retry { next_ms, error } => {
+            if next_ms < 0 {
+                fail StoreError.Invalid { what: "retry time" }
+            }
+            check_optional_id("job error", error)?
+        },
+        Settle.Failed { error } => check_optional_id("job error", error)?,
+    }
+}
+
+/// The text of a job kind, as the SQLite file stores it.
+priv fn kind_text(kind: JobKind) -> str {
+    match kind {
+        JobKind.Media => "media",
+        JobKind.History => "history",
+    }
+}
+
+/// The number of a lane, as the SQLite file stores it: 0 live, 1 backfill.
+priv fn lane_number(lane: Lane) -> u64 {
+    match lane {
+        Lane.Live => 0u64,
+        Lane.Backfill => 1u64,
+    }
 }

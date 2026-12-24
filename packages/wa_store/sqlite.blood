@@ -8,9 +8,14 @@ priv fn owner_only() -> u32 {
     0o600u32
 }
 
-/// Opens the file trusted. This package opens only files it created, the same policy as `archive`.
+/// How long a connection waits for a lock that another task of this process holds, in ms. Every write is a
+/// short transaction, so the wait is for a commit or a claim in progress, never for a download.
+priv const BUSY_MS: u64 = 5000
+
+/// Opens the file trusted. This package opens only files it created, the same policy as `archive`. Each
+/// connection waits up to `BUSY_MS` for a lock, because the socket and the workers write the same file.
 priv fn open_options() -> sql.sqlite.OpenOptions {
-    sql.sqlite.OpenOptions { trusted: true }
+    sql.sqlite.OpenOptions { trusted: true, busy_ms: BUSY_MS }
 }
 
 /// The `StoreError.Storage` for `step`.
@@ -358,6 +363,153 @@ priv fn write_changes(tx: sql.Tx, changes: Commit) -> () needs { sql.Db } fails 
     for marker in changes.history_markers {
         let _ = tx.exec(sql"INSERT OR IGNORE INTO history_markers (marker) VALUES (${marker})")?
     }
+    for j in changes.jobs {
+        let kind: str = kind_text(j.kind)
+        let lane: u64 = lane_number(j.lane)
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO jobs (job_key, kind, lane, sort_s, state, claim, attempts, next_ms, lease_until_ms, cursor, last_error, payload) VALUES (${j.key}, ${kind}, ${lane}, ${j.sort_s}, 0, 0, 0, 0, 0, 0, '', ${j.payload})")?
+    }
+    match changes.progress {
+        Option.Some(p) => {
+            let moved: i64 = tx.exec(sql"UPDATE jobs SET cursor = ${p.cursor}, lease_until_ms = ${p.lease_until_ms}, next_ms = 0 WHERE id = ${p.id} AND claim = ${p.claim} AND state = 1")?
+            if moved != 1 {
+                fail StoreError.Invalid { what: "job is not claimed" }
+            }
+        },
+        Option.None => (),
+    }
+}
+
+/// One row of `jobs`, as a claim reads it, before the claim is counted. Field names match the columns.
+@derive(sql.Row)
+priv struct JobRow {
+    id: u64,
+    job_key: str,
+    kind: str,
+    lane: u64,
+    sort_s: i64,
+    claim: u64,
+    attempts: u64,
+    cursor: u64,
+    payload: Vec<u8>,
+}
+
+/// The `Job` a claimed row becomes. The new claim is one past the stored count; `attempts` is not changed.
+priv fn job_of(move row: JobRow) -> Job {
+    Job {
+        id: row.id,
+        key: row.job_key,
+        kind: if row.kind == "media" { JobKind.Media } else { JobKind.History },
+        lane: if row.lane == 0u64 { Lane.Live } else { Lane.Backfill },
+        sort_s: row.sort_s,
+        claim: row.claim + 1u64,
+        attempts: row.attempts,
+        cursor: row.cursor,
+        payload: row.payload,
+    }
+}
+
+/// The newest live media job that is due.
+priv fn live_media(tx: sql.Tx, kind: str, now: i64) -> Option<JobRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<JobRow>(sql"SELECT id, job_key, kind, lane, sort_s, claim, attempts, cursor, payload FROM jobs WHERE kind = ${kind} AND lane = 0 AND state = 0 AND next_ms <= ${now} ORDER BY sort_s DESC, id DESC LIMIT 1")?
+}
+
+/// The newest backfill media job that is due, when fewer than `limit` backfill media jobs are held.
+priv fn backfill_media(tx: sql.Tx, kind: str, now: i64, limit: u64) -> Option<JobRow> needs { sql.Db } fails { sql.Error } {
+    let held: i64 = tx.scalar<i64>(sql"SELECT COUNT(*) FROM jobs WHERE kind = ${kind} AND lane = 1 AND state = 1")?
+    if held.to_u64() >= limit {
+        return Option.None
+    }
+    tx.query_opt<JobRow>(sql"SELECT id, job_key, kind, lane, sort_s, claim, attempts, cursor, payload FROM jobs WHERE kind = ${kind} AND lane = 1 AND state = 0 AND next_ms <= ${now} ORDER BY sort_s DESC, id DESC LIMIT 1")?
+}
+
+/// Makes every expired lease due again, then holds the next job `request` allows, in the open transaction.
+/// Media takes a live job first. History takes its oldest due job. A lease that ran out is a failed attempt,
+/// so it counts toward `attempts`.
+priv fn claim_in(tx: sql.Tx, request: ClaimRequest) -> Option<Job> needs { sql.Db } fails { sql.Error } {
+    let now: i64 = request.now_ms
+    let kind: str = kind_text(request.kind)
+    let _ = tx.exec(sql"UPDATE jobs SET state = 0, next_ms = ${now}, attempts = attempts + 1 WHERE state = 1 AND lease_until_ms <= ${now}")?
+    let found: Option<JobRow> = match request.kind {
+        JobKind.Media => {
+            let live: Option<JobRow> = live_media(tx, kind, now)?
+            match move live {
+                Option.Some(row) => Option.Some(row),
+                Option.None => backfill_media(tx, kind, now, request.backfill_limit)?,
+            }
+        },
+        JobKind.History => tx.query_opt<JobRow>(sql"SELECT id, job_key, kind, lane, sort_s, claim, attempts, cursor, payload FROM jobs WHERE kind = ${kind} AND state = 0 AND next_ms <= ${now} ORDER BY id ASC LIMIT 1")?,
+    }
+    match move found {
+        Option.None => Option.None,
+        Option.Some(row) => {
+            let until: i64 = now + request.lease_ms
+            let _ = tx.exec(sql"UPDATE jobs SET state = 1, claim = claim + 1, lease_until_ms = ${until} WHERE id = ${row.id}")?
+            Option.Some(job_of(row))
+        },
+    }
+}
+
+/// Ends the claim `claim` of job `id`, in the open transaction. A failed attempt counts toward `attempts`.
+/// Returns false when no held job matches, so a stale claim changes nothing.
+priv fn settle_in(tx: sql.Tx, id: u64, claim: u64, move outcome: Settle) -> bool needs { sql.Db } fails { sql.Error } {
+    let empty: Vec<u8> = []
+    let moved: i64 = match move outcome {
+        Settle.Done => tx.exec(sql"UPDATE jobs SET state = 2, payload = ${empty}, last_error = '', lease_until_ms = 0 WHERE id = ${id} AND claim = ${claim} AND state = 1")?,
+        Settle.Retry { next_ms, error } => tx.exec(sql"UPDATE jobs SET state = 0, next_ms = ${next_ms}, attempts = attempts + 1, last_error = ${error}, lease_until_ms = 0 WHERE id = ${id} AND claim = ${claim} AND state = 1")?,
+        Settle.Failed { error } => tx.exec(sql"UPDATE jobs SET state = 3, attempts = attempts + 1, payload = ${empty}, last_error = ${error}, lease_until_ms = 0 WHERE id = ${id} AND claim = ${claim} AND state = 1")?,
+    }
+    moved == 1
+}
+
+/// Makes every held job due again, in the open transaction.
+priv fn requeue_in(tx: sql.Tx) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE jobs SET state = 0, next_ms = 0, lease_until_ms = 0 WHERE state = 1")?
+}
+
+/// Holds the next job `request` allows, in one immediate transaction.
+priv fn claim_sqlite(path: str, request: ClaimRequest) -> Option<Job> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    check_claim(request)?
+    let found: Option<Job> = try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            sql.tx_write({ mut tx: sql.Tx =>
+                claim_in(tx, request)?
+            })?
+        }
+    } catch {
+        _ => fail storage_error("claim"),
+    }
+    found
+}
+
+/// Settles one claim, in one immediate transaction.
+priv fn settle_sqlite(path: str, id: u64, claim: u64, move outcome: Settle) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    check_settle(outcome)?
+    let done: bool = try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            sql.tx_write({ mut tx: sql.Tx =>
+                settle_in(tx, id, claim, move outcome)?
+            })?
+        }
+    } catch {
+        _ => fail storage_error("settle"),
+    }
+    done
+}
+
+/// Makes every held job due again, in one immediate transaction.
+priv fn requeue_sqlite(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            sql.tx_write({ mut tx: sql.Tx =>
+                requeue_in(tx)?
+            })?
+        }
+    } catch {
+        _ => fail storage_error("requeue"),
+    }
 }
 
 /// Deletes all device state, and keeps `account_pin`.
@@ -385,6 +537,7 @@ priv fn write_commit(path: str, changes: Commit) -> () needs { std.sys.Fs, std.s
         }
     } catch {
         StoreError.AccountMismatch => fail StoreError.AccountMismatch,
+        StoreError.Invalid { what } => fail StoreError.Invalid { what: what },
         _ => fail storage_error("commit"),
     }
 }
@@ -407,29 +560,64 @@ priv fn write_reset(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails {
 /// when the layer is provided. The file must be one this package owns.
 pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let prepared: () = prepare_file(path)?
+    // Every call takes this gate, so this process opens the file one connection at a time. Two connections
+    // that open the same file at once can fail `Busy` before the busy timeout is set, and a write that waits
+    // on the other one still holds a task. The gate covers only the short file calls, never a download.
+    let gate: std.sync.Shared<std.sync.Mutex<()>> = std.sync.Shared.new_mutex<()>(())
 
     fn credentials() -> Option<Credentials> fails { StoreError } {
-        ensure_side_files(path)?
-        read_credentials(path)?
+        std.sync.Shared.with_mutex<(), Option<Credentials>>(gate, |mut _g: ()| {
+            ensure_side_files(path)?
+            read_credentials(path)?
+        })
     }
 
     fn pinned_account() -> Option<str> fails { StoreError } {
-        ensure_side_files(path)?
-        read_pin(path)?
+        std.sync.Shared.with_mutex<(), Option<str>>(gate, |mut _g: ()| {
+            ensure_side_files(path)?
+            read_pin(path)?
+        })
     }
 
     fn lookup(request: Lookup) -> Found fails { StoreError } {
-        ensure_side_files(path)?
-        read_found(path, request)?
+        std.sync.Shared.with_mutex<(), Found>(gate, |mut _g: ()| {
+            ensure_side_files(path)?
+            read_found(path, request)?
+        })
     }
 
     fn commit(changes: Commit) fails { StoreError } {
-        ensure_side_files(path)?
-        write_commit(path, changes)?
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_side_files(path)?
+            write_commit(path, changes)?
+        })
     }
 
     fn reset_after_logout() fails { StoreError } {
-        ensure_side_files(path)?
-        write_reset(path)?
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_side_files(path)?
+            write_reset(path)?
+        })
+    }
+
+    fn claim(request: ClaimRequest) -> Option<Job> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Option<Job>>(gate, |mut _g: ()| {
+            ensure_side_files(path)?
+            claim_sqlite(path, request)?
+        })
+    }
+
+    fn settle(id: u64, claim: u64, move outcome: Settle) -> bool fails { StoreError } {
+        std.sync.Shared.with_mutex<(), bool>(gate, |mut _g: ()| {
+            ensure_side_files(path)?
+            settle_sqlite(path, id, claim, move outcome)?
+        })
+    }
+
+    fn requeue_claimed() fails { StoreError } {
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_side_files(path)?
+            requeue_sqlite(path)?
+        })
     }
 }

@@ -1,0 +1,318 @@
+/// Conformance of the job queue: every case runs against `Store.Memory` and against `Store.Sqlite`, so
+/// the two layers apply the same rules. The rules are the ones `Store.claim`, `Store.settle` and
+/// `Store.requeue_claimed` document. Restart cases are in `jobs_sqlite_tests.blood`, because only a file
+/// survives a restart.
+namespace wa_store;
+
+/// A media job with a payload of four bytes.
+priv fn media_spec(move key: str, lane: Lane, sort_s: i64) -> JobSpec {
+    JobSpec { kind: JobKind.Media, lane: lane, key: key, sort_s: sort_s, payload: bytes_of(4u64, 7u8) }
+}
+
+/// A claim for media at `now_ms`, with a lease of 100 ms and the given backfill limit.
+priv fn media_claim(now_ms: i64, limit: u64) -> ClaimRequest {
+    ClaimRequest { kind: JobKind.Media, now_ms: now_ms, lease_ms: 100i64, backfill_limit: limit }
+}
+
+/// A claim for a history job at `now_ms`, with a lease of 500 ms.
+priv fn history_claim(now_ms: i64) -> ClaimRequest {
+    ClaimRequest { kind: JobKind.History, now_ms: now_ms, lease_ms: 500i64, backfill_limit: 0u64 }
+}
+
+/// The job a claim held. Fails when the claim found nothing due.
+priv fn job_or_fail(move claimed: Option<Job>) -> Job fails { StoreError } {
+    match move claimed {
+        Option.Some(j) => j,
+        Option.None => fail StoreError.Storage { step: "test: no job was due" },
+    }
+}
+
+/// The job a claim held, if any. Lets a check assert that nothing is due.
+priv fn is_none(move claimed: Option<Job>) -> bool {
+    match move claimed {
+        Option.Some(_) => false,
+        Option.None => true,
+    }
+}
+
+priv fn check_live_first_newest_first_then_capped_backfill() needs { Store } fails { StoreError } {
+    Store.commit(Commit {
+        jobs: [
+            media_spec("live-old", Lane.Live, 100i64),
+            media_spec("live-new", Lane.Live, 200i64),
+            media_spec("live-newest-id", Lane.Live, 200i64),
+            media_spec("back-new", Lane.Backfill, 900i64),
+            media_spec("back-mid", Lane.Backfill, 500i64),
+            media_spec("back-old", Lane.Backfill, 400i64),
+        ],
+    })?
+    let first: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    assert first.key == "live-newest-id"
+    assert first.claim == 1u64
+    assert first.attempts == 0u64
+    assert first.lane == Lane.Live
+    assert job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?.key == "live-new"
+    assert job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?.key == "live-old"
+    let backfill: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    assert backfill.key == "back-new"
+    assert backfill.lane == Lane.Backfill
+    assert job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?.key == "back-mid"
+    // Two backfill jobs are held, so a third waits, even though one is due.
+    assert is_none(Store.claim(media_claim(1000i64, 2u64))?)
+    assert Store.settle(backfill.id, backfill.claim, Settle.Done)?
+    assert job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?.key == "back-old"
+}
+
+priv fn check_enqueue_is_idempotent_for_good() needs { Store } fails { StoreError } {
+    Store.commit(Commit { jobs: [media_spec("dup", Lane.Live, 1i64), media_spec("dup", Lane.Live, 2i64)] })?
+    Store.commit(Commit { jobs: [media_spec("dup", Lane.Live, 3i64)] })?
+    let first: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    // The first recorded job is the one that stays, and the later ones were ignored.
+    assert first.key == "dup"
+    assert first.sort_s == 1i64
+    assert is_none(Store.claim(media_claim(1000i64, 2u64))?)
+    assert Store.settle(first.id, first.claim, Settle.Done)?
+    // A finished job keeps its key, so the same message cannot queue the work twice.
+    Store.commit(Commit { jobs: [media_spec("dup", Lane.Live, 4i64)] })?
+    assert is_none(Store.claim(media_claim(1000i64, 2u64))?)
+}
+
+priv fn check_lease_expiry_makes_a_job_due_again() needs { Store } fails { StoreError } {
+    Store.commit(Commit { jobs: [media_spec("lease", Lane.Live, 1i64)] })?
+    let first: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    // Still leased at 1050 ms: the lease runs to 1100 ms.
+    assert is_none(Store.claim(media_claim(1050i64, 2u64))?)
+    let second: Job = job_or_fail(Store.claim(media_claim(1100i64, 2u64))?)?
+    assert second.id == first.id
+    // A lease that ran out is a failed attempt, so it is counted. The new claim is the second one.
+    assert second.claim == 2u64
+    assert second.attempts == 1u64
+    // The first claim lost the job when its lease ran out, so its settle changes nothing.
+    assert !Store.settle(first.id, first.claim, Settle.Done)?
+    assert Store.settle(second.id, second.claim, Settle.Done)?
+}
+
+priv fn check_retry_waits_and_failure_is_final() needs { Store } fails { StoreError } {
+    Store.commit(Commit { jobs: [media_spec("retry", Lane.Live, 1i64), media_spec("gone", Lane.Live, 2i64)] })?
+    let gone: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    assert gone.key == "gone"
+    assert Store.settle(gone.id, gone.claim, Settle.Failed { error: "expired" })?
+    let retry: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    assert retry.key == "retry"
+    assert Store.settle(retry.id, retry.claim, Settle.Retry { next_ms: 5000i64, error: "timeout" })?
+    assert is_none(Store.claim(media_claim(4999i64, 2u64))?)
+    let again: Job = job_or_fail(Store.claim(media_claim(5000i64, 2u64))?)?
+    assert again.key == "retry"
+    // The retry counted one failed attempt. This is the second claim of the job.
+    assert again.claim == 2u64
+    assert again.attempts == 1u64
+    assert Store.settle(again.id, again.claim, Settle.Done)?
+    // The failed job is never due again, however late it is.
+    assert is_none(Store.claim(media_claim(10000000i64, 2u64))?)
+}
+
+priv fn check_live_work_keeps_a_worker_while_backfill_holds_one() needs { Store } fails { StoreError } {
+    Store.commit(Commit { jobs: [media_spec("b1", Lane.Backfill, 10i64), media_spec("b2", Lane.Backfill, 20i64)] })?
+    let held: Job = job_or_fail(Store.claim(media_claim(1000i64, 1u64))?)?
+    assert held.key == "b2"
+    assert is_none(Store.claim(media_claim(1000i64, 1u64))?)
+    // Live media is still claimed while the one backfill slot is taken.
+    Store.commit(Commit { jobs: [media_spec("live", Lane.Live, 5i64)] })?
+    let live: Job = job_or_fail(Store.claim(media_claim(1000i64, 1u64))?)?
+    assert live.key == "live"
+}
+
+priv fn check_history_progress_is_saved_with_its_media() needs { Store } fails { StoreError } {
+    Store.commit(Commit {
+        jobs: [JobSpec { kind: JobKind.History, lane: Lane.Backfill, key: "history:1", sort_s: 0i64, payload: bytes_of(3u64, 9u8) }],
+    })?
+    let bundle: Job = job_or_fail(Store.claim(history_claim(1000i64))?)?
+    assert bundle.kind == JobKind.History
+    assert bundle.cursor == 0u64
+    // One batch: its media and the new cursor are one commit.
+    Store.commit(Commit {
+        jobs: [media_spec("from-history", Lane.Backfill, 30i64)],
+        progress: Option.Some(JobProgress { id: bundle.id, claim: bundle.claim, cursor: 1u64, lease_until_ms: 1500i64 }),
+    })?
+    // The lease was renewed to 1500 ms, so the bundle is still held at 1200 ms.
+    assert is_none(Store.claim(history_claim(1200i64))?)
+    let media: Job = job_or_fail(Store.claim(media_claim(1200i64, 2u64))?)?
+    assert media.key == "from-history"
+    assert media.kind == JobKind.Media
+    assert media.lane == Lane.Backfill
+    // The lease ran out at 1500 ms: that is one failed attempt, and the bundle is claimed again.
+    let resumed: Job = job_or_fail(Store.claim(history_claim(1600i64))?)?
+    assert resumed.id == bundle.id
+    assert resumed.cursor == 1u64
+    assert resumed.claim == 2u64
+    assert resumed.attempts == 1u64
+}
+
+priv fn check_progress_for_an_unclaimed_job_writes_nothing() needs { Store } fails { StoreError } {
+    let refused: Option<StoreError> = commit_error(Commit {
+        jobs: [media_spec("never", Lane.Live, 1i64)],
+        progress: Option.Some(JobProgress { id: 999u64, claim: 1u64, cursor: 1u64, lease_until_ms: 10i64 }),
+    })
+    assert refused is .Some(StoreError.Invalid { .. })
+    assert is_none(Store.claim(media_claim(1000i64, 2u64))?)
+}
+
+priv fn check_requeue_returns_held_jobs_to_the_queue() needs { Store } fails { StoreError } {
+    Store.commit(Commit { jobs: [media_spec("rq", Lane.Live, 1i64)] })?
+    let held: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    assert is_none(Store.claim(media_claim(1000i64, 2u64))?)
+    Store.requeue_claimed()?
+    let again: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    assert again.key == "rq"
+    // A restart is not a failed attempt, so no attempt is counted. The job is claimed a second time.
+    assert again.claim == 2u64
+    assert again.attempts == 0u64
+    assert !Store.settle(held.id, held.claim, Settle.Done)?
+}
+
+priv fn check_invalid_job_input_is_refused() needs { Store } fails { StoreError } {
+    let empty_key: Option<StoreError> = commit_error(Commit { jobs: [media_spec("", Lane.Live, 1i64)] })
+    assert empty_key is .Some(StoreError.Invalid { .. })
+    let bad_lease: bool = try {
+        let _ = Store.claim(ClaimRequest { kind: JobKind.Media, now_ms: 1000i64, lease_ms: 0i64, backfill_limit: 2u64 })?
+        false
+    } catch {
+        StoreError.Invalid { .. } => true,
+        e => fail e,
+    }
+    assert bad_lease
+    let bad_settle: bool = try {
+        let _ = Store.settle(1u64, 1u64, Settle.Retry { next_ms: -1i64, error: "x" })?
+        false
+    } catch {
+        StoreError.Invalid { .. } => true,
+        e => fail e,
+    }
+    assert bad_settle
+}
+
+test "media is claimed live first, newest first, and backfill is capped" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_live_first_newest_first_then_capped_backfill()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_live_first_newest_first_then_capped_backfill()?
+        }
+    }
+}
+
+test "a job key is taken for good, even after the job is done" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_enqueue_is_idempotent_for_good()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-dup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_enqueue_is_idempotent_for_good()?
+        }
+    }
+}
+
+test "a lease that runs out makes the job due, and the old claim cannot settle it" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_lease_expiry_makes_a_job_due_again()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-lease")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_lease_expiry_makes_a_job_due_again()?
+        }
+    }
+}
+
+test "a retry waits for its time, and a failed job is never claimed again" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_retry_waits_and_failure_is_final()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-retry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_retry_waits_and_failure_is_final()?
+        }
+    }
+}
+
+test "a held backfill job never takes the last worker from live media" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_live_work_keeps_a_worker_while_backfill_holds_one()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-capacity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_live_work_keeps_a_worker_while_backfill_holds_one()?
+        }
+    }
+}
+
+test "history progress is saved with the media its batch found" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_history_progress_is_saved_with_its_media()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_history_progress_is_saved_with_its_media()?
+        }
+    }
+}
+
+test "progress for a job that is not claimed writes nothing" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_progress_for_an_unclaimed_job_writes_nothing()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_progress_for_an_unclaimed_job_writes_nothing()?
+        }
+    }
+}
+
+test "requeue makes every held job due without counting an attempt, and the old claim cannot settle it" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_requeue_returns_held_jobs_to_the_queue()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-requeue")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_requeue_returns_held_jobs_to_the_queue()?
+        }
+    }
+}
+
+test "malformed job input is refused before anything is written" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_invalid_job_input_is_refused()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-invalid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_invalid_job_input_is_refused()?
+        }
+    }
+}
