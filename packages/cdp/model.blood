@@ -1,0 +1,585 @@
+/// What the client knows about the browser, built from events only. No I/O: an event goes in, the state
+/// changes, and the commands that the event calls for come out.
+///
+/// A frame of another origin lives in its own process. The browser gives it its own session, which this
+/// model sets up like the page's session, so the frame is used like any other.
+namespace cdp;
+
+/// The most exchanges kept for `wait_for_request`, `wait_for_response` and `response_body`.
+pub const MAX_EXCHANGES: u64 = 2000
+
+/// The most frames of one browser.
+priv const MAX_FRAMES: u64 = 512
+
+/// The most bytes of one request body kept.
+priv const MAX_POST_BYTES: u64 = 1048576
+
+priv const LIFE_DOM: u64 = 1
+priv const LIFE_LOAD: u64 = 2
+priv const LIFE_IDLE2: u64 = 4
+priv const LIFE_IDLE0: u64 = 8
+
+/// The lifecycle bit that `until` waits for.
+pub fn life_bit(until: WaitUntil) -> u64 {
+    match until {
+        WaitUntil.Load => LIFE_LOAD,
+        WaitUntil.DomContentLoaded => LIFE_DOM,
+        WaitUntil.NetworkIdle0 => LIFE_IDLE0,
+        WaitUntil.NetworkIdle2 => LIFE_IDLE2,
+    }
+}
+
+/// What a page applies to its own session and to the session of each frame in another process.
+pub struct Settings {
+    pub cache_disabled: bool = true,
+    pub user_agent: str = "",
+    pub headers: Vec<Header> = [],
+    pub blocked: Vec<UrlMatch> = [],
+}
+
+pub struct PageState {
+    pub id: u64,
+    /// The target id, which is also the id of the main frame.
+    pub target: str,
+    pub session: str,
+    /// The isolated browser context, or empty.
+    pub context: str,
+    pub timeout_ms: u64,
+    pub settings: Settings,
+    /// When the main frame last got a new document.
+    pub document_seq: u64,
+    /// When the main frame last moved inside its document.
+    pub history_seq: u64,
+    pub crashed: bool,
+}
+
+/// The session of one frame that lives in another process.
+pub struct ChildSession {
+    pub session: str,
+    pub page: u64,
+    pub parent: str,
+    pub frame: str,
+}
+
+pub struct FrameState {
+    pub page: u64,
+    pub id: str,
+    pub parent: str,
+    pub name: str,
+    pub url: str,
+    pub session: str,
+    /// The execution context of the frame's main world, or 0 when there is none yet.
+    pub context: u64,
+    pub loader: str,
+    pub life: u64,
+}
+
+pub struct Exchange {
+    pub id: u64,
+    pub page: u64,
+    pub session: str,
+    pub request_id: str,
+    pub url: str,
+    pub method: str,
+    pub headers: Vec<Header>,
+    pub post_data: Option<str>,
+    /// When the request was sent.
+    pub sent_seq: u64,
+    /// When the response arrived, or 0.
+    pub response_seq: u64,
+    pub status: u64,
+    pub response_headers: Vec<Header>,
+    pub finished: bool,
+    pub failed: str,
+}
+
+pub struct Model {
+    pub pages: Vec<PageState>,
+    pub children: Vec<ChildSession>,
+    pub frames: Vec<FrameState>,
+    pub exchanges: Vec<Exchange>,
+    priv seq: u64,
+    priv next_page: u64,
+    priv next_exchange: u64,
+}
+
+/// A command that an event calls for.
+pub struct Reaction {
+    pub command: Command,
+    pub purpose: Purpose,
+}
+
+pub fn Model.new() -> Model {
+    Model { pages: [], children: [], frames: [], exchanges: [], seq: 0, next_page: 1, next_exchange: 1 }
+}
+
+/// The newest point in the history.
+pub fn Model.mark(m: Model) -> Mark {
+    Mark { seq: m.seq }
+}
+
+priv fn Model.tick(mut m: Model) -> u64 {
+    m.seq += 1
+    m.seq
+}
+
+/// Adds a page that was just attached, and returns its id.
+pub fn Model.add_page(mut m: Model, target: str, session: str, context: str, options: PageOptions) -> u64 {
+    let id: u64 = m.next_page
+    m.next_page += 1
+    m.pages.push(PageState {
+        id: id,
+        target: target.clone(),
+        session: session.clone(),
+        context: context.clone(),
+        timeout_ms: options.timeout_ms,
+        settings: Settings { cache_disabled: options.cache_disabled },
+        document_seq: 0,
+        history_seq: 0,
+        crashed: false,
+    })
+    let _ = m.frame_slot(id, target, session)
+    id
+}
+
+pub fn Model.page_index(m: Model, id: u64) -> Option<u64> {
+    for i in 0..m.pages.len() {
+        if m.pages[i].id == id {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// The index of the frame `id` of a page. An empty `id` is the main frame.
+pub fn Model.frame_index(m: Model, page: u64, id: str) -> Option<u64> {
+    let want: str = id.clone()
+    if want.len() == 0 {
+        let at: u64 = m.page_index(page) ?? return Option.None
+        want = m.pages[at].target.clone()
+    }
+    for i in 0..m.frames.len() {
+        if m.frames[i].page == page && m.frames[i].id == want {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// The index of the frame, made now if it is new. `.None` when there are too many frames.
+priv fn Model.frame_slot(mut m: Model, page: u64, id: str, session: str) -> Option<u64> {
+    if m.frame_index(page, id) is .Some(i) {
+        return Option.Some(i)
+    }
+    if id.len() == 0 || m.frames.len() >= MAX_FRAMES {
+        return Option.None
+    }
+    m.frames.push(FrameState {
+        page: page,
+        id: id.clone(),
+        parent: "",
+        name: "",
+        url: "",
+        session: session.clone(),
+        context: 0,
+        loader: "",
+        life: 0,
+    })
+    Option.Some(m.frames.len() - 1)
+}
+
+/// The page that a session belongs to: its own session, or the session of one of its frames.
+pub fn Model.page_of(m: Model, session: str) -> Option<u64> {
+    if session.len() == 0 {
+        return Option.None
+    }
+    for p in m.pages {
+        if p.session == session {
+            return Option.Some(p.id)
+        }
+    }
+    for c in m.children {
+        if c.session == session {
+            return Option.Some(c.page)
+        }
+    }
+    Option.None
+}
+
+/// Forgets a page and everything that belongs to it.
+pub fn Model.remove_page(mut m: Model, page: u64) {
+    m.pages.retain({ p => p.id != page })
+    m.children.retain({ c => c.page != page })
+    m.frames.retain({ f => f.page != page })
+    m.exchanges.retain({ e => e.page != page })
+}
+
+/// Removes the frames inside a frame. The walk is a list, so deep nesting costs no stack.
+priv fn Model.remove_children(mut m: Model, page: u64, id: str) {
+    let gone: Vec<str> = [id.clone()]
+    let at: u64 = 0
+    while at < gone.len() {
+        let parent: str = gone[at].clone()
+        for f in m.frames {
+            if f.page == page && f.parent == parent && !gone.contains(f.id) {
+                gone.push(f.id.clone())
+            }
+        }
+        at += 1
+    }
+    m.frames.retain({ f => f.page != page || f.id == id || !gone.contains(f.id) })
+}
+
+priv fn Model.remove_frame(mut m: Model, page: u64, id: str) {
+    m.remove_children(page, id)
+    m.frames.retain({ f => f.page != page || f.id != id })
+}
+
+/// The commands that make a session report what the client needs, and apply the page's settings. A frame
+/// in another process starts paused until it has them.
+pub fn session_setup(session: str, settings: Settings) -> Vec<Command> {
+    let out: Vec<Command> = [
+        Command { method: "Page.enable", params: jobj([]), session: session.clone() },
+        Command { method: "Page.setLifecycleEventsEnabled", params: jobj([("enabled", jb(true))]), session: session.clone() },
+        Command { method: "Runtime.enable", params: jobj([]), session: session.clone() },
+        Command {
+            method: "Network.enable",
+            params: jobj([("maxPostDataSize", jn(MAX_POST_BYTES)), ("maxTotalBufferSize", jn(67108864)), ("maxResourceBufferSize", jn(MAX_MESSAGE_BYTES / 2))]),
+            session: session.clone(),
+        },
+        Command {
+            method: "Target.setAutoAttach",
+            params: jobj([("autoAttach", jb(true)), ("waitForDebuggerOnStart", jb(true)), ("flatten", jb(true))]),
+            session: session.clone(),
+        },
+        Command { method: "Network.setCacheDisabled", params: jobj([("cacheDisabled", jb(settings.cache_disabled))]), session: session.clone() },
+    ]
+    if settings.user_agent.len() > 0 {
+        out.push(user_agent_command(session, settings.user_agent))
+    }
+    if settings.headers.len() > 0 {
+        out.push(headers_command(session, settings.headers.view_of()))
+    }
+    if settings.blocked.len() > 0 {
+        out.push(fetch_command(session))
+    }
+    out
+}
+
+priv fn user_agent_command(session: str, user_agent: str) -> Command {
+    Command { method: "Network.setUserAgentOverride", params: jobj([("userAgent", js(user_agent))]), session: session.clone() }
+}
+
+priv fn headers_command(session: str, headers: [Header]) -> Command {
+    let fields: Vec<(str, std.json.Value)> = []
+    for h in headers {
+        fields.push((h.name.clone(), js(h.value)))
+    }
+    Command { method: "Network.setExtraHTTPHeaders", params: jobj([("headers", jobj(fields.view_of()))]), session: session.clone() }
+}
+
+priv fn fetch_command(session: str) -> Command {
+    Command { method: "Fetch.enable", params: jobj([("patterns", jlist([jobj([("urlPattern", js("*"))])]))]), session: session.clone() }
+}
+
+/// The sessions of a page: its own first, then the sessions of its frames.
+pub fn Model.sessions(m: Model, page: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.page_index(page) is .Some(i) {
+        out.push(m.pages[i].session.clone())
+    }
+    for c in m.children {
+        if c.page == page {
+            out.push(c.session.clone())
+        }
+    }
+    out
+}
+
+/// Applies one event. The result is what the client must send because of it.
+pub fn Model.apply(mut m: Model, session: str, method: str, params: std.json.Value) -> Vec<Reaction> {
+    let out: Vec<Reaction> = []
+    let page: u64 = m.page_of(session) ?? return out
+    if method == "Target.attachedToTarget" {
+        m.attached(page, session, params, mut out)
+    } else if method == "Target.detachedFromTarget" {
+        m.detached(jstr(params, "sessionId"))
+    } else if method == "Page.frameAttached" {
+        if m.frame_slot(page, jstr(params, "frameId"), session) is .Some(i) {
+            m.frames[i].parent = jstr(params, "parentFrameId")
+        }
+    } else if method == "Page.frameNavigated" {
+        m.navigated(page, session, jget(params, "frame"))
+    } else if method == "Page.navigatedWithinDocument" {
+        let id: str = jstr(params, "frameId")
+        if m.frame_index(page, id) is .Some(i) {
+            m.frames[i].url = jstr(params, "url")
+            if m.page_index(page) is .Some(p) {
+                if m.pages[p].target == id {
+                    let at: u64 = m.tick()
+                    m.pages[p].history_seq = at
+                }
+            }
+        }
+    } else if method == "Page.frameDetached" {
+        // A swap means the frame moved to another process. It is still there.
+        if jstr(params, "reason") != "swap" {
+            m.remove_frame(page, jstr(params, "frameId"))
+        }
+    } else if method == "Page.lifecycleEvent" {
+        m.lifecycle(page, jstr(params, "frameId"), jstr(params, "loaderId"), jstr(params, "name"))
+    } else if method == "Page.javascriptDialogOpening" {
+        // A dialog blocks every script of the page, so it is closed at once.
+        out.push(Reaction {
+            command: Command { method: "Page.handleJavaScriptDialog", params: jobj([("accept", jb(jstr(params, "type") == "beforeunload"))]), session: session.clone() },
+            purpose: Purpose.Nobody,
+        })
+    } else if method == "Runtime.executionContextCreated" {
+        let context: std.json.Value = jget(params, "context")
+        let aux: std.json.Value = jget(context, "auxData")
+        if jbool(aux, "isDefault") {
+            if m.frame_slot(page, jstr(aux, "frameId"), session) is .Some(i) {
+                m.frames[i].context = ju64(context, "id")
+                m.frames[i].session = session.clone()
+            }
+        }
+    } else if method == "Runtime.executionContextDestroyed" {
+        let gone: u64 = ju64(params, "executionContextId")
+        for f in mut m.frames {
+            if f.session == session && f.context == gone {
+                f.context = 0
+            }
+        }
+    } else if method == "Runtime.executionContextsCleared" {
+        for f in mut m.frames {
+            if f.session == session {
+                f.context = 0
+            }
+        }
+    } else if method == "Network.requestWillBeSent" {
+        m.sent(page, session, params)
+    } else if method == "Network.responseReceived" {
+        m.responded(session, jstr(params, "requestId"), jget(params, "response"))
+    } else if method == "Network.loadingFinished" {
+        if m.exchange_of(session, jstr(params, "requestId")) is .Some(i) {
+            m.exchanges[i].finished = true
+        }
+    } else if method == "Network.loadingFailed" {
+        if m.exchange_of(session, jstr(params, "requestId")) is .Some(i) {
+            m.exchanges[i].finished = true
+            m.exchanges[i].failed = jstr(params, "errorText")
+        }
+    } else if method == "Fetch.requestPaused" {
+        out.push(m.paused(page, session, params))
+    } else if method == "Inspector.targetCrashed" {
+        if m.page_index(page) is .Some(p) {
+            m.pages[p].crashed = true
+        }
+    }
+    out
+}
+
+priv fn Model.attached(mut m: Model, page: u64, parent: str, params: std.json.Value, mut out: Vec<Reaction>) {
+    let session: str = jstr(params, "sessionId")
+    let info: std.json.Value = jget(params, "targetInfo")
+    if session.len() == 0 {
+        return
+    }
+    let resume: Reaction = Reaction {
+        command: Command { method: "Runtime.runIfWaitingForDebugger", params: jobj([]), session: session.clone() },
+        purpose: Purpose.Nobody,
+    }
+    if jstr(info, "type") != "iframe" {
+        // A worker is not used. It must still run.
+        out.push(move resume)
+        out.push(Reaction {
+            command: Command { method: "Target.detachFromTarget", params: jobj([("sessionId", js(session))]), session: parent.clone() },
+            purpose: Purpose.Nobody,
+        })
+        return
+    }
+    let frame: str = jstr(info, "targetId")
+    let i: u64 = m.frame_slot(page, frame, session) ?? return
+    m.frames[i].session = session.clone()
+    m.frames[i].context = 0
+    m.children.push(ChildSession { session: session.clone(), page: page, parent: parent.clone(), frame: frame })
+    let p: u64 = m.page_index(page) ?? return
+    for command in session_setup(session, m.pages[p].settings) {
+        out.push(Reaction { command: command.clone(), purpose: Purpose.Nobody })
+    }
+    out.push(Reaction { command: Command { method: "Page.getFrameTree", params: jobj([]), session: session.clone() }, purpose: Purpose.FrameTree })
+    out.push(move resume)
+}
+
+priv fn Model.detached(mut m: Model, session: str) {
+    for c in m.children {
+        if c.session == session {
+            // The frame either goes away, which its own event reports, or comes back to its parent.
+            for f in mut m.frames {
+                if f.session == session {
+                    f.session = c.parent.clone()
+                    f.context = 0
+                }
+            }
+        }
+    }
+    m.children.retain({ c => c.session != session })
+}
+
+priv fn Model.navigated(mut m: Model, page: u64, session: str, frame: std.json.Value) {
+    let id: str = jstr(frame, "id")
+    let i: u64 = m.frame_slot(page, id, session) ?? return
+    // A new document has none of the old child frames.
+    m.remove_children(page, id)
+    let i: u64 = m.frame_index(page, id) ?? return
+    let parent: str = jstr(frame, "parentId")
+    if parent.len() > 0 {
+        m.frames[i].parent = parent
+    }
+    let name: str = jstr(frame, "name")
+    if name.len() > 0 {
+        m.frames[i].name = name
+    }
+    m.frames[i].url = "${jstr(frame, "url")}${jstr(frame, "urlFragment")}"
+    m.frames[i].session = session.clone()
+    let loader: str = jstr(frame, "loaderId")
+    if m.frames[i].loader != loader {
+        m.frames[i].loader = loader
+        m.frames[i].life = 0
+    }
+    let p: u64 = m.page_index(page) ?? return
+    if m.pages[p].target == id {
+        let at: u64 = m.tick()
+        m.pages[p].document_seq = at
+    }
+}
+
+priv fn Model.lifecycle(mut m: Model, page: u64, frame: str, loader: str, name: str) {
+    let i: u64 = m.frame_index(page, frame) ?? return
+    if name == "init" {
+        if m.frames[i].loader != loader {
+            m.frames[i].loader = loader.clone()
+            m.frames[i].life = 0
+        }
+        return
+    }
+    if m.frames[i].loader != loader {
+        return
+    }
+    if name == "DOMContentLoaded" {
+        m.frames[i].life |= LIFE_DOM
+    } else if name == "load" {
+        m.frames[i].life |= LIFE_LOAD
+    } else if name == "networkAlmostIdle" {
+        m.frames[i].life |= LIFE_IDLE2
+    } else if name == "networkIdle" {
+        m.frames[i].life |= LIFE_IDLE0
+    }
+}
+
+/// The newest exchange of a request id. A redirect reuses the id.
+pub fn Model.exchange_of(m: Model, session: str, request_id: str) -> Option<u64> {
+    let i: u64 = m.exchanges.len()
+    while i > 0 {
+        i -= 1
+        if m.exchanges[i].request_id == request_id && m.exchanges[i].session == session {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn Model.sent(mut m: Model, page: u64, session: str, params: std.json.Value) {
+    let request_id: str = jstr(params, "requestId")
+    let request: std.json.Value = jget(params, "request")
+    if request_id.len() == 0 {
+        return
+    }
+    if params.get_view("redirectResponse") is .Some(redirect) {
+        m.responded(session, request_id, redirect.clone())
+        if m.exchange_of(session, request_id) is .Some(i) {
+            m.exchanges[i].finished = true
+        }
+    }
+    if m.exchanges.len() >= MAX_EXCHANGES {
+        let _ = try m.exchanges.remove(0)
+    }
+    let body: str = jstr(request, "postData")
+    let post: Option<str> = if body.len() > 0 && body.len() <= MAX_POST_BYTES { Option.Some(body) } else { Option.None }
+    let at: u64 = m.tick()
+    let id: u64 = m.next_exchange
+    m.next_exchange += 1
+    m.exchanges.push(Exchange {
+        id: id,
+        page: page,
+        session: session.clone(),
+        request_id: request_id,
+        url: "${jstr(request, "url")}${jstr(request, "urlFragment")}",
+        method: jstr(request, "method"),
+        headers: jheaders(jget(request, "headers")),
+        post_data: post,
+        sent_seq: at,
+        response_seq: 0,
+        status: 0,
+        response_headers: [],
+        finished: false,
+        failed: "",
+    })
+}
+
+priv fn Model.responded(mut m: Model, session: str, request_id: str, response: std.json.Value) {
+    let i: u64 = m.exchange_of(session, request_id) ?? return
+    let at: u64 = m.tick()
+    m.exchanges[i].response_seq = at
+    m.exchanges[i].status = ju64(response, "status")
+    m.exchanges[i].response_headers = jheaders(jget(response, "headers"))
+}
+
+priv fn Model.paused(m: Model, page: u64, session: str, params: std.json.Value) -> Reaction {
+    let id: std.json.Value = js(jstr(params, "requestId"))
+    let url: str = jstr(jget(params, "request"), "url")
+    let block: bool = false
+    if m.page_index(page) is .Some(p) {
+        for rule in m.pages[p].settings.blocked {
+            if rule.matches(url) {
+                block = true
+            }
+        }
+    }
+    let command: Command = if block {
+        Command { method: "Fetch.failRequest", params: jobj([("requestId", id), ("errorReason", js("Aborted"))]), session: session.clone() }
+    } else {
+        Command { method: "Fetch.continueRequest", params: jobj([("requestId", id)]), session: session.clone() }
+    }
+    Reaction { command: command, purpose: Purpose.Nobody }
+}
+
+/// Applies the reply of `Page.getFrameTree`. It fills in the frames that were there before the session
+/// reported events. A frame that is already known keeps what the events said.
+pub fn Model.apply_frame_tree(mut m: Model, session: str, result: std.json.Value) {
+    let page: u64 = m.page_of(session) ?? return
+    let nodes: Vec<std.json.Value> = [jget(result, "frameTree")]
+    let at: u64 = 0
+    while at < nodes.len() && nodes.len() <= MAX_FRAMES {
+        let node: std.json.Value = nodes[at].clone()
+        at += 1
+        for child in jitems(jget(node, "childFrames")) {
+            nodes.push(child.clone())
+        }
+        let frame: std.json.Value = jget(node, "frame")
+        let i: u64 = m.frame_slot(page, jstr(frame, "id"), session) ?? continue
+        let parent: str = jstr(frame, "parentId")
+        if parent.len() > 0 {
+            m.frames[i].parent = parent
+        }
+        if m.frames[i].name.len() == 0 {
+            m.frames[i].name = jstr(frame, "name")
+        }
+        if m.frames[i].url.len() == 0 {
+            m.frames[i].url = "${jstr(frame, "url")}${jstr(frame, "urlFragment")}"
+        }
+        if m.frames[i].loader.len() == 0 {
+            m.frames[i].loader = jstr(frame, "loaderId")
+        }
+    }
+}

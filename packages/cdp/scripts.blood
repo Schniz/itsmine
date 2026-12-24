@@ -1,0 +1,81 @@
+/// The scripts that the client runs in a page. They are fixed text. What the caller gives, such as a
+/// selector or a value, goes to them as arguments of `Runtime.callFunctionOn` and is never put into them.
+namespace cdp;
+
+/// `find(selector)`: the elements of a CSS selector, or of an XPath after `xpath/` or `xpath=`. As in
+/// Puppeteer, `xpath//a` is the XPath `//a`.
+priv const FIND_JS: str = """
+const find = (selector) => {
+  let path = null;
+  if (selector.startsWith('xpath=')) path = selector.slice(6);
+  else if (selector.startsWith('xpath//')) path = selector.slice(5);
+  else if (selector.startsWith('xpath/')) path = selector.slice(6);
+  if (path === null) return Array.from(document.querySelectorAll(selector));
+  const hits = document.evaluate(path, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+  return Array.from({ length: hits.snapshotLength }, (_, i) => hits.snapshotItem(i));
+};
+"""
+
+priv fn query_one_js() -> str {
+    "function (selector, index) { ${FIND_JS} return find(selector)[index] || null; }"
+}
+
+priv fn query_all_js() -> str {
+    "function (selector) { ${FIND_JS} return find(selector); }"
+}
+
+/// Whether the first match is in the wanted state: `present`, `visible` or `hidden`.
+priv fn probe_js() -> str {
+    """
+function (selector, state) {
+  ${FIND_JS}
+  const el = find(selector)[0];
+  if (state === 'present') return !!el;
+  let visible = false;
+  if (el) {
+    const node = el.nodeType === 1 ? el : el.parentElement;
+    const style = node && getComputedStyle(node);
+    const box = node && node.getBoundingClientRect();
+    visible = !!style && style.visibility !== 'hidden' && style.visibility !== 'collapse' && box.width > 0 && box.height > 0;
+  }
+  return state === 'visible' ? visible : !visible;
+}
+"""
+}
+
+priv const SCROLL_JS: str = """
+function () {
+  if (!this.isConnected) return false;
+  this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  return true;
+}
+"""
+
+/// Resolves after two frames are drawn. A frame that is not drawn, such as one out of view, has no
+/// animation frames, so the wait also ends by a timer.
+priv const DRAWN_JS: str = """
+function () {
+  return new Promise((done) => {
+    const timer = setTimeout(done, 100);
+    requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); done(); }));
+  });
+}
+"""
+
+priv const FOCUS_JS: str = "function () { this.focus(); }"
+
+priv const SELECT_JS: str = """
+function (values) {
+  if (this.nodeName.toLowerCase() !== 'select') throw new Error('the element is not a select');
+  const wanted = new Set(values);
+  const options = Array.from(this.options);
+  this.value = undefined;
+  for (const option of options) {
+    option.selected = wanted.has(option.value);
+    if (option.selected && !this.multiple) break;
+  }
+  this.dispatchEvent(new Event('input', { bubbles: true }));
+  this.dispatchEvent(new Event('change', { bubbles: true }));
+  return options.filter((option) => option.selected).map((option) => option.value);
+}
+"""
