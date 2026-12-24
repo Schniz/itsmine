@@ -1,0 +1,46 @@
+/// Behatsdaa purchase history, request form. A port of `israeli-bank-scrapers`,
+/// `src/scrapers/behatsdaa.ts`. The browser logs in and reads `userToken` from local storage.
+namespace bank;
+
+priv const BEHATSDAA_URL: str = "https://back.behatsdaa.org.il/api/purchases/purchaseHistory"
+
+pub fn behatsdaa_request(token: str, window: Window) -> Request {
+    let from: str = json_quoted("${ledger.Date.to_text(window.from_date)}T00:00:00")
+    let to: str = json_quoted("${ledger.Date.to_text(window.today)}T23:59:59")
+    let body: str = "{\"FromDate\":${from},\"ToDate\":${to},\"BenefitStatusId\":null}"
+    let request: Request = Request.post(BEHATSDAA_URL, "application/json", body)
+    request = Request.with_header(move request, "authorization", "Bearer ${token}")
+    Request.with_header(move request, "organizationid", "20")
+}
+
+pub fn behatsdaa_scrape(token: str, window: Window) -> Vec<ledger.Snapshot> needs { Transport, std.sys.Clock } fails { BankError } {
+    let body: Vec<u8> = send_data(behatsdaa_request(token, window))?
+    [behatsdaa_snapshot(body.view_of(), window)?]
+}
+
+pub fn behatsdaa_snapshot(body: [u8], window: Window) -> ledger.Snapshot fails { BankError } {
+    let root: std.json.Cursor = json_document(body)?
+    if json_text(root, "errorDescription")?.len() > 0 {
+        fail changed("errorDescription")
+    }
+    let data: std.json.Cursor = json_need(root, "data")?
+    if json_text(data, "errorDescription")?.len() > 0 {
+        fail changed("errorDescription")
+    }
+    let member: str = json_required_text(data, "memberId")?
+    let list: std.json.Cursor = json_array(data, "variants")?
+    let rows: Vec<ledger.Transaction> = []
+    let count: u64 = 0
+    while json_next(mut list, mut count)? is .Some(item) {
+        // The price of a purchase is positive.
+        let amount: ledger.Money = negated(json_amount(item, "customerPrice", "ILS")?)
+        let date: ledger.Date = iso_date(json_required_text(item, "orderDate")?, "orderDate")?
+        let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), json_text(item, "name")?)
+        line.memo = clip(json_text(item, "variantName")?, MAX_TEXT_BYTES)
+        line.identifier = identifier_of(json_text(item, "tTransactionID")?)?
+        line.raw = json_source(item)
+        rows.push(move line)
+    }
+    let account: ledger.Account = account_of("behatsdaa", member, "ILS", .None)?
+    snapshot_of(move account, window, true, in_window(move rows, window.from_date))
+}

@@ -1,0 +1,184 @@
+/// Calendar dates in Israel. A `ledger.Date` is the date in Israel, so an instant moves to Israel
+/// time before its date is taken.
+///
+/// Summer time follows the rule in force since 2013: it starts on the Friday before the last Sunday
+/// of March at 02:00 and ends on the last Sunday of October at 02:00. The same rule is applied to
+/// earlier years, which no institution lists this far back.
+namespace bank;
+
+priv const DAY_S: i64 = 86400
+
+/// Days from 1970-01-01. `year` is at least 1900.
+priv fn day_number(year: u32, month: u32, day: u32) -> i64 {
+    let y: i64 = year.to_i64() - if month <= 2 { 1i64 } else { 0i64 }
+    let era: i64 = y / 400
+    let of_era: i64 = y - era * 400
+    let shifted: i64 = if month > 2 { month.to_i64() - 3 } else { month.to_i64() + 9 }
+    let of_year: i64 = (153 * shifted + 2) / 5 + day.to_i64() - 1
+    let days: i64 = of_era * 365 + of_era / 4 - of_era / 100 + of_year
+    era * 146097 + days - 719468
+}
+
+/// The date `days` after 1970-01-01, for the years 1900 to 2200.
+priv fn date_of_day(days: i64) -> ledger.Date fails { BankError } {
+    if days < 0 - 30000 || days > 90000 {
+        fail changed("date range")
+    }
+    let z: i64 = days + 719468
+    let era: i64 = z / 146097
+    let of_era: i64 = z - era * 146097
+    let year_of_era: i64 = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year: i64 = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted: i64 = (5 * of_year + 2) / 153
+    let day: i64 = of_year - (153 * shifted + 2) / 5 + 1
+    let month: i64 = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    let year: i64 = year_of_era + era * 400 + if month <= 2 { 1i64 } else { 0i64 }
+    make_date(to_u32(year), to_u32(month), to_u32(day))?
+}
+
+priv fn to_u32(value: i64) -> u32 {
+    let out: u32 = 0
+    let left: i64 = value
+    while left >= 1000 {
+        left -= 1000
+        out += 1000
+    }
+    while left > 0 {
+        left -= 1
+        out += 1
+    }
+    out
+}
+
+priv fn make_date(year: u32, month: u32, day: u32) -> ledger.Date fails { BankError } {
+    let date: ledger.Date = try {
+        ledger.Date.new(year, month, day)?
+    } catch {
+        _ => fail changed("date"),
+    }
+    date
+}
+
+/// The number of the last Sunday of a month that has 31 days.
+priv fn last_sunday(year: u32, month: u32) -> i64 {
+    let end: i64 = day_number(year, month, 31)
+    end - (end + 4) % 7
+}
+
+/// The date in Israel at `epoch_s`, Unix seconds.
+priv fn israel_date_at(epoch_s: i64) -> ledger.Date fails { BankError } {
+    if epoch_s < 0 || epoch_s > 7000000000 {
+        fail changed("instant")
+    }
+    let utc: ledger.Date = date_of_day(epoch_s / DAY_S)?
+    let starts: i64 = (last_sunday(utc.year, 3) - 2) * DAY_S
+    let ends: i64 = last_sunday(utc.year, 10) * DAY_S - 3600
+    let offset: i64 = if epoch_s >= starts && epoch_s < ends { 10800 } else { 7200 }
+    date_of_day((epoch_s + offset) / DAY_S)?
+}
+
+priv fn date_before(date: ledger.Date, days: u32) -> ledger.Date fails { BankError } {
+    date_of_day(day_number(date.year, date.month, date.day) - days.to_i64())?
+}
+
+/// Whole days from `from` to `to`.
+priv fn days_between(from: ledger.Date, to: ledger.Date) -> i64 {
+    day_number(to.year, to.month, to.day) - day_number(from.year, from.month, from.day)
+}
+
+priv fn read_number(text: str, from: u64, to: u64, at: str) -> u32 fails { BankError } {
+    if to > text.len() || from >= to || to - from > 4 {
+        fail changed(at)
+    }
+    let value: u32 = 0
+    for i in from..to {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' {
+            fail changed(at)
+        }
+        value = value * 10 + (b - 48).to_u32()
+    }
+    value
+}
+
+/// `YYYYMMDD`.
+priv fn compact_date(text: str, at: str) -> ledger.Date fails { BankError } {
+    if text.len() != 8 {
+        fail changed(at)
+    }
+    make_date(read_number(text, 0, 4, at)?, read_number(text, 4, 6, at)?, read_number(text, 6, 8, at)?)?
+}
+
+/// `D/M/Y` with `separator`, a year of two or four digits. A two-digit year is in this century.
+priv fn day_first_date(text: str, separator: str, at: str) -> ledger.Date fails { BankError } {
+    let parts: Vec<str> = text.split(separator)
+    if parts.len() != 3 || parts[0].len() > 2 || parts[1].len() > 2 {
+        fail changed(at)
+    }
+    let digits: u64 = parts[2].len()
+    if digits != 2 && digits != 4 {
+        fail changed(at)
+    }
+    let year: u32 = read_number(parts[2], 0, digits, at)?
+    make_date(
+        if digits == 2 { 2000 + year } else { year },
+        read_number(parts[1], 0, parts[1].len(), at)?,
+        read_number(parts[0], 0, parts[0].len(), at)?,
+    )?
+}
+
+/// The Israel date of `YYYY-MM-DD` or of an ISO 8601 time. A time without a zone is local time in
+/// Israel already. A time with `Z` or an offset is moved to Israel.
+priv fn iso_date(text: str, at: str) -> ledger.Date fails { BankError } {
+    if text.len() < 10 || text.len() > 40 || text.byte(4) != '-' || text.byte(7) != '-' {
+        fail changed(at)
+    }
+    let date: ledger.Date = make_date(read_number(text, 0, 4, at)?, read_number(text, 5, 7, at)?, read_number(text, 8, 10, at)?)?
+    if text.len() == 10 {
+        return date
+    }
+    if text.len() < 16 || (text.byte(10) != 'T' && text.byte(10) != ' ') || text.byte(13) != ':' {
+        fail changed(at)
+    }
+    let hour: u32 = read_number(text, 11, 13, at)?
+    let minute: u32 = read_number(text, 14, 16, at)?
+    let end: u64 = 16
+    let second: u32 = 0
+    if text.len() >= 19 && text.byte(16) == ':' {
+        second = read_number(text, 17, 19, at)?
+        end = 19
+    }
+    if end < text.len() && text.byte(end) == '.' {
+        end += 1
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' {
+            end += 1
+        }
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        fail changed(at)
+    }
+    if end == text.len() {
+        return date
+    }
+    let offset: i64 = 0
+    if text.byte(end) == 'Z' && end + 1 == text.len() {
+        offset = 0
+    } else if (text.byte(end) == '+' || text.byte(end) == '-') && end + 3 <= text.len() {
+        let hours: u32 = read_number(text, end + 1, end + 3, at)?
+        let minutes: u32 = if end + 6 == text.len() && text.byte(end + 3) == ':' {
+            read_number(text, end + 4, end + 6, at)?
+        } else if end + 5 == text.len() {
+            read_number(text, end + 3, end + 5, at)?
+        } else if end + 3 == text.len() {
+            0u32
+        } else {
+            fail changed(at)
+        }
+        let size: i64 = hours.to_i64() * 3600 + minutes.to_i64() * 60
+        offset = if text.byte(end) == '-' { 0 - size } else { size }
+    } else {
+        fail changed(at)
+    }
+    let seconds: i64 = hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+    israel_date_at(day_number(date.year, date.month, date.day) * DAY_S + seconds - offset)?
+}

@@ -1,0 +1,44 @@
+/// Union Bank. A port of `israeli-bank-scrapers`, `src/scrapers/union-bank.ts`. Table form.
+///
+/// For each account of `select#ddlAccounts_m_ddl` except `-1` (all accounts), the browser searches
+/// from `window.from_date`, opens all rows and reads `#trTodayActivityNapaTableUpper` (pending) and
+/// `#ctlActivityTable` (completed). `headers` holds the text of the `tr.header th` cells. `rows`
+/// holds every other row with a `class`. Upstream reads no balance.
+namespace bank;
+
+/// The text of the page notice that means an empty date range.
+pub const UNION_NO_DATA: str = "לא קיימות תנועות מתאימות על פי הסינון שהוגדר"
+
+pub fn union_snapshot(account_label: str, pending: Table, completed: Table, window: Window) -> ledger.Snapshot fails { BankError } {
+    let id: str = clean(account_label).replace("/", "_")
+    let rows: Vec<ledger.Transaction> = []
+    union_rows(pending, ledger.Status.Pending, mut rows)?
+    union_rows(completed, ledger.Status.Completed, mut rows)?
+    let account: ledger.Account = account_of("union", id, "ILS", .None)?
+    snapshot_of(move account, window, true, in_window(move rows, window.from_date))
+}
+
+/// A row with the id `rowAdded` continues the description of the row above it.
+priv fn union_rows(table: Table, status: ledger.Status, mut rows: Vec<ledger.Transaction>) fails { BankError } {
+    let first: u64 = rows.len()
+    for row in table.rows {
+        if row.id == "rowAdded" {
+            if rows.len() == first || row.cells.len() == 0 {
+                fail changed("continued row")
+            }
+            let last: u64 = rows.len() - 1
+            rows[last].description = clip("${rows[last].description} ${clean(row.cells[0])}", MAX_TEXT_BYTES)
+            continue
+        }
+        let date_text: str = required_cell(table, row, "תאריך")?
+        if digits_of(date_text).len() == 0 {
+            continue
+        }
+        let date: ledger.Date = day_first_date(date_text, "/", "date cell")?
+        let amount: ledger.Money = credit_minus_debit(required_cell(table, row, "זכות")?, required_cell(table, row, "חובה")?)?
+        let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), required_cell(table, row, "תיאור")?)
+        line.status = status
+        line.identifier = identifier_of(number_prefix(required_cell(table, row, "אסמכתא")?))?
+        rows.push(move line)
+    }
+}

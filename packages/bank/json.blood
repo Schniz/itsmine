@@ -1,0 +1,170 @@
+/// Reading JSON that an institution sent. The cursor checks the grammar and bounds the nesting.
+/// Numbers are read as their source text, so no amount passes through a float.
+namespace bank;
+
+/// Most elements of one array.
+priv const MAX_ITEMS: u64 = 60000
+
+/// `body` as one JSON value with nothing after it.
+priv fn json_document(body: [u8]) -> std.json.Cursor from { body } fails { BankError } {
+    if body.len > MAX_BODY_BYTES {
+        fail changed("answer size")
+    }
+    let probe: std.json.Cursor = std.json.Cursor.new(body)
+    try {
+        probe.skip_value()?
+    } catch {
+        _ => fail changed("not JSON"),
+    }
+    if !probe.at_end() {
+        fail changed("not JSON")
+    }
+    std.json.Cursor.new(body)
+}
+
+priv fn json_kind(c: std.json.Cursor) -> std.json.Kind fails { BankError } {
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        _ => fail changed("JSON value"),
+    }
+    kind
+}
+
+/// The member `key` of the object `c`. `.None` when it is absent or `null`.
+priv fn json_get(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { c } fails { BankError } {
+    let found: Option<std.json.Cursor> = try {
+        c.get_field(key)?
+    } catch {
+        _ => fail changed("JSON object"),
+    }
+    match found {
+        .Some(value) => if json_kind(value)? == std.json.Kind.Null { .None } else { .Some(value) },
+        .None => .None,
+    }
+}
+
+/// The member `key`, which must be present. `key` names it in the failure.
+priv fn json_need(c: std.json.Cursor, key: str) -> std.json.Cursor from { c } fails { BankError } {
+    match json_get(c, key)? {
+        .Some(value) => value,
+        .None => fail changed(key),
+    }
+}
+
+/// The member `key` when it is an array, which must be present.
+priv fn json_array(c: std.json.Cursor, key: str) -> std.json.Cursor from { c } fails { BankError } {
+    let value: std.json.Cursor = json_need(c, key)?
+    if json_kind(value)? != std.json.Kind.Array {
+        fail changed(key)
+    }
+    value
+}
+
+/// The next element of the array at `c`. `count` counts them and bounds the loop.
+priv fn json_next(mut c: std.json.Cursor, mut count: u64) -> Option<std.json.Cursor> from { c } fails { BankError } {
+    let item: Option<std.json.Cursor> = try {
+        c.next_elem()?
+    } catch {
+        _ => fail changed("JSON array"),
+    }
+    if item is .Some(_) {
+        count += 1
+        if count > MAX_ITEMS {
+            fail changed("array size")
+        }
+    }
+    item
+}
+
+/// The text of a string, or the source text of a number.
+priv fn json_scalar(c: std.json.Cursor) -> str fails { BankError } {
+    let kind: std.json.Kind = json_kind(c)?
+    let text: str = try {
+        if kind == std.json.Kind.Str {
+            c.as_str()?
+        } else if kind == std.json.Kind.Number {
+            utf8_or_empty(c.raw()?)
+        } else {
+            fail changed("JSON scalar")
+        }
+    } catch {
+        std.json.Bad { .. } => fail changed("JSON scalar"),
+        _ => ?,
+    }
+    text
+}
+
+/// The member `key` as text. Empty when it is absent or `null`.
+priv fn json_text(c: std.json.Cursor, key: str) -> str fails { BankError } {
+    match json_get(c, key)? {
+        .Some(value) => json_scalar(value)?,
+        .None => "",
+    }
+}
+
+/// The member `key` as text, which must not be empty.
+priv fn json_required_text(c: std.json.Cursor, key: str) -> str fails { BankError } {
+    let text: str = json_text(c, key)?
+    if text.len() == 0 {
+        fail changed(key)
+    }
+    text
+}
+
+/// The member `key` as an amount of `currency`. A number or a string with a number.
+priv fn json_amount(c: std.json.Cursor, key: str, currency: str) -> ledger.Money fails { BankError } {
+    amount_of(json_required_text(c, key)?, currency, key)?
+}
+
+priv fn json_optional_amount(c: std.json.Cursor, key: str, currency: str) -> Option<ledger.Money> fails { BankError } {
+    let text: str = json_text(c, key)?
+    if text.len() == 0 {
+        return .None
+    }
+    .Some(amount_of(text, currency, key)?)
+}
+
+/// The text of a JSON number as money. Binary float noise is removed. Other excess precision fails.
+priv fn amount_of(text: str, currency: str, at: str) -> ledger.Money fails { BankError } {
+    let money: ledger.Money = try {
+        ledger.Money.from_json_float(text, currency)?
+    } catch {
+        _ => fail changed(at),
+    }
+    money
+}
+
+/// Whether the member `key` is `true`. Absent or `null` is false.
+priv fn json_flag(c: std.json.Cursor, key: str) -> bool fails { BankError } {
+    match json_get(c, key)? {
+        .Some(value) => {
+            let flag: bool = try {
+                value.as_bool()?
+            } catch {
+                _ => fail changed(key),
+            }
+            flag
+        },
+        .None => false,
+    }
+}
+
+/// The source text of `c`, kept as `ledger.Transaction.raw`. Empty when it is too long to keep.
+priv fn json_source(c: std.json.Cursor) -> str {
+    let source: Result<[u8], std.json.Bad> = try c.raw()
+    match source {
+        Result.Ok(bytes) => if bytes.len > 262144 { "" } else { utf8_or_empty(bytes) },
+        Result.Err(_) => "",
+    }
+}
+
+/// Whether the object `c` has the member `key`, even as `null`.
+priv fn json_has(c: std.json.Cursor, key: str) -> bool fails { BankError } {
+    let found: Option<std.json.Cursor> = try {
+        c.get_field(key)?
+    } catch {
+        _ => fail changed("JSON object"),
+    }
+    found is .Some(_)
+}

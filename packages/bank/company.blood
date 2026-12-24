@@ -1,0 +1,145 @@
+/// The institutions that the package knows, with the configuration values each one needs. The list
+/// and the field names follow `israeli-bank-scrapers` (MIT), `src/definitions.ts`. Names are lower
+/// case with `_`, because they are configuration keys and `ledger` institution names.
+namespace bank;
+
+/// One configuration value of a login.
+pub struct Field {
+    /// The configuration key.
+    pub name: str,
+    /// Whether the value must never be shown.
+    pub secret: bool,
+    pub doc: str,
+}
+
+/// How the connector reaches the institution.
+@derive(Copy, std.Eq, std.Show)
+pub enum Access {
+    /// Plain HTTPS requests.
+    Api,
+    /// A browser is necessary.
+    Browser,
+}
+
+pub struct Company {
+    pub id: str,
+    pub name: str,
+    pub fields: Vec<Field>,
+    /// How far back the institution lets a scrape go, in days.
+    pub max_lookback_days: u32,
+    pub access: Access,
+}
+
+/// Whether a connector can run this institution today. The browser form needs a browser driver,
+/// which this package does not have.
+pub fn Company.is_available(company: Company) -> bool {
+    company.access == Access.Api
+}
+
+priv fn secret(name: str, doc: str) -> Field {
+    Field { name: name.clone(), secret: true, doc: doc.clone() }
+}
+
+priv fn public(name: str, doc: str) -> Field {
+    Field { name: name.clone(), secret: false, doc: doc.clone() }
+}
+
+priv fn password_field() -> Field {
+    secret("password", "The password of the online account.")
+}
+
+priv fn username_login() -> Vec<Field> {
+    [secret("username", "The user name of the online account."), password_field()]
+}
+
+priv fn id_login() -> Vec<Field> {
+    [secret("id", "The Israeli ID number."), password_field()]
+}
+
+priv fn card_login() -> Vec<Field> {
+    [
+        secret("id", "The Israeli ID number."),
+        secret("card6_digits", "The last six digits of one of the cards."),
+        password_field(),
+    ]
+}
+
+priv fn discount_login() -> Vec<Field> {
+    [
+        secret("id", "The Israeli ID number."),
+        password_field(),
+        secret("num", "The identification code of the online account."),
+    ]
+}
+
+priv fn company_of(id: str, name: str, move fields: Vec<Field>, max_lookback_days: u32, access: Access) -> Company {
+    Company { id: id.clone(), name: name.clone(), fields: move fields, max_lookback_days, access }
+}
+
+/// Every institution. The order is the order of upstream `definitions.ts`.
+pub fn companies() -> Vec<Company> {
+    [
+        company_of("hapoalim", "Bank Hapoalim", [secret("user_code", "The user code of the online account."), password_field()], 364, Access.Browser),
+        company_of("beinleumi", "Beinleumi", username_login(), 364, Access.Browser),
+        company_of("union", "Union", username_login(), 364, Access.Browser),
+        company_of("amex", "American Express", card_login(), 365, Access.Browser),
+        company_of("isracard", "Isracard", card_login(), 365, Access.Browser),
+        company_of("visa_cal", "Visa Cal", username_login(), 547, Access.Browser),
+        company_of("max", "Max", username_login(), 1460, Access.Browser),
+        company_of("otsar_hahayal", "Bank Otsar Hahayal", username_login(), 364, Access.Browser),
+        company_of("discount", "Discount Bank", discount_login(), 363, Access.Browser),
+        company_of("mercantile", "Mercantile Bank", discount_login(), 363, Access.Browser),
+        company_of("mizrahi", "Mizrahi Bank", username_login(), 365, Access.Browser),
+        company_of("leumi", "Bank Leumi", username_login(), 1095, Access.Browser),
+        company_of("massad", "Massad", username_login(), 364, Access.Browser),
+        company_of("yahav", "Bank Yahav", [secret("username", "The user name of the online account."), secret("national_id", "The Israeli ID number."), password_field()], 88, Access.Browser),
+        company_of("beyahad_bishvilha", "Beyahad Bishvilha", id_login(), 365, Access.Browser),
+        company_of("one_zero", "One Zero", [secret("email", "The email address of the account."), password_field(), public("phone_number", "The phone number that gets the SMS code, with + and the country code.")], 364, Access.Api),
+        company_of("behatsdaa", "Behatsdaa", id_login(), 364, Access.Browser),
+        company_of("pagi", "Pagi", username_login(), 364, Access.Browser),
+    ]
+}
+
+/// The institution called `id`.
+pub fn company_named(id: str) -> Option<Company> {
+    for company in companies() {
+        if company.id == id {
+            return .Some(company.clone())
+        }
+    }
+    .None
+}
+
+/// The configured values of one login. It has no `std.Show`.
+pub struct Credentials {
+    priv names: Vec<str>,
+    priv values: Vec<str>,
+}
+
+pub fn Credentials.empty() -> Credentials {
+    Credentials { names: [], values: [] }
+}
+
+pub fn Credentials.with(move c: Credentials, name: str, value: str) -> Credentials {
+    let out = move c
+    out.names.push(name.clone())
+    out.values.push(value.clone())
+    out
+}
+
+/// The value of `name`, which must not be empty.
+pub fn Credentials.get(c: Credentials, name: str) -> str fails { BankError } {
+    for i in 0..c.names.len() {
+        if c.names[i] == name && c.values[i].len() > 0 {
+            return c.values[i].clone()
+        }
+    }
+    fail BankError.Setup { field: name.clone() }
+}
+
+/// Checks that every field of `company` has a value.
+pub fn Company.check_credentials(company: Company, credentials: Credentials) fails { BankError } {
+    for field in company.fields {
+        let _ = Credentials.get(credentials, field.name)?
+    }
+}

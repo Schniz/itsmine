@@ -1,0 +1,129 @@
+/// When to scrape, how far back, and when to stop.
+///
+/// The first scrape of a process goes back as far as the institution permits. A later one goes
+/// back `lookback_days`, or further when the last success is older than that. A final failure
+/// (`BankError.is_final`) ends the run: the connector does not try that login again until the
+/// process starts again.
+namespace bank;
+
+/// Time between scrapes when the configuration says nothing.
+pub const DEFAULT_INTERVAL_S: u64 = 21600
+
+/// Shortest permitted time between scrapes.
+pub const MIN_INTERVAL_S: u64 = 3600
+
+pub const DEFAULT_LOOKBACK_DAYS: u32 = 45
+
+/// Days added to the time since the last success, for rows that the institution books late.
+priv const LATE_ROW_DAYS: i64 = 14
+
+priv const SLEEP_SLICE_MS: u64 = 1000
+
+@derive(Copy, std.Eq)
+pub struct Schedule {
+    pub interval_s: u64,
+    pub lookback_days: u32,
+}
+
+pub fn Schedule.default() -> Schedule {
+    Schedule { interval_s: DEFAULT_INTERVAL_S, lookback_days: DEFAULT_LOOKBACK_DAYS }
+}
+
+pub fn Schedule.new(interval_s: u64, lookback_days: u32) -> Schedule fails { BankError } {
+    if interval_s < MIN_INTERVAL_S || interval_s > 2592000 {
+        fail BankError.Setup { field: "interval" }
+    }
+    if lookback_days == 0 || lookback_days > 3650 {
+        fail BankError.Setup { field: "lookback_days" }
+    }
+    Schedule { interval_s, lookback_days }
+}
+
+/// One scrape of one login. A layer holds the credentials and the session of one institution.
+pub service Scraper {
+    fn scrape(window: Window) -> Vec<ledger.Snapshot> fails { BankError }
+}
+
+/// What the run remembers between scrapes. It lives only as long as the process.
+pub struct RunState {
+    /// Unix seconds of the last scrape that the ledger stored.
+    pub last_success_s: Option<i64>,
+    /// The failure that ended scraping.
+    pub stopped: Option<BankError>,
+}
+
+pub fn RunState.new() -> RunState {
+    RunState { last_success_s: .None, stopped: .None }
+}
+
+/// The window of the next scrape.
+pub fn RunState.window(state: RunState, company: Company, schedule: Schedule, now_s: i64) -> Window fails { BankError } {
+    let days: i64 = match state.last_success_s {
+        .None => company.max_lookback_days.to_i64(),
+        .Some(last) => {
+            let idle: i64 = (now_s - last) / 86400 + LATE_ROW_DAYS
+            if idle > schedule.lookback_days.to_i64() { idle } else { schedule.lookback_days.to_i64() }
+        },
+    }
+    let most: i64 = company.max_lookback_days.to_i64()
+    let kept: i64 = if days > most { most } else { days }
+    Window.of(now_s, to_u32(kept))?
+}
+
+/// Scrapes once and stores the snapshots. After a final failure it fails again without a request.
+pub fn run_once(company: Company, schedule: Schedule, mut state: RunState) -> ledger.Recorded needs { Scraper, ledger.LedgerSink, std.sys.Clock } fails { BankError } {
+    if state.stopped is .Some(reason) {
+        fail reason.clone()
+    }
+    let now_s: i64 = std.sys.Clock.wall().ns / 1000000000i64
+    let window: Window = RunState.window(state, company, schedule, now_s)?
+    let scraped: Result<Vec<ledger.Snapshot>, BankError> = try Scraper.scrape(window)
+    let snapshots: Vec<ledger.Snapshot> = match move scraped {
+        Result.Ok(found) => found,
+        Result.Err(error) => {
+            if BankError.is_final(error) {
+                state.stopped = .Some(error.clone())
+            }
+            fail error
+        },
+    }
+    let recorded: ledger.Recorded = try {
+        ledger.LedgerSink.record(snapshots.view_of())?
+    } catch {
+        _ => fail BankError.Storage,
+    }
+    state.last_success_s = .Some(now_s)
+    recorded
+}
+
+/// Scrapes on the schedule until `cancel`, and then returns. It returns the failure when a final
+/// one ends the run. A line for each scrape goes to stdout, with no data of the account.
+pub fn run(name: str, company: Company, schedule: Schedule, cancel: std.tasks.CancelToken) -> () needs { Scraper, ledger.LedgerSink, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { BankError } {
+    let state: RunState = RunState.new()
+    loop {
+        if cancel.is_cancelled() {
+            return
+        }
+        let outcome: Result<ledger.Recorded, BankError> = try run_once(company, schedule, mut state)
+        match move outcome {
+            Result.Ok(recorded) => std.sys.Stdio.eprintln("bank ${name}: stored ${recorded.added} new and removed ${recorded.removed} pending transactions"),
+            Result.Err(error) => {
+                std.sys.Stdio.eprintln("bank ${name}: scrape failed: ${error}")
+                if BankError.is_final(error) {
+                    std.sys.Stdio.eprintln("bank ${name}: stopped. Correct the cause, then restart.")
+                    fail error
+                }
+            },
+        }
+        wait_for(schedule.interval_s * 1000, cancel)
+    }
+}
+
+priv fn wait_for(ms: u64, cancel: std.tasks.CancelToken) -> () needs { std.sys.Clock, std.tasks.Tasks } {
+    let left: u64 = ms
+    while left > 0 && !cancel.is_cancelled() {
+        let step: u64 = if left < SLEEP_SLICE_MS { left } else { SLEEP_SLICE_MS }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+}

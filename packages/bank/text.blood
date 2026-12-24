@@ -1,0 +1,216 @@
+/// Text that a page or an answer holds: amounts, currency signs, identifiers and URL parts.
+namespace bank;
+
+priv fn utf8_or_empty(bytes: [u8]) -> str {
+    std.bytes.to_str(bytes) ?? ""
+}
+
+/// At most `max` bytes of `text`, cut between characters.
+priv fn clip(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let end: u64 = max
+    while end > 0 && text.byte(end) >= 128 && text.byte(end) < 192 {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+/// The text of a page cell without the marks that control text direction, without non-breaking
+/// spaces and without the space at both ends.
+priv fn clean(text: str) -> str {
+    let out: str = text.clone()
+    let marks: [str; 9] = ["\u{200e}", "\u{200f}", "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2069}"]
+    for mark in marks {
+        if out.contains(mark) {
+            out = out.replace(mark, "")
+        }
+    }
+    out = out.replace("\u{a0}", " ")
+    out.trim_view().to_owned()
+}
+
+/// An amount as a page prints it, such as `₪ -1,234.50` or `1,234.50-`. `.None` when the cell is
+/// empty. Any other text fails.
+priv fn printed_amount(text: str, currency: str, at: str) -> Option<ledger.Money> fails { BankError } {
+    let number: str = clean(text).replace(",", "").replace("₪", "").replace("$", "").replace("€", "").replace(" ", "")
+    if number.len() == 0 {
+        return .None
+    }
+    if number.len() > 1 && number.ends_with("-") {
+        number = "-${number[0..number.len() - 1]}"
+    }
+    let money: ledger.Money = try {
+        ledger.Money.from_decimal(number, currency)?
+    } catch {
+        _ => fail changed(at),
+    }
+    .Some(money)
+}
+
+priv fn zero(currency: str) -> ledger.Money {
+    ledger.Money { minor: 0, currency: currency.clone() }
+}
+
+priv fn negated(m: ledger.Money) -> ledger.Money {
+    ledger.Money { minor: 0 - m.minor, currency: m.currency.clone() }
+}
+
+/// `credit` minus `debit`, both from page cells. One of them must hold a number.
+priv fn credit_minus_debit(credit: str, debit: str) -> ledger.Money fails { BankError } {
+    let plus: Option<ledger.Money> = printed_amount(credit, "ILS", "credit cell")?
+    let minus: Option<ledger.Money> = printed_amount(debit, "ILS", "debit cell")?
+    if plus is .None && minus is .None {
+        fail changed("amount cells")
+    }
+    let added: i64 = match plus {
+        .Some(money) => money.minor,
+        .None => 0,
+    }
+    let taken: i64 = match minus {
+        .Some(money) => money.minor,
+        .None => 0,
+    }
+    ledger.Money { minor: added - taken, currency: "ILS" }
+}
+
+/// The ISO 4217 code for a code or a sign that an institution uses.
+priv fn currency_of(text: str) -> str fails { BankError } {
+    let name: str = clean(text)
+    if name == "₪" || name == "ש\"ח" || name == "ש''ח" || name == "שח" || name == "NIS" {
+        return "ILS"
+    }
+    if name == "$" {
+        return "USD"
+    }
+    if name == "€" {
+        return "EUR"
+    }
+    try {
+        let _ = ledger.currency_exponent(name)?
+    } catch {
+        _ => fail changed("currency"),
+    }
+    name
+}
+
+/// The bytes of `text` that are digits.
+priv fn digits_of(text: str) -> str {
+    keep_bytes(text, "0123456789")
+}
+
+/// The bytes of `text` that appear in `allowed`, which is ASCII.
+priv fn keep_bytes(text: str, allowed: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        for j in 0..allowed.len() {
+            if allowed.byte(j) == b {
+                out.push_byte(b)
+                break
+            }
+        }
+    }
+    utf8_or_empty(out.view_of())
+}
+
+/// The leading number of `text` without leading zeros, like `parseInt`. Empty when there is none.
+/// Upstream builds most identifiers this way, so the format must not change.
+priv fn number_prefix(text: str) -> str {
+    let body: str = text.trim_view().to_owned()
+    let negative: bool = body.starts_with("-")
+    let at: u64 = if negative { 1 } else { 0 }
+    let end: u64 = at
+    while end < body.len() && body.byte(end) >= '0' && body.byte(end) <= '9' {
+        end += 1
+    }
+    if end == at {
+        return ""
+    }
+    while at + 1 < end && body.byte(at) == '0' {
+        at += 1
+    }
+    let number: str = body[at..end].clone()
+    if negative && number != "0" { "-${number}" } else { number }
+}
+
+/// The groups of digits in `text`, at most eight of them. A group above 99999 counts as 99999.
+priv fn digit_groups(text: str) -> Vec<u32> {
+    let groups: Vec<u32> = []
+    let value: u32 = 0
+    let open: bool = false
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b >= '0' && b <= '9' {
+            if value < 100000 {
+                value = value * 10 + (b - 48).to_u32()
+            }
+            if value > 99999 {
+                value = 99999
+            }
+            open = true
+        } else if open {
+            if groups.len() < 8 {
+                groups.push(value)
+            }
+            value = 0
+            open = false
+        }
+    }
+    if open && groups.len() < 8 {
+        groups.push(value)
+    }
+    groups
+}
+
+/// Percent-encodes every byte that is not a letter, a digit or one of `*-._`, as
+/// `URLSearchParams` does for text without spaces.
+priv fn url_encode(text: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        let plain: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '*' || b == '-' || b == '.' || b == '_'
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+    utf8_or_empty(out.view_of())
+}
+
+/// A value from the institution that goes into a URL. Only letters, digits and `-_` pass, so that
+/// it cannot change the path or the query.
+priv fn url_token(text: str, at: str) -> str fails { BankError } {
+    if text.len() == 0 || text.len() > 64 {
+        fail changed(at)
+    }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        let plain: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !plain {
+            fail changed(at)
+        }
+    }
+    text.clone()
+}
+
+/// `text` as a JSON string with its quotes.
+priv fn json_quoted(text: str) -> str {
+    std.json.encode<str>(text.clone())
+}
+
+priv fn joined(parts: [str], separator: str) -> str {
+    let out: str = ""
+    for i in 0..parts.len {
+        if i > 0 {
+            out = "${out}${separator}"
+        }
+        out = "${out}${parts[i]}"
+    }
+    out
+}

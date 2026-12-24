@@ -1,0 +1,179 @@
+/// What every institution shares: the window of a scrape, page tables, and the step from rows to
+/// `ledger.Snapshot`.
+namespace bank;
+
+priv const MAX_TEXT_BYTES: u64 = 4096
+priv const MAX_NAME_BYTES: u64 = 256
+priv const MAX_INSTALLMENTS: u32 = 999
+
+/// What one scrape covers.
+pub struct Window {
+    /// The first date to fetch, in Israel.
+    pub from_date: ledger.Date,
+    /// The date in Israel now.
+    pub today: ledger.Date,
+    /// Unix seconds now.
+    pub now_s: i64,
+}
+
+/// The window that starts `days` before today.
+pub fn Window.of(now_s: i64, days: u32) -> Window fails { BankError } {
+    let today: ledger.Date = israel_date_at(now_s)?
+    Window { from_date: date_before(today, days)?, today, now_s }
+}
+
+/// One row of a page table.
+pub struct Row {
+    /// The `id` attribute of the row. Empty when it has none.
+    pub id: str,
+    /// The text of each cell, in page order.
+    pub cells: Vec<str>,
+}
+
+/// A page table. Each institution says what `headers` holds.
+pub struct Table {
+    pub headers: Vec<str>,
+    pub rows: Vec<Row>,
+}
+
+/// The cell under the header `name`. `.None` when the table has no such header. A row that is too
+/// short gives an empty cell.
+priv fn cell(table: Table, row: Row, name: str) -> Option<str> {
+    for i in 0..table.headers.len() {
+        if table.headers[i] == name {
+            return .Some(if i < row.cells.len() { clean(row.cells[i]) } else { "" })
+        }
+    }
+    .None
+}
+
+/// A completed, normal transaction with `processed_date` equal to `date`.
+priv fn entry(date: ledger.Date, move original: ledger.Money, move charged: ledger.Money, description: str) -> ledger.Transaction {
+    ledger.Transaction {
+        date: date,
+        processed_date: date,
+        original: move original,
+        charged: move charged,
+        description: clip(description, MAX_TEXT_BYTES),
+        memo: "",
+        status: ledger.Status.Completed,
+        kind: ledger.Kind.Normal,
+        installment: .None,
+        identifier: "",
+        category: "",
+        raw: "",
+    }
+}
+
+/// An identifier from the institution. One that is too long to store means a changed answer.
+priv fn identifier_of(text: str) -> str fails { BankError } {
+    if text.len() > MAX_NAME_BYTES {
+        fail changed("identifier")
+    }
+    text.clone()
+}
+
+/// Payment `number` of `total`, when the two numbers can be that.
+priv fn installment_of(number: u32, total: u32) -> Option<ledger.Installment> {
+    if number == 0 || total < number || total > MAX_INSTALLMENTS {
+        .None
+    } else {
+        .Some(ledger.Installment { number, total })
+    }
+}
+
+/// The date of payment `installment.number`: the purchase date moved `number - 1` months, as
+/// upstream `fixInstallments` does.
+priv fn installment_date(purchase: ledger.Date, installment: Option<ledger.Installment>) -> ledger.Date fails { BankError } {
+    match installment {
+        .Some(payment) => {
+            let moved: ledger.Date = try {
+                ledger.Date.add_months(purchase, payment.number - 1)?
+            } catch {
+                _ => fail changed("installment date"),
+            }
+            moved
+        },
+        .None => purchase,
+    }
+}
+
+/// Drops the completed rows dated before the window, as upstream `filterOldTransactions` does.
+/// Every pending row stays, because a snapshot holds the whole pending list.
+priv fn in_window(move rows: Vec<ledger.Transaction>, from_date: ledger.Date) -> Vec<ledger.Transaction> {
+    let kept: Vec<ledger.Transaction> = move rows
+    kept.retain(|t| t.status == ledger.Status.Pending || t.date >= from_date)
+    kept
+}
+
+priv fn balance_of(window: Window, move amount: ledger.Money, stated_date: Option<ledger.Date>) -> ledger.Balance {
+    ledger.Balance { amount: amount, read_at_s: window.now_s, stated_date: stated_date }
+}
+
+priv fn account_of(institution: str, id: str, currency: str, move balance: Option<ledger.Balance>) -> ledger.Account fails { BankError } {
+    if id.len() == 0 || id.len() > MAX_NAME_BYTES {
+        fail changed("account number")
+    }
+    ledger.Account { id: id.clone(), institution: institution.clone(), currency: currency.clone(), balance: move balance }
+}
+
+/// The snapshot of one account. It ends today, or at the last date of a row when that is later.
+priv fn snapshot_of(move account: ledger.Account, window: Window, complete: bool, move rows: Vec<ledger.Transaction>) -> ledger.Snapshot {
+    let to_date: ledger.Date = window.today
+    for row in rows {
+        if row.date > to_date {
+            to_date = row.date
+        }
+    }
+    ledger.Snapshot {
+        account: move account,
+        from_date: window.from_date,
+        to_date: to_date,
+        complete: complete,
+        transactions: move rows,
+    }
+}
+
+@derive(Copy)
+priv struct Month {
+    year: u32,
+    month: u32,
+}
+
+/// Every month from the month of `from` to the month `ahead` months after `today`, oldest first.
+priv fn months_of(from: ledger.Date, today: ledger.Date, ahead: u32) -> Vec<Month> {
+    let months: Vec<Month> = []
+    let year: u32 = from.year
+    let month: u32 = from.month
+    let last: u32 = today.year * 12 + today.month - 1 + ahead
+    while year * 12 + month - 1 <= last && months.len() < 240 {
+        months.push(Month { year, month })
+        if month == 12 {
+            year += 1
+            month = 1
+        } else {
+            month += 1
+        }
+    }
+    months
+}
+
+/// The rows of one card, gathered over the months.
+priv struct Bucket {
+    id: str,
+    rows: Vec<ledger.Transaction>,
+}
+
+/// Adds `id` to `buckets` when it is new, and returns its index.
+priv fn bucket_at(mut buckets: Vec<Bucket>, id: str) -> u64 fails { BankError } {
+    for i in 0..buckets.len() {
+        if buckets[i].id == id {
+            return i
+        }
+    }
+    if buckets.len() >= 200 {
+        fail changed("card count")
+    }
+    buckets.push(Bucket { id: id.clone(), rows: [] })
+    buckets.len() - 1
+}

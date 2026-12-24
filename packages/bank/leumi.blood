@@ -1,0 +1,214 @@
+/// Bank Leumi. A port of `israeli-bank-scrapers`, `src/scrapers/leumi/leumi.ts` and
+/// `leumi-forex.ts`.
+///
+/// Current accounts: the page searches from a date, and the browser captures the answer of the
+/// search. Savings deposits have a JSON request. Foreign currency accounts are a page table.
+///
+/// Upstream reads the savings list once for each current account, but the request names no account.
+/// Call `leumi_savings` once, with the first account.
+namespace bank;
+
+/// The answer to watch for after the search button: a POST to this URL.
+pub const LEUMI_SEARCH_URL: str = "https://hb2.bankleumi.co.il/ChannelWCF/Broker.svc/ProcessRequest?moduleName=UC_SO_27_GetBusinessAccountTrx"
+
+priv const LEUMI_SAVINGS_URL: str = "https://hb2.bankleumi.co.il/uiapiproxy/v1/digital-retails/mobile/accounts/1/Deposits?operationList=true"
+
+/// The account number from the text of the account list, such as `12-345/67`.
+pub fn leumi_account_id(label: str) -> str fails { BankError } {
+    let id: str = keep_bytes(keep_bytes(label, "0123456789/-").replace("/", "_"), "0123456789-_")
+    if id.len() == 0 {
+        fail changed("account number")
+    }
+    id
+}
+
+/// The snapshot of one current account. `label` is its text in the account list. `body` is the
+/// answer of the search.
+pub fn leumi_snapshot(label: str, body: [u8], window: Window) -> ledger.Snapshot fails { BankError } {
+    let id: str = leumi_account_id(label)?
+    let outer: std.json.Cursor = json_document(body)?
+    let inner: str = json_required_text(outer, "jsonResp")?
+    let root: std.json.Cursor = json_document(inner)?
+    let has_today: bool = json_has(root, "TodayTransactionsItems")?
+    let has_history: bool = json_has(root, "HistoryTransactionsItems")?
+    if !has_today && !has_history {
+        fail changed("HistoryTransactionsItems")
+    }
+    let rows: Vec<ledger.Transaction> = []
+    leumi_rows(root, "TodayTransactionsItems", ledger.Status.Pending, mut rows)?
+    leumi_rows(root, "HistoryTransactionsItems", ledger.Status.Completed, mut rows)?
+    let balance: Option<ledger.Balance> = match printed_amount(json_text(root, "BalanceDisplay")?, "ILS", "BalanceDisplay")? {
+        .Some(amount) => .Some(balance_of(window, move amount, .None)),
+        .None => .None,
+    }
+    let account: ledger.Account = account_of("leumi", id, "ILS", move balance)?
+    snapshot_of(move account, window, true, in_window(move rows, window.from_date))
+}
+
+priv fn leumi_rows(root: std.json.Cursor, key: str, status: ledger.Status, mut rows: Vec<ledger.Transaction>) fails { BankError } {
+    if json_get(root, key)? is .None {
+        return
+    }
+    let list: std.json.Cursor = json_array(root, key)?
+    let count: u64 = 0
+    while json_next(mut list, mut count)? is .Some(item) {
+        let amount: ledger.Money = json_amount(item, "Amount", "ILS")?
+        let date: ledger.Date = iso_date(json_required_text(item, "DateUTC")?, "DateUTC")?
+        let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), json_text(item, "Description")?)
+        line.status = status
+        line.identifier = identifier_of(json_text(item, "ReferenceNumberLong")?)?
+        line.memo = clip(json_text(item, "AdditionalData")?, MAX_TEXT_BYTES)
+        line.raw = json_source(item)
+        rows.push(move line)
+    }
+}
+
+/// The savings deposits, one account each, without transactions. The deposits are listed under
+/// `account_id`, the first current account.
+pub fn leumi_savings(account_id: str, body: [u8], window: Window) -> Vec<ledger.Snapshot> fails { BankError } {
+    let snapshots: Vec<ledger.Snapshot> = []
+    if body.len == 0 {
+        return snapshots
+    }
+    let root: std.json.Cursor = json_document(body)?
+    if json_get(root, "depositsAndSavingsItems")? is .None {
+        return snapshots
+    }
+    let list: std.json.Cursor = json_array(root, "depositsAndSavingsItems")?
+    let count: u64 = 0
+    let seen: Vec<str> = []
+    while json_next(mut list, mut count)? is .Some(item) {
+        let deposit: str = json_required_text(item, "depositId")?
+        let id: str = "${account_id}-${deposit}"
+        if seen.contains(id) {
+            continue
+        }
+        seen.push(id.clone())
+        let balance: Option<ledger.Balance> = match json_optional_amount(item, "currentBalance", "ILS")? {
+            .Some(amount) => .Some(balance_of(window, move amount, .None)),
+            .None => .None,
+        }
+        let account: ledger.Account = account_of("leumi", id, "ILS", move balance)?
+        snapshots.push(snapshot_of(move account, window, true, []))
+    }
+    snapshots
+}
+
+/// Sends the savings request from the logged-in page.
+pub fn leumi_fetch_savings(account_id: str, window: Window) -> Vec<ledger.Snapshot> needs { Transport, std.sys.Clock } fails { BankError } {
+    let body: Vec<u8> = send_data(Request.get(LEUMI_SAVINGS_URL))?
+    leumi_savings(account_id, body.view_of(), window)?
+}
+
+/// What the browser reads for one foreign currency account after it searches from
+/// `window.from_date`.
+pub struct LeumiForexPage {
+    /// The text of the account option.
+    pub account_label: str,
+    /// `#lblCurrencyVal`.
+    pub currency_label: str,
+    /// `#lblOpeningBalanceVal`.
+    pub opening_balance: str,
+    /// The cells of each row of `#ctlActivityTable` without the header. `.None` only when the page
+    /// shows its "no transactions" notice. Any other missing table is a failure of the browser step.
+    pub rows: Option<Vec<Row>>,
+}
+
+/// The ISO code for the Hebrew currency name that Leumi shows. Empty when the name is not known.
+priv fn leumi_currency(label: str) -> str {
+    let name: str = clean(label).replace("\"", "").replace("'", "").replace("`", "").replace("׳", "").replace("״", "")
+    // Longer names first, because `דולר קנדי` contains `דולר`.
+    let names: [(str, str); 16] = [
+        ("לירה שטרלינג", "GBP"),
+        ("פרנק שוויצרי", "CHF"),
+        ("דולר אוסטרלי", "AUD"),
+        ("כתר נורווגי", "NOK"),
+        ("כתר שוודי", "SEK"),
+        ("דולר קנדי", "CAD"),
+        ("דולר ארהב", "USD"),
+        ("יין יפני", "JPY"),
+        ("כתר דני", "DKK"),
+        ("דולר", "USD"),
+        ("אירו", "EUR"),
+        ("יורו", "EUR"),
+        ("רנד", "ZAR"),
+        ("שקל", "ILS"),
+        ("שח", "ILS"),
+        ("ש ח", "ILS"),
+    ]
+    for pair in names {
+        if name.contains(pair.0) {
+            return pair.1.clone()
+        }
+    }
+    ""
+}
+
+/// The snapshot of one foreign currency account. `.None` for an account that upstream skips: an
+/// unknown currency, no account number, or no money and no rows.
+pub fn leumi_forex_snapshot(page: LeumiForexPage, window: Window) -> Option<ledger.Snapshot> fails { BankError } {
+    let currency: str = leumi_currency(page.currency_label)
+    let number: str = keep_bytes(page.account_label, "0123456789/-")
+    if currency.len() == 0 || number.len() == 0 {
+        return .None
+    }
+    let opening: Option<ledger.Money> = printed_amount(page.opening_balance, currency, "opening balance")?
+    let rows: Vec<ledger.Transaction> = []
+    let latest: Option<ledger.Money> = .None
+    if page.rows is .Some(table) {
+        let first_date: Option<ledger.Date> = .None
+        let first_balance: Option<ledger.Money> = .None
+        let last_balance: Option<ledger.Money> = .None
+        let last_date: Option<ledger.Date> = .None
+        for row in table {
+            if row.cells.len() < 6 {
+                continue
+            }
+            let date: ledger.Date = day_first_date(clean(row.cells[0]), "/", "forex date")?
+            let credit: Option<ledger.Money> = printed_amount(row.cells[4], currency, "forex credit")?
+            let debit: Option<ledger.Money> = printed_amount(row.cells[3], currency, "forex debit")?
+            let amount: ledger.Money = forex_amount(credit, debit, currency)?
+            let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), clean(row.cells[1]))
+            line.identifier = identifier_of(clean(row.cells[2]))?
+            rows.push(move line)
+            let balance: Option<ledger.Money> = printed_amount(row.cells[5], currency, "forex balance")?
+            if first_date is .None {
+                first_date = .Some(date)
+                first_balance = balance.clone()
+            }
+            last_date = .Some(date)
+            last_balance = move balance
+        }
+        if first_date is .Some(first) && last_date is .Some(last) {
+            latest = if first > last { move first_balance } else { move last_balance }
+        }
+        if table.len() > 0 && rows.len() == 0 {
+            fail changed("forex table")
+        }
+    }
+    let held: Option<ledger.Money> = if rows.len() > 0 { move latest } else { move opening }
+    let empty: bool = rows.len() == 0 && match held {
+        .Some(amount) => amount.minor == 0,
+        .None => true,
+    }
+    if empty {
+        return .None
+    }
+    let balance: Option<ledger.Balance> = match move held {
+        .Some(amount) => .Some(balance_of(window, move amount, .None)),
+        .None => .None,
+    }
+    let account: ledger.Account = account_of("leumi", "${number}-${currency}", currency, move balance)?
+    .Some(snapshot_of(move account, window, true, in_window(move rows, window.from_date)))
+}
+
+/// A row has a number in the debit column or in the credit column.
+priv fn forex_amount(credit: Option<ledger.Money>, debit: Option<ledger.Money>, currency: str) -> ledger.Money fails { BankError } {
+    if credit is .Some(money) && money.minor > 0 {
+        return money.clone()
+    }
+    match debit {
+        .Some(money) => negated(money),
+        .None => if credit is .Some(_) { zero(currency) } else { fail changed("forex amount") },
+    }
+}

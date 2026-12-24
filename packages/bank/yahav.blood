@@ -1,0 +1,25 @@
+/// Bank Yahav. A port of `israeli-bank-scrapers`, `src/scrapers/yahav.ts`. Table form.
+///
+/// For each portfolio, the browser searches from `window.from_date` and reads every
+/// `.list-item-holder .entire-content-ctr`. A `Row` holds the text of each `div` inside it, in
+/// page order. Upstream reads no balance and no pending rows.
+///
+/// Upstream removes only the first thousands comma of an amount. This package removes all.
+namespace bank;
+
+pub fn yahav_snapshot(portfolio_id: str, items: [Row], window: Window) -> ledger.Snapshot fails { BankError } {
+    let rows: Vec<ledger.Transaction> = []
+    for item in items {
+        // 1 date, 2 reference, 3 description, 4 debit, 5 credit.
+        if item.cells.len() < 6 {
+            fail changed("transaction item")
+        }
+        let date: ledger.Date = day_first_date(clean(item.cells[1]), "/", "date cell")?
+        let amount: ledger.Money = credit_minus_debit(item.cells[5], item.cells[4])?
+        let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), clean(item.cells[3]))
+        line.identifier = identifier_of(number_prefix(digits_of(item.cells[2])))?
+        rows.push(move line)
+    }
+    let account: ledger.Account = account_of("yahav", clean(portfolio_id), "ILS", .None)?
+    snapshot_of(move account, window, true, in_window(move rows, window.from_date))
+}

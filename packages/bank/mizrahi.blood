@@ -1,0 +1,164 @@
+/// Mizrahi Tefahot. A port of `israeli-bank-scrapers`, `src/scrapers/mizrahi.ts`.
+///
+/// The page itself asks for the transactions. The browser captures that request (its body, its
+/// `mizrahixsrftoken` header and its content type), and `mizrahi_request` widens its dates. Pending
+/// transactions are a table in a frame.
+///
+/// One difference from upstream: a row of today (`IsTodayTransaction`) is pending, not completed.
+/// Upstream has this as an option. A pending row is replaced by the next scrape, and a completed
+/// row stays in the ledger for ever.
+///
+/// The extra request per transaction of upstream (the memo) is not made, and the composite
+/// identifier option is not offered.
+namespace bank;
+
+/// The URLs that the page can ask for transactions.
+pub const MIZRAHI_TRANSACTION_URLS: [str; 2] = [
+    "https://mto.mizrahi-tefahot.co.il/OnlinePilot/api/SkyOSH/get428Index",
+    "https://mto.mizrahi-tefahot.co.il/Online/api/SkyOSH/get428Index",
+]
+
+pub struct MizrahiCapture {
+    /// The URL that the page asked, one of `MIZRAHI_TRANSACTION_URLS`.
+    pub url: str,
+    pub body: str,
+    pub xsrf_token: str,
+    pub content_type: str,
+}
+
+/// The captured request with the dates of `window` and no row limit.
+pub fn mizrahi_request(capture: MizrahiCapture, window: Window) -> Request fails { BankError } {
+    if capture.url != MIZRAHI_TRANSACTION_URLS[0] && capture.url != MIZRAHI_TRANSACTION_URLS[1] {
+        fail changed("request url")
+    }
+    let body: str = mizrahi_body(capture.body, window)?
+    let request: Request = Request.post(capture.url, capture.content_type, body)
+    Request.with_header(move request, "mizrahixsrftoken", capture.xsrf_token)
+}
+
+priv fn mizrahi_date(date: ledger.Date) -> str {
+    let text: str = ledger.Date.to_text(date)
+    json_quoted("${text[8..10]}/${text[5..7]}/${text[0..4]}")
+}
+
+priv fn mizrahi_body(captured: str, window: Window) -> str fails { BankError } {
+    let root: std.json.Cursor = json_document(captured)?
+    if json_get(root, "table")? is .None {
+        fail changed("table")
+    }
+    let from: str = mizrahi_date(window.from_date)
+    let to: str = mizrahi_date(window.today)
+    let parts: Vec<str> = []
+    try {
+        while root.next_field()? is .Some(field) {
+            let key: str = field.key_str()?
+            if key == "inFromDate" || key == "inToDate" {
+                continue
+            }
+            let value: str = if key == "table" {
+                mizrahi_table(field.value)?
+            } else {
+                utf8_or_empty(field.value.raw()?)
+            }
+            parts.push("${json_quoted(key)}:${value}")
+        }
+    } catch {
+        std.json.Bad { .. } => fail changed("request body"),
+        _ => ?,
+    }
+    parts.push("\"inFromDate\":${from}")
+    parts.push("\"inToDate\":${to}")
+    "{${joined(parts.view_of(), ",")}}"
+}
+
+priv fn mizrahi_table(table: std.json.Cursor) -> str fails { BankError } {
+    let parts: Vec<str> = []
+    let fields: std.json.Cursor = table
+    try {
+        while fields.next_field()? is .Some(field) {
+            let key: str = field.key_str()?
+            if key != "maxRow" {
+                parts.push("${json_quoted(key)}:${utf8_or_empty(field.value.raw()?)}")
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail changed("request table"),
+    }
+    parts.push("\"maxRow\":10000000000")
+    "{${joined(parts.view_of(), ",")}}"
+}
+
+/// The snapshot of one account. `body` is the answer of the transaction request. `pending` holds
+/// the cells of the `tr.rgRow` and `tr.rgAltRow` rows of the pending frame, empty when the frame
+/// lists nothing, and `.None` when the frame could not be read.
+pub fn mizrahi_snapshot(account_number: str, body: [u8], pending: Option<Vec<Row>>, window: Window) -> ledger.Snapshot fails { BankError } {
+    let root: std.json.Cursor = json_document(body)?
+    let header: std.json.Cursor = json_need(root, "header")?
+    if !json_flag(header, "success")? {
+        fail changed("success")
+    }
+    let data: std.json.Cursor = json_need(root, "body")?
+    let table: std.json.Cursor = json_need(data, "table")?
+    let list: std.json.Cursor = json_array(table, "rows")?
+    let rows: Vec<ledger.Transaction> = []
+    let count: u64 = 0
+    while json_next(mut list, mut count)? is .Some(item) {
+        if json_flag(item, "RecTypeSpecified")? {
+            rows.push(mizrahi_row(item)?)
+        }
+    }
+    let kept: Vec<ledger.Transaction> = in_window(move rows, window.from_date)
+    let complete: bool = pending is .Some(_)
+    if pending is .Some(waiting) {
+        mizrahi_pending_rows(waiting.view_of(), mut kept)?
+    }
+    let fields: std.json.Cursor = json_need(data, "fields")?
+    let balance: Option<ledger.Balance> = match printed_amount(json_text(fields, "Yitra")?, "ILS", "Yitra")? {
+        .Some(amount) => .Some(balance_of(window, move amount, .None)),
+        .None => .None,
+    }
+    let account: ledger.Account = account_of("mizrahi", account_number, "ILS", move balance)?
+    snapshot_of(move account, window, complete, move kept)
+}
+
+priv fn mizrahi_row(row: std.json.Cursor) -> ledger.Transaction fails { BankError } {
+    let amount: ledger.Money = json_amount(row, "MC02SchumEZ", "ILS")?
+    let date: ledger.Date = iso_date(json_required_text(row, "MC02PeulaTaaEZ")?, "MC02PeulaTaaEZ")?
+    let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), json_text(row, "MC02TnuaTeurEZ")?)
+    let reference: str = json_text(row, "MC02AsmahtaMekoritEZ")?
+    if reference.len() > 0 {
+        let part: str = json_text(row, "TransactionNumber")?
+        line.identifier = identifier_of(if part.len() > 0 && part != "0" && part != "1" {
+            "${reference}-${part}"
+        } else {
+            number_prefix(reference)
+        })?
+    }
+    if json_flag(row, "IsTodayTransaction")? {
+        line.status = ledger.Status.Pending
+    }
+    line.raw = json_source(row)
+    line
+}
+
+/// The cells are date, description, income and amount. Upstream takes the amount as it is shown
+/// and does not read the income cell. A row without a date is not a transaction.
+priv fn mizrahi_pending_rows(pending: [Row], mut rows: Vec<ledger.Transaction>) fails { BankError } {
+    for row in pending {
+        if row.cells.len() < 4 {
+            continue
+        }
+        let date_text: str = clean(row.cells[0])
+        if date_text.split("/").len() != 3 {
+            continue
+        }
+        let date: ledger.Date = day_first_date(date_text, "/", "pending date")?
+        let amount: ledger.Money = match printed_amount(row.cells[3], "ILS", "pending amount")? {
+            .Some(money) => money,
+            .None => fail changed("pending amount"),
+        }
+        let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), clean(row.cells[1]))
+        line.status = ledger.Status.Pending
+        rows.push(move line)
+    }
+}

@@ -1,0 +1,91 @@
+/// The Beinleumi group: `beinleumi`, `massad`, `otsar_hahayal` and `pagi`. A port of
+/// `israeli-bank-scrapers`, `src/scrapers/base-beinleumi-group.ts` and the four subclasses. Table
+/// form.
+///
+/// The browser picks each account, searches from `window.from_date`, and reads two tables:
+/// `table#dataTable023` (pending, one page) and `table#dataTable077` (completed, one `Table` for
+/// each page until the next-page link is gone). `headers` holds the `class` attribute of each cell
+/// of the first row, empty for a cell without one. `rows` holds every `tbody tr`.
+namespace bank;
+
+pub struct BeinleumiAccount {
+    /// `div.fibi_account span.acc_num`.
+    pub account_label: str,
+    /// `.main_balance`.
+    pub balance: str,
+    pub pending: Table,
+    pub completed: Vec<Table>,
+    /// True when the page says that there are no rows in the date range.
+    pub no_data: bool,
+    /// True only when every page of the completed table was read.
+    pub all_pages: bool,
+}
+
+/// The text of the page notice that means an empty date range.
+pub const BEINLEUMI_NO_DATA: str = "לא נמצאו נתונים בנושא המבוקש"
+
+/// The address of the online banking of a member of the group.
+pub fn beinleumi_url(institution: str) -> str fails { BankError } {
+    if institution == "beinleumi" {
+        "https://online.fibi.co.il"
+    } else if institution == "massad" {
+        "https://online.bankmassad.co.il"
+    } else if institution == "otsar_hahayal" {
+        "https://online.bankotsar.co.il"
+    } else if institution == "pagi" {
+        "https://online.pagi.co.il"
+    } else {
+        fail BankError.Setup { field: "institution" }
+    }
+}
+
+pub fn beinleumi_snapshot(institution: str, account: BeinleumiAccount, window: Window) -> ledger.Snapshot fails { BankError } {
+    let _ = beinleumi_url(institution)?
+    let id: str = clean(account.account_label).replace("/", "_")
+    let rows: Vec<ledger.Transaction> = []
+    if !account.no_data {
+        beinleumi_rows(account.pending, ledger.Status.Pending, "first date", "details wrap_normal", mut rows)?
+        if account.completed.len() == 0 {
+            fail changed("completed table")
+        }
+        for page in account.completed {
+            beinleumi_rows(page, ledger.Status.Completed, "date first", "reference wrap_normal", mut rows)?
+        }
+    }
+    let balance: Option<ledger.Balance> = match printed_amount(account.balance, "ILS", "balance")? {
+        .Some(amount) => .Some(balance_of(window, move amount, .None)),
+        .None => .None,
+    }
+    let held: ledger.Account = account_of(institution, id, "ILS", move balance)?
+    snapshot_of(move held, window, account.all_pages, in_window(move rows, window.from_date))
+}
+
+priv fn beinleumi_rows(table: Table, status: ledger.Status, date_class: str, description_class: str, mut rows: Vec<ledger.Transaction>) fails { BankError } {
+    for row in table.rows {
+        if row.cells.len() == 0 {
+            continue
+        }
+        let date_text: str = match cell(table, row, date_class) {
+            .Some(text) => text,
+            .None => fail changed("date column"),
+        }
+        // A heading row has a label here.
+        if digits_of(date_text).len() == 0 {
+            continue
+        }
+        let date: ledger.Date = day_first_date(date_text, "/", "date cell")?
+        let amount: ledger.Money = credit_minus_debit(required_cell(table, row, "credit")?, required_cell(table, row, "debit")?)?
+        let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), required_cell(table, row, description_class)?)
+        line.status = status
+        line.identifier = identifier_of(number_prefix(required_cell(table, row, "details")?))?
+        rows.push(move line)
+    }
+}
+
+/// The cell under `name`, which the table must have.
+priv fn required_cell(table: Table, row: Row, name: str) -> str fails { BankError } {
+    match cell(table, row, name) {
+        .Some(text) => text,
+        .None => fail changed("table column"),
+    }
+}

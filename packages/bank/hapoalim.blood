@@ -1,0 +1,180 @@
+/// Bank Hapoalim, request form. A port of `israeli-bank-scrapers`, `src/scrapers/hapoalim.ts`.
+///
+/// The browser logs in, reads `window.bnhpApp.restContext` and the `XSRF-TOKEN` cookie, and sends
+/// the requests from the page.
+///
+/// The extra `pfm` request per transaction of upstream is not made: it replaces the reference
+/// number, and upstream leaves it off by default.
+namespace bank;
+
+priv const HAPOALIM_URL: str = "https://login.bankhapoalim.co.il"
+
+/// Rows that one transaction request asks for. A full answer can have left rows out.
+priv const HAPOALIM_PAGE: u64 = 1000
+
+pub struct HapoalimSession {
+    /// `window.bnhpApp.restContext`, with or without the leading `/`.
+    pub rest_context: str,
+    /// The `XSRF-TOKEN` cookie. Empty when there is none.
+    pub xsrf_token: str,
+}
+
+pub fn hapoalim_scrape(session: HapoalimSession, window: Window) -> Vec<ledger.Snapshot> needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
+    let context: str = hapoalim_context(session.rest_context)?
+    let api: str = "${HAPOALIM_URL}/${context}"
+    let accounts: Vec<str> = hapoalim_accounts(send_data(Request.get("${HAPOALIM_URL}/ServerServices/general/accounts"))?.view_of())?
+    let snapshots: Vec<ledger.Snapshot> = []
+    for id in accounts {
+        let balance_url: str = "${api}/current-account/composite/balanceAndCreditLimit?accountId=${id}&view=details&lang=he"
+        let balance: Option<ledger.Money> = hapoalim_balance(send_data(Request.get(balance_url))?.view_of())?
+        let from: str = hapoalim_date(window.from_date)
+        let to: str = hapoalim_date(window.today)
+        let url: str = "${api}/current-account/transactions?accountId=${id}&numItemsPerPage=${HAPOALIM_PAGE}&retrievalEndDate=${to}&retrievalStartDate=${from}&sortCode=1"
+        let request: Request = Request.post(url, "application/json;charset=UTF-8", "[]")
+        request = Request.with_header(move request, "pageUuid", "/current-account/transactions")
+        request = Request.with_header(move request, "uuid", random_uuid()?)
+        if session.xsrf_token.len() > 0 {
+            request = Request.with_header(move request, "X-XSRF-TOKEN", session.xsrf_token)
+        }
+        let body: Vec<u8> = send_data(request)?
+        snapshots.push(hapoalim_snapshot(id, move balance, body.view_of(), window)?)
+    }
+    snapshots
+}
+
+priv fn hapoalim_date(date: ledger.Date) -> str {
+    ledger.Date.to_text(date).replace("-", "")
+}
+
+priv fn hapoalim_context(context: str) -> str fails { BankError } {
+    let path: str = if context.starts_with("/") { context[1..].clone() } else { context.clone() }
+    if path.len() == 0 || path.len() > 256 || path.contains("..") {
+        fail changed("rest context")
+    }
+    if keep_bytes(path, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./").len() != path.len() {
+        fail changed("rest context")
+    }
+    path
+}
+
+priv fn random_uuid() -> str needs { std.sys.Random } fails { BankError } {
+    let drawn: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(16)
+    let bytes: Vec<u8> = match move drawn {
+        Result.Ok(found) => found,
+        Result.Err(_) => fail BankError.Setup { field: "random" },
+    }
+    let hex: str = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        out.push_byte(hex.byte((bytes[i] / 16).to_u64()))
+        out.push_byte(hex.byte((bytes[i] % 16).to_u64()))
+    }
+    utf8_or_empty(out.view_of())
+}
+
+/// The open accounts, as `bank-branch-account`.
+pub fn hapoalim_accounts(body: [u8]) -> Vec<str> fails { BankError } {
+    let list: std.json.Cursor = json_document(body)?
+    if json_kind(list)? != std.json.Kind.Array {
+        fail changed("accounts")
+    }
+    let count: u64 = 0
+    let known: u64 = 0
+    let ids: Vec<str> = []
+    while json_next(mut list, mut count)? is .Some(account) {
+        let closing: str = json_text(account, "accountClosingReasonCode")?
+        if closing.len() > 0 {
+            known += 1
+        }
+        if closing != "0" {
+            continue
+        }
+        let bank: str = url_token(json_text(account, "bankNumber")?, "bankNumber")?
+        let branch: str = url_token(json_text(account, "branchNumber")?, "branchNumber")?
+        let number: str = url_token(json_text(account, "accountNumber")?, "accountNumber")?
+        let id: str = "${bank}-${branch}-${number}"
+        if !ids.contains(id) {
+            ids.push(move id)
+        }
+    }
+    if count > 0 && known == 0 {
+        fail changed("accountClosingReasonCode")
+    }
+    ids
+}
+
+/// `.None` when the answer holds no balance.
+pub fn hapoalim_balance(body: [u8]) -> Option<ledger.Money> fails { BankError } {
+    if body.len == 0 {
+        return .None
+    }
+    let root: std.json.Cursor = json_document(body)?
+    json_optional_amount(root, "currentBalance", "ILS")?
+}
+
+/// The snapshot of one account from the answer of the transaction request. An empty body is an
+/// account without rows.
+pub fn hapoalim_snapshot(id: str, move balance: Option<ledger.Money>, body: [u8], window: Window) -> ledger.Snapshot fails { BankError } {
+    let rows: Vec<ledger.Transaction> = []
+    let listed: u64 = 0
+    if body.len > 0 {
+        let root: std.json.Cursor = json_document(body)?
+        let list: std.json.Cursor = json_array(root, "transactions")?
+        while json_next(mut list, mut listed)? is .Some(item) {
+            rows.push(hapoalim_row(item)?)
+        }
+    }
+    let held: Option<ledger.Balance> = match move balance {
+        .Some(amount) => .Some(balance_of(window, move amount, .None)),
+        .None => .None,
+    }
+    let account: ledger.Account = account_of("hapoalim", id, "ILS", move held)?
+    snapshot_of(move account, window, listed < HAPOALIM_PAGE, move rows)
+}
+
+priv fn hapoalim_row(row: std.json.Cursor) -> ledger.Transaction fails { BankError } {
+    let magnitude: ledger.Money = json_amount(row, "eventAmount", "ILS")?
+    let outbound: bool = json_required_text(row, "eventActivityTypeCode")? == "2"
+    let amount: ledger.Money = if outbound { negated(magnitude) } else { magnitude }
+    let date: ledger.Date = compact_date(json_required_text(row, "eventDate")?, "eventDate")?
+    let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), json_text(row, "activityDescription")?)
+    let value_date: str = json_text(row, "valueDate")?
+    if value_date.len() > 0 {
+        line.processed_date = compact_date(value_date, "valueDate")?
+    }
+    if json_text(row, "serialNumber")? == "0" {
+        line.status = ledger.Status.Pending
+    }
+    line.identifier = identifier_of(json_text(row, "referenceNumber")?)?
+    line.memo = hapoalim_memo(row)?
+    line.raw = json_source(row)
+    line
+}
+
+priv fn hapoalim_memo(row: std.json.Cursor) -> str fails { BankError } {
+    let details: std.json.Cursor = match json_get(row, "beneficiaryDetailsData")? {
+        .Some(value) => value,
+        .None => return "",
+    }
+    let lines: Vec<str> = []
+    let headline: str = json_text(details, "partyHeadline")?
+    if headline.len() > 0 {
+        lines.push(move headline)
+    }
+    let party: str = json_text(details, "partyName")?
+    if party.len() > 0 {
+        lines.push("${party}.")
+    }
+    let message: str = json_text(details, "messageHeadline")?
+    if message.len() > 0 {
+        lines.push(move message)
+    }
+    let detail: str = json_text(details, "messageDetail")?
+    if detail.len() > 0 {
+        lines.push("${detail}.")
+    }
+    clip(joined(lines.view_of(), " "), MAX_TEXT_BYTES)
+}

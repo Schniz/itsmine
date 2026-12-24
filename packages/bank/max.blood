@@ -1,0 +1,326 @@
+/// Max, request form. A port of `israeli-bank-scrapers`, `src/scrapers/max.ts`.
+///
+/// The browser logs in (upstream posts `/api/login/login` from the page and `max_login_result`
+/// reads the answer) and sends the requests from the page.
+///
+/// One difference from upstream: a card that the home page lists and that has no rows also gets a
+/// snapshot, so that its old pending rows go away.
+namespace bank;
+
+priv const MAX_URL: str = "https://onlinelcapi.max.co.il"
+
+/// The plans that are one payment. Any other plan name is judged by its type number.
+priv const MAX_SINGLE_PLANS: [str; 20] = [
+    "חיוב עסקות מיידי",
+    "רגילה",
+    "חיוב חודשי",
+    "דחוי חודש",
+    "דחוי לחיוב החודשי",
+    "מימון לרכישה עתידית",
+    "תשלום חודשי",
+    "דחוי חודש תשלומים",
+    "עסקת 30 פלוס",
+    "דחוי חודשיים",
+    "דחוי 2 ח' תשלומים",
+    "סל מצטבר",
+    "אינטרנט/חו\"ל",
+    "חודשי + ריבית",
+    "פריסת העסקה הדחויה",
+    "כרטיס חליפי",
+    "פרעון מוקדם",
+    "דמי כרטיס",
+    "חיוב ארנק מטח",
+    "חלוקת חיוב חודשי",
+]
+
+priv const MAX_SPLIT_PLANS: [str; 3] = ["תשלומים", "קרדיט", "קרדיט-מחוץ למסגרת"]
+
+/// Judges the answer of the login request.
+pub fn max_login_result(body: [u8]) fails { BankError } {
+    let root: std.json.Cursor = json_document(body)?
+    if json_text(root, "ReturnCode")? != "0" {
+        fail BankError.LoginUnrecognized
+    }
+    let result: std.json.Cursor = json_need(root, "Result")?
+    let status: str = json_text(result, "LoginStatus")?
+    if status == "0" {
+        return
+    }
+    if status == "1" {
+        fail BankError.ChangePassword
+    }
+    if status == "4" && json_text(result, "LoginCode")? == "11" {
+        fail BankError.InvalidPassword
+    }
+    fail BankError.LoginUnrecognized
+}
+
+pub struct MaxCategory {
+    pub id: str,
+    pub name: str,
+}
+
+pub struct MaxCard {
+    pub number: str,
+    /// The used part of the credit frame, negative.
+    pub balance: Option<ledger.Money>,
+    pub balance_date: Option<ledger.Date>,
+}
+
+/// One row of a month, with the card it belongs to.
+pub struct MaxRow {
+    pub card: str,
+    pub transaction: ledger.Transaction,
+}
+
+pub fn max_month_url(year: u32, month: u32) -> str {
+    let filter: str = "{\"userIndex\":-1,\"cardIndex\":-1,\"monthView\":true,\"date\":\"${year}-${month}-01\",\"dates\":{\"startDate\":\"0\",\"endDate\":\"0\"},\"bankAccount\":{\"bankAccountIndex\":-1,\"cards\":null}}"
+    "${MAX_URL}/api/registered/transactionDetails/getTransactionsAndGraphs?filterData=${url_encode(filter)}&firstCallCardIndex=-1"
+}
+
+pub fn max_scrape(window: Window) -> Vec<ledger.Snapshot> needs { Transport, std.sys.Clock } fails { BankError } {
+    let categories: Vec<MaxCategory> = max_categories(send_data(Request.get("${MAX_URL}/api/contents/getCategories"))?.view_of())?
+    let cards: Vec<MaxCard> = max_cards(send_data(Request.get("${MAX_URL}/api/registered/getHomePageData"))?.view_of())?
+    let rows: Vec<MaxRow> = []
+    let missing: u64 = 0
+    let months: Vec<Month> = months_of(window.from_date, window.today, 1)
+    for month in months {
+        let body: Vec<u8> = send_data(Request.get(max_month_url(month.year, month.month)))?
+        match max_month(body.view_of(), categories.view_of())? {
+            .Some(found) => Vec.append_move(mut rows, move found),
+            .None => {
+                missing += 1
+            },
+        }
+    }
+    if missing == months.len() {
+        fail changed("result")
+    }
+    max_snapshots(move cards, move rows, missing == 0, window)?
+}
+
+pub fn max_categories(body: [u8]) -> Vec<MaxCategory> fails { BankError } {
+    let out: Vec<MaxCategory> = []
+    let root: std.json.Cursor = json_document(body)?
+    if json_get(root, "result")? is .None {
+        return out
+    }
+    let list: std.json.Cursor = json_array(root, "result")?
+    let count: u64 = 0
+    while json_next(mut list, mut count)? is .Some(item) {
+        out.push(MaxCategory { id: json_text(item, "id")?, name: clip(json_text(item, "name")?, MAX_NAME_BYTES) })
+    }
+    out
+}
+
+/// The cards of the home page, with their balances.
+pub fn max_cards(body: [u8]) -> Vec<MaxCard> fails { BankError } {
+    let out: Vec<MaxCard> = []
+    let root: std.json.Cursor = json_document(body)?
+    let result: std.json.Cursor = match json_get(root, "Result")? {
+        .Some(value) => value,
+        .None => return out,
+    }
+    let user: std.json.Cursor = match json_get(result, "UserCards")? {
+        .Some(value) => value,
+        .None => return out,
+    }
+    if json_get(user, "Cards")? is .None {
+        return out
+    }
+    let list: std.json.Cursor = json_array(user, "Cards")?
+    let count: u64 = 0
+    while json_next(mut list, mut count)? is .Some(item) {
+        let number: str = json_required_text(item, "Last4Digits")?
+        let limit: Option<ledger.Money> = json_optional_amount(item, "CreditLimit", "ILS")?
+        let open: Option<ledger.Money> = json_optional_amount(item, "OpenToBuy", "ILS")?
+        let balance: Option<ledger.Money> = if limit is .Some(total) && open is .Some(left) {
+            .Some(ledger.Money { minor: left.minor - total.minor, currency: "ILS" })
+        } else {
+            .None
+        }
+        out.push(MaxCard { number: move number, balance: move balance, balance_date: max_balance_date(item)? })
+    }
+    out
+}
+
+/// The date of the shekel cycle. It is extra information, so a form that is not known is dropped.
+priv fn max_balance_date(card: std.json.Cursor) -> Option<ledger.Date> fails { BankError } {
+    if json_get(card, "CycleSummary")? is .None {
+        return .None
+    }
+    let list: std.json.Cursor = json_array(card, "CycleSummary")?
+    let count: u64 = 0
+    while json_next(mut list, mut count)? is .Some(item) {
+        if json_text(item, "CurrencySymbol")?.contains("₪") {
+            let date: Result<ledger.Date, BankError> = try iso_date(json_text(item, "Date")?, "Date")
+            return match date {
+                Result.Ok(found) => .Some(found),
+                Result.Err(_) => .None,
+            }
+        }
+    }
+    .None
+}
+
+/// The rows of one month. `.None` when the answer has no result.
+pub fn max_month(body: [u8], categories: [MaxCategory]) -> Option<Vec<MaxRow>> fails { BankError } {
+    if body.len == 0 {
+        return .None
+    }
+    let root: std.json.Cursor = json_document(body)?
+    let result: std.json.Cursor = match json_get(root, "result")? {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let list: std.json.Cursor = json_array(result, "transactions")?
+    let rows: Vec<MaxRow> = []
+    let count: u64 = 0
+    while json_next(mut list, mut count)? is .Some(item) {
+        // A summary row has no plan.
+        if json_text(item, "planName")?.len() == 0 {
+            continue
+        }
+        let card: str = json_required_text(item, "shortCardNumber")?
+        rows.push(MaxRow { card: move card, transaction: max_row(item, categories)? })
+    }
+    .Some(move rows)
+}
+
+priv fn max_kind(plan: str, plan_type: str) -> ledger.Kind fails { BankError } {
+    let name: str = clean(plan.replace("\t", " "))
+    for known in MAX_SINGLE_PLANS {
+        if name == known {
+            return ledger.Kind.Normal
+        }
+    }
+    for known in MAX_SPLIT_PLANS {
+        if name == known {
+            return ledger.Kind.Installments
+        }
+    }
+    if plan_type == "2" || plan_type == "3" {
+        ledger.Kind.Installments
+    } else if plan_type == "5" {
+        ledger.Kind.Normal
+    } else {
+        fail changed("planName")
+    }
+}
+
+/// The ISO code for the currency number that Max uses. Empty for another number and for `null`.
+priv fn max_currency(number: str) -> str {
+    if number == "376" {
+        "ILS"
+    } else if number == "840" {
+        "USD"
+    } else if number == "978" {
+        "EUR"
+    } else {
+        ""
+    }
+}
+
+priv fn max_row(row: std.json.Cursor, categories: [MaxCategory]) -> ledger.Transaction fails { BankError } {
+    let kind: ledger.Kind = max_kind(json_text(row, "planName")?, json_text(row, "planTypeId")?)?
+    let comments: str = json_text(row, "comments")?
+    let groups: Vec<u32> = digit_groups(comments)
+    let installment: Option<ledger.Installment> = if groups.len() >= 2 {
+        installment_of(groups[0], groups[1])
+    } else {
+        .None
+    }
+    let purchase: ledger.Date = iso_date(json_required_text(row, "purchaseDate")?, "purchaseDate")?
+    let date: ledger.Date = if kind == ledger.Kind.Installments { installment_date(purchase, installment)? } else { purchase }
+
+    let original_currency: str = currency_of(json_required_text(row, "originalCurrency")?)?
+    let original: ledger.Money = negated(json_amount(row, "originalAmount", original_currency)?)
+    let charged_currency: str = max_currency(json_text(row, "paymentCurrency")?)
+    if charged_currency.len() == 0 {
+        // A pending row names no currency. The same figure as the original is the original currency.
+        charged_currency = if json_text(row, "actualPaymentAmount")? == json_text(row, "originalAmount")? {
+            original_currency.clone()
+        } else {
+            "ILS"
+        }
+    }
+    let charged: ledger.Money = negated(json_amount(row, "actualPaymentAmount", charged_currency)?)
+
+    let line: ledger.Transaction = entry(date, move original, move charged, clean(json_text(row, "merchantName")?))
+    line.kind = kind
+    line.installment = installment
+    let paid: str = json_text(row, "paymentDate")?
+    let pending: bool = json_has(row, "paymentDate")? && json_get(row, "paymentDate")? is .None
+    if pending {
+        line.status = ledger.Status.Pending
+        line.processed_date = purchase
+    } else if paid.len() > 0 {
+        line.processed_date = iso_date(paid, "paymentDate")?
+    }
+    let reference: str = match json_get(row, "dealData")? {
+        .Some(deal) => json_text(deal, "arn")?,
+        .None => "",
+    }
+    if reference.len() > 0 {
+        line.identifier = identifier_of(match installment {
+            .Some(payment) => "${reference}_${payment.number}",
+            .None => reference.clone(),
+        })?
+    }
+    line.memo = max_memo(row, move comments)?
+    let category: str = json_text(row, "categoryId")?
+    for known in categories {
+        if known.id == category {
+            line.category = known.name.clone()
+        }
+    }
+    line.raw = json_source(row)
+    line
+}
+
+priv fn max_memo(row: std.json.Cursor, move comments: str) -> str fails { BankError } {
+    let memo: str = move comments
+    let receiver: str = json_text(row, "fundsTransferReceiverOrTransfer")?
+    if receiver.len() > 0 {
+        memo = if memo.len() > 0 { "${memo} ${receiver}" } else { receiver.clone() }
+        let note: str = json_text(row, "fundsTransferComment")?
+        if note.len() > 0 {
+            memo = "${memo}: ${note}"
+        }
+    }
+    let club: str = json_text(row, "promotionClub")?
+    let amount: str = json_text(row, "promotionAmount")?
+    let promotion: str = if club.len() > 0 && amount.len() > 0 {
+        "${club}: ${amount}"
+    } else {
+        "${club}${amount}"
+    }
+    if promotion.len() > 0 {
+        memo = if memo.len() > 0 { "${memo} | ${promotion}" } else { promotion.clone() }
+    }
+    clip(memo, MAX_TEXT_BYTES)
+}
+
+/// One snapshot for each card of the home page or of a row.
+pub fn max_snapshots(move cards: Vec<MaxCard>, move rows: Vec<MaxRow>, complete: bool, window: Window) -> Vec<ledger.Snapshot> fails { BankError } {
+    let buckets: Vec<Bucket> = []
+    for card in cards {
+        let _ = bucket_at(mut buckets, card.number)?
+    }
+    for row in rows {
+        let at: u64 = bucket_at(mut buckets, row.card)?
+        buckets[at].rows.push(row.transaction.clone())
+    }
+    let snapshots: Vec<ledger.Snapshot> = []
+    for bucket in buckets {
+        let balance: Option<ledger.Balance> = .None
+        for card in cards {
+            if card.number == bucket.id && card.balance is .Some(amount) {
+                balance = .Some(balance_of(window, amount.clone(), card.balance_date))
+            }
+        }
+        let account: ledger.Account = account_of("max", bucket.id, "ILS", move balance)?
+        snapshots.push(snapshot_of(move account, window, complete, in_window(bucket.rows.clone(), window.from_date)))
+    }
+    snapshots
+}
