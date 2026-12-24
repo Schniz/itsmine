@@ -56,9 +56,21 @@ MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog �
 | `wa_store` | Keys, sessions, job queue | ✅ |
 | `whatsapp` | Socket, pairing, login, workers | 🟢 up to the QR code |
 | `qr` | Terminal QR code | ✅ |
+| `cdp` | Chrome DevTools Protocol client, for bank connectors. Not used by `app` yet | ✅ local Chrome and Chrome sidecar |
 | `app` | TOML config, wiring, `main` | ✅ |
 
 **A new source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change.
+
+**`cdp` known gaps**
+
+- A locally launched Chrome has a DevTools port on loopback with no authentication. Other local processes, of any user, can connect to it while it runs. They then control the browser and can read its cookies and what is typed.
+- A Chrome sidecar has the same port on its Docker network. See [docs/docker.md](docs/docker.md#browser-sidecar-optional).
+- No popups or new tabs, downloads, request rewriting, or worker traffic.
+- JavaScript dialogs close at once. The caller cannot handle them.
+- A click does not check whether another element covers the target.
+- A page outside an isolated context outlives a killed client, in a browser that stays.
+- Not verified: real bank sites and their detection of headless Chrome, `wss://`, headful mode, Linux x86_64.
+- CI does not run the tests. The browser tests pass without doing anything when no Chrome is installed.
 
 ## 3. Configuration
 
@@ -153,6 +165,7 @@ Media files are `media_dir/<2 hex>/<sha256>.<ext>`.
 - Local binary on macOS arm64. ✅ 🟢
 - Docker, linuxserver style: `/config`, `/data`, `/state`, `PUID`, `PGID`, `UMASK`, `TZ`. ✅ on arm64
 - amd64 image build. ❌ not verified
+- Chrome sidecar, optional (`docker/compose.browser.yaml`). ✅ on arm64. ❌ amd64 not run
 - TLS for remote access: use a proxy or tunnel. Not part of the app.
 
 ## 8. Quality requirements

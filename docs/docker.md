@@ -132,3 +132,90 @@ The committed `itsmine.schema.json` is checked against `itsmine schema` by `dock
 
 **Verified.** On an arm64 Mac (OrbStack), both platforms build on Ubuntu 26.04. `file` reports `x86-64` and `ARM aarch64` ELF binaries. The highest glibc symbol either binary uses is `GLIBC_2.38`, and the runtime's glibc is 2.43. Each image passes `docker/smoke.sh`: the arm64 image natively, the amd64 image under OrbStack's x86 emulation. The compressed images are about 45 MiB, of which the Ubuntu base is about 40 MiB.
 
+## Browser sidecar (optional)
+
+A headless Chrome in its own container, for bank connectors. Without it you get no Chrome. No connector uses it yet, and the app has no config key for it yet.
+
+> **Warning.** Chrome DevTools has **no authentication**. Whoever can open port 9222 controls the browser, and can read its cookies and what is typed into it, passwords included. **Never publish the port**: add no `ports:` to `chrome` or `chrome-gate`. Containers on the same Docker network can connect. On a Linux host, local processes can reach container addresses without a published port.
+
+```sh
+docker compose -f compose.yaml -f docker/compose.browser.yaml up -d
+```
+
+The endpoint for the client is `http://chrome-gate:9222`.
+
+`docker/compose.browser.yaml`:
+
+```yaml
+services:
+  itsmine:
+    networks:
+      - default
+      - browser-access
+
+  # Forwards the app to Chrome. Chrome is not on a network of the app, so a page that takes over Chrome
+  # cannot open the MCP port, which has no authentication. OrbStack does not keep networks apart, so
+  # there it can. The keepalive closes the connection of an app that vanished, and Chrome then drops its
+  # pages.
+  chrome-gate:
+    image: chromedp/headless-shell:160.0.8195.45@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
+    entrypoint: ["socat"]
+    command: ["TCP4-LISTEN:9222,fork,reuseaddr,keepalive,keepidle=30,keepintvl=10,keepcnt=3", "TCP4:chrome:9222"]
+    user: "65534:65534"
+    networks:
+      - browser-access
+      - browser
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  # The image starts Chromium with --no-sandbox, so the container is the sandbox.
+  chrome:
+    image: chromedp/headless-shell:160.0.8195.45@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
+    user: "65534:65534"
+    environment:
+      - HOME=/tmp
+    init: true
+    shm_size: 1g
+    networks:
+      - browser
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  # The app and the gate only. No route out.
+  browser-access:
+    internal: true
+  # The gate and Chrome. Chrome needs a route out to reach the banks.
+  browser:
+```
+
+**Networks.** The app reaches `chrome-gate`, and `chrome-gate` reaches `chrome`. The app and `chrome` share no network. This matters because the MCP port has no authentication, and `chrome` runs without its own sandbox: a page that takes it over must not reach the archive.
+
+> **OrbStack does not keep bridge networks apart.** There, `chrome` can open the MCP port of the app by its IP address. Docker Engine 29.10 blocks it. Docker Desktop is not tested.
+
+**Image.** [`chromedp/headless-shell`](https://github.com/chromedp/docker-headless-shell), for `linux/amd64` and `linux/arm64`, pinned by the digest of its multi-arch index. The packaging is MIT (Kenneth Shaw). Inside are Chromium (BSD-3-Clause and the licences of its parts), socat (GPL-2.0) and Debian packages. This project does not redistribute the image. To update it, change the tag and digest in both services, and in `packages/cdp/sidecar/compose.test.yaml`.
+
+`headless-shell` is Chrome's old headless mode, which is smaller than full Chromium. A site can detect it more easily. No bank site is tested.
+
+**Sandbox.** The image starts Chromium with `--no-sandbox`, because Docker's default seccomp profile does not allow the Chrome sandbox. The container limits the damage: a user with no rights, no capabilities, no new privileges and a read-only root.
+
+**Behaviour.**
+
+- The client connects by address, because Chrome refuses a `Host` header that is a service name.
+- At start, the client tries to connect until its time limit is over. `depends_on` is not needed.
+- A restart of `chrome` fails the running operation with a lost connection. The next client connects.
+- A client that is killed leaves no pages: Chrome drops the isolated context of a page when the connection closes. A page with `isolated: false` stays until `chrome` restarts.
+- A client that vanishes without closing its connection is found by the keepalive of `chrome-gate`, in about a minute.
+- Chrome keeps no profile across restarts.
+
+**Test.** `packages/cdp/sidecar/test.sh` runs these services with a test client and a test web site, and checks each point above. It needs Docker. It was run on arm64 only.

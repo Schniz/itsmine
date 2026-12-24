@@ -17,6 +17,7 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 | `packages/wa_noise` | Noise XX handshake and framing. Sans-I/O. |
 | `packages/wa_signal` | Curve25519/XEdDSA, Signal sessions, sender keys. Sans-I/O. |
 | `packages/qr` | QR code encoder and terminal renderer |
+| `packages/cdp` | Chrome DevTools Protocol client at the level of a page. Knows nothing about banks. |
 | `packages/wa_events` | Decrypted payloads to `connector.Event`. Pure. |
 | `packages/wa_media` | Media download and decrypt |
 | `packages/wa_store` | Session state (keys, Signal sessions) in its own SQLite file |
