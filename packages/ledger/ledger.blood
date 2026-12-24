@@ -1,0 +1,283 @@
+/// Contract between bank and card connectors, storage and readers. Connectors write through
+/// `LedgerSink`. Readers (MCP) query through `LedgerCatalog`. The chat contract is `connector`.
+///
+/// The model follows `israeli-bank-scrapers` (MIT), `src/transactions.ts`.
+///
+/// # Snapshots
+///
+/// A connector does not append transactions. It writes a `Snapshot`: everything one account lists
+/// from `from_date` to now, and whether that list is `complete`. Scrapes overlap and repeat for
+/// ever, so the sink reconciles each snapshot with what it holds.
+///
+/// Many institutions give no stable identifier, and some reuse one (installments, standing orders,
+/// bank reference numbers). So an identifier alone is never a key.
+///
+/// **Completed rows are never deleted.** A new completed transaction is compared with the stored
+/// completed rows of the same account that have the same `date`, the same `original` amount and
+/// currency, and the same `installment`. Each stored row matches at most one new one. The passes
+/// run in this order, and in each pass an equal `processed_date` wins:
+///
+/// 1. same identifier (or both empty), same charged amount, same description
+/// 2. same identifier (not empty), same charged amount
+/// 3. same identifier (not empty), same description
+/// 4. one identifier empty, same charged amount, same description
+/// 5. both identifiers empty, same description
+/// 6. both identifiers empty, same charged amount
+///
+/// A new transaction with no match is added. So two identical purchases on one day are two rows
+/// (there are two new ones, and only one can match the first row), and a repeated scrape adds
+/// nothing. Passes 2, 3, 5 and 6 rewrite a stored row (the bank renamed it, or a foreign charge
+/// settled at another rate). They do that only for a row dated inside the window of a complete
+/// snapshot, because only then is the old form known to be gone. In an incomplete snapshot such a
+/// match writes nothing. Two different identifiers never match.
+///
+/// **Pending rows are replaced.** A complete snapshot is the whole pending list of the account: a
+/// pending row that it does not contain is deleted, whatever its date. So a pending charge that
+/// completes with another amount or date, or that disappears, leaves nothing behind. A pending
+/// transaction that matches (pass 1 or 4) a stored completed row that the same complete snapshot
+/// does not list as completed is that row, reported late, and is not stored.
+///
+/// **An incomplete snapshot deletes and rewrites nothing.** It adds new completed rows and fills
+/// empty fields. Its pending transactions are ignored, because a changed one cannot replace the
+/// old one.
+///
+/// Consequences for a connector:
+/// - A snapshot reaches the present. Do not write a historical window that stops early, because
+///   its pending list is not the account's pending list.
+/// - Set `complete` only when every page and month of the account arrived.
+/// - Give an empty identifier when the source has none. Never build one from a missing value.
+/// - `date` must be the same in every scrape of the same completed transaction.
+namespace ledger;
+
+priv const MAX_ID_BYTES: u64 = 256
+priv const MAX_TEXT_BYTES: u64 = 4096
+priv const MAX_RAW_BYTES: u64 = 262144
+priv const MAX_TRANSACTIONS: u64 = 50000
+priv const MAX_SNAPSHOTS: u64 = 256
+
+/// The balance of an account as one scrape read it.
+pub struct Balance {
+    pub amount: Money,
+    /// Unix seconds when the connector read it.
+    pub read_at_s: i64,
+    /// The date the institution attaches to the figure, such as a card's next debit date.
+    pub stated_date: Option<Date>,
+}
+
+/// One bank account, card or wallet.
+pub struct Account {
+    /// The institution's account or card number. Unique within one institution.
+    pub id: str,
+    /// Stable lower-case name, such as `hapoalim` or `max`.
+    pub institution: str,
+    /// The account's own currency, ISO 4217.
+    pub currency: str,
+    pub balance: Option<Balance>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Status {
+    Completed,
+    Pending,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Kind {
+    Normal,
+    Installments,
+}
+
+/// Payment `number` of `total`.
+@derive(Copy, std.Eq)
+pub struct Installment {
+    pub number: u32,
+    pub total: u32,
+}
+
+/// One line of a statement.
+pub struct Transaction {
+    pub date: Date,
+    /// When the institution books or debits it. Same as `date` when it does not say.
+    pub processed_date: Date,
+    /// What the merchant charged. For installments, the whole deal.
+    pub original: Money,
+    /// What the account pays. For installments, this payment.
+    pub charged: Money,
+    pub description: str,
+    /// Empty when there is none.
+    pub memo: str,
+    pub status: Status,
+    pub kind: Kind,
+    /// `.None` when the source gives no numbers, also for `Kind.Installments`.
+    pub installment: Option<Installment>,
+    /// The institution's reference. Empty when there is none. It need not be unique.
+    pub identifier: str,
+    /// Empty when unknown.
+    pub category: str,
+    /// The source JSON of this transaction. Empty when not kept.
+    pub raw: str,
+}
+
+/// Everything one account lists. See the package doc for what writing it does.
+pub struct Snapshot {
+    pub account: Account,
+    /// First date the scrape asked for, inclusive.
+    pub from_date: Date,
+    /// Last date the scrape covers, inclusive. Include future debits that were fetched.
+    pub to_date: Date,
+    /// True only when nothing is missing.
+    pub complete: bool,
+    pub transactions: Vec<Transaction>,
+}
+
+/// What one `record` call changed.
+@derive(Copy)
+pub struct Recorded {
+    /// Rows that did not exist before.
+    pub added: u64,
+    /// Pending rows that were deleted.
+    pub removed: u64,
+}
+
+/// Never holds an account number, an amount or any text of a transaction.
+pub struct SinkError {
+    pub message: str,
+}
+
+/// Destination of one bank or card connector instance.
+pub service LedgerSink {
+    /// Writes all snapshots of one scrape in one transaction, after `Snapshot.validate`. One
+    /// invalid snapshot writes nothing.
+    fn record(snapshots: [Snapshot]) -> Recorded fails { SinkError }
+}
+
+pub struct TransactionQuery {
+    /// Empty matches every account.
+    pub account_id: str,
+    /// Case-insensitive substring of the description or memo. Empty matches everything.
+    pub contains: str,
+    /// Inclusive bounds on `date`.
+    pub from_date: Option<Date>,
+    pub to_date: Option<Date>,
+    /// Inclusive bounds on the signed charged amount, in ten-thousandths (see `amount_e4`). The
+    /// currency is not converted. A charge is negative.
+    pub min_amount: Option<i64>,
+    pub max_amount: Option<i64>,
+    pub status: Option<Status>,
+    /// Newest first. Readers clamp it to 1..=500.
+    pub limit: u64,
+}
+
+pub struct StoredTransaction {
+    pub account_id: str,
+    pub institution: str,
+    pub transaction: Transaction,
+}
+
+/// Also returned for an unknown source.
+pub struct CatalogError {
+    pub message: str,
+}
+
+/// Read side of every configured bank or card source. `source` is the instance name.
+pub service LedgerCatalog {
+    fn sources() -> Vec<str> fails { CatalogError }
+    /// Ordered by institution and id. `balance` is the latest one read.
+    fn accounts(source: str) -> Vec<Account> fails { CatalogError }
+    fn transactions(source: str, query: TransactionQuery) -> Vec<StoredTransaction> fails { CatalogError }
+    /// One entry for each change of the account's balance, newest first.
+    fn balances(source: str, account_id: str, limit: u64) -> Vec<Balance> fails { CatalogError }
+}
+
+/// A catalog with no ledger source.
+pub layer LedgerCatalog.Empty: LedgerCatalog {
+    fn sources() -> Vec<str> fails { CatalogError } {
+        []
+    }
+
+    fn accounts(source: str) -> Vec<Account> fails { CatalogError } {
+        fail CatalogError { message: "unknown source: ${source}" }
+    }
+
+    fn transactions(source: str, _query: TransactionQuery) -> Vec<StoredTransaction> fails { CatalogError } {
+        fail CatalogError { message: "unknown source: ${source}" }
+    }
+
+    fn balances(source: str, _account_id: str, _limit: u64) -> Vec<Balance> fails { CatalogError } {
+        fail CatalogError { message: "unknown source: ${source}" }
+    }
+}
+
+/// The checks every sink applies to a batch. A connector can call it to fail early.
+pub fn Snapshot.validate_all(snapshots: [Snapshot]) fails { SinkError } {
+    if snapshots.len() > MAX_SNAPSHOTS {
+        fail SinkError { message: "too many snapshots in one batch" }
+    }
+    for i in 0..snapshots.len() {
+        Snapshot.validate(snapshots[i])?
+        for j in 0..i {
+            if snapshots[i].account.id == snapshots[j].account.id && snapshots[i].account.institution == snapshots[j].account.institution {
+                fail SinkError { message: "one account appears twice in a batch" }
+            }
+        }
+    }
+}
+
+pub fn Snapshot.validate(s: Snapshot) fails { SinkError } {
+    check_text(s.account.id, 1, MAX_ID_BYTES, "account id")?
+    check_text(s.account.institution, 1, MAX_ID_BYTES, "institution")?
+    check_currency(s.account.currency, "account currency")?
+    if !Date.is_valid(s.from_date) || !Date.is_valid(s.to_date) || s.from_date > s.to_date {
+        fail SinkError { message: "invalid window" }
+    }
+    if s.account.balance is .Some(balance) {
+        check_money(balance.amount, "balance")?
+        if balance.read_at_s < 0 {
+            fail SinkError { message: "invalid balance read time" }
+        }
+        if balance.stated_date is .Some(date) && !Date.is_valid(date) {
+            fail SinkError { message: "invalid balance date" }
+        }
+    }
+    if s.transactions.len() > MAX_TRANSACTIONS {
+        fail SinkError { message: "too many transactions in one snapshot" }
+    }
+    for t in s.transactions {
+        check_transaction(t)?
+    }
+}
+
+priv fn check_transaction(t: Transaction) fails { SinkError } {
+    if !Date.is_valid(t.date) || !Date.is_valid(t.processed_date) {
+        fail SinkError { message: "invalid transaction date" }
+    }
+    check_money(t.original, "original amount")?
+    check_money(t.charged, "charged amount")?
+    check_text(t.description, 0, MAX_TEXT_BYTES, "description")?
+    check_text(t.memo, 0, MAX_TEXT_BYTES, "memo")?
+    check_text(t.identifier, 0, MAX_ID_BYTES, "identifier")?
+    check_text(t.category, 0, MAX_ID_BYTES, "category")?
+    check_text(t.raw, 0, MAX_RAW_BYTES, "raw")?
+}
+
+priv fn check_text(text: str, min: u64, max: u64, field: str) fails { SinkError } {
+    if text.len() < min || text.len() > max {
+        fail SinkError { message: "${field} has an invalid length" }
+    }
+}
+
+priv fn check_currency(code: str, field: str) fails { SinkError } {
+    try {
+        let _ = currency_exponent(code)?
+    } catch {
+        _ => fail SinkError { message: "${field} is not a known currency" },
+    }
+}
+
+priv fn check_money(m: Money, field: str) fails { SinkError } {
+    try {
+        let _ = Money.new(m.minor, m.currency)?
+    } catch {
+        _ => fail SinkError { message: "${field} is out of range or has an unknown currency" },
+    }
+}

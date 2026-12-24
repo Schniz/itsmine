@@ -1,0 +1,87 @@
+/// A calendar date with no time and no zone. Institutions book by the date in Israel, so a
+/// connector converts an instant to Israel local time before it takes the date.
+namespace ledger;
+
+priv const MIN_YEAR: u32 = 1900
+priv const MAX_YEAR: u32 = 2200
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DateError {
+    Invalid,
+}
+
+/// Field order makes `<` chronological.
+@derive(Copy, std.Eq, std.Ord)
+pub struct Date {
+    pub year: u32,
+    pub month: u32,
+    pub day: u32,
+}
+
+/// A date that exists, in the years 1900 to 2200.
+pub fn Date.new(year: u32, month: u32, day: u32) -> Date fails { DateError } {
+    let date = Date { year, month, day }
+    if !Date.is_valid(date) {
+        fail DateError.Invalid
+    }
+    date
+}
+
+pub fn Date.is_valid(d: Date) -> bool {
+    d.year >= MIN_YEAR && d.year <= MAX_YEAR && d.month >= 1 && d.month <= 12 && d.day >= 1 && d.day <= days_in_month(d.year, d.month)
+}
+
+/// Strict `YYYY-MM-DD`.
+pub fn Date.parse(text: str) -> Date fails { DateError } {
+    if text.len() != 10 || text.byte(4) != '-' || text.byte(7) != '-' {
+        fail DateError.Invalid
+    }
+    let year = digits_at(text, 0, 4)?
+    let month = digits_at(text, 5, 7)?
+    let day = digits_at(text, 8, 10)?
+    Date.new(year, month, day)?
+}
+
+/// `YYYY-MM-DD`, which sorts in date order.
+pub fn Date.to_text(d: Date) -> str {
+    "${d.year}-${two(d.month)}-${two(d.day)}"
+}
+
+/// The same day `months` later, or the last day of that month when it is shorter. This is how
+/// `moment.add(n, 'month')` dates installment n+1.
+pub fn Date.add_months(d: Date, months: u32) -> Date fails { DateError } {
+    if !Date.is_valid(d) || months > 12000 {
+        fail DateError.Invalid
+    }
+    let total: u32 = d.year * 12 + (d.month - 1) + months
+    let year: u32 = total / 12
+    let month: u32 = total % 12 + 1
+    let last: u32 = days_in_month(year, month)
+    Date.new(year, month, if d.day > last { last } else { d.day })?
+}
+
+priv fn days_in_month(year: u32, month: u32) -> u32 {
+    if month == 2 {
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+priv fn digits_at(text: str, from: u64, to: u64) -> u32 fails { DateError } {
+    let value: u32 = 0
+    for i in from..to {
+        let b: u8 = text.byte(i)
+        if b < 48 || b > 57 {
+            fail DateError.Invalid
+        }
+        value = value * 10 + (b - 48).to_u32()
+    }
+    value
+}
+
+priv fn two(n: u32) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
