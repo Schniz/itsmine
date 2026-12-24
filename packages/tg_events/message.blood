@@ -32,7 +32,9 @@ pub fn unpack_raw(raw: [u8]) -> Option<Raw> {
     .Some(Raw { layer: layer.cast_signed(), data: data })
 }
 
-priv fn deletion_event(chat_id: str, message_id: i32, date_s: i64, move raw: Vec<u8>) -> connector.Event {
+/// The row of a deletion. It keeps no `raw`: the update lists every deleted id, so a copy in each row
+/// would grow with the square of their number, and the id and target say all of it.
+priv fn deletion_event(chat_id: str, message_id: i32, date_s: i64) -> connector.Event {
     connector.Event.Message(connector.Message {
         id: "$message_id:del",
         chat_id: chat_id.clone(),
@@ -42,13 +44,13 @@ priv fn deletion_event(chat_id: str, message_id: i32, date_s: i64, move raw: Vec
         kind: "revoke",
         text: "",
         target_id: "$message_id",
-        raw: raw,
+        raw: [],
     })
 }
 
 /// The row of a deleted message, once the client knows its chat.
 pub fn Deletion.event(del: Deletion, chat_id: str) -> connector.Event {
-    deletion_event(chat_id, del.message_id, del.date_s, del.raw.clone())
+    deletion_event(chat_id, del.message_id, del.date_s)
 }
 
 /// What the header of a row needs.
@@ -103,6 +105,7 @@ priv fn message(ctx: Context, d: tg_tl.Doc, m: tg_tl.Ref, origin: Origin, mut w:
     if sender == "" { sender = default_sender(ctx, chat, out) }
     let from_me = out || sender == "${ctx.self_id}"
     w.out.messages.push(MessageKey { chat_id: chat.clone(), id: id, date_s: date })
+    w.dates.insert("$chat/$id", date)
     touch(mut w, chat, date)
     let _ = w.senders.insert(sender.clone())
     let row = Row { chat: chat, sender: sender, from_me: from_me, id: id, date_s: date, reply: reply_target(d, m, chat) }

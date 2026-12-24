@@ -171,6 +171,7 @@ test "live updates" {
         assert out.media[0].message_id.starts_with("30:edit:1750000950:")
         assert out.media[0].msg_id == 30
         assert out.deletions.len() == 2
+        assert out.deletions[0] == Deletion { message_id: 4, date_s: 1750001000 }
         assert line_of_event(out.deletions[0].event("2001")) == "2001 4:del  - 1750001000 revoke [] 4"
         assert out.pts == [
             Pts { chat_id: "-1000000004002", pts: 101, count: 1 },
@@ -207,6 +208,57 @@ test "what cannot be told is not guessed" {
         // No position: a channel's must not move the common one.
         assert out.pts == []
         assert out.faults == [Fault.BadPeer]
+    }
+}
+
+priv fn word(mut out: Vec<u8>, v: u32) {
+    for i in 0..4u32 { out.push(((v >> (i * 8)) & 255).to_u8()) }
+}
+
+/// An `updateShort` that deletes messages 1 to `n`, of channel 5 or of the private chats.
+priv fn delete_update(channel: bool, n: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    word(mut out, tg_tl.ctor.UPDATE_SHORT)
+    if channel {
+        word(mut out, tg_tl.ctor.UPDATE_DELETE_CHANNEL_MESSAGES)
+        word(mut out, 5)
+        word(mut out, 0)
+    } else {
+        word(mut out, tg_tl.ctor.UPDATE_DELETE_MESSAGES)
+    }
+    // vector#1cb5c415
+    word(mut out, 0x1cb5c415)
+    word(mut out, n)
+    for i in 0..n { word(mut out, i + 1) }
+    word(mut out, 100)
+    word(mut out, n)
+    word(mut out, 1750000000)
+    out
+}
+
+/// The bytes that the rows and the unresolved deletions of an output hold.
+priv fn output_size(out: Output) -> u64 {
+    let total: u64 = 0
+    for e in out.events {
+        if e is .Message(m) {
+            total += m.id.len() + m.chat_id.len() + m.sender_id.len() + m.kind.len() + m.text.len() + m.target_id.len() + m.raw.len()
+        }
+    }
+    // A `Deletion` is a `message_id` and a date.
+    total + out.deletions.len() * 12
+}
+
+test "the output of a deletion grows linearly with the ids" {
+    for channel in [true, false] {
+        let small = collect(Context { self_id: SELF }, tg_tl.decode(delete_update(channel, 1000))?)
+        let large = collect(Context { self_id: SELF }, tg_tl.decode(delete_update(channel, 10000))?)
+        let rows: u64 = if channel { large.events.len() } else { large.deletions.len() }
+        assert rows == 10000
+        assert output_size(large) <= 64 * 10000
+        assert output_size(large) <= 11 * output_size(small)
+        if channel {
+            assert line_of_event(large.events[0]) == "-1000000000005 1:del  - 1750000000 revoke [] 1"
+        }
     }
 }
 

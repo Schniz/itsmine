@@ -76,13 +76,13 @@ pub struct Dialog {
     pub folder_id: i32,
 }
 
-/// Messages that were deleted in a private chat or a basic group. The server does not say in which
+/// A message that was deleted in a private chat or a basic group. The server does not say in which
 /// one: ids of those chats are unique for the account, so the client can find the chat, and then
 /// write `event(chat_id)`.
+@derive(Copy, Eq, Show)
 pub struct Deletion {
     pub message_id: i32,
     pub date_s: i64,
-    pub raw: Vec<u8>,
 }
 
 /// The update position that one update moves. `chat_id` is empty for the common position, else the
@@ -159,6 +159,8 @@ priv struct Walk {
     known: Map<str, u64>,
     /// Chats of the messages and dialogs, with the newest date.
     chats: Map<str, i64>,
+    /// The date of each message of the input, by "chat/id".
+    dates: Map<str, i64>,
     senders: Set<str>,
     /// Ids of the reaction rows so far.
     reactions: Set<str>,
@@ -167,7 +169,7 @@ priv struct Walk {
 /// Reads any API response or `Updates` value that carries messages, peers or update state. An
 /// unknown kind of value is a fault. Never fails.
 pub fn collect(ctx: Context, d: tg_tl.Doc) -> Output {
-    let w = Walk { out: Output {}, known: Map.new(), chats: Map.new(), senders: Set.new(), reactions: Set.new() }
+    let w = Walk { out: Output {}, known: Map.new(), chats: Map.new(), dates: Map.new(), senders: Set.new(), reactions: Set.new() }
     let root = d.root()
     if d.id(root) == 0 {
         for e in d.elements(root) { add_peer(ctx, d, e, mut w) }
@@ -282,7 +284,7 @@ priv fn update(ctx: Context, d: tg_tl.Doc, u: tg_tl.Ref, date_s: i64, mut w: Wal
         },
         tg_tl.ctor.UPDATE_DELETE_MESSAGES => {
             for e in d.items(u, tg_tl.field.MESSAGES) {
-                w.out.deletions.push(Deletion { message_id: d.as_int(e), date_s: date_s, raw: pack_raw(d.raw(u)) })
+                w.out.deletions.push(Deletion { message_id: d.as_int(e), date_s: date_s })
             }
         },
         tg_tl.ctor.UPDATE_DELETE_CHANNEL_MESSAGES => {
@@ -290,7 +292,7 @@ priv fn update(ctx: Context, d: tg_tl.Doc, u: tg_tl.Ref, date_s: i64, mut w: Wal
                 w.out.faults.push(Fault.BadPeer)
             } else {
                 for e in d.items(u, tg_tl.field.MESSAGES) {
-                    w.out.events.push(deletion_event(channel, d.as_int(e), date_s, pack_raw(d.raw(u))))
+                    w.out.events.push(deletion_event(channel, d.as_int(e), date_s))
                 }
             }
         },
@@ -365,10 +367,7 @@ priv fn dialog(ctx: Context, d: tg_tl.Doc, entry: tg_tl.Ref, mut w: Walk) {
         return
     }
     let top = d.int(entry, tg_tl.field.TOP_MESSAGE)
-    let date: i64 = 0
-    for m in w.out.messages {
-        if m.id == top && m.chat_id == chat { date = m.date_s }
-    }
+    let date = w.dates.lookup("$chat/$top") ?? 0
     touch(mut w, chat, date)
     w.out.dialogs.push(Dialog {
         chat_id: chat,
