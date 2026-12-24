@@ -1,0 +1,130 @@
+/// Job cases that need a file: a restart, and several tasks that claim from one file at once. The rules
+/// themselves are in `jobs_tests.blood`, which runs against both layers.
+namespace wa_store;
+
+/// Drains the queue: claims, records each claimed job in `taken`, and settles it. Returns when nothing is due.
+priv fn drain_claims(move taken: std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> () needs { Store } fails { StoreError } {
+    defer std.sync.Shared.release_mutex(move taken)
+    loop {
+        let claimed: Option<Job> = Store.claim(media_claim(1000i64, 100u64))?
+        match move claimed {
+            Option.None => return,
+            Option.Some(job) => {
+                let id: u64 = job.id
+                let claim: u64 = job.claim
+                std.sync.Shared.with_mutex<Vec<u64>, ()>(taken, |mut v: Vec<u64>| {
+                    v.push(id)
+                })
+                let _ = Store.settle(id, claim, Settle.Done)?
+            },
+        }
+    }
+}
+
+test "a claim held when the process stopped is due again after a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-restart")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            Store.commit(Commit { jobs: [media_spec("restart", Lane.Live, 1i64)] })?
+            let held: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+            assert held.claim == 1u64
+            assert held.attempts == 0u64
+        }
+        // The process stopped with the claim held. A new process opens the same file.
+        provide { Store.Sqlite(path) } {
+            Store.requeue_claimed()?
+            let resumed: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+            assert resumed.key == "restart"
+            // The restart is not a failed attempt, so the job starts again with none counted.
+            assert resumed.claim == 2u64
+            assert resumed.attempts == 0u64
+            assert Store.settle(resumed.id, resumed.claim, Settle.Done)?
+        }
+        // A finished job, and its key, survive a restart too.
+        provide { Store.Sqlite(path) } {
+            assert is_none(Store.claim(media_claim(1000i64, 2u64))?)
+            Store.commit(Commit { jobs: [media_spec("restart", Lane.Live, 9i64)] })?
+            assert is_none(Store.claim(media_claim(1000i64, 2u64))?)
+        }
+    }
+}
+
+test "a history job resumes at its saved cursor after a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-cursor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            Store.commit(Commit {
+                jobs: [JobSpec { kind: JobKind.History, lane: Lane.Backfill, key: "history:cursor", sort_s: 0i64, payload: bytes_of(5u64, 3u8) }],
+            })?
+            let bundle: Job = job_or_fail(Store.claim(history_claim(1000i64))?)?
+            // Two batches are imported and saved, each with the media it found.
+            Store.commit(Commit {
+                jobs: [media_spec("cursor-1", Lane.Backfill, 1i64)],
+                progress: Option.Some(JobProgress { id: bundle.id, claim: bundle.claim, cursor: 1u64, lease_until_ms: 1500i64 }),
+            })?
+            Store.commit(Commit {
+                jobs: [media_spec("cursor-2", Lane.Backfill, 2i64)],
+                progress: Option.Some(JobProgress { id: bundle.id, claim: bundle.claim, cursor: 2u64, lease_until_ms: 2000i64 }),
+            })?
+        }
+        // The process stops. The next one finds the bundle due and its cursor at two.
+        provide { Store.Sqlite(path) } {
+            Store.requeue_claimed()?
+            let resumed: Job = job_or_fail(Store.claim(history_claim(1000i64))?)?
+            assert resumed.cursor == 2u64
+            assert resumed.claim == 2u64
+            assert resumed.attempts == 0u64
+            let found: Vec<str> = []
+            for _ in 0u64..2u64 {
+                let m: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+                found.push(m.key.clone())
+                assert Store.settle(m.id, m.claim, Settle.Done)?
+            }
+            assert found[0] == "cursor-2"
+            assert found[1] == "cursor-1"
+        }
+    }
+}
+
+test "claims from several tasks take each job once, and none fails on a busy file" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-concurrent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            let specs: Vec<JobSpec> = []
+            for i in 0u64..40u64 {
+                specs.push(media_spec("c-${i}", Lane.Live, i.to_i64()))
+            }
+            Store.commit(Commit { jobs: specs })?
+            let taken: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([])
+            let drained: bool = false
+            scope {
+                let a: std.tasks.Task<(), StoreError> = fork { drain_claims(std.sync.Shared.share(taken))? }
+                let b: std.tasks.Task<(), StoreError> = fork { drain_claims(std.sync.Shared.share(taken))? }
+                let c: std.tasks.Task<(), StoreError> = fork { drain_claims(std.sync.Shared.share(taken))? }
+                let d: std.tasks.Task<(), StoreError> = fork { drain_claims(std.sync.Shared.share(taken))? }
+                let ra: Result<(), StoreError> = std.tasks.Task.join(move a)
+                let rb: Result<(), StoreError> = std.tasks.Task.join(move b)
+                let rc: Result<(), StoreError> = std.tasks.Task.join(move c)
+                let rd: Result<(), StoreError> = std.tasks.Task.join(move d)
+                drained = ra.is_ok() && rb.is_ok() && rc.is_ok() && rd.is_ok()
+            }
+            let ids: Vec<u64> = std.sync.Shared.with_mutex<Vec<u64>, Vec<u64>>(taken, |mut v: Vec<u64>| {
+                v.sort()
+                v.clone()
+            })
+            std.sync.Shared.release_mutex(move taken)
+            assert drained
+            assert ids.len() == 40u64
+            for i in 1u64..40u64 {
+                assert ids[i] != ids[i - 1u64]
+            }
+            assert is_none(Store.claim(media_claim(1000i64, 100u64))?)
+        }
+    }
+}

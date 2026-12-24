@@ -1,6 +1,13 @@
-/// The socket and the protocol joined: one dial of the server, from the WebSocket upgrade to the end of the
-/// link. The protocol decisions are in `session`. This file performs them, in order, and reads the socket.
-/// Everything on the wire is a `wa_noise` frame around a `wa_binary` node.
+/// The link: one dial of the server, from the WebSocket upgrade to the end of the link. It has two halves that
+/// meet at two queues of nodes, and each half ends the other when it ends.
+///
+/// The pump owns the socket. It seals and opens the frames, writes what the protocol queued, and reads what the
+/// server sent. It decides nothing. The protocol owns the session. It decides what each node means, stores what
+/// changed, and queues the replies. It never touches the socket, and it never waits for a worker: the media and
+/// history it records run on the workers. So a slow download never holds up an ack or a keepalive.
+///
+/// Everything on the wire is a `wa_noise` frame around a `wa_binary` node. The handshake runs before the halves
+/// start, in the dial's own frame, because it needs the socket and nothing else.
 namespace whatsapp;
 
 /// How one link ended.
@@ -31,20 +38,25 @@ enum LinkRead {
     Ended { what: str },
 }
 
-/// What the loop does after an action. `Stop` ends the link with a status. `Fatal` ends the run.
+/// What the protocol does after an action. `Stop` ends the link with a status. `Fatal` ends the run.
 enum Flow {
     Continue,
     Stop { code: u64 },
     Fatal { error: Error },
 }
 
-/// The state one link carries between its actions.
+/// The wire, as the pump owns it: the frame coder, and the transport that seals and opens its frames.
+pub struct Wire {
+    pub name: str,
+    pub transport: wa_noise.Transport,
+    pub encoder: wa_noise.FrameEncoder,
+    pub decoder: wa_noise.FrameDecoder,
+}
+
+/// The state the protocol carries between its actions.
 pub struct LinkState {
     pub name: str,
     pub session: Session,
-    pub transport: wa_noise.Transport,
-    pub outbound: wa_noise.FrameEncoder,
-    pub inbound: wa_noise.FrameDecoder,
 }
 
 /// The WebSocket URL for this device. Routing from the server goes in `ED`, as Baileys sets it on the
@@ -98,7 +110,12 @@ priv fn link_now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / NS_PER_MS
 }
 
-/// Logs why the link is ending, and asks the loop to end it with the connection-lost status.
+/// The wall clock in whole seconds since the Unix epoch. The times of the messages the session stores use it.
+priv fn link_wall_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000i64
+}
+
+/// Logs why the link is ending, and asks the protocol to end it with the connection-lost status.
 priv fn link_lost(name: str, what: str) -> Flow needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("whatsapp ${name}: ${what}")
     Flow.Stop { code: STATUS_CONNECTION_LOST }
@@ -110,8 +127,8 @@ priv fn link_ended(name: str, what: str, code: u64) -> LinkEnd needs { std.sys.S
     LinkEnd.Stopped { code: code, reached: false }
 }
 
-/// Ends a link that failed before its loop. A run that was cancelled ends as cancelled, and the failure is
-/// not logged, because the cancel is what caused it.
+/// Ends a link that failed before its halves started. A run that was cancelled ends as cancelled, and the
+/// failure is not logged, because the cancel is what caused it.
 priv fn link_failed(name: str, what: str, cancel: std.tasks.CancelToken) -> LinkEnd needs { std.sys.Stdio, std.tasks.Tasks } {
     if cancel.is_cancelled() {
         return LinkEnd.Cancelled
@@ -150,28 +167,19 @@ priv fn link_write(mut ws: http.WsConn, framed: [u8]) -> () needs { std.sys.Net,
 }
 
 /// Seals `node` with the transport and frames it for the socket.
-priv fn link_frame(mut st: LinkState, node: wa_binary.Node) -> Vec<u8> fails { LinkFault } {
+priv fn link_frame(mut w: Wire, node: wa_binary.Node) -> Vec<u8> fails { LinkFault } {
     let plain: Vec<u8> = try { wa_binary.encode(node)? } catch { _ => fail LinkFault { what: "a node does not encode" } }
-    let sealed: Vec<u8> = try { st.transport.seal(plain.view_of())? } catch { _ => fail LinkFault { what: "a frame does not seal" } }
-    try { st.outbound.encode(sealed.view_of())? } catch { _ => fail LinkFault { what: "a frame does not fit" } }
+    let sealed: Vec<u8> = try { w.transport.seal(plain.view_of())? } catch { _ => fail LinkFault { what: "a frame does not seal" } }
+    try { w.encoder.encode(sealed.view_of())? } catch { _ => fail LinkFault { what: "a frame does not fit" } }
 }
 
 /// Frames one node and writes it.
-priv fn link_transmit(mut ws: http.WsConn, mut st: LinkState, node: wa_binary.Node) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkFault } {
-    let framed: Vec<u8> = link_frame(mut st, node)?
+priv fn link_transmit(mut ws: http.WsConn, mut w: Wire, node: wa_binary.Node) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkFault } {
+    let framed: Vec<u8> = link_frame(mut w, node)?
     link_write(mut ws, framed.view_of())?
 }
 
-/// Sends one node. A failed write ends the link.
-priv fn link_send(mut ws: http.WsConn, mut st: LinkState, node: wa_binary.Node) -> Flow needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let sent: Result<(), LinkFault> = try link_transmit(mut ws, mut st, node)
-    match move sent {
-        Result.Ok(_) => Flow.Continue,
-        Result.Err(fault) => link_lost(st.name, fault.what.clone()),
-    }
-}
-
-/// What one event from the socket means for the loop.
+/// What one event from the socket means for the pump.
 priv fn link_event(move event: Option<http.WsEvent>) -> LinkRead {
     match move event {
         Option.None => LinkRead.Ended { what: "the socket closed" },
@@ -206,102 +214,10 @@ priv fn link_read(mut ws: http.WsConn, deadline: u64) -> LinkRead needs { std.sy
 /// Randomness `wa_inbound` asks for with each message.
 priv const INBOUND_RANDOM_BYTES: u64 = 512
 
-/// Runs one inbound message: `wa_inbound` decides, the outcome is stored in order, and then the link sends
-/// the replies and runs the media and history it asks for. A message that is not stored is not acknowledged.
-priv fn link_message(mut ws: http.WsConn, mut st: LinkState, node: wa_binary.Node) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let random: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(INBOUND_RANDOM_BYTES)
-    let fresh: wa_inbound.Fresh = match move random {
-        Result.Ok(bytes) => wa_inbound.Fresh { random: bytes },
-        Result.Err(_) => return link_lost(st.name, "no randomness"),
-    }
-    let me: wa_inbound.Me = wa_inbound.Me {
-        jid: st.session.creds.own_jid.clone(),
-        lid: st.session.creds.own_lid.clone(),
-        account_identity: st.session.creds.account_identity.clone(),
-    }
-    let outcome: Result<wa_inbound.Outcome, wa_inbound.InboundError> = inbound_receive(node, me, fresh)
-    match move outcome {
-        Result.Err(e) => {
-            std.sys.Stdio.eprintln("whatsapp ${st.name}: ${e.message}")
-            Flow.Continue
-        },
-        Result.Ok(o) => {
-            let applied: Result<Applied, ApplyError> = inbound_apply(move o)
-            match move applied {
-                Result.Err(e) => {
-                    std.sys.Stdio.eprintln("whatsapp ${st.name}: a message was not stored: ${e}")
-                    Flow.Continue
-                },
-                Result.Ok(done) => link_after_store(mut ws, mut st, move done),
-            }
-        },
-    }
-}
-
-/// After an outcome is stored: its replies go out in order, then its media and history run. Those
-/// downloads hold the loop, so the liveness clock restarts after them.
-priv fn link_after_store(mut ws: http.WsConn, mut st: LinkState, move done: Applied) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    if done.credentials is .Some(updated) {
-        st.session.creds = updated.clone()
-    }
-    for r in done.replies {
-        let flow: Flow = link_send(mut ws, mut st, r)
-        match move flow {
-            Flow.Continue => (),
-            other => return other,
-        }
-    }
-    let hosts: Vec<str> = st.session.media_hosts.clone()
-    for m in done.media {
-        let imported: Result<(), ImportError> = try media_import(m, hosts.view_of())
-        if imported is .Err(e) {
-            std.sys.Stdio.eprintln("whatsapp ${st.name}: media was not imported: ${e.what}")
-        }
-    }
-    let me: str = st.session.creds.own_jid.clone()
-    for h in done.history {
-        let imported: Result<u64, ImportError> = try history_import(h.clone(), me, hosts.view_of())
-        match move imported {
-            Result.Ok(count) => std.sys.Stdio.eprintln("whatsapp ${st.name}: history imported, ${count} events"),
-            Result.Err(e) => std.sys.Stdio.eprintln("whatsapp ${st.name}: history was not imported: ${e.what}"),
-        }
-    }
-    st.session.last_received_ms = link_now_ms()
-    Flow.Continue
-}
-
-/// The session asked for pre-keys. They are made from fresh randomness. Then the session stores them and
-/// starts the upload.
+/// The pre-keys the session asked for, made from fresh randomness.
 priv fn link_prekeys(first: u32, count: u64) -> Vec<wa_store.PreKey> needs { std.sys.Random } fails { LinkFault } {
     let raw: Vec<u8> = try { std.sys.Random.bytes(count * 32u64)? } catch { _ => fail LinkFault { what: "no randomness" } }
     try { prekeys_from(first, count, raw.view_of())? } catch { _ => fail LinkFault { what: "a pre-key does not build" } }
-}
-
-/// Makes the pre-keys the session asked for, then performs what the session does with them.
-priv fn link_make_prekeys(mut ws: http.WsConn, mut st: LinkState, first: u32, count: u64) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let made: Result<Vec<wa_store.PreKey>, LinkFault> = try link_prekeys(first, count)
-    match move made {
-        Result.Err(fault) => link_lost(st.name, fault.what.clone()),
-        Result.Ok(keys) => {
-            let acts: Vec<Action> = Session.begin_upload(mut st.session, first, keys)
-            link_run(mut ws, mut st, acts)
-        },
-    }
-}
-
-/// Stores what the session changed. An account mismatch ends the run. A storage failure ends this link, and
-/// the next one tries again. Any other failure means the session asked for something invalid, so it ends
-/// the run.
-priv fn link_save(name: str, commit: wa_store.Commit) -> Flow needs { wa_store.Store, std.sys.Stdio } {
-    let saved: Result<(), wa_store.StoreError> = try wa_store.Store.commit(commit)
-    match move saved {
-        Result.Ok(_) => Flow.Continue,
-        Result.Err(e) => match move e {
-            wa_store.StoreError.AccountMismatch => Flow.Fatal { error: Error.AccountMismatch },
-            wa_store.StoreError.Invalid { what } => Flow.Fatal { error: Error.Store { step: what } },
-            wa_store.StoreError.Storage { step } => link_lost(name, "the store failed at ${step}"),
-        },
-    }
 }
 
 /// Draws the pairing code on stdout, under a line that names the connector. The code's text is never
@@ -322,84 +238,6 @@ priv fn link_show_qr(name: str, text: str) -> () needs { std.sys.Stdio } {
 /// Writes `bytes` to stdout. A failed write is not an error here: the log still says what happened.
 priv fn link_print(bytes: Vec<u8>) -> () needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(bytes.view_of())? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("the pairing code could not be written to stdout") }
-}
-
-/// Performs one action.
-priv fn link_act(mut ws: http.WsConn, mut st: LinkState, move act: Action) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    match move act {
-        Action.Send(node) => link_send(mut ws, mut st, node),
-        Action.ShowQr(text) => {
-            link_show_qr(st.name, text)
-            Flow.Continue
-        },
-        Action.Save(commit) => link_save(st.name, commit),
-        Action.Message(node) => link_message(mut ws, mut st, node),
-        Action.MakePreKeys { first: first, count: count } => link_make_prekeys(mut ws, mut st, first, count),
-        Action.Stop(code) => Flow.Stop { code: code },
-        Action.Log(line) => {
-            std.sys.Stdio.eprintln("whatsapp ${st.name}: ${line}")
-            Flow.Continue
-        },
-    }
-}
-
-/// Performs `acts` in order. Stops at the first one that ends the link.
-priv fn link_run(mut ws: http.WsConn, mut st: LinkState, acts: Vec<Action>) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    for a in acts {
-        let flow: Flow = link_act(mut ws, mut st, a.clone())
-        match move flow {
-            Flow.Continue => (),
-            other => return other,
-        }
-    }
-    Flow.Continue
-}
-
-/// One sealed frame: open it, decode the node, and let the session decide what happens next.
-priv fn link_stanza(mut ws: http.WsConn, mut st: LinkState, sealed: Vec<u8>) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let opened: Result<Vec<u8>, wa_noise.NoiseError> = try st.transport.open(sealed.view_of())
-    let plain: Vec<u8> = match move opened {
-        Result.Ok(p) => p,
-        Result.Err(_) => return link_lost(st.name, "a frame does not open"),
-    }
-    let decoded: Result<wa_binary.Node, wa_binary.DecodeError> = try wa_binary.decode(plain.view_of())
-    let node: wa_binary.Node = match move decoded {
-        Result.Ok(n) => n,
-        Result.Err(_) => return link_lost(st.name, "a stanza does not decode"),
-    }
-    let rnd: Result<[u8; 64], LinkFault> = try link_random64()
-    let random: [u8; 64] = match move rnd {
-        Result.Ok(r) => r,
-        Result.Err(fault) => return link_lost(st.name, fault.what.clone()),
-    }
-    let acts: Vec<Action> = Session.on_stanza(mut st.session, node, link_now_ms(), random)
-    link_run(mut ws, mut st, acts)
-}
-
-/// Takes the frames out of one read, one at a time, and performs what each stanza asks for.
-priv fn link_bytes(mut ws: http.WsConn, mut st: LinkState, bytes: Vec<u8>) -> Flow needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let fed: Result<(), wa_noise.FrameError> = try st.inbound.feed(bytes.view_of())
-    if fed is .Err(_) {
-        return link_lost(st.name, "a frame does not decode")
-    }
-    loop {
-        let next: Result<Option<Vec<u8>>, wa_noise.FrameError> = try st.inbound.next_frame()
-        let frame: Option<Vec<u8>> = match move next {
-            Result.Ok(f) => f,
-            Result.Err(_) => return link_lost(st.name, "a frame does not decode"),
-        }
-        match move frame {
-            Option.None => break,
-            Option.Some(sealed) => {
-                let flow: Flow = link_stanza(mut ws, mut st, sealed)
-                match move flow {
-                    Flow.Continue => (),
-                    other => return other,
-                }
-            },
-        }
-    }
-    Flow.Continue
 }
 
 /// Reads until one whole frame has arrived, or the deadline passes.
@@ -452,47 +290,300 @@ priv fn link_handshake(mut ws: http.WsConn, mut out: wa_noise.FrameEncoder, mut 
     fin.transport
 }
 
-/// The loop: the session's timers and actions, then one read of the socket, until the link ends or the run
-/// is cancelled.
-priv fn link_loop(mut ws: http.WsConn, mut st: LinkState, cancel: std.tasks.CancelToken) -> LinkEnd needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    let reached: bool = false
+/// Frames one node and writes it. A failed write is logged, and the pump stops: the link is over.
+priv fn pump_send(mut ws: http.WsConn, mut w: Wire, node: wa_binary.Node) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let sent: Result<(), LinkFault> = try link_transmit(mut ws, mut w, node)
+    match move sent {
+        Result.Ok(_) => true,
+        Result.Err(fault) => {
+            std.sys.Stdio.eprintln("whatsapp ${w.name}: ${fault.what}")
+            false
+        },
+    }
+}
+
+/// Writes every node the protocol has queued, in order. Returns false when the link must end: a write failed,
+/// or the protocol closed its queue after it had sent everything.
+priv fn pump_drain(mut ws: http.WsConn, mut w: Wire, outbound: std.sync.Channel<wa_binary.Node>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     loop {
-        if cancel.is_cancelled() {
-            return LinkEnd.Cancelled
-        }
-        let due: Vec<Action> = Session.on_tick(mut st.session, link_now_ms())
-        let flow: Flow = link_run(mut ws, mut st, due)
-        let stop: Option<LinkEnd> = link_end_of(move flow, reached)
-        if stop is .Some(end) {
-            return link_end_or_cancel(end, cancel)
-        }
-        let read: LinkRead = link_read(mut ws, std.sys.Clock.now() + READ_SLICE_NS)
-        match move read {
-            LinkRead.Idle => (),
-            LinkRead.Cancelled => {
-                return LinkEnd.Cancelled
-            },
-            LinkRead.Ended { what } => {
-                if cancel.is_cancelled() {
-                    return LinkEnd.Cancelled
+        let next: Result<wa_binary.Node, std.sync.TryRecvError> = outbound.try_recv()
+        match move next {
+            Result.Ok(node) => {
+                if !pump_send(mut ws, mut w, node) {
+                    return false
                 }
-                std.sys.Stdio.eprintln("whatsapp ${st.name}: ${what}")
-                return LinkEnd.Stopped { code: STATUS_CONNECTION_LOST, reached: reached }
             },
-            LinkRead.Bytes(bytes) => {
-                reached = true
-                let got: Flow = link_bytes(mut ws, mut st, bytes)
-                let stop_after: Option<LinkEnd> = link_end_of(move got, reached)
-                if stop_after is .Some(end) {
-                    return link_end_or_cancel(end, cancel)
+            Result.Err(std.sync.TryRecvError.Empty) => return true,
+            Result.Err(std.sync.TryRecvError.Closed) => return false,
+        }
+    }
+}
+
+/// Opens one sealed frame and decodes the node it carries. `Err` names the step that failed, never a value.
+priv fn pump_open(mut w: Wire, sealed: Vec<u8>) -> Result<wa_binary.Node, str> {
+    let opened: Result<Vec<u8>, wa_noise.NoiseError> = try w.transport.open(sealed.view_of())
+    let plain: Vec<u8> = match move opened {
+        Result.Ok(p) => p,
+        Result.Err(_) => return Result.Err("a frame does not open"),
+    }
+    let decoded: Result<wa_binary.Node, wa_binary.DecodeError> = try wa_binary.decode(plain.view_of())
+    match move decoded {
+        Result.Ok(n) => Result.Ok(n),
+        Result.Err(_) => Result.Err("a stanza does not decode"),
+    }
+}
+
+/// Takes the frames out of one read, one at a time, and gives each node to the protocol. Returns false when the
+/// link must end: a frame is bad, or the protocol has stopped taking nodes.
+priv fn pump_bytes(mut w: Wire, bytes: Vec<u8>, inbound: std.sync.Channel<wa_binary.Node>) -> bool needs { std.sys.Stdio } {
+    let fed: Result<(), wa_noise.FrameError> = try w.decoder.feed(bytes.view_of())
+    if fed is .Err(_) {
+        std.sys.Stdio.eprintln("whatsapp ${w.name}: a frame does not decode")
+        return false
+    }
+    loop {
+        let next: Result<Option<Vec<u8>>, wa_noise.FrameError> = try w.decoder.next_frame()
+        let frame: Option<Vec<u8>> = match move next {
+            Result.Ok(f) => f,
+            Result.Err(_) => {
+                std.sys.Stdio.eprintln("whatsapp ${w.name}: a frame does not decode")
+                return false
+            },
+        }
+        match move frame {
+            Option.None => return true,
+            Option.Some(sealed) => {
+                let opened: Result<wa_binary.Node, str> = pump_open(mut w, sealed)
+                match move opened {
+                    Result.Ok(node) => {
+                        if !inbound.send(node).is_ok() {
+                            return false
+                        }
+                    },
+                    Result.Err(what) => {
+                        std.sys.Stdio.eprintln("whatsapp ${w.name}: ${what}")
+                        return false
+                    },
                 }
             },
         }
     }
 }
 
-/// The handshake, then the loop. The caller owns the socket and closes it.
-priv fn link_session(mut ws: http.WsConn, name: str, move creds: wa_store.Credentials, cancel: std.tasks.CancelToken) -> LinkEnd needs { connector.Sink, wa_store.Store, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+/// The pump's loop: queued nodes go out, then one read of the socket, until the socket ends, the run is cancelled,
+/// a write fails, or the protocol closes its queue. Then it closes both queues, so the protocol ends too. The
+/// caller owns the socket and closes it.
+priv fn pump(mut ws: http.WsConn, mut w: Wire, inbound: std.sync.Channel<wa_binary.Node>, outbound: std.sync.Channel<wa_binary.Node>, cancel: std.tasks.CancelToken) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        if !pump_drain(mut ws, mut w, outbound) {
+            break
+        }
+        if cancel.is_cancelled() {
+            break
+        }
+        let read: LinkRead = link_read(mut ws, std.sys.Clock.now() + READ_SLICE_NS)
+        match move read {
+            LinkRead.Idle => (),
+            LinkRead.Cancelled => break,
+            LinkRead.Ended { what } => {
+                if !cancel.is_cancelled() {
+                    std.sys.Stdio.eprintln("whatsapp ${w.name}: ${what}")
+                }
+                break
+            },
+            LinkRead.Bytes(bytes) => {
+                if !pump_bytes(mut w, bytes, inbound) {
+                    break
+                }
+            },
+        }
+    }
+    inbound.close()
+    outbound.close()
+}
+
+/// Queues one node for the pump. The queue is unbounded, so this never waits. A closed queue means the pump is
+/// gone, and the link is ending anyway.
+priv fn link_queue(outbound: std.sync.Channel<wa_binary.Node>, move node: wa_binary.Node) -> Flow {
+    let _ = outbound.send(node)
+    Flow.Continue
+}
+
+/// Stores what the session changed. An account mismatch ends the run. A storage failure ends this link, and
+/// the next one tries again. Any other failure means the session asked for something invalid, so it ends
+/// the run.
+priv fn link_save(name: str, commit: wa_store.Commit) -> Flow needs { wa_store.Store, std.sys.Stdio } {
+    let saved: Result<(), wa_store.StoreError> = try wa_store.Store.commit(commit)
+    match move saved {
+        Result.Ok(_) => Flow.Continue,
+        Result.Err(e) => match move e {
+            wa_store.StoreError.AccountMismatch => Flow.Fatal { error: Error.AccountMismatch },
+            wa_store.StoreError.Invalid { what } => Flow.Fatal { error: Error.Store { step: what } },
+            wa_store.StoreError.Storage { step } => link_lost(name, "the store failed at ${step}"),
+        },
+    }
+}
+
+/// After an inbound message is stored: its replies are queued in order, and the workers are woken when the
+/// message recorded media or history. The skipped items are logged, and the message is acknowledged anyway.
+priv fn link_after_store(mut st: LinkState, move done: Applied, outbound: std.sync.Channel<wa_binary.Node>, wake: std.sync.Channel<u8>) -> Flow needs { std.sys.Stdio } {
+    let Applied { replies, credentials, queued, skipped } = done
+    if credentials is .Some(updated) {
+        st.session.creds = updated.clone()
+    }
+    for s in move skipped {
+        std.sys.Stdio.eprintln("whatsapp ${st.name}: ${s}")
+    }
+    for r in move replies {
+        let _ = link_queue(outbound, move r)
+    }
+    if queued > 0u64 {
+        wake_workers(wake)
+    }
+    Flow.Continue
+}
+
+/// Runs one inbound message: `wa_inbound` decides, the outcome is stored in order, and then the replies are queued.
+/// A message that is not stored is not acknowledged.
+priv fn link_message(mut st: LinkState, node: wa_binary.Node, outbound: std.sync.Channel<wa_binary.Node>, wake: std.sync.Channel<u8>) -> Flow needs { connector.Sink, wa_store.Store, Inbound, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let random: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(INBOUND_RANDOM_BYTES)
+    let fresh: wa_inbound.Fresh = match move random {
+        Result.Ok(bytes) => wa_inbound.Fresh { random: bytes },
+        Result.Err(_) => return link_lost(st.name, "no randomness"),
+    }
+    let me: wa_inbound.Me = wa_inbound.Me {
+        jid: st.session.creds.own_jid.clone(),
+        lid: st.session.creds.own_lid.clone(),
+        account_identity: st.session.creds.account_identity.clone(),
+    }
+    let outcome: Result<wa_inbound.Outcome, wa_inbound.InboundError> = try Inbound.receive(node, me, fresh)
+    match move outcome {
+        Result.Err(e) => {
+            std.sys.Stdio.eprintln("whatsapp ${st.name}: ${e.message}")
+            Flow.Continue
+        },
+        Result.Ok(o) => {
+            let applied: Result<Applied, ApplyError> = inbound_apply(move o, link_wall_s())
+            match move applied {
+                Result.Err(e) => {
+                    std.sys.Stdio.eprintln("whatsapp ${st.name}: a message was not stored: ${e}")
+                    Flow.Continue
+                },
+                Result.Ok(done) => link_after_store(mut st, move done, outbound, wake),
+            }
+        },
+    }
+}
+
+/// One node from the pump. The session decides what it means, the media hosts it reports are published for the
+/// workers, and the actions run in order.
+priv fn link_node(mut st: LinkState, move node: wa_binary.Node, outbound: std.sync.Channel<wa_binary.Node>, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> Flow needs { connector.Sink, wa_store.Store, Inbound, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let rnd: Result<[u8; 64], LinkFault> = try link_random64()
+    let random: [u8; 64] = match move rnd {
+        Result.Ok(r) => r,
+        Result.Err(fault) => return link_lost(st.name, fault.what.clone()),
+    }
+    let acts: Vec<Action> = Session.on_stanza(mut st.session, move node, link_now_ms(), random)
+    media_cell_publish(cell, st.session.media_hosts, st.session.media_expires_ms)
+    link_run(mut st, acts, outbound, wake, cell)
+}
+
+/// The session asked for pre-keys. They are made from fresh randomness. Then the session stores them and
+/// starts the upload.
+priv fn link_make_prekeys(mut st: LinkState, first: u32, count: u64, outbound: std.sync.Channel<wa_binary.Node>, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> Flow needs { connector.Sink, wa_store.Store, Inbound, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let made: Result<Vec<wa_store.PreKey>, LinkFault> = try link_prekeys(first, count)
+    match move made {
+        Result.Err(fault) => link_lost(st.name, fault.what.clone()),
+        Result.Ok(keys) => {
+            let acts: Vec<Action> = Session.begin_upload(mut st.session, first, keys)
+            link_run(mut st, acts, outbound, wake, cell)
+        },
+    }
+}
+
+/// Performs one action.
+priv fn link_act(mut st: LinkState, move act: Action, outbound: std.sync.Channel<wa_binary.Node>, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> Flow needs { connector.Sink, wa_store.Store, Inbound, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    match move act {
+        Action.Send(node) => link_queue(outbound, move node),
+        Action.ShowQr(text) => {
+            link_show_qr(st.name, text)
+            Flow.Continue
+        },
+        Action.Save(commit) => link_save(st.name, commit),
+        Action.Message(node) => link_message(mut st, node, outbound, wake),
+        Action.MakePreKeys { first: first, count: count } => link_make_prekeys(mut st, first, count, outbound, wake, cell),
+        Action.Stop(code) => Flow.Stop { code: code },
+        Action.Log(line) => {
+            std.sys.Stdio.eprintln("whatsapp ${st.name}: ${line}")
+            Flow.Continue
+        },
+    }
+}
+
+/// Performs `acts` in order. Stops at the first one that ends the link.
+priv fn link_run(mut st: LinkState, acts: Vec<Action>, outbound: std.sync.Channel<wa_binary.Node>, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> Flow needs { connector.Sink, wa_store.Store, Inbound, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    for a in acts {
+        let flow: Flow = link_act(mut st, a.clone(), outbound, wake, cell)
+        match move flow {
+            Flow.Continue => (),
+            other => return other,
+        }
+    }
+    Flow.Continue
+}
+
+/// The protocol's loop: the session's timers and actions, then one wait for the next node from the pump, until
+/// the link ends or the run is cancelled. The wait is a slice, so the timers run at least that often.
+priv fn protocol_loop(mut st: LinkState, inbound: std.sync.Channel<wa_binary.Node>, outbound: std.sync.Channel<wa_binary.Node>, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>, cancel: std.tasks.CancelToken) -> LinkEnd needs { connector.Sink, wa_store.Store, Inbound, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let reached: bool = false
+    loop {
+        if cancel.is_cancelled() {
+            return LinkEnd.Cancelled
+        }
+        let refresh: bool = media_cell_take_refresh(cell)
+        let due: Vec<Action> = Session.on_tick(mut st.session, link_now_ms(), refresh)
+        let flow: Flow = link_run(mut st, due, outbound, wake, cell)
+        let stop: Option<LinkEnd> = link_end_of(move flow, reached)
+        if stop is .Some(end) {
+            return link_end_or_cancel(end, cancel)
+        }
+        let received: Result<wa_binary.Node, std.sync.RecvTimeoutError> = inbound.recv_timeout(READ_SLICE_NS)
+        match move received {
+            Result.Ok(node) => {
+                reached = true
+                let got: Flow = link_node(mut st, move node, outbound, wake, cell)
+                let stop_after: Option<LinkEnd> = link_end_of(move got, reached)
+                if stop_after is .Some(end) {
+                    return link_end_or_cancel(end, cancel)
+                }
+            },
+            Result.Err(e) => {
+                // A timeout is the timer's turn. A closed queue means the pump is gone: its log line says why.
+                if e == std.sync.RecvTimeoutError.Closed {
+                    return link_end_or_cancel(LinkEnd.Stopped { code: STATUS_CONNECTION_LOST, reached: reached }, cancel)
+                }
+            },
+        }
+    }
+}
+
+/// The protocol half of one link. It owns the session. When it ends it closes both queues, so the pump ends too.
+/// It gives its share of the media cell back when it returns.
+priv fn protocol_task(name: str, move creds: wa_store.Credentials, inbound: std.sync.Channel<wa_binary.Node>, outbound: std.sync.Channel<wa_binary.Node>, wake: std.sync.Channel<u8>, move cell: std.sync.Shared<std.sync.Mutex<MediaView>>, cancel: std.tasks.CancelToken) -> LinkEnd needs { connector.Sink, wa_store.Store, Inbound, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move cell)
+    let st: LinkState = LinkState {
+        name: name.clone(),
+        session: Session.start(creds, link_now_ms()),
+    }
+    let end: LinkEnd = protocol_loop(mut st, inbound, outbound, wake, cell, cancel)
+    outbound.close()
+    inbound.close()
+    end
+}
+
+/// The handshake, then the two halves: the protocol in a task, and the pump in this frame, which owns the socket.
+/// The caller owns the socket and closes it.
+priv fn link_session(mut ws: http.WsConn, name: str, move creds: wa_store.Credentials, cancel: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> LinkEnd needs { connector.Sink, wa_store.Store, Inbound, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let intro_res: Result<Vec<u8>, LinkFault> = try link_intro(creds.routing_info.view_of())
     let intro: Vec<u8> = match move intro_res {
         Result.Ok(v) => v,
@@ -505,26 +596,30 @@ priv fn link_session(mut ws: http.WsConn, name: str, move creds: wa_store.Creden
         Result.Ok(t) => t,
         Result.Err(fault) => return link_failed(name, fault.what.clone(), cancel),
     }
-    let st: LinkState = LinkState {
-        name: name.clone(),
-        session: Session.start(creds, link_now_ms()),
-        transport: transport,
-        outbound: out,
-        inbound: dec,
+    let inbound: std.sync.Channel<wa_binary.Node> = std.sync.Channel.new<wa_binary.Node>(LINK_INBOUND_CAP)
+    let outbound: std.sync.Channel<wa_binary.Node> = std.sync.Channel.unbounded<wa_binary.Node>()
+    let wire: Wire = Wire { name: name.clone(), transport: transport, encoder: out, decoder: dec }
+    let end: LinkEnd = LinkEnd.Cancelled
+    scope {
+        let job: std.tasks.Task<LinkEnd, std.tasks.NoError> = fork { protocol_task(name.clone(), creds.clone(), inbound, outbound, wake, std.sync.Shared.share(cell), cancel) }
+        pump(mut ws, mut wire, inbound, outbound, cancel)
+        end = std.tasks.Task.join_ok(move job)
     }
-    link_loop(mut ws, mut st, cancel)
+    std.sync.Channel.release<wa_binary.Node>(move inbound)
+    std.sync.Channel.release<wa_binary.Node>(move outbound)
+    end
 }
 
 /// One dial of the server, from the socket to the end of the link. The socket is closed before this returns,
-/// whatever ended the link.
-pub fn link_once(name: str, move creds: wa_store.Credentials, cancel: std.tasks.CancelToken) -> LinkEnd needs { connector.Sink, wa_store.Store, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+/// whatever ended the link. `wake` and `cell` belong to the run; the link only borrows them.
+pub fn link_once(name: str, move creds: wa_store.Credentials, cancel: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> LinkEnd needs { connector.Sink, wa_store.Store, Inbound, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     let url: str = link_url(creds.routing_info.view_of())
     let dialed: Result<http.WsConn, http.WsConnError> = try http.WsConn.connect(url, [("Origin", WS_ORIGIN)], Option.None, http.WsDialConfig { connect_timeout_ms: CONNECT_TIMEOUT_MS })
     let ws: http.WsConn = match move dialed {
         Result.Ok(c) => c,
         Result.Err(e) => return link_failed(name, "the dial failed: ${e}", cancel),
     }
-    let end: LinkEnd = link_session(mut ws, name.clone(), move creds, cancel)
+    let end: LinkEnd = link_session(mut ws, name.clone(), move creds, cancel, wake, cell)
     http.WsConn.close(move ws, http.WsClose.normal(), CLOSE_TIMEOUT_MS)
     end
 }

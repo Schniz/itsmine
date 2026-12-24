@@ -1,0 +1,371 @@
+/// Deferred work: what a media download and a history bundle need to run later, and how each fails.
+///
+/// The socket records a job in the same commit as the state it came with, and a worker runs the job after
+/// the socket has moved on. This file holds what the two sides agree on: the payload codecs, the keys, the
+/// retry policy and the failure classes. It does no I/O and never touches the store.
+namespace whatsapp;
+
+/// How long a claimed media job may run before another claim may take it, in ms. A download is bounded by
+/// its own timeouts and attempts, so this is the outer bound.
+pub const MEDIA_LEASE_MS: i64 = 600000
+/// How long a claimed history bundle may go between two batch commits, in ms.
+pub const HISTORY_LEASE_MS: i64 = 120000
+/// Failed attempts before a job is given up for good.
+pub const JOB_MAX_ATTEMPTS: u64 = 8
+/// The wait before the first retry, in ms. Each later retry waits twice as long, up to the cap.
+pub const JOB_BACKOFF_BASE_MS: i64 = 30000
+pub const JOB_BACKOFF_CAP_MS: i64 = 3600000
+/// The longest a worker sleeps when no job is due, in ns. A recorded job ends the sleep early.
+pub const IDLE_WAIT_NS: u64 = 2000000000
+
+/// A payload that does not decode. `what` names the field, never its value.
+@derive(Eq, Show)
+pub enum CodecError {
+    Malformed { what: str },
+}
+
+/// How a failed step is treated. `error` names the step, never a value.
+pub enum JobFault {
+    /// Another attempt may succeed.
+    Transient { error: str },
+    /// No attempt will succeed.
+    Permanent { error: str },
+}
+
+/// What a history job holds: the bundle inline, or the media to download it from.
+pub enum HistoryPayload {
+    Inline { bytes: Vec<u8> },
+    Remote { request: wa_events.MediaRequest },
+}
+
+/// The first byte of every payload, so a job of one kind never decodes as another.
+priv const TAG_MEDIA: u8 = 1
+priv const TAG_HISTORY_INLINE: u8 = 2
+priv const TAG_HISTORY_REMOTE: u8 = 3
+
+/// The position of `kind` in `wa_events.MediaKind`, as one byte.
+priv fn kind_code(kind: wa_events.MediaKind) -> u8 {
+    match kind {
+        wa_events.MediaKind.Image => 0u8,
+        wa_events.MediaKind.Video => 1u8,
+        wa_events.MediaKind.Audio => 2u8,
+        wa_events.MediaKind.Document => 3u8,
+        wa_events.MediaKind.Sticker => 4u8,
+        wa_events.MediaKind.History => 5u8,
+    }
+}
+
+/// The kind a code names. Any other code is malformed.
+priv fn kind_of(code: u8) -> wa_events.MediaKind fails { CodecError } {
+    match code {
+        0u8 => wa_events.MediaKind.Image,
+        1u8 => wa_events.MediaKind.Video,
+        2u8 => wa_events.MediaKind.Audio,
+        3u8 => wa_events.MediaKind.Document,
+        4u8 => wa_events.MediaKind.Sticker,
+        5u8 => wa_events.MediaKind.History,
+        _ => fail CodecError.Malformed { what: "media kind" },
+    }
+}
+
+/// Appends `n` as four big-endian bytes. Callers never pass more than `MAX_PAYLOAD_BYTES`, which fits.
+priv fn put_len(mut out: Vec<u8>, n: u64) -> () {
+    out.push(((n >> 24u64) & 255u64).to_u8())
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push((n & 255u64).to_u8())
+}
+
+/// Appends a field: its length, then its bytes.
+priv fn put_bytes(mut out: Vec<u8>, data: [u8]) -> () {
+    put_len(mut out, data.len())
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+}
+
+/// Appends a text field, as its UTF-8 bytes.
+priv fn put_str(mut out: Vec<u8>, text: str) -> () {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    put_bytes(mut out, bytes.view_of())
+}
+
+/// Appends an integer as eight big-endian bytes.
+priv fn put_u64(mut out: Vec<u8>, v: u64) -> () {
+    for i in 0u64..8u64 {
+        out.push(((v >> ((7u64 - i) * 8u64)) & 255u64).to_u8())
+    }
+}
+
+/// Appends every field of a media request, in a fixed order.
+priv fn put_media(mut out: Vec<u8>, m: wa_events.MediaRequest) -> () {
+    put_str(mut out, m.chat_id)
+    put_str(mut out, m.message_id)
+    out.push(kind_code(m.kind))
+    put_str(mut out, m.mime)
+    put_str(mut out, m.file_name)
+    put_str(mut out, m.url)
+    put_str(mut out, m.direct_path)
+    put_bytes(mut out, m.media_key.view_of())
+    put_bytes(mut out, m.file_enc_sha256.view_of())
+    put_bytes(mut out, m.file_sha256.view_of())
+    put_u64(mut out, m.file_length)
+}
+
+/// A payload being read. `at` is the next byte. Every read checks the bytes it needs first.
+priv struct Reader {
+    data: Vec<u8>,
+    at: u64,
+}
+
+/// The next byte.
+priv fn read_u8(mut r: Reader) -> u8 fails { CodecError } {
+    if r.at >= r.data.len() {
+        fail CodecError.Malformed { what: "short payload" }
+    }
+    let v: u8 = r.data[r.at]
+    r.at = r.at + 1u64
+    v
+}
+
+/// The next four bytes as a length. Fails when the input ends first.
+priv fn read_len(mut r: Reader) -> u64 fails { CodecError } {
+    let n: u64 = 0u64
+    for _ in 0u64..4u64 {
+        n = (n << 8u64) | read_u8(mut r)?.to_u64()
+    }
+    n
+}
+
+/// The next field's bytes. A length larger than the rest of the payload is malformed, so no allocation
+/// follows a bad length.
+priv fn read_bytes(mut r: Reader) -> Vec<u8> fails { CodecError } {
+    let n: u64 = read_len(mut r)?
+    if n > r.data.len() - r.at {
+        fail CodecError.Malformed { what: "field length" }
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..n {
+        out.push(r.data[r.at + i])
+    }
+    r.at = r.at + n
+    out
+}
+
+/// The next text field. Text that is not UTF-8 is malformed.
+priv fn read_str(mut r: Reader) -> str fails { CodecError } {
+    let bytes: Vec<u8> = read_bytes(mut r)?
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => fail CodecError.Malformed { what: "text field" } }
+}
+
+/// The next integer.
+priv fn read_u64(mut r: Reader) -> u64 fails { CodecError } {
+    let v: u64 = 0u64
+    for _ in 0u64..8u64 {
+        v = (v << 8u64) | read_u8(mut r)?.to_u64()
+    }
+    v
+}
+
+/// Reads every field of a media request, in the order `put_media` wrote them.
+priv fn read_media(mut r: Reader) -> wa_events.MediaRequest fails { CodecError } {
+    let chat_id: str = read_str(mut r)?
+    let message_id: str = read_str(mut r)?
+    let kind: wa_events.MediaKind = kind_of(read_u8(mut r)?)?
+    let mime: str = read_str(mut r)?
+    let file_name: str = read_str(mut r)?
+    let url: str = read_str(mut r)?
+    let direct_path: str = read_str(mut r)?
+    let media_key: Vec<u8> = read_bytes(mut r)?
+    let file_enc_sha256: Vec<u8> = read_bytes(mut r)?
+    let file_sha256: Vec<u8> = read_bytes(mut r)?
+    let file_length: u64 = read_u64(mut r)?
+    wa_events.MediaRequest {
+        chat_id: chat_id,
+        message_id: message_id,
+        kind: kind,
+        mime: mime,
+        file_name: file_name,
+        url: url,
+        direct_path: direct_path,
+        media_key: media_key,
+        file_enc_sha256: file_enc_sha256,
+        file_sha256: file_sha256,
+        file_length: file_length,
+    }
+}
+
+/// Fails when bytes are left over. A payload is exactly what its codec wrote.
+priv fn read_done(r: Reader) -> () fails { CodecError } {
+    if r.at != r.data.len() {
+        fail CodecError.Malformed { what: "trailing bytes" }
+    }
+}
+
+/// The payload of a media job.
+pub fn media_payload(m: wa_events.MediaRequest) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(TAG_MEDIA)
+    put_media(mut out, m)
+    out
+}
+
+/// The media request a media payload holds. Fails on any other tag or a malformed field.
+pub fn media_from_payload(data: [u8]) -> wa_events.MediaRequest fails { CodecError } {
+    let r: Reader = Reader { data: copy_bytes(data), at: 0u64 }
+    if read_u8(mut r)? != TAG_MEDIA {
+        fail CodecError.Malformed { what: "media tag" }
+    }
+    let m: wa_events.MediaRequest = read_media(mut r)?
+    read_done(r)?
+    m
+}
+
+/// The payload of a history job: the bundle inline, or the media request for it.
+pub fn history_payload(h: HistoryPayload) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match h {
+        HistoryPayload.Inline { bytes } => {
+            out.push(TAG_HISTORY_INLINE)
+            put_bytes(mut out, bytes.view_of())
+        },
+        HistoryPayload.Remote { request } => {
+            out.push(TAG_HISTORY_REMOTE)
+            put_media(mut out, request)
+        },
+    }
+    out
+}
+
+/// The history job a history payload holds. Fails on an unknown tag or a malformed field.
+pub fn history_from_payload(data: [u8]) -> HistoryPayload fails { CodecError } {
+    let r: Reader = Reader { data: copy_bytes(data), at: 0u64 }
+    let tag: u8 = read_u8(mut r)?
+    if tag == TAG_HISTORY_INLINE {
+        let bytes: Vec<u8> = read_bytes(mut r)?
+        read_done(r)?
+        return HistoryPayload.Inline { bytes: bytes }
+    }
+    if tag == TAG_HISTORY_REMOTE {
+        let request: wa_events.MediaRequest = read_media(mut r)?
+        read_done(r)?
+        return HistoryPayload.Remote { request: request }
+    }
+    fail CodecError.Malformed { what: "history tag" }
+}
+
+/// The key of a media job: its chat and its message, with the chat's length in front, so no two pairs make
+/// the same key.
+pub fn media_key(chat_id: str, message_id: str) -> str {
+    "media:${chat_id.len()}:${chat_id}:${message_id}"
+}
+
+/// The key of a history job: a digest of the bundle, so the same bundle announced twice makes one job.
+pub fn history_key(digest_source: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(digest_source)
+    "history:${std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)}"
+}
+
+/// The job for one media request. `sort_s` orders the job within its lane, newest first.
+pub fn media_job(m: wa_events.MediaRequest, lane: wa_store.Lane, sort_s: i64) -> wa_store.JobSpec {
+    let key: str = media_key(m.chat_id, m.message_id)
+    wa_store.JobSpec {
+        kind: wa_store.JobKind.Media,
+        lane: lane,
+        key: key,
+        sort_s: sort_s,
+        payload: media_payload(m),
+    }
+}
+
+/// The job for one history notification, or the reason it cannot be queued: it has no payload, or its inline
+/// bundle is larger than the store takes. The reason names the rule, never a value.
+pub fn history_job(move h: wa_events.HistoryNotification) -> Result<wa_store.JobSpec, str> {
+    let wa_events.HistoryNotification { inline_payload, media, .. } = move h
+    if inline_payload.len() > 0 {
+        if inline_payload.len() > wa_store.MAX_PAYLOAD_BYTES {
+            return Result.Err("the inline history bundle is too large to queue")
+        }
+        let key: str = history_key(inline_payload.view_of())
+        let payload: Vec<u8> = history_payload(HistoryPayload.Inline { bytes: inline_payload })
+        return Result.Ok(wa_store.JobSpec { kind: wa_store.JobKind.History, lane: wa_store.Lane.Backfill, key: key, sort_s: 0i64, payload: payload })
+    }
+    match move media {
+        Option.Some(m) => {
+            let key: str = history_key(m.file_enc_sha256.view_of())
+            let payload: Vec<u8> = history_payload(HistoryPayload.Remote { request: m })
+            Result.Ok(wa_store.JobSpec { kind: wa_store.JobKind.History, lane: wa_store.Lane.Backfill, key: key, sort_s: 0i64, payload: payload })
+        },
+        Option.None => Result.Err("the history notification has no payload"),
+    }
+}
+
+/// The send time of the message `chat_id`/`message_id` in `events`, in Unix seconds. `fallback` when the
+/// message is not there.
+pub fn sort_of(events: [connector.Event], chat_id: str, message_id: str, fallback: i64) -> i64 {
+    for e in events {
+        match e {
+            connector.Event.Message(m) => {
+                if m.chat_id == chat_id && m.id == message_id {
+                    return m.timestamp_s
+                }
+            },
+            _ => (),
+        }
+    }
+    fallback
+}
+
+/// Whether an HTTP status is worth another attempt later: a timeout, too early, too many requests, or a
+/// server error.
+priv fn status_transient(status: u16) -> bool {
+    status == 408u16 || status == 425u16 || status == 429u16 || status >= 500u16
+}
+
+/// The class of a media download or decrypt failure.
+pub fn media_fault(e: wa_media.MediaError) -> JobFault {
+    match e {
+        wa_media.MediaError.Unavailable => JobFault.Transient { error: "the download failed on the network" },
+        wa_media.MediaError.EncHashMismatch => JobFault.Transient { error: "the download does not match its hash" },
+        wa_media.MediaError.Http { status } => {
+            if status_transient(status) {
+                JobFault.Transient { error: "the server answered ${status}" }
+            } else {
+                JobFault.Permanent { error: "the server answered ${status}" }
+            }
+        },
+        wa_media.MediaError.Expired { status } => JobFault.Permanent { error: "the link expired (${status})" },
+        wa_media.MediaError.Malformed => JobFault.Permanent { error: "the media request is malformed" },
+        wa_media.MediaError.UntrustedHost => JobFault.Permanent { error: "the media host is not trusted" },
+        wa_media.MediaError.TooLarge { max } => JobFault.Permanent { error: "the file is larger than ${max} bytes" },
+        wa_media.MediaError.MacMismatch => JobFault.Permanent { error: "the media MAC does not match" },
+        wa_media.MediaError.BadPadding => JobFault.Permanent { error: "the media padding is not valid" },
+        wa_media.MediaError.PlainHashMismatch => JobFault.Permanent { error: "the decrypted file does not match its hash" },
+    }
+}
+
+/// The wait after failure number `failed`: the base, doubled for each failure after the first, up to the cap.
+pub fn job_backoff_ms(failed: u64) -> i64 {
+    let wait: i64 = JOB_BACKOFF_BASE_MS
+    let i: u64 = 1u64
+    while i < failed && wait < JOB_BACKOFF_CAP_MS {
+        wait = wait * 2i64
+        i += 1u64
+    }
+    if wait > JOB_BACKOFF_CAP_MS { JOB_BACKOFF_CAP_MS } else { wait }
+}
+
+/// How a worker ends a claim whose step failed. A transient failure waits and is claimed again, until the
+/// attempts are used up. `attempts` is the count the job held before this failure.
+pub fn settle_for(attempts: u64, move fault: JobFault, now_ms: i64) -> wa_store.Settle {
+    match move fault {
+        JobFault.Permanent { error } => wa_store.Settle.Failed { error: error },
+        JobFault.Transient { error } => {
+            if attempts + 1u64 >= JOB_MAX_ATTEMPTS {
+                wa_store.Settle.Failed { error: error }
+            } else {
+                wa_store.Settle.Retry { next_ms: now_ms + job_backoff_ms(attempts + 1u64), error: error }
+            }
+        },
+    }
+}

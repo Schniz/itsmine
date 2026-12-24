@@ -14,6 +14,35 @@ priv struct MemState {
     pn_by_lid: Map<str, str>,
     app_state_keys: Map<Vec<u8>, Vec<u8>>,
     history: Set<str>,
+    /// The jobs, in the order they were recorded. Every job keeps its key until the store is reset.
+    jobs: Vec<JobRec>,
+    next_job_id: u64,
+}
+
+/// Where a job is in its life. The SQLite file stores the same states as 0 to 3.
+@derive(Eq, Copy)
+priv enum JobState {
+    Pending,
+    Claimed,
+    Done,
+    Failed,
+}
+
+/// One job, with one field per column of the SQLite `jobs` table.
+priv struct JobRec {
+    id: u64,
+    key: str,
+    kind: JobKind,
+    lane: Lane,
+    sort_s: i64,
+    state: JobState,
+    claim: u64,
+    attempts: u64,
+    next_ms: i64,
+    lease_until_ms: i64,
+    cursor: u64,
+    error: str,
+    payload: Vec<u8>,
 }
 
 priv fn empty_state() -> MemState {
@@ -28,6 +57,160 @@ priv fn empty_state() -> MemState {
         pn_by_lid: Map.new<str, str>(),
         app_state_keys: Map.new<Vec<u8>, Vec<u8>>(),
         history: Set.new<str>(),
+        jobs: [],
+        next_job_id: 1u64,
+    }
+}
+
+/// The position of the job with `id`, or `.None`.
+priv fn index_of_id(st: MemState, id: u64) -> Option<u64> {
+    for i in 0u64..st.jobs.len() {
+        if st.jobs[i].id == id {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// The position of the job with `key`, or `.None`.
+priv fn index_of_key(st: MemState, key: str) -> Option<u64> {
+    for i in 0u64..st.jobs.len() {
+        if st.jobs[i].key == key {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// How many jobs of `kind` in `lane` are held.
+priv fn held_count(st: MemState, kind: JobKind, lane: Lane) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..st.jobs.len() {
+        if st.jobs[i].state == JobState.Claimed && st.jobs[i].kind == kind && st.jobs[i].lane == lane {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// The newest due pending job of `kind` in `lane`: the largest `sort_s`, then the largest id. `.None` when
+/// none is due.
+priv fn newest_due(st: MemState, kind: JobKind, lane: Lane, now: i64) -> Option<u64> {
+    let best: Option<u64> = Option.None
+    for i in 0u64..st.jobs.len() {
+        if st.jobs[i].state == JobState.Pending && st.jobs[i].kind == kind && st.jobs[i].lane == lane && st.jobs[i].next_ms <= now {
+            best = match best {
+                Option.None => Option.Some(i),
+                Option.Some(b) => if st.jobs[i].sort_s > st.jobs[b].sort_s || (st.jobs[i].sort_s == st.jobs[b].sort_s && st.jobs[i].id > st.jobs[b].id) { Option.Some(i) } else { Option.Some(b) },
+            }
+        }
+    }
+    best
+}
+
+/// The oldest due pending job of `kind`: the smallest id. `.None` when none is due.
+priv fn oldest_due(st: MemState, kind: JobKind, now: i64) -> Option<u64> {
+    for i in 0u64..st.jobs.len() {
+        if st.jobs[i].state == JobState.Pending && st.jobs[i].kind == kind && st.jobs[i].next_ms <= now {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// Makes every expired lease due again, then holds the next job `request` allows. Media takes a live job
+/// first, and a backfill job only while fewer than `backfill_limit` are held. A lease that ran out is a
+/// failed attempt, so it counts toward `attempts`.
+priv fn claim_mem(mut st: MemState, request: ClaimRequest) -> Option<Job> {
+    let now: i64 = request.now_ms
+    for i in 0u64..st.jobs.len() {
+        if st.jobs[i].state == JobState.Claimed && st.jobs[i].lease_until_ms <= now {
+            st.jobs[i].state = JobState.Pending
+            st.jobs[i].attempts = st.jobs[i].attempts + 1u64
+            st.jobs[i].next_ms = now
+        }
+    }
+    let pick: Option<u64> = match request.kind {
+        JobKind.Media => {
+            let live: Option<u64> = newest_due(st, JobKind.Media, Lane.Live, now)
+            if live is .Some(_) {
+                live
+            } else if held_count(st, JobKind.Media, Lane.Backfill) < request.backfill_limit {
+                newest_due(st, JobKind.Media, Lane.Backfill, now)
+            } else {
+                Option.None
+            }
+        },
+        JobKind.History => oldest_due(st, JobKind.History, now),
+    }
+    match pick {
+        Option.None => Option.None,
+        Option.Some(i) => {
+            st.jobs[i].state = JobState.Claimed
+            st.jobs[i].claim = st.jobs[i].claim + 1u64
+            st.jobs[i].lease_until_ms = now + request.lease_ms
+            Option.Some(job_of_rec(st.jobs[i].clone()))
+        },
+    }
+}
+
+/// The `Job` a held record becomes.
+priv fn job_of_rec(move rec: JobRec) -> Job {
+    Job {
+        id: rec.id,
+        key: rec.key,
+        kind: rec.kind,
+        lane: rec.lane,
+        sort_s: rec.sort_s,
+        claim: rec.claim,
+        attempts: rec.attempts,
+        cursor: rec.cursor,
+        payload: rec.payload,
+    }
+}
+
+/// Ends the claim `claim` of job `id`. A failed attempt counts toward `attempts`. Returns false, and changes
+/// nothing, when that claim no longer holds the job.
+priv fn settle_mem(mut st: MemState, id: u64, claim: u64, move outcome: Settle) -> bool {
+    match index_of_id(st, id) {
+        Option.None => false,
+        Option.Some(i) => {
+            if st.jobs[i].state != JobState.Claimed || st.jobs[i].claim != claim {
+                return false
+            }
+            st.jobs[i].lease_until_ms = 0i64
+            match move outcome {
+                Settle.Done => {
+                    st.jobs[i].state = JobState.Done
+                    st.jobs[i].payload = []
+                    st.jobs[i].error = ""
+                },
+                Settle.Retry { next_ms, error } => {
+                    st.jobs[i].state = JobState.Pending
+                    st.jobs[i].attempts = st.jobs[i].attempts + 1u64
+                    st.jobs[i].next_ms = next_ms
+                    st.jobs[i].error = error
+                },
+                Settle.Failed { error } => {
+                    st.jobs[i].state = JobState.Failed
+                    st.jobs[i].attempts = st.jobs[i].attempts + 1u64
+                    st.jobs[i].payload = []
+                    st.jobs[i].error = error
+                },
+            }
+            true
+        },
+    }
+}
+
+/// Makes every held job due again, without counting a failure.
+priv fn requeue_mem(mut st: MemState) -> () {
+    for i in 0u64..st.jobs.len() {
+        if st.jobs[i].state == JobState.Claimed {
+            st.jobs[i].state = JobState.Pending
+            st.jobs[i].next_ms = 0i64
+            st.jobs[i].lease_until_ms = 0i64
+        }
     }
 }
 
@@ -108,6 +291,20 @@ priv fn found_in(st: MemState, request: Lookup) -> Found {
 /// Applies `changes` to `st`. The only step that can fail is the pin check, and it runs before any
 /// field changes, so a refused commit leaves `st` as it was.
 priv fn apply_commit(mut st: MemState, changes: Commit) -> () fails { StoreError } {
+    // The progress check runs before any field changes, so a refused commit leaves `st` as it was.
+    match changes.progress {
+        Option.Some(p) => {
+            match index_of_id(st, p.id) {
+                Option.None => fail StoreError.Invalid { what: "job is not claimed" },
+                Option.Some(i) => {
+                    if st.jobs[i].state != JobState.Claimed || st.jobs[i].claim != p.claim {
+                        fail StoreError.Invalid { what: "job is not claimed" }
+                    }
+                },
+            }
+        },
+        Option.None => (),
+    }
     match changes.credentials {
         Option.Some(c) => {
             st.pinned = pin_after(st.pinned.clone(), c.own_jid)?
@@ -161,6 +358,43 @@ priv fn apply_commit(mut st: MemState, changes: Commit) -> () fails { StoreError
     for marker in changes.history_markers {
         let _ = st.history.insert(marker.clone())
     }
+    for j in changes.jobs {
+        match index_of_key(st, j.key) {
+            Option.None => {
+                let id: u64 = st.next_job_id
+                st.jobs.push(JobRec {
+                    id: id,
+                    key: j.key.clone(),
+                    kind: j.kind,
+                    lane: j.lane,
+                    sort_s: j.sort_s,
+                    state: JobState.Pending,
+                    claim: 0u64,
+                    attempts: 0u64,
+                    next_ms: 0i64,
+                    lease_until_ms: 0i64,
+                    cursor: 0u64,
+                    error: "",
+                    payload: j.payload.clone(),
+                })
+                st.next_job_id = id + 1u64
+            },
+            Option.Some(_) => (),
+        }
+    }
+    match changes.progress {
+        Option.Some(p) => {
+            match index_of_id(st, p.id) {
+                Option.None => (),
+                Option.Some(i) => {
+                    st.jobs[i].cursor = p.cursor
+                    st.jobs[i].lease_until_ms = p.lease_until_ms
+                    st.jobs[i].next_ms = 0i64
+                },
+            }
+        },
+        Option.None => (),
+    }
 }
 
 /// Clears everything but the pin, which `MemState.pinned` keeps.
@@ -210,6 +444,26 @@ pub layer Store.Memory: Store {
     fn reset_after_logout() {
         std.sync.Shared.with_mutex<MemState, ()>(state, |mut st: MemState| {
             clear_device_state(mut st)
+        })
+    }
+
+    fn claim(request: ClaimRequest) -> Option<Job> fails { StoreError } {
+        check_claim(request)?
+        std.sync.Shared.with_mutex<MemState, Option<Job>>(state, |mut st: MemState| {
+            claim_mem(mut st, request)
+        })
+    }
+
+    fn settle(id: u64, claim: u64, move outcome: Settle) -> bool fails { StoreError } {
+        check_settle(outcome)?
+        std.sync.Shared.with_mutex<MemState, bool>(state, |mut st: MemState| {
+            settle_mem(mut st, id, claim, move outcome)
+        })
+    }
+
+    fn requeue_claimed() {
+        std.sync.Shared.with_mutex<MemState, ()>(state, |mut st: MemState| {
+            requeue_mem(mut st)
         })
     }
 }

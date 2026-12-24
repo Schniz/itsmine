@@ -12,6 +12,9 @@ pub struct Options {
     /// The SQLite file that keeps this device's keys and state. Created on first use. The file pins to the
     /// first account that pairs with it.
     pub session_path: str,
+    /// How many media downloads run at once, from 2 to 16. Backfill never takes all of them, so live media
+    /// always has a worker free.
+    pub media_workers: u64,
 }
 
 /// Why `run` ended on its own. A cancelled run returns without an error.
@@ -32,11 +35,22 @@ pub enum Error {
 pub fn run(options: Options) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let name: str = options.name.clone()
     let path: str = options.session_path.clone()
+    let workers: u64 = options.media_workers
+    if workers < MEDIA_WORKERS_MIN || workers > MEDIA_WORKERS_MAX {
+        fail Error.Setup { what: "media_workers must be from ${MEDIA_WORKERS_MIN} to ${MEDIA_WORKERS_MAX}" }
+    }
+    // One gate for every append in this run. See `GatedSink`.
+    let gate: std.sync.Shared<std.sync.Mutex<()>> = std.sync.Shared.new_mutex<()>(())
+    defer std.sync.Shared.release_mutex(move gate)
     scope {
         let cancel: std.tasks.CancelToken = std.tasks.scope_token()
         try {
-            provide { wa_store.Store.Sqlite(path), Ipv4Lookup, http.Client.Live } {
-                run_links(name, cancel)?
+            provide { GatedSink(gate) } {
+                provide { wa_store.Store.Sqlite(path) } {
+                    provide { Inbound.Real, Ipv4Lookup, http.Client.Live } {
+                        run_all(name, cancel, workers)?
+                    }
+                }
             }
         } catch {
             wa_store.StoreError.AccountMismatch => fail Error.AccountMismatch,
@@ -47,9 +61,58 @@ pub fn run(options: Options) needs { connector.Sink, std.sys.Net, std.sys.Poll, 
     }
 }
 
-/// The dial loop. Reads the device's keys, dials, and decides from how the link ended.
-priv fn run_links(name: str, cancel: std.tasks.CancelToken) -> () needs { connector.Sink, wa_store.Store, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+/// The run's tasks: the dial loop, and the workers that run the jobs it records. The workers outlive each link,
+/// so a reconnect keeps them. When the dial loop ends, the workers are stopped and joined before this returns.
+priv fn run_all(name: str, cancel: std.tasks.CancelToken, workers: u64) -> () needs { connector.Sink, wa_store.Store, http.Client, http.HostLookup, Inbound, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     ensure_device()?
+    requeue_jobs()?
+    let wake: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WAKE_TOKENS)
+    let cell: std.sync.Shared<std.sync.Mutex<MediaView>> = media_cell_new()
+    let result: Result<(), Error> = Result.Ok(())
+    scope {
+        let stop: std.tasks.CancelToken = std.tasks.scope_token()
+        run_tasks(0u64, workers, name, cancel, stop, wake, cell, mut result)
+    }
+    std.sync.Channel.release<u8>(move wake)
+    std.sync.Shared.release_mutex(move cell)
+    result?
+}
+
+/// Forks the workers, one per nested scope: media workers first, then the history worker. The dial loop runs in
+/// the innermost scope, once every worker has started. When the loop ends, `stop` cancels the workers and the
+/// wake channel closes, so they return at once. Then each scope joins its worker on the way out. So the workers
+/// run for exactly as long as the dial loop, and none outlives the run.
+priv fn run_tasks(i: u64, workers: u64, name: str, cancel: std.tasks.CancelToken, stop: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>, mut result: Result<(), Error>) -> () needs { connector.Sink, wa_store.Store, http.Client, http.HostLookup, Inbound, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    if i > workers {
+        result = try run_links(name, cancel, wake, cell)
+        std.tasks.CancelToken.cancel(stop)
+        std.sync.Channel.close<u8>(wake)
+        return
+    }
+    scope {
+        let job: std.tasks.Task<(), std.tasks.NoError> = if i < workers {
+            fork { media_worker(name, workers, wake, std.sync.Shared.share(cell), stop) }
+        } else {
+            fork { history_worker(name, wake, std.sync.Shared.share(cell), stop) }
+        }
+        run_tasks(i + 1u64, workers, name, cancel, stop, wake, cell, mut result)
+        std.tasks.Task.join_ok(move job)
+    }
+}
+
+/// Puts back the jobs a previous run left claimed. They are due again at once, and no attempt is charged for
+/// them, because the run that held them did not fail.
+priv fn requeue_jobs() -> () needs { wa_store.Store } fails { Error } {
+    let requeued: Result<(), wa_store.StoreError> = try wa_store.Store.requeue_claimed()
+    match move requeued {
+        Result.Ok(_) => (),
+        Result.Err(e) => fail store_error(e),
+    }
+}
+
+/// The dial loop. Reads the device's keys, dials, and decides from how the link ended. The links share the run's
+/// wake channel and media cell. They only borrow them.
+priv fn run_links(name: str, cancel: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> () needs { connector.Sink, wa_store.Store, Inbound, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let restarts: u64 = 0
     let failures: u64 = 0
     loop {
@@ -57,7 +120,7 @@ priv fn run_links(name: str, cancel: std.tasks.CancelToken) -> () needs { connec
             return
         }
         let creds: wa_store.Credentials = current_device()?
-        let end: LinkEnd = link_once(name, creds, cancel)
+        let end: LinkEnd = link_once(name, creds, cancel, wake, cell)
         match move end {
             LinkEnd.Cancelled => return,
             LinkEnd.Fatal { error } => fail error,
@@ -163,6 +226,19 @@ priv fn sleep_checked(ms: u64, cancel: std.tasks.CancelToken) -> () needs { std.
         let step: u64 = if left < SLEEP_SLICE_MS { left } else { SLEEP_SLICE_MS }
         std.sys.Clock.sleep(std.time.millis(step.to_i64()))
         left = left - step
+    }
+}
+
+/// The sink the run's tasks share. Each append takes `gate` first, so one append runs at a time, and none opens the
+/// archive while another writes. The archive opens a connection for each append, and without this the appends
+/// fail: an open during another connection's write fails `Busy`, and two first writes to one media folder race to
+/// create it. The gate covers the whole append, media files included, so a socket append can wait behind one
+/// append in flight from a worker. The archive's own fix would remove that wait.
+priv layer GatedSink(gate: std.sync.Shared<std.sync.Mutex<()>>): connector.Sink needs { connector.Sink } {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        std.sync.Shared.with_mutex<(), Result<u64, connector.SinkError>>(gate, |mut _g: ()| {
+            try connector.Sink.append(events)
+        })?
     }
 }
 

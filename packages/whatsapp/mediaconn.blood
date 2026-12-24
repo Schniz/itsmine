@@ -1,0 +1,44 @@
+/// The media hosts the workers download from. The protocol loop keeps them current. A worker reads them when it
+/// downloads, and asks for a refresh when they have run out. One cell is shared by the loop and the workers,
+/// behind a mutex. Every call takes the lock for a short, fixed piece of work and never waits on anything else.
+namespace whatsapp;
+
+/// What the cell holds. `refresh` is set by a worker and cleared by the loop when it sends the query.
+pub struct MediaView {
+    pub hosts: Vec<str>,
+    /// When the hosts run out, in ms on the monotonic clock. A worker that reads after this asks for a refresh.
+    pub fresh_until_ms: u64,
+    pub refresh: bool,
+}
+
+/// A new cell with no hosts. A download before the first answer uses the default host, as `wa_media` does.
+pub fn media_cell_new() -> std.sync.Shared<std.sync.Mutex<MediaView>> {
+    std.sync.Shared.new_mutex<MediaView>(MediaView { hosts: [], fresh_until_ms: 0u64, refresh: false })
+}
+
+/// Publishes the hosts of the latest answer, and when they run out. Only the protocol loop calls it.
+pub fn media_cell_publish(cell: std.sync.Shared<std.sync.Mutex<MediaView>>, hosts: Vec<str>, until_ms: u64) -> () {
+    std.sync.Shared.with_mutex<MediaView, ()>(cell, |mut v: MediaView| {
+        v.hosts = hosts.clone()
+        v.fresh_until_ms = until_ms
+    })
+}
+
+/// The hosts to download from now. Asks for a refresh when they have run out at `now_ms`.
+pub fn media_cell_read(cell: std.sync.Shared<std.sync.Mutex<MediaView>>, now_ms: u64) -> Vec<str> {
+    std.sync.Shared.with_mutex<MediaView, Vec<str>>(cell, |mut v: MediaView| {
+        if now_ms >= v.fresh_until_ms {
+            v.refresh = true
+        }
+        v.hosts.clone()
+    })
+}
+
+/// Whether a worker asked for a refresh since the last call. Clears the request.
+pub fn media_cell_take_refresh(cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> bool {
+    std.sync.Shared.with_mutex<MediaView, bool>(cell, |mut v: MediaView| {
+        let asked: bool = v.refresh
+        v.refresh = false
+        asked
+    })
+}

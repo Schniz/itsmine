@@ -61,6 +61,13 @@
             "type": "string",
             "minLength": 1,
             "description": "Directory for downloaded media. Must not equal, or sit inside, another connector's media directory. Defaults to the database path with .media in place of .db."
+          },
+          "media_workers": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 16,
+            "description": "Media downloads that run at once. Two is the least that leaves live media a worker while backfill runs.",
+            "default": 4
           }
         }
       },
