@@ -2,6 +2,7 @@ Package {
     name: "mcp"
     deps: [
         Dep { name: "connector" }
+        Dep { name: "ledger" }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

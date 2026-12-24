@@ -1,0 +1,86 @@
+/// SQLite store of one ledger source. `Writer` reconciles snapshots into one file, `Reader` serves
+/// several files through `ledger.LedgerCatalog`. Every database access goes through `sql` with
+/// bound parameters. The database, WAL and shared memory files are owner-only.
+namespace ledger_archive;
+
+/// One ledger the reader serves: the source name callers use and the database file.
+pub struct Source {
+    pub name: str,
+    pub path: str,
+}
+
+/// Owner read and write, nothing for anyone else.
+priv fn owner_only() -> u32 {
+    0o600u32
+}
+
+/// How long a connection waits for another writer, in ms.
+priv const BUSY_MS: u64 = 5000
+
+/// Trusted skips SQLite's walk over the whole file on every open. Only files that this package
+/// wrote are opened.
+priv fn open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions { trusted: true, busy_ms: BUSY_MS }
+}
+
+/// Creates `path` with mode 0600 when it is missing. An existing file is never opened, because
+/// closing a descriptor drops this process's POSIX locks on the file. `CreateNew` keeps that true
+/// when another task creates it first.
+priv fn create_private(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        return
+    }
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, owner_only())?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, owner_only())?
+    } catch {
+        e => {
+            if !std.sys.Fs.exists(path)? {
+                fail e.clone()
+            }
+        },
+    }
+}
+
+/// Creates `path` if needed and gives it mode 0600, whatever the umask. Call it only while no
+/// connection is open.
+priv fn set_private(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, owner_only())?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, owner_only())?
+}
+
+/// SQLite would create the `-wal` and `-shm` files with mode 0644, and it deletes them when the
+/// last connection closes. So this runs before every open.
+priv fn create_side_files(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    create_private("${path}-wal")?
+    create_private("${path}-shm")?
+}
+
+/// The path of the source called `name`.
+priv fn source_path(entries: [Source], name: str) -> str fails { ledger.CatalogError } {
+    for entry in entries {
+        if entry.name == name {
+            return entry.path.clone()
+        }
+    }
+    fail ledger.CatalogError { message: "unknown source: ${name}" }
+}
+
+/// Pattern for a case-insensitive substring match where `%`, `_` and `\` are literal, for a query
+/// that declares `ESCAPE '\'`.
+priv fn contains_pattern(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    "%${escaped}%"
+}
+
+/// `minor` of a currency as ten-thousandths of the major unit, so that amounts of different
+/// currencies compare in SQL. It cannot overflow: `minor` is at most 10^14.
+priv fn to_e4(m: ledger.Money) -> i64 fails { ledger.MoneyError } {
+    let value: i64 = m.minor
+    for _i in ledger.currency_exponent(m.currency)?..4u32 {
+        value = value * 10
+    }
+    value
+}

@@ -1,0 +1,147 @@
+/// Writer: reconciles the snapshots of one scrape into one ledger file.
+namespace ledger_archive;
+
+/// Writes to the ledger at `path`. Providing the layer creates the file (owner-only) and applies
+/// the migrations. Each `record` reads and writes in one immediate transaction.
+pub layer Writer(path: str): ledger.LedgerSink needs { std.sys.Fs, std.sys.Clock } fails { ledger.SinkError } {
+    let prepared: () = prepare_file(path)?
+
+    fn record(snapshots: [ledger.Snapshot]) -> ledger.Recorded fails { ledger.SinkError } {
+        ledger.Snapshot.validate_all(snapshots)?
+        record_at(path, snapshots)?
+    }
+}
+
+priv fn prepare_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { ledger.SinkError } {
+    try {
+        set_private(path)?
+        set_private("${path}-wal")?
+        set_private("${path}-shm")?
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let steps = migrations()
+            let _ = sql.migrate(steps.view_of())?
+        }
+    } catch {
+        _ => fail ledger.SinkError { message: "cannot open the ledger file" },
+    }
+}
+
+/// Errors carry no text from the database, which could quote a value.
+priv fn record_at(path: str, snapshots: [ledger.Snapshot]) -> ledger.Recorded needs { std.sys.Fs, std.sys.Clock } fails { ledger.SinkError } {
+    try {
+        create_side_files(path)?
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.tx_write({ mut tx: sql.Tx =>
+                let total = ledger.Recorded { added: 0, removed: 0 }
+                for snapshot in snapshots {
+                    let one = write_snapshot(tx, snapshot)?
+                    total.added += one.added
+                    total.removed += one.removed
+                }
+                total
+            })?
+        }
+    } catch {
+        _ => fail ledger.SinkError { message: "cannot write the ledger" },
+    }
+}
+
+priv fn write_snapshot(tx: sql.Tx, snapshot: ledger.Snapshot) -> ledger.Recorded needs { sql.Db } fails { sql.Error, ledger.DateError, ledger.MoneyError } {
+    let account_pk: i64 = write_account(tx, snapshot.account)?
+    let held = held_rows(tx, account_pk, snapshot)?
+    let plan = reconcile(held.view_of(), snapshot)
+    for key in plan.deletes {
+        let _ = tx.exec(sql"DELETE FROM transactions WHERE pk = ${key}")?
+    }
+    for update in plan.updates {
+        write_update(tx, update.key, update.transaction)?
+    }
+    for t in plan.inserts {
+        write_insert(tx, account_pk, t)?
+    }
+    ledger.Recorded { added: plan.inserts.len(), removed: plan.deletes.len() }
+}
+
+/// Every pending row of the account, and every completed row whose date is inside the window or
+/// inside the dates the snapshot lists.
+priv fn held_rows(tx: sql.Tx, account_pk: i64, snapshot: ledger.Snapshot) -> Vec<Held> needs { sql.Db } fails { sql.Error, ledger.DateError } {
+    let low: ledger.Date = snapshot.from_date
+    let high: ledger.Date = snapshot.to_date
+    for t in snapshot.transactions {
+        if t.date < low {
+            low = t.date
+        }
+        if t.date > high {
+            high = t.date
+        }
+    }
+    let rows = tx.query_as<TransactionRow>(sql"${select_transactions()} WHERE t.account_pk = ${account_pk} AND (t.pending = 1 OR t.date BETWEEN ${ledger.Date.to_text(low)} AND ${ledger.Date.to_text(high)}) ORDER BY t.pk")?
+    let held: Vec<Held> = []
+    for row in rows {
+        held.push(Held { key: row.pk, transaction: transaction_of(row)? })
+    }
+    held
+}
+
+priv fn write_insert(tx: sql.Tx, account_pk: i64, t: ledger.Transaction) -> () needs { sql.Db } fails { sql.Error, ledger.MoneyError } {
+    let pending: bool = t.status == ledger.Status.Pending
+    let installments: bool = t.kind == ledger.Kind.Installments
+    let _ = tx.exec(sql"INSERT INTO transactions (account_pk, pending, date, processed_date, original_minor, original_currency, charged_minor, charged_currency, charged_e4, description, memo, installments, installment_number, installment_total, identifier, category, raw) VALUES (${account_pk}, ${pending}, ${ledger.Date.to_text(t.date)}, ${ledger.Date.to_text(t.processed_date)}, ${t.original.minor}, ${t.original.currency}, ${t.charged.minor}, ${t.charged.currency}, ${to_e4(t.charged)?}, ${t.description}, ${t.memo}, ${installments}, ${installment_number(t)}, ${installment_total(t)}, ${t.identifier}, ${t.category}, ${t.raw})")?
+}
+
+priv fn write_update(tx: sql.Tx, key: i64, t: ledger.Transaction) -> () needs { sql.Db } fails { sql.Error, ledger.MoneyError } {
+    let installments: bool = t.kind == ledger.Kind.Installments
+    let _ = tx.exec(sql"UPDATE transactions SET processed_date = ${ledger.Date.to_text(t.processed_date)}, charged_minor = ${t.charged.minor}, charged_currency = ${t.charged.currency}, charged_e4 = ${to_e4(t.charged)?}, description = ${t.description}, memo = ${t.memo}, installments = ${installments}, identifier = ${t.identifier}, category = ${t.category}, raw = ${t.raw} WHERE pk = ${key}")?
+}
+
+priv fn installment_number(t: ledger.Transaction) -> Option<u32> {
+    match t.installment {
+        .Some(i) => .Some(i.number),
+        .None => .None,
+    }
+}
+
+priv fn installment_total(t: ledger.Transaction) -> Option<u32> {
+    match t.installment {
+        .Some(i) => .Some(i.total),
+        .None => .None,
+    }
+}
+
+@derive(sql.Row)
+priv struct AccountKeyRow {
+    pk: i64,
+    balance_minor: Option<i64>,
+    balance_currency: Option<str>,
+    balance_read_at_s: Option<i64>,
+    balance_date: Option<str>,
+}
+
+/// Creates or updates the account and its balance, and returns its row key.
+priv fn write_account(tx: sql.Tx, account: ledger.Account) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO accounts (institution, account_id, currency) VALUES (${account.institution}, ${account.id}, ${account.currency}) ON CONFLICT (institution, account_id) DO UPDATE SET currency = excluded.currency")?
+    let row = tx.query_one<AccountKeyRow>(sql"SELECT pk, balance_minor, balance_currency, balance_read_at_s, balance_date FROM accounts WHERE institution = ${account.institution} AND account_id = ${account.id}")?
+    if account.balance is .Some(balance) {
+        write_balance(tx, row, balance)?
+    }
+    row.pk
+}
+
+/// Keeps the newest reading on the account, and adds a history row when the figure changed. A
+/// reading older than the stored one is ignored.
+priv fn write_balance(tx: sql.Tx, row: AccountKeyRow, balance: ledger.Balance) -> () needs { sql.Db } fails { sql.Error } {
+    if row.balance_read_at_s is .Some(last) {
+        if balance.read_at_s < last {
+            return
+        }
+    }
+    let stated: Option<str> = match balance.stated_date {
+        .Some(date) => .Some(ledger.Date.to_text(date)),
+        .None => .None,
+    }
+    let changed: bool = row.balance_minor != .Some(balance.amount.minor) || row.balance_currency != .Some(balance.amount.currency.clone()) || row.balance_date != stated
+    if changed {
+        let _ = tx.exec(sql"INSERT OR REPLACE INTO balance_history (account_pk, read_at_s, minor, currency, stated_date) VALUES (${row.pk}, ${balance.read_at_s}, ${balance.amount.minor}, ${balance.amount.currency}, ${stated})")?
+    }
+    let _ = tx.exec(sql"UPDATE accounts SET balance_minor = ${balance.amount.minor}, balance_currency = ${balance.amount.currency}, balance_read_at_s = ${balance.read_at_s}, balance_date = ${stated} WHERE pk = ${row.pk}")?
+}

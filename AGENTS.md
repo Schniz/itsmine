@@ -11,7 +11,9 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 |---|---|
 | `packages/connector` | Contract: events, `Sink`, `Catalog`. No I/O. Change only with the principal engineer. |
 | `packages/archive` | SQLite implementation of `Sink` and `Catalog` |
-| `packages/mcp` | Remote MCP server (Streamable HTTP) over `Catalog` |
+| `packages/ledger` | Contract for bank and card data: money, snapshots, `LedgerSink`, `LedgerCatalog`. No I/O. |
+| `packages/ledger_archive` | SQLite implementation of `LedgerSink` and `LedgerCatalog` |
+| `packages/mcp` | Remote MCP server (Streamable HTTP) over `Catalog` and `LedgerCatalog` |
 | `packages/wa_binary` | WhatsApp binary XML nodes, tokens, JIDs |
 | `packages/wa_proto` | Hand-written protobuf codecs for the WAProto subset we use |
 | `packages/wa_noise` | Noise XX handshake and framing. Sans-I/O. |

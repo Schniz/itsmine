@@ -1,0 +1,54 @@
+/// Forward-only schema of one ledger file. Append new versions; never edit an applied one.
+namespace ledger_archive;
+
+priv fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1,
+            name: "initial",
+            up: """
+            CREATE TABLE accounts (
+                pk INTEGER PRIMARY KEY,
+                institution TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                balance_minor INTEGER,
+                balance_currency TEXT,
+                balance_read_at_s INTEGER,
+                balance_date TEXT,
+                UNIQUE (institution, account_id)
+            );
+            CREATE TABLE balance_history (
+                account_pk INTEGER NOT NULL,
+                read_at_s INTEGER NOT NULL,
+                minor INTEGER NOT NULL,
+                currency TEXT NOT NULL,
+                stated_date TEXT,
+                PRIMARY KEY (account_pk, read_at_s)
+            );
+            CREATE TABLE transactions (
+                pk INTEGER PRIMARY KEY,
+                account_pk INTEGER NOT NULL,
+                pending INTEGER NOT NULL,
+                date TEXT NOT NULL,
+                processed_date TEXT NOT NULL,
+                original_minor INTEGER NOT NULL,
+                original_currency TEXT NOT NULL,
+                charged_minor INTEGER NOT NULL,
+                charged_currency TEXT NOT NULL,
+                charged_e4 INTEGER NOT NULL,
+                description TEXT NOT NULL,
+                memo TEXT NOT NULL,
+                installments INTEGER NOT NULL,
+                installment_number INTEGER,
+                installment_total INTEGER,
+                identifier TEXT NOT NULL,
+                category TEXT NOT NULL,
+                raw TEXT NOT NULL
+            );
+            CREATE INDEX transactions_account_date ON transactions (account_pk, pending, date);
+            CREATE INDEX transactions_date ON transactions (date);
+            """,
+        },
+    ]
+}

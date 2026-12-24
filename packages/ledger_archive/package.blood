@@ -1,0 +1,8 @@
+Package {
+    name: "ledger_archive"
+    deps: [
+        Dep { name: "ledger" }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

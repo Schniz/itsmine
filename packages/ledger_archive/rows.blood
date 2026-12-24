@@ -1,0 +1,53 @@
+/// The row shapes shared by the writer and the reader.
+namespace ledger_archive;
+
+/// One row of `transactions`, with its account's names. Field names match the selected columns.
+@derive(sql.Row)
+priv struct TransactionRow {
+    pk: i64,
+    account_id: str,
+    institution: str,
+    pending: bool,
+    date: str,
+    processed_date: str,
+    original_minor: i64,
+    original_currency: str,
+    charged_minor: i64,
+    charged_currency: str,
+    description: str,
+    memo: str,
+    installments: bool,
+    installment_number: Option<u32>,
+    installment_total: Option<u32>,
+    identifier: str,
+    category: str,
+    raw: str,
+}
+
+/// The `SELECT` that yields `TransactionRow`. The caller adds `WHERE` and the rest.
+priv fn select_transactions() -> sql.Query {
+    sql.frag("SELECT t.pk AS pk, a.account_id AS account_id, a.institution AS institution, t.pending AS pending, t.date AS date, t.processed_date AS processed_date, t.original_minor AS original_minor, t.original_currency AS original_currency, t.charged_minor AS charged_minor, t.charged_currency AS charged_currency, t.description AS description, t.memo AS memo, t.installments AS installments, t.installment_number AS installment_number, t.installment_total AS installment_total, t.identifier AS identifier, t.category AS category, t.raw AS raw FROM transactions AS t JOIN accounts AS a ON a.pk = t.account_pk")
+}
+
+priv fn transaction_of(row: TransactionRow) -> ledger.Transaction fails { ledger.DateError } {
+    let installment: Option<ledger.Installment> = .None
+    if row.installment_number is .Some(number) {
+        if row.installment_total is .Some(total) {
+            installment = .Some(ledger.Installment { number, total })
+        }
+    }
+    ledger.Transaction {
+        date: ledger.Date.parse(row.date)?,
+        processed_date: ledger.Date.parse(row.processed_date)?,
+        original: ledger.Money { minor: row.original_minor, currency: row.original_currency.clone() },
+        charged: ledger.Money { minor: row.charged_minor, currency: row.charged_currency.clone() },
+        description: row.description.clone(),
+        memo: row.memo.clone(),
+        status: if row.pending { ledger.Status.Pending } else { ledger.Status.Completed },
+        kind: if row.installments { ledger.Kind.Installments } else { ledger.Kind.Normal },
+        installment,
+        identifier: row.identifier.clone(),
+        category: row.category.clone(),
+        raw: row.raw.clone(),
+    }
+}

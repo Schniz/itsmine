@@ -9,7 +9,7 @@ priv fn bearer_good() -> Option<str> {
 }
 
 test "Auth.Open admits a request that carries no credentials" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = reply(test_config(), request(.None, local_host(), .None), PING)
         assert res.status == 200
         assert body_of(res).contains("wa-main")
@@ -17,7 +17,7 @@ test "Auth.Open admits a request that carries no credentials" {
 }
 
 test "a refusing layer is 401, with its challenge, an empty body, and no tool run" {
-    provide { FakeCatalog, DenyAll } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, DenyAll } {
         let res = reply(test_config(), request(.None, local_host(), .None), PING)
         assert res.status == 401
         assert res.headers.contains("WWW-Authenticate: Bearer realm=\"itsmine\"")
@@ -26,7 +26,7 @@ test "a refusing layer is 401, with its challenge, an empty body, and no tool ru
 }
 
 test "the layer sees the Authorization header: only the exact value is admitted" {
-    provide { FakeCatalog, HeaderGate } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, HeaderGate } {
         assert reply(test_config(), request(.None, local_host(), bearer_good()), PING).status == 200
         assert reply(test_config(), request(.None, local_host(), .Some("Bearer nope")), PING).status == 401
         assert reply(test_config(), request(.None, local_host(), .Some("Bearer good ")), PING).status == 401
@@ -36,13 +36,13 @@ test "the layer sees the Authorization header: only the exact value is admitted"
 }
 
 test "authentication runs before the body is read: a bad body under a refusing layer is 401" {
-    provide { FakeCatalog, DenyAll } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, DenyAll } {
         assert reply(test_config(), request(.None, local_host(), .None), "{not json").status == 401
     }
 }
 
 test "a foreign browser origin is 403 before the layer is asked" {
-    provide { FakeCatalog, DenyAll } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, DenyAll } {
         let res = reply(test_config(), request(.Some("https://evil.example"), local_host(), bearer_good()), PING)
         assert res.status == 403
         assert !body_of(res).contains("wa-main")
@@ -50,20 +50,20 @@ test "a foreign browser origin is 403 before the layer is asked" {
 }
 
 test "the literal null origin from a sandboxed page is 403, even with Auth.Open" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         assert reply(test_config(), request(.Some("null"), local_host(), .None), PING).status == 403
     }
 }
 
 test "an origin on the allow list is accepted" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let cfg: Config = config_with_origin("http://localhost:6274")
         assert reply(cfg, request(.Some("http://localhost:6274"), local_host(), .None), PING).status == 200
     }
 }
 
 test "an allowed origin must match exactly, port and scheme included" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let cfg: Config = config_with_origin("http://localhost:6274")
         assert reply(cfg, request(.Some("http://localhost:6275"), local_host(), .None), PING).status == 403
         assert reply(cfg, request(.Some("https://localhost:6274"), local_host(), .None), PING).status == 403
@@ -71,7 +71,7 @@ test "an allowed origin must match exactly, port and scheme included" {
 }
 
 test "on loopback, Host names this machine with or without this port" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let names: Vec<str> = ["127.0.0.1:8765", "127.0.0.1", "localhost:8765", "localhost"]
         for name in names {
             assert reply(test_config(), request(.None, .Some(name.clone()), .None), PING).status == 200
@@ -80,7 +80,7 @@ test "on loopback, Host names this machine with or without this port" {
 }
 
 test "on loopback, any 127.x.x.x address names this machine, so a server bound to 127.0.0.2 works" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let cfg: Config = Config { addr: 2130706434, ..test_config() }
         let names: Vec<str> = ["127.0.0.2:8765", "127.255.255.254:8765", "127.0.0.1"]
         for name in names {
@@ -91,7 +91,7 @@ test "on loopback, any 127.x.x.x address names this machine, so a server bound t
 }
 
 test "on loopback, a Host that names another site is 403: DNS rebinding" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let names: Vec<str> = ["evil.example:8765", "evil.example", "127.0.0.1.evil.example:8765", "localhost.evil.example", "127.0.0.1:9999", "localhost:80", "[::1]:8765", "LOCALHOST:8765", "localhost:", "127.0.0.256:8765", "127.0.0.01:8765", "127.1:8765", "128.0.0.1:8765"]
         for name in names {
             assert reply(test_config(), request(.None, .Some(name.clone()), .None), PING).status == 403
@@ -100,19 +100,19 @@ test "on loopback, a Host that names another site is 403: DNS rebinding" {
 }
 
 test "on loopback, a request with no Host is 400" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         assert reply(test_config(), request(.None, .None, .None), PING).status == 400
     }
 }
 
 test "the Host check runs before the Origin check and the layer" {
-    provide { FakeCatalog, DenyAll } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, DenyAll } {
         assert reply(test_config(), request(.Some("https://evil.example"), .Some("evil.example"), .None), PING).status == 403
     }
 }
 
 test "off loopback the Host header is not checked, since the server cannot know its own name" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let base: Config = test_config()
         let any: Config = Config { addr: 0, ..base }
         assert reply(any, request(.None, .Some("evil.example"), .None), PING).status == 200
@@ -121,7 +121,7 @@ test "off loopback the Host header is not checked, since the server cannot know 
 }
 
 test "a request body over max_body_bytes is 413 and not parsed" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let base: Config = test_config()
         let cfg: Config = Config { max_body_bytes: 16, ..base }
         let res = reply(cfg, request(.None, local_host(), .None), PING)
@@ -131,7 +131,7 @@ test "a request body over max_body_bytes is 413 and not parsed" {
 }
 
 test "a request body exactly at max_body_bytes is parsed" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let body: str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
         let base: Config = test_config()
         let cfg: Config = Config { max_body_bytes: body.len(), ..base }

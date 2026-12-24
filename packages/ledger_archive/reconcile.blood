@@ -1,0 +1,272 @@
+/// Decides what one snapshot changes. Pure. The rule is in the package doc of `ledger`.
+namespace ledger_archive;
+
+/// A stored transaction and its row key.
+priv struct Held {
+    key: i64,
+    transaction: ledger.Transaction,
+}
+
+priv struct Update {
+    key: i64,
+    transaction: ledger.Transaction,
+}
+
+priv struct Plan {
+    inserts: Vec<ledger.Transaction>,
+    updates: Vec<Update>,
+    deletes: Vec<i64>,
+}
+
+/// Which identifiers a pass lets meet.
+@derive(Copy, std.Eq)
+priv enum Ids {
+    /// Equal, both empty included.
+    Same,
+    /// Equal and not empty.
+    Named,
+    /// The new one is empty and the stored one is not.
+    NewBlank,
+    /// The stored one is empty and the new one is not.
+    HeldBlank,
+    /// Both empty.
+    Blank,
+}
+
+@derive(Copy)
+priv struct Pass {
+    ids: Ids,
+    charged: bool,
+    description: bool,
+    /// The pass changes what identifies the stored row, so it needs proof that the old form is
+    /// gone: a complete snapshot that covers the row's date.
+    rewrites: bool,
+}
+
+/// Passes that accept a row as it is, apart from an identifier that one side lacks.
+priv fn exact_passes() -> Vec<Pass> {
+    [
+        Pass { ids: Ids.Same, charged: true, description: true, rewrites: false },
+        Pass { ids: Ids.NewBlank, charged: true, description: true, rewrites: false },
+        Pass { ids: Ids.HeldBlank, charged: true, description: true, rewrites: false },
+    ]
+}
+
+priv fn completed_passes() -> Vec<Pass> {
+    [
+        Pass { ids: Ids.Same, charged: true, description: true, rewrites: false },
+        Pass { ids: Ids.Named, charged: true, description: false, rewrites: true },
+        Pass { ids: Ids.Named, charged: false, description: true, rewrites: true },
+        Pass { ids: Ids.NewBlank, charged: true, description: true, rewrites: false },
+        Pass { ids: Ids.HeldBlank, charged: true, description: true, rewrites: false },
+        Pass { ids: Ids.Blank, charged: false, description: true, rewrites: true },
+        Pass { ids: Ids.Blank, charged: true, description: false, rewrites: true },
+    ]
+}
+
+/// Progress of the matching: which new and stored transactions are already paired.
+priv struct Pairing {
+    new_taken: Vec<bool>,
+    held_taken: Vec<bool>,
+    pairs: Vec<Pair>,
+}
+
+@derive(Copy)
+priv struct Pair {
+    new_at: u64,
+    held_at: u64,
+    rewrites: bool,
+}
+
+/// `held` is every stored pending row of the account, and every completed row dated in the window
+/// or on a date of the snapshot.
+priv fn reconcile(held: [Held], snapshot: ledger.Snapshot) -> Plan {
+    let new_count: u64 = snapshot.transactions.len()
+    let plan = Plan { inserts: [], updates: [], deletes: [] }
+
+    let completed = Pairing { new_taken: blank_marks(new_count), held_taken: blank_marks(held.len()), pairs: [] }
+    for i in 0..new_count {
+        completed.new_taken[i] = snapshot.transactions[i].status == ledger.Status.Pending
+    }
+    for i in 0..held.len() {
+        completed.held_taken[i] = held[i].transaction.status == ledger.Status.Pending
+    }
+    run_passes(completed_passes(), held, snapshot, mut completed)
+
+    for pair in completed.pairs {
+        if pair.rewrites && !snapshot.complete {
+            continue
+        }
+        let stored = held[pair.held_at]
+        let merged = merge(stored.transaction, snapshot.transactions[pair.new_at], snapshot.complete)
+        if !unchanged(stored.transaction, merged) {
+            plan.updates.push(Update { key: stored.key, transaction: move merged })
+        }
+    }
+    for i in 0..new_count {
+        if !completed.new_taken[i] {
+            plan.inserts.push(snapshot.transactions[i].clone())
+        }
+    }
+    if !snapshot.complete {
+        return plan
+    }
+
+    // A pending transaction that is a completed row the snapshot no longer lists as completed.
+    let late = Pairing { new_taken: blank_marks(new_count), held_taken: blank_marks(held.len()), pairs: [] }
+    for i in 0..new_count {
+        late.new_taken[i] = snapshot.transactions[i].status != ledger.Status.Pending
+    }
+    for i in 0..held.len() {
+        let date = held[i].transaction.date
+        late.held_taken[i] = completed.held_taken[i] || date < snapshot.from_date || date > snapshot.to_date
+    }
+    run_passes(exact_passes(), held, snapshot, mut late)
+
+    let pending = Pairing { new_taken: move late.new_taken, held_taken: blank_marks(held.len()), pairs: [] }
+    for i in 0..held.len() {
+        pending.held_taken[i] = held[i].transaction.status != ledger.Status.Pending
+    }
+    run_passes(exact_passes(), held, snapshot, mut pending)
+
+    for pair in pending.pairs {
+        let stored = held[pair.held_at]
+        let seen = snapshot.transactions[pair.new_at]
+        if !unchanged(stored.transaction, seen) {
+            plan.updates.push(Update { key: stored.key, transaction: seen.clone() })
+        }
+    }
+    for i in 0..new_count {
+        if !pending.new_taken[i] {
+            plan.inserts.push(snapshot.transactions[i].clone())
+        }
+    }
+    for i in 0..held.len() {
+        if !pending.held_taken[i] {
+            plan.deletes.push(held[i].key)
+        }
+    }
+    plan
+}
+
+priv fn blank_marks(n: u64) -> Vec<bool> {
+    let marks: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0..n {
+        marks.push(false)
+    }
+    marks
+}
+
+priv fn run_passes(move passes: Vec<Pass>, held: [Held], snapshot: ledger.Snapshot, mut state: Pairing) {
+    for pass in passes {
+        match_pass(pass, true, held, snapshot, mut state)
+        match_pass(pass, false, held, snapshot, mut state)
+    }
+}
+
+/// A key and the position that has it. The order is key, then position, so pairing is the same in
+/// every run.
+@derive(std.Eq, std.Ord)
+priv struct Entry {
+    key: str,
+    at: u64,
+}
+
+/// Pairs free new and stored transactions with equal keys, one to one.
+priv fn match_pass(pass: Pass, processed: bool, held: [Held], snapshot: ledger.Snapshot, mut state: Pairing) {
+    let news: Vec<Entry> = []
+    for i in 0..snapshot.transactions.len() {
+        let t = snapshot.transactions[i]
+        if !state.new_taken[i] && id_fits(pass.ids, t.identifier, true) {
+            news.push(Entry { key: match_key(pass, processed, t), at: i })
+        }
+    }
+    if news.is_empty() {
+        return
+    }
+    let olds: Vec<Entry> = []
+    for i in 0..held.len() {
+        let t = held[i].transaction
+        let gone_is_known = t.date >= snapshot.from_date && t.date <= snapshot.to_date
+        if !state.held_taken[i] && id_fits(pass.ids, t.identifier, false) && (!pass.rewrites || gone_is_known) {
+            olds.push(Entry { key: match_key(pass, processed, t), at: i })
+        }
+    }
+    news.sort()
+    olds.sort()
+    let n: u64 = 0
+    let o: u64 = 0
+    while n < news.len() && o < olds.len() {
+        if news[n].key == olds[o].key {
+            state.new_taken[news[n].at] = true
+            state.held_taken[olds[o].at] = true
+            state.pairs.push(Pair { new_at: news[n].at, held_at: olds[o].at, rewrites: pass.rewrites })
+            n += 1
+            o += 1
+        } else if news[n].key < olds[o].key {
+            n += 1
+        } else {
+            o += 1
+        }
+    }
+}
+
+/// Whether a transaction with `identifier` may take part on its side of a pass.
+priv fn id_fits(ids: Ids, identifier: str, is_new: bool) -> bool {
+    let empty = identifier.is_empty()
+    match ids {
+        .Same => true,
+        .Named => !empty,
+        .Blank => empty,
+        .NewBlank => empty == is_new,
+        .HeldBlank => empty != is_new,
+    }
+}
+
+/// The fields a pass compares. Strings carry their length, so no value can imitate another.
+priv fn match_key(pass: Pass, processed: bool, t: ledger.Transaction) -> str {
+    let installment: str = match t.installment {
+        .Some(i) => "${i.number}/${i.total}",
+        .None => "-",
+    }
+    let key: str = "${ledger.Date.to_text(t.date)} ${t.original.minor} ${t.original.currency} ${installment}"
+    if pass.ids == Ids.Same || pass.ids == Ids.Named {
+        key.push(" ${t.identifier.len()}:${t.identifier}")
+    }
+    if pass.charged {
+        key.push(" ${t.charged.minor} ${t.charged.currency}")
+    }
+    if pass.description {
+        key.push(" ${t.description.len()}:${t.description}")
+    }
+    if processed {
+        key.push(" ${ledger.Date.to_text(t.processed_date)}")
+    }
+    key
+}
+
+/// The stored row after it was seen again as `seen`. With `replace`, the newer values win, and an
+/// empty one never erases a known one. Without it, only empty fields are filled.
+priv fn merge(old: ledger.Transaction, seen: ledger.Transaction, replace: bool) -> ledger.Transaction {
+    let out: ledger.Transaction = old.clone()
+    if replace {
+        out.processed_date = seen.processed_date
+        out.charged = seen.charged.clone()
+        out.description = seen.description.clone()
+        out.kind = seen.kind
+    }
+    out.memo = pick(old.memo, seen.memo, replace)
+    out.identifier = pick(old.identifier, seen.identifier, replace)
+    out.category = pick(old.category, seen.category, replace)
+    out.raw = pick(old.raw, seen.raw, replace)
+    out
+}
+
+priv fn pick(old: str, seen: str, replace: bool) -> str {
+    if seen.is_empty() || (!replace && !old.is_empty()) { old.clone() } else { seen.clone() }
+}
+
+/// Whether two transactions of one pair agree in every field that pairing does not compare.
+priv fn unchanged(a: ledger.Transaction, b: ledger.Transaction) -> bool {
+    a.processed_date == b.processed_date && a.charged.minor == b.charged.minor && a.charged.currency == b.charged.currency && a.kind == b.kind && a.description == b.description && a.memo == b.memo && a.identifier == b.identifier && a.category == b.category && a.raw == b.raw
+}

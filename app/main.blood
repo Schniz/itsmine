@@ -219,7 +219,7 @@ priv fn close_watcher(move watcher: std.sys.SignalWatcher) -> () needs { std.sys
 /// scope. A failing service cancels the scope, which wakes the wait and stops the other services.
 /// The watcher stays with the calling task: it is linear, so a fork cannot hold it.
 priv fn serve_catalog(move sources: Vec<archive.Source>, move config: Config, watcher: std.sys.SignalWatcher) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, mcp.Auth } fails { AppError } {
-    let outcome: Result<(), AppError> = provide { archive.Reader(move sources) } {
+    let outcome: Result<(), AppError> = provide { archive.Reader(move sources), ledger.LedgerCatalog.Empty } {
         scope {
             let tok: std.tasks.CancelToken = std.tasks.scope_token()
             let services: std.tasks.Task<Result<(), AppError>, std.tasks.NoError> = fork {
@@ -240,7 +240,7 @@ priv fn serve_catalog(move sources: Vec<archive.Source>, move config: Config, wa
 
 /// The MCP server and the connector supervisors. The first to fail cancels the other, and the
 /// failure is returned. Connectors never fail here: `supervise` absorbs their errors.
-priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, mcp.Auth, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AppError } {
+priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, ledger.LedgerCatalog, mcp.Auth, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AppError } {
     let _ = all {
         serve_mcp(mcp_settings, shutdown)?,
         supervise_all(connectors, 0),
@@ -250,7 +250,7 @@ priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>
 /// Serves the MCP endpoint until `shutdown` is cancelled. Fails when it cannot start or stops with
 /// an error. A listen address that is not loopback gets a warning first: the endpoint has no
 /// authentication, so every client that can reach it reads every archived message.
-priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, mcp.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
+priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, ledger.LedgerCatalog, mcp.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
     let addr: str = format_addr(settings.addr)
     let port: u16 = settings.port
     let config: mcp.Config = mcp_config(settings)
