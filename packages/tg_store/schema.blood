@@ -1,0 +1,82 @@
+/// Forward-only schema of one session file. Append new versions; never edit an applied one.
+namespace tg_store;
+
+priv fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1,
+            name: "initial",
+            up: """
+            CREATE TABLE account_pin (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                user_id INTEGER NOT NULL
+            );
+            CREATE TABLE numbers (
+                name TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+            );
+            CREATE TABLE dc_keys (
+                dc INTEGER PRIMARY KEY,
+                auth_key BLOB NOT NULL,
+                server_salt INTEGER NOT NULL,
+                time_offset INTEGER NOT NULL
+            );
+            CREATE TABLE peers (
+                chat_id TEXT PRIMARY KEY,
+                access_hash INTEGER NOT NULL,
+                has_hash INTEGER NOT NULL,
+                min INTEGER NOT NULL,
+                broadcast INTEGER NOT NULL,
+                is_left INTEGER NOT NULL,
+                is_self INTEGER NOT NULL
+            );
+            CREATE TABLE chats (
+                chat_id TEXT PRIMARY KEY,
+                priority INTEGER NOT NULL,
+                top_s INTEGER NOT NULL,
+                next_id INTEGER NOT NULL,
+                stop_id INTEGER NOT NULL,
+                done INTEGER NOT NULL,
+                newest_id INTEGER NOT NULL,
+                pts INTEGER NOT NULL,
+                gap INTEGER NOT NULL
+            );
+            CREATE INDEX chats_backfill ON chats (done, priority, top_s);
+            CREATE TABLE message_chats (
+                message_id INTEGER PRIMARY KEY,
+                chat_id TEXT NOT NULL
+            );
+            CREATE TABLE dialog_cursors (
+                folder INTEGER PRIMARY KEY,
+                offset_date INTEGER NOT NULL,
+                offset_id INTEGER NOT NULL,
+                offset_chat TEXT NOT NULL,
+                done INTEGER NOT NULL
+            );
+            CREATE TABLE media (
+                id INTEGER PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                file_id INTEGER NOT NULL,
+                msg_id INTEGER NOT NULL,
+                mime TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                dc_id INTEGER NOT NULL,
+                photo INTEGER NOT NULL,
+                access_hash INTEGER NOT NULL,
+                file_reference BLOB NOT NULL,
+                thumb_size TEXT NOT NULL,
+                lane INTEGER NOT NULL,
+                sort_s INTEGER NOT NULL,
+                state INTEGER NOT NULL CHECK (state IN (0, 1, 2, 3, 4)),
+                attempts INTEGER NOT NULL,
+                next_ms INTEGER NOT NULL,
+                note TEXT NOT NULL,
+                UNIQUE (chat_id, message_id, file_id)
+            );
+            CREATE INDEX media_due ON media (state, lane, sort_s);
+            """,
+        },
+    ]
+}
