@@ -3,6 +3,7 @@ Package {
     entry: "itsmine.main"
     deps: [
         Dep { name: "connector" }
+        Dep { name: "ledger" }
         Dep { name: "archive", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "whatsapp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

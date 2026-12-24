@@ -104,14 +104,14 @@ priv fn request(move origin: Option<str>, move host: Option<str>, move authoriza
 }
 
 /// Sends `body` to [[respond]] under `config` and `req`. The layer provided by the caller decides.
-priv fn reply(config: Config, req: Request, body: str) -> http.Response needs { connector.Catalog, Auth } {
+priv fn reply(config: Config, req: Request, body: str) -> http.Response needs { connector.Catalog, ledger.LedgerCatalog, Auth } {
     let bytes: Vec<u8> = std.bytes.of_str(body)
     respond(config, req, bytes.view_of())
 }
 
 /// A valid request from a local client with no credentials, sent to [[respond]] under the caller's
 /// layer. For tests that are about the answer, not the gates.
-priv fn send(body: str) -> http.Response needs { connector.Catalog, Auth } {
+priv fn send(body: str) -> http.Response needs { connector.Catalog, ledger.LedgerCatalog, Auth } {
     reply(test_config(), request(.None, local_host(), .None), body)
 }
 
