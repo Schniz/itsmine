@@ -2,6 +2,23 @@
 
 A Debian slim image, configured like the linuxserver.io images: `PUID`, `PGID`, `UMASK` and `TZ` are environment variables, and the state lives in three volumes.
 
+## Published image
+
+`ghcr.io/schniz/itsmine` holds `linux/amd64` and `linux/arm64`. A git tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and `latest`. A push to `main` publishes `main`, `edge` and `sha-<commit>`.
+
+To run the published image, set `image:` and drop `build:` in the compose file:
+
+```yaml
+services:
+  itsmine:
+    image: ghcr.io/schniz/itsmine:latest
+    # the rest as below
+```
+
+```sh
+docker pull ghcr.io/schniz/itsmine:latest
+```
+
 | Volume | Holds |
 |---|---|
 | `/config` | `itsmine.toml`, written on first start and never overwritten. `itsmine.schema.json`, rewritten on every start so it matches the binary. |
@@ -103,13 +120,14 @@ docker run -d --name=itsmine \
 
 ### Build
 
-**Layers.** `toolchain` (Debian trixie, Clang, Blood `0.0.20`, installed by `tools/install/install.sh` after a SHA-256 check) and `deps` (`blood pkg fetch` on the manifests and `package.lock` only) change rarely. Source edits rebuild from `build` onward. The build fails if the committed `itsmine.schema.json` differs from what `itsmine schema` prints. `runtime` is Debian slim with `tzdata`, `ca-certificates`, the binary and the entrypoint. Base images and the installer checksum are pinned in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together.
+**Stages.** `toolchain` (Debian trixie, Clang, lld, Blood `0.0.20`, installed by `tools/install/install.sh` after a SHA-256 check), `deps` (`blood pkg fetch` on the manifests and `package.lock` only) and `rootfs` change rarely. They run on the build host (`$BUILDPLATFORM`). Source edits rebuild from `build` onward. `build` cross-compiles the binary for `$TARGETARCH` on the build host. `runtime` is Debian slim with the binary, the entrypoint and the files `rootfs` copies in (`tzdata`, the CA bundle and the service names). Only `COPY` runs for the target platform, so an image for the other architecture needs no emulator to build. Base images and the installer checksum are pinned in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together.
 
-**Platforms.** `linux/arm64` and `linux/amd64`, selected with `docker build --platform ...`. A multi-platform build with `docker buildx build --platform linux/amd64,linux/arm64 .` needs a registry to push to.
+**Platforms.** `linux/amd64` and `linux/arm64`, selected with `docker build --platform ...`. A multi-platform build with `docker buildx build --platform linux/amd64,linux/arm64 .` needs `--push` or an output such as `--output type=oci,dest=image.tar`.
 
-**CPU target.** The build sets `BLOOD_CPU=generic`. Blood's default is `x86-64-v3` (AVX2) on amd64 and `armv8.2-a` with dot product on arm64. Those fail on older CPUs and under emulators without AVX, such as Rosetta. `generic` gives SSE2 on amd64 and ARMv8.0 on arm64, which runs on every CPU of its architecture. Checked with `objdump`:
+The committed `itsmine.schema.json` is checked against `itsmine schema` by `docker/smoke.sh`, on each architecture in CI, not during the build. The build cannot run the binary for a foreign architecture.
 
-- amd64: no AVX, no ymm/zmm registers. The AES-NI, PCLMUL and SHA-NI code is reached only after `cpuid` says the CPU has it.
-- arm64: the LSE atomics are compiler-rt helpers that check `__aarch64_have_lse_atomics`. The crypto kernels run only when `getauxval` reports the matching HWCAP.
+**CPU target.** The build sets `BLOOD_CPU=generic`. Blood's default is `x86-64-v3` (AVX2) on amd64 and `armv8.2-a` with dot product on arm64. Those fail on older CPUs and under emulators without AVX, such as Rosetta. `generic` gives SSE2 on amd64. Checked on the amd64 binary with `objdump`: no AVX, VEX or ymm/zmm instruction.
 
-The amd64 image has not been built end to end.
+**Verified.** On an arm64 Mac (OrbStack), `docker buildx build --platform linux/amd64 --target binary` and `--platform linux/arm64` both complete. `file` reports `x86-64` and `ARM aarch64` ELF binaries. Each image passes `docker/smoke.sh`: the arm64 image natively, the amd64 image under OrbStack's x86 emulation.
+
+**Not verified.** The arm64 binary contains 15 LSE atomic instructions (`casa`, `casal`, `ldadd`), which need ARMv8.1. So `BLOOD_CPU=generic` does not give an image that runs on every arm64 CPU. The doc used to say it did. The source of those instructions is not known yet.
