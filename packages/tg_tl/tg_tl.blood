@@ -67,9 +67,9 @@ priv struct Node {
     end: u32,
 }
 
-/// The schema tables as views. A function takes them from here and does not index the `const`
-/// arrays itself: in a debug build each index of a `const` array copies the whole array to the
-/// stack, which a recursive decoder cannot afford.
+/// The schema tables as views. The recursive functions take them from here and do not index the
+/// `const` arrays themselves: in a test build each such index copies the whole array to the stack
+/// frame, and the stack overflows a few levels down.
 @derive(Copy)
 priv struct Tables {
     ids: view [u32],
