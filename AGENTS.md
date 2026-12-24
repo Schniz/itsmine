@@ -36,7 +36,7 @@ Clone into `.tmp.dontcommit/`:
 - `baileys`: https://github.com/WhiskeySockets/Baileys
 - `whatsapp-rust`: https://github.com/oxidezap/whatsapp-rust at `ec30606e790b56e357213901eab07a3e2ebf18f4`
 - `blood-src`: https://github.com/anomalyco/blood
-- `mtcute`: https://github.com/mtcute/mtcute at `caa94e8379d9fb15ac5f02603b6c12cc00cae829` (`packages/tg_crypto` and `packages/tg_mtproto` are ported from it)
+- `mtcute`: https://github.com/mtcute/mtcute at `caa94e8379d9fb15ac5f02603b6c12cc00cae829` (the vector generators use its npm packages)
 
 Test vectors are in `fixtures/`.
 
