@@ -431,3 +431,37 @@ test "random and mutated responses never trap" {
 priv fn step(x: u64) -> u64 {
     x * 6364136223846793005 + 1442695040888963407
 }
+
+/// An `updateMessageReactions` in a private chat whose one reaction is the account's own, with
+/// `count`.
+priv fn own_reaction(count: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    word(mut out, tg_tl.ctor.UPDATE_SHORT)
+    word(mut out, tg_tl.ctor.UPDATE_MESSAGE_REACTIONS)
+    word(mut out, 0)
+    word(mut out, tg_tl.ctor.PEER_USER)
+    word(mut out, 2001)
+    word(mut out, 0)
+    word(mut out, 5)
+    word(mut out, tg_tl.ctor.MESSAGE_REACTIONS)
+    word(mut out, 0)
+    word(mut out, 0x1cb5c415)
+    word(mut out, 1)
+    word(mut out, tg_tl.ctor.REACTION_COUNT)
+    word(mut out, 1)
+    word(mut out, 0)
+    word(mut out, tg_tl.ctor.REACTION_EMOJI)
+    // The string "x": its length, the byte and two zeros.
+    word(mut out, 0x7801)
+    word(mut out, count)
+    word(mut out, 0)
+    out
+}
+
+test "events: a reaction count at the edge of an int does not trap" {
+    for count in [0x80000000u32, 0x7fffffffu32] {
+        let out = collect(Context { self_id: SELF }, tg_tl.decode(own_reaction(count))?)
+        assert out.faults.is_empty()
+        assert rows(out).len() >= 1
+    }
+}
