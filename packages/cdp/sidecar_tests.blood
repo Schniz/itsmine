@@ -1,0 +1,130 @@
+/// The client against a browser in another container. `sidecar/test.sh` runs these. Without
+/// `CDP_SIDECAR` they do nothing.
+///
+/// `CDP_SIDECAR` is the endpoint. `CDP_SITE` and `CDP_OTHER_SITE` are two names under which the browser
+/// reaches this process. `CDP_SIGNAL` is a file that a test makes when the script can act.
+namespace cdp;
+
+priv fn remote(endpoint: str) -> Config {
+    Config { source: Source.Connect { endpoint: endpoint.clone() } }
+}
+
+priv fn run_scenario(name: str, endpoint: str, base: str, other: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+    provide { Browser.Live(remote(endpoint)) } {
+        if name == "drive" {
+            scenario_drive(base)?
+        } else if name == "failures" {
+            scenario_failures(base)?
+        } else if name == "frames" {
+            scenario_frames(base, other)?
+        } else if name == "network" {
+            scenario_network(base)?
+        } else {
+            scenario_settings(base)?
+        }
+    }
+}
+
+test "sidecar: the scenarios pass against a remote browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let endpoint: str = std.sys.Env.var("CDP_SIDECAR") ?? return
+        let site: str = std.sys.Env.var("CDP_SITE") ?? return
+        let other_site: str = std.sys.Env.var("CDP_OTHER_SITE") ?? return
+        let any: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip("0.0.0.0", 0)?
+        let listener: std.os.Fd = std.sys.Net.listen(any, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let base: str = "http://${site}:${port}"
+        let other: str = "http://${other_site}:${port}"
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, other_site.clone(), token) }
+            let failed: u64 = 0
+            for name in ["drive", "failures", "frames", "network", "settings"] {
+                let ran: Result<(), Error> = try run_scenario(name, endpoint, base, other)
+                if ran is .Err(e) {
+                    std.sys.Stdio.eprintln("scenario ${name}: ${e}")
+                    failed += 1
+                } else {
+                    std.sys.Stdio.eprintln("scenario ${name}: ok")
+                }
+            }
+            token.cancel()
+            std.tasks.Task.join_ok(move server)
+            assert failed == 0
+        }
+    }
+}
+
+/// Opens a page, says so, and then waits. The script kills the client or restarts the browser.
+priv fn hold(endpoint: str, signal: str, isolated: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    provide { Browser.Live(remote(endpoint)) } {
+        let _ = new_page(PageOptions { isolated: isolated })?
+        try { std.sys.Fs.write(signal, std.bytes.of_str("ready"))? } catch { std.sys.IoError { .. } => fail Error.Launch { what: "the signal file" } }
+        idle(120000)?
+    }
+}
+
+test "sidecar: hold a page until the client is killed" {
+    provide { std.sys.Host } {
+        let endpoint: str = std.sys.Env.var("CDP_SIDECAR") ?? return
+        let mode: str = std.sys.Env.var("CDP_HOLD") ?? return
+        let signal: str = std.sys.Env.var("CDP_SIGNAL") ?? return
+        if mode == "restart" {
+            return
+        }
+        hold(endpoint, signal, mode != "default-context")?
+    }
+}
+
+priv fn evaluate_once(endpoint: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    provide { Browser.Live(remote(endpoint)) } {
+        let page: Page = new_page()?
+        let value: std.json.Value = page.main_frame().evaluate("function () { return 'alive'; }")?
+        value.as_str() ?? ""
+    }
+}
+
+test "sidecar: a restart is a lost connection, and a new client connects" {
+    provide { std.sys.Host } {
+        let endpoint: str = std.sys.Env.var("CDP_SIDECAR") ?? return
+        let mode: str = std.sys.Env.var("CDP_HOLD") ?? return
+        let signal: str = std.sys.Env.var("CDP_SIGNAL") ?? return
+        if mode != "restart" {
+            return
+        }
+        let began: u64 = std.sys.Clock.now()
+        let held: Result<(), Error> = try hold(endpoint, signal, true)
+        if held is .Err(e) {
+            std.sys.Stdio.eprintln("during the restart: ${e}")
+        }
+        assert held is .Err(.ConnectionLost { what: _ })
+        assert std.sys.Clock.now() - began < 60000000000
+        assert evaluate_once(endpoint)? == "alive"
+        std.sys.Stdio.eprintln("a new client connected after the restart")
+    }
+}
+
+priv fn count_left(endpoint: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let conn: Conn = connect_once(endpoint, 10000)?
+    let contexts: Result<std.json.Value, Error> = try conn.call(Command { method: "Target.getBrowserContexts", params: jobj([]), session: "" }, "count contexts", 10000)
+    let targets: Result<std.json.Value, Error> = try conn.call(Command { method: "Target.getTargets", params: jobj([]), session: "" }, "count targets", 10000)
+    Conn.close(move conn)
+    let pages: u64 = 0
+    for target in jitems(jget(targets?, "targetInfos")) {
+        if jstr(target, "type") == "page" {
+            pages += 1
+        }
+    }
+    "contexts=${jitems(jget(contexts?, "browserContextIds")).len()} pages=${pages}"
+}
+
+test "sidecar: count what clients left in the browser" {
+    provide { std.sys.Host } {
+        let endpoint: str = std.sys.Env.var("CDP_SIDECAR") ?? return
+        let _ = std.sys.Env.var("CDP_COUNT") ?? return
+        std.sys.Stdio.eprintln("left: ${count_left(endpoint)?}")
+    }
+}

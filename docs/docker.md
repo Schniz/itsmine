@@ -137,3 +137,39 @@ The committed `itsmine.schema.json` is checked against `itsmine schema` by `dock
 
 **Verified.** On an arm64 Mac (OrbStack), both platforms build on Ubuntu 26.04. `file` reports `x86-64` and `ARM aarch64` ELF binaries. The highest glibc symbol either binary uses is `GLIBC_2.38`, and the runtime's glibc is 2.43. Each image passes `docker/smoke.sh`: the arm64 image natively, the amd64 image under OrbStack's x86 emulation. The compressed images are about 45 MiB, of which the Ubuntu base is about 40 MiB.
 
+## Browser sidecar (optional)
+
+A headless Chrome in its own container, for bank connectors. Without it you get no Chrome. No connector uses it yet, and the app has no config key for it yet.
+
+> **Warning.** Chrome DevTools has **no authentication**. Whoever can open port 9222 controls the browser, and can read its cookies and what is typed into it, passwords included. **Never publish the port**: add no `ports:` to `chrome` or `chrome-gate`. Containers on the same Docker network can connect. On a Linux host, local processes can reach container addresses without a published port.
+
+```sh
+docker compose -f compose.yaml -f docker/compose.browser.yaml up -d
+```
+
+The endpoint for the client is `http://chrome-gate:9222`.
+
+The services are in [`docker/compose.browser.yaml`](../docker/compose.browser.yaml).
+
+**Networks.** The app reaches `chrome-gate`, and `chrome-gate` reaches `chrome`. The app and `chrome` share no network. On Docker Engine, `chrome` therefore cannot open the app at its container address.
+
+> **Warning. The separate networks do not protect a published MCP port.** `chrome` has a route out. If you publish MCP on a host address that is not loopback, such as `192.168.1.10:8765:8765` or `8765:8765`, `chrome` can open it at that address. MCP has no authentication, and `chrome` runs without its own sandbox, so a page that takes it over can read the archive. A port published on `127.0.0.1`, as in `compose.yaml`, was not reachable from `chrome`. Tested on Docker Engine 29.10.
+>
+> **OrbStack does not keep bridge networks apart.** There, `chrome` can also open the app at its container address. Docker Desktop is not tested.
+
+**Image.** [`chromedp/headless-shell`](https://github.com/chromedp/docker-headless-shell), for `linux/amd64` and `linux/arm64`, pinned by the digest of its multi-arch index. The packaging is MIT (Kenneth Shaw). Inside are Chromium (BSD-3-Clause and the licences of its parts), socat (GPL-2.0) and Debian packages. This project does not redistribute the image. To update it, change the tag and digest in both services, and in `packages/cdp/sidecar/compose.test.yaml`.
+
+`headless-shell` is Chrome's old headless mode, which is smaller than full Chromium. A site can detect it more easily. No bank site is tested.
+
+**Sandbox.** The image starts Chromium with `--no-sandbox`, because Docker's default seccomp profile does not allow the Chrome sandbox. The container limits the damage: a user with no rights, no capabilities, no new privileges and a read-only root.
+
+**Behaviour.**
+
+- The client connects by address, because Chrome refuses a `Host` header that is a service name.
+- At start, the client tries to connect until its time limit is over. `depends_on` is not needed.
+- A restart of `chrome` fails the running operation with a lost connection. The next client connects.
+- A client that is killed leaves no pages: Chrome drops the isolated context of a page when the connection closes. A page with `isolated: false` stays until `chrome` restarts.
+- A client that vanishes without closing its connection is found by the keepalive of `chrome-gate`, in about a minute.
+- Chrome keeps no profile across restarts.
+
+**Test.** `packages/cdp/sidecar/test.sh` runs these services with a test client and a test web site. It checks the behaviour above, and that `chrome` cannot open the app at its container address. It does not test a published port. It needs Docker. It was run on arm64 only.

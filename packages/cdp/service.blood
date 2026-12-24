@@ -1,0 +1,250 @@
+/// The seam between code that drives pages and the browser. Each operation is one [[Action]] and has one
+/// [[Reply]], so a test fakes the browser with a layer of one `match`. Code calls the functions of
+/// `api.blood`, not [[Browser.perform]].
+namespace cdp;
+
+/// One operation. A `timeout_ms` of 0 is the page's default. An empty `method` is any method.
+pub enum Action {
+    NewPage { options: PageOptions },
+    ClosePage { page: Page },
+    Goto { page: Page, url: str, until: WaitUntil, timeout_ms: u64 },
+    CurrentMark,
+    WaitForNavigation { page: Page, since: Mark, until: WaitUntil, timeout_ms: u64 },
+    Frames { page: Page },
+    Evaluate { frame: Frame, function: str, args: Vec<std.json.Value> },
+    EvaluateOn { frame: Frame, selector: str, all: bool, function: str, args: Vec<std.json.Value> },
+    WaitForSelector { frame: Frame, selector: str, state: SelectorState, timeout_ms: u64 },
+    WaitForFunction { frame: Frame, function: str, args: Vec<std.json.Value>, timeout_ms: u64 },
+    WaitForUrl { frame: Frame, url: UrlMatch, timeout_ms: u64 },
+    Click { frame: Frame, selector: str, index: u64 },
+    Focus { frame: Frame, selector: str },
+    TypeText { frame: Frame, selector: str, text: str },
+    Press { page: Page, key: Key },
+    Select { frame: Frame, selector: str, values: Vec<str> },
+    SetViewport { page: Page, viewport: Viewport },
+    SetUserAgent { page: Page, user_agent: str },
+    SetHeaders { page: Page, headers: Vec<Header> },
+    Block { page: Page, rules: Vec<UrlMatch> },
+    Cookies { page: Page },
+    SetCookies { page: Page, cookies: Vec<Cookie> },
+    WaitForRequest { page: Page, since: Mark, url: UrlMatch, method: str, timeout_ms: u64 },
+    WaitForResponse { page: Page, since: Mark, url: UrlMatch, method: str, timeout_ms: u64 },
+    ResponseBody { page: Page, exchange: u64 },
+    Screenshot { page: Page, full_page: bool },
+    Idle { duration_ms: u64 },
+}
+
+pub enum Reply {
+    Done,
+    Opened(Page),
+    Navigated(Option<Response>),
+    Marked(Mark),
+    Frames(Vec<FrameInfo>),
+    Value(std.json.Value),
+    Cookies(Vec<Cookie>),
+    Requested(Request),
+    Responded(Response),
+    Bytes(Vec<u8>),
+}
+
+/// A browser. One provider is one browser, and it goes away with the `provide` block.
+pub service Browser {
+    fn perform(action: Action) -> Reply fails { Error };
+}
+
+/// An open browser: the connection, and the local process when this program started it.
+struct Engine {
+    conn: Conn,
+    /// Empty for a browser that was already there.
+    priv launched: Vec<Launched>,
+}
+
+priv fn engine_open(config: Config) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    match config.source {
+        Source.Connect { endpoint } => {
+            let conn: Conn = connect(endpoint, config.timeout_ms)?
+            Engine { conn: conn, launched: Vec.new_linear<Launched>() }
+        },
+        Source.Launch { options } => engine_launch(options, config.timeout_ms)?,
+    }
+}
+
+priv fn connect_once(endpoint: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let url: str = browser_socket_url(endpoint, timeout_ms)?
+    Conn.open(url, timeout_ms)?
+}
+
+/// Connects to a browser that runs already. A browser that does not answer yet, such as a container that
+/// starts or restarts, is tried again until `timeout_ms` is over.
+priv fn connect(endpoint: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    // A badly written endpoint does not get better with time.
+    let _ = parse_endpoint(endpoint)?
+    let until: u64 = deadline_ns(timeout_ms)
+    loop {
+        let attempt: Result<Conn, Error> = try connect_once(endpoint, left_ms(until))
+        match move attempt {
+            Result.Ok(conn) => return conn,
+            Result.Err(e) => {
+                check_cancel()?
+                if !(e is .Launch { .. }) || now_ns() >= until {
+                    fail e
+                }
+                std.sys.Clock.sleep(std.time.millis(250))
+            },
+        }
+    }
+}
+
+priv fn engine_launch(options: LaunchOptions, timeout_ms: u64) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    let (process, url): (Launched, str) = launch(options, timeout_ms)?
+    let opened: Result<Conn, Error> = try Conn.open(url, timeout_ms)
+    match move opened {
+        Result.Ok(c) => {
+            let launched: Vec<Launched> = Vec.new_linear<Launched>()
+            launched.push_linear(move process)
+            Engine { conn: c, launched: launched }
+        },
+        Result.Err(e) => {
+            Launched.stop(move process)
+            fail e
+        },
+    }
+}
+
+/// Asks a browser that this program started to exit, so that it saves its profile.
+priv fn ask_to_exit(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !c.alive() {
+        return
+    }
+    // Best effort: the process is killed after this in any case.
+    let sent: Option<u64> = try c.send(Command { method: "Browser.close", params: jobj([]), session: "" }, Purpose.Nobody)
+    if sent is .Some(_) {
+        // The browser closes the socket when it is done, which ends the wait with a failure.
+        let _closed: Result<(), Error> = try c.idle(5000)
+    }
+}
+
+/// Closes the pages of a browser that stays.
+priv fn leave_browser(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let pages: Vec<u64> = []
+    for p in c.model.pages {
+        pages.push(p.id)
+    }
+    for page in pages {
+        // Best effort: the other pages must still close.
+        let _closed: Result<(), Error> = try c.close_page(page)
+    }
+}
+
+priv fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    let Engine { conn, launched } = move e
+    let c: Conn = conn
+    let processes: Vec<Launched> = launched
+    if processes.len() == 0 {
+        leave_browser(mut c)
+    } else {
+        ask_to_exit(mut c)
+    }
+    Conn.close(move c)
+    std.Vec.drain_with(move processes) { move process =>
+        let running: Launched = process
+        let _ = browser_exited(mut running.child, 5000)
+        Launched.stop(move running)
+    }
+}
+
+priv fn Engine.perform(mut e: Engine, action: Action) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    match action {
+        Action.NewPage { options } => Reply.Opened(Page { id: e.conn.new_page(options)? }),
+        Action.ClosePage { page } => {
+            e.conn.close_page(page.id)?
+            Reply.Done
+        },
+        Action.Goto { page, url, until, timeout_ms } => Reply.Navigated(e.conn.goto(page.id, url, until, timeout_ms)?),
+        Action.CurrentMark => Reply.Marked(e.conn.model.mark()),
+        Action.WaitForNavigation { page, since, until, timeout_ms } => Reply.Navigated(e.conn.wait_for_navigation(page.id, since, until, timeout_ms)?),
+        Action.Frames { page } => Reply.Frames(e.conn.frames(page.id)?),
+        Action.Evaluate { frame, function, args } => Reply.Value(e.conn.evaluate(frame, function, args.view_of())?),
+        Action.EvaluateOn { frame, selector, all, function, args } => Reply.Value(e.conn.evaluate_on(frame, selector, all, function, args.view_of())?),
+        Action.WaitForSelector { frame, selector, state, timeout_ms } => {
+            e.conn.wait_for_selector(frame, selector, state, timeout_ms)?
+            Reply.Done
+        },
+        Action.WaitForFunction { frame, function, args, timeout_ms } => Reply.Value(e.conn.wait_for_function(frame, function, args.view_of(), timeout_ms)?),
+        Action.WaitForUrl { frame, url, timeout_ms } => {
+            e.conn.wait_for_url(frame, url, timeout_ms)?
+            Reply.Done
+        },
+        Action.Click { frame, selector, index } => {
+            e.conn.click(frame, selector, index)?
+            Reply.Done
+        },
+        Action.Focus { frame, selector } => {
+            e.conn.focus(frame, selector)?
+            Reply.Done
+        },
+        Action.TypeText { frame, selector, text } => {
+            e.conn.type_text(frame, selector, text)?
+            Reply.Done
+        },
+        Action.Press { page, key } => {
+            e.conn.press(page.id, key)?
+            Reply.Done
+        },
+        Action.Select { frame, selector, values } => Reply.Value(e.conn.select(frame, selector, values.view_of())?),
+        Action.SetViewport { page, viewport } => {
+            e.conn.set_viewport(page.id, viewport)?
+            Reply.Done
+        },
+        Action.SetUserAgent { page, user_agent } => {
+            e.conn.set_user_agent(page.id, user_agent)?
+            Reply.Done
+        },
+        Action.SetHeaders { page, headers } => {
+            e.conn.set_headers(page.id, headers.view_of())?
+            Reply.Done
+        },
+        Action.Block { page, rules } => {
+            e.conn.block(page.id, rules.view_of())?
+            Reply.Done
+        },
+        Action.Cookies { page } => Reply.Cookies(e.conn.cookies(page.id)?),
+        Action.SetCookies { page, cookies } => {
+            e.conn.set_cookies(page.id, cookies.view_of())?
+            Reply.Done
+        },
+        Action.WaitForRequest { page, since, url, method, timeout_ms } => Reply.Requested(e.conn.wait_for_request(page.id, since, url, method, timeout_ms)?),
+        Action.WaitForResponse { page, since, url, method, timeout_ms } => Reply.Responded(e.conn.wait_for_response(page.id, since, url, method, timeout_ms)?),
+        Action.ResponseBody { page, exchange } => Reply.Bytes(e.conn.response_body(page.id, exchange)?),
+        Action.Screenshot { page, full_page } => Reply.Bytes(e.conn.screenshot(page.id, full_page)?),
+        Action.Idle { duration_ms } => {
+            e.conn.idle(duration_ms)?
+            Reply.Done
+        },
+    }
+}
+
+priv fn engine_share(config: Config) -> std.sync.Shared<std.sync.Mutex<Engine>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    std.sync.Shared.new_mutex<Engine>(engine_open(config)?)
+}
+
+priv fn engine_release(move shared: std.sync.Shared<std.sync.Mutex<Engine>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    let owned: Result<Engine, std.sync.Shared<std.sync.Mutex<Engine>>> = std.sync.Shared.try_unwrap_mutex(move shared)
+    match move owned {
+        Result.Ok(engine) => Engine.close(move engine),
+        // Only the layer holds a share, so this cannot happen.
+        Result.Err(other) => std.sync.Shared.release_mutex_with(move other) { move engine => Engine.close(move engine) },
+    }
+}
+
+/// A real browser, local or remote as `config` says. It starts or connects when the `provide` block
+/// starts. When the block ends, also by a failure or a cancellation, the pages close, a browser that was
+/// started is killed, and its private profile is removed.
+pub layer Browser.Live(config: Config): Browser needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    let engine: std.sync.Shared<std.sync.Mutex<Engine>> = engine_share(config)?
+    defer engine_release(move engine)
+
+    fn perform(action: Action) -> Reply fails { Error } {
+        std.sync.Shared.with_mutex(engine) { mut e => e.perform(action)? }
+    }
+}

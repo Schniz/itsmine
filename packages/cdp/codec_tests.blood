@@ -1,0 +1,78 @@
+/// The wire form of the protocol.
+namespace cdp;
+
+priv fn command(method: str, session: str) -> Command {
+    Command { method: method.clone(), params: jobj([("a", jn(1))]), session: session.clone() }
+}
+
+test "a command carries its id and its session" {
+    assert encode(7, command("Page.navigate", "")) == r#"{"id":7,"method":"Page.navigate","params":{"a":1}}"#
+    assert encode(8, command("Page.enable", "S")) == r#"{"id":8,"method":"Page.enable","params":{"a":1},"sessionId":"S"}"#
+}
+
+test "a reply, a failure and an event are told apart" {
+    match decode(r#"{"id":3,"result":{"frameId":"F"},"sessionId":"S"}"#)? {
+        Message.Reply { id, result } => assert id == 3 && jstr(result, "frameId") == "F",
+        _ => assert false,
+    }
+    match decode(r#"{"id":4,"error":{"code":-32000,"message":"No node\nstack"}}"#)? {
+        Message.Failure { id, code, message } => assert id == 4 && code == -32000 && message == "No node",
+        _ => assert false,
+    }
+    match decode(r#"{"method":"Page.loadEventFired","params":{"timestamp":1.5},"sessionId":"S"}"#)? {
+        Message.Event { session, method, params } => {
+            assert session == "S" && method == "Page.loadEventFired" && params.is_object()
+        },
+        _ => assert false,
+    }
+}
+
+priv fn refused(text: str) -> bool {
+    (try decode(text)) is .Err(_)
+}
+
+test "bytes that are not a message are refused" {
+    for text in ["", "not json", "[1]", "\"x\"", "{}", "{\"id\":\"one\"}", "{\"id\":-1}", "{\"params\":{}}"] {
+        assert refused(text)
+    }
+    let deep: str = ""
+    for _ in 0..100000 {
+        deep.push("[")
+    }
+    assert refused(deep)
+    assert refused("{\"method\":\"x\",\"params\":${deep}}")
+}
+
+test "a long failure message is cut at a character" {
+    let long: str = ""
+    for _ in 0..150 {
+        long.push("é")
+    }
+    match decode("{\"id\":1,\"error\":{\"message\":\"${long}\"}}")? {
+        Message.Failure { message, .. } => assert message.len() == 200,
+        _ => assert false,
+    }
+}
+
+test "each reply settles one command, once" {
+    let rpc: Rpc = Rpc.new()
+    let (first, _): (u64, str) = rpc.issue(command("A.a", ""), Purpose.Caller)?
+    let (second, _): (u64, str) = rpc.issue(command("B.b", "S"), Purpose.Nobody)?
+    assert first != second && rpc.waiting() == 2
+    let taken: Option<Pending> = rpc.settle(second)
+    assert taken is .Some(_)
+    if taken is .Some(p) {
+        assert p.method == "B.b" && p.session == "S" && p.purpose == Purpose.Nobody
+    }
+    assert rpc.settle(second) is .None
+    assert rpc.settle(999) is .None
+    assert rpc.waiting() == 1
+}
+
+test "the commands in flight are bounded" {
+    let rpc: Rpc = Rpc.new()
+    for _ in 0..MAX_PENDING {
+        let _ = rpc.issue(command("A.a", ""), Purpose.Nobody)?
+    }
+    assert (try rpc.issue(command("A.a", ""), Purpose.Nobody)) is .Err(_)
+}

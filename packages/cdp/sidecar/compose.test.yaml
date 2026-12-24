@@ -1,0 +1,27 @@
+# Added to docker/compose.browser.yaml by test.sh.
+---
+services:
+  # Stands in for the app: something that listens on the MCP port.
+  itsmine:
+    image: chromedp/headless-shell:160.0.8195.45@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
+    entrypoint: ["socat"]
+    command: ["TCP4-LISTEN:8765,fork,reuseaddr", "/dev/null"]
+
+  # Runs the client. It is also the test web site, so Chrome can reach it under two site names.
+  client:
+    build:
+      context: .
+      dockerfile: packages/cdp/sidecar/Dockerfile
+    environment:
+      - CDP_SIDECAR=http://chrome-gate:9222
+      - CDP_SITE=site-a.test
+      - CDP_OTHER_SITE=site-b.test
+      - BLOOD_TEST_TIMEOUT_MS=180000
+    profiles:
+      - client
+    networks:
+      browser-access:
+      browser:
+        aliases:
+          - site-a.test
+          - site-b.test
