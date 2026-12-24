@@ -48,6 +48,18 @@ pub const NS_PER_MS: u64 = 1000000
 pub const SERVER_TIME_MAX_S: u64 = 9000000000000
 /// The longest a media host is kept, in seconds. A longer `ttl` from the server is cut to this.
 pub const MEDIA_TTL_MAX_S: u64 = 604800
+/// The least time between two `media_conn` queries, in ms. A worker that finds the hosts stale asks again no
+/// sooner than this.
+pub const MEDIA_ASK_MIN_MS: u64 = 30000
+/// How many nodes the socket may queue for the protocol before the reader waits. Bounded, so a slow protocol
+/// slows the reads instead of growing memory.
+pub const LINK_INBOUND_CAP: u64 = 64
+/// The fewest and most media workers a run may have. Two is the least that leaves live media a worker when
+/// backfill runs too.
+pub const MEDIA_WORKERS_MIN: u64 = 2
+pub const MEDIA_WORKERS_MAX: u64 = 16
+/// The media workers a connector runs when `media_workers` is absent.
+pub const MEDIA_WORKERS_DEFAULT: u64 = 4
 
 /// Status codes the client acts on. They are Baileys' `DisconnectReason` values.
 pub const STATUS_LOGGED_OUT: u64 = 401

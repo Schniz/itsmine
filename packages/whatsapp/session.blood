@@ -68,6 +68,10 @@ pub struct Session {
     pub media_hosts: Vec<str>,
     pub media_auth: str,
     pub media_expires_ms: u64,
+    /// Whether the server has logged this device in. Media hosts are asked for only after that.
+    pub logged_in: bool,
+    /// When the last `media_conn` query went out, in ms (0 when none has).
+    pub media_asked_ms: u64,
 }
 
 /// A session at the start of a link.
@@ -88,6 +92,8 @@ pub fn Session.start(move creds: wa_store.Credentials, now_ms: u64) -> Session {
         media_hosts: [],
         media_auth: "",
         media_expires_ms: 0u64,
+        logged_in: false,
+        media_asked_ms: 0u64,
     }
 }
 
@@ -98,8 +104,10 @@ pub fn Session.new_id(mut s: Session) -> str {
     "${n}"
 }
 
-/// Runs what is due at `now_ms`: the keepalive, the QR refs, and the offline batch request.
-pub fn Session.on_tick(mut s: Session, now_ms: u64) -> Vec<Action> {
+/// Runs what is due at `now_ms`: the keepalive, the QR refs, the media hosts and the offline batch request.
+/// `refresh_media` is set when a download found the hosts stale, so they are asked for again now, not when
+/// the answer runs out.
+pub fn Session.on_tick(mut s: Session, now_ms: u64, refresh_media: bool) -> Vec<Action> {
     let out: Vec<Action> = []
     if now_ms >= s.last_received_ms + KEEPALIVE_DEAD_MS {
         out.push(Action.Log("no data from the server for 35 s"))
@@ -110,6 +118,12 @@ pub fn Session.on_tick(mut s: Session, now_ms: u64) -> Vec<Action> {
         s.next_ping_ms = now_ms + KEEPALIVE_MS
         let id: str = Session.new_id(mut s)
         out.push(Action.Send(ping(id)))
+    }
+    if s.logged_in && !session_asking_media(s) && (refresh_media || s.media_expires_ms <= now_ms) && (s.media_asked_ms == 0u64 || now_ms >= s.media_asked_ms + MEDIA_ASK_MIN_MS) {
+        s.media_asked_ms = now_ms
+        let media_id: str = Session.new_id(mut s)
+        s.pending.push(Pending { id: media_id.clone(), kind: PendingKind.MediaConn })
+        out.push(Action.Send(media_conn_query(media_id)))
     }
     if s.qr_due_ms != 0u64 && now_ms >= s.qr_due_ms {
         if s.qr_rest.len() > 0 {
@@ -402,10 +416,21 @@ priv fn session_pair_done(mut s: Session, node: wa_binary.Node, now_ms: u64, ran
     }
 }
 
+/// Whether a `media_conn` answer is already on its way.
+priv fn session_asking_media(s: Session) -> bool {
+    for p in s.pending {
+        if p.kind == PendingKind.MediaConn {
+            return true
+        }
+    }
+    false
+}
+
 /// The login answer: the server's time, our own LID, the queries a login makes, and the
 /// unified-session telemetry.
 priv fn session_on_success(mut s: Session, node: wa_binary.Node, now_ms: u64) -> Vec<Action> {
     let out: Vec<Action> = []
+    s.logged_in = true
     let t: u64 = session_parse_or(get(node, "t"), 0u64)
     // A clock past the bound is ignored, as a clock that is not a number is. The bound keeps the offset in range.
     if t > 0u64 && t <= SERVER_TIME_MAX_S {
@@ -421,6 +446,7 @@ priv fn session_on_success(mut s: Session, node: wa_binary.Node, now_ms: u64) ->
     out.push(Action.Send(prekey_count_query(count_id)))
     let media_id: str = Session.new_id(mut s)
     s.pending.push(Pending { id: media_id.clone(), kind: PendingKind.MediaConn })
+    s.media_asked_ms = now_ms
     out.push(Action.Send(media_conn_query(media_id)))
     let active_id: str = Session.new_id(mut s)
     out.push(Action.Send(passive_iq(active_id, "active")))

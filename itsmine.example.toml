@@ -27,3 +27,6 @@ database = "data/personal.db"
 
 # The media directory. Optional. Default: the database path with .media in place of .db.
 # media_dir = "data/personal.media"
+
+# How many media downloads run at once, from 2 to 16. Optional. Default: 4
+# media_workers = 4

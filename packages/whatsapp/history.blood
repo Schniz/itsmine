@@ -1,46 +1,10 @@
-/// Imports one history bundle: the events go to the sink in batches, and the app-state sync keys go to the
-/// store. Sender-key distributions are not processed yet. They are counted and dropped, and the report
-/// lists that as a gap.
+/// The limits of a history bundle. The import itself runs on a history worker, in `workers`, one batch at a
+/// time. Sender-key distributions are not processed yet. They are counted and dropped, and the report lists
+/// that as a gap.
 namespace whatsapp;
 
 /// The largest history bundle accepted, in bytes, after download and before it is inflated.
 pub const HISTORY_MAX_BYTES: u64 = 268435456
 
-/// Most items one `History.next` returns. One batch is one sink call, so it stays bounded.
+/// Most items one `History.next` returns. One batch is one sink call and one store commit, so it stays bounded.
 pub const HISTORY_BATCH: u64 = 100
-
-/// Imports `notification` and returns how many events the sink took. `me_id` is our own JID, as the
-/// decoder reads it.
-pub fn history_import(move notification: wa_events.HistoryNotification, me_id: str, hosts: [str]) -> u64 needs { http.Client, connector.Sink, wa_store.Store } fails { ImportError } {
-    let bundle: Vec<u8> = if notification.inline_payload.len() > 0 {
-        notification.inline_payload.clone()
-    } else {
-        match notification.media.clone() {
-            Option.Some(m) => media_fetch(m, hosts, wa_media.MediaType.MdMsgHist)?,
-            Option.None => fail ImportError { what: "history payload" },
-        }
-    }
-    let h: wa_events.History = try { wa_events.History.open(bundle.view_of(), me_id, HISTORY_MAX_BYTES)? } catch { _ => fail ImportError { what: "history bundle" } }
-    let total: u64 = 0
-    let more: bool = true
-    while more {
-        let out: wa_events.Output = wa_events.History.next(mut h, HISTORY_BATCH)
-        let wa_events.Output { events, app_state_keys, more: more_after, .. } = out
-        if events.len() > 0 {
-            let taken: u64 = try { connector.Sink.append(events.view_of())? } catch { _ => fail ImportError { what: "sink" } }
-            total = total + taken
-        }
-        if app_state_keys.len() > 0 {
-            let keys: Vec<wa_store.AppStateKey> = []
-            for k in app_state_keys {
-                keys.push(wa_store.AppStateKey { key_id: k.key_id.clone(), data: k.key_data.clone() })
-            }
-            let committed: Result<(), wa_store.StoreError> = try wa_store.Store.commit(wa_store.Commit { app_state_keys: keys })
-            if committed is .Err(_) {
-                fail ImportError { what: "store" }
-            }
-        }
-        more = more_after
-    }
-    total
-}

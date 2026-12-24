@@ -140,15 +140,15 @@ test "pairing answers the request, shows the first ref, rotates after 60 s, and 
     assert shown[0] == qr_text("ref-one", creds.noise_public.view_of(), creds.identity_public.view_of(), creds.adv_secret.view_of())
 
     let _at_60: Vec<Action> = session_tests_alive(mut s, 60000)
-    let early: Vec<Action> = Session.on_tick(mut s, 60999)
+    let early: Vec<Action> = Session.on_tick(mut s, 60999, false)
     assert session_tests_qrs(early).len() == 0
-    let rotated: Vec<Action> = Session.on_tick(mut s, 61000)
+    let rotated: Vec<Action> = Session.on_tick(mut s, 61000, false)
     let next: Vec<str> = session_tests_qrs(rotated)
     assert next.len() == 1
     assert next[0] == qr_text("ref-two", creds.noise_public.view_of(), creds.identity_public.view_of(), creds.adv_secret.view_of())
 
     let _ = session_tests_alive(mut s, 81000)
-    let spent: Vec<Action> = Session.on_tick(mut s, 81000)
+    let spent: Vec<Action> = Session.on_tick(mut s, 81000, false)
     assert session_tests_stops(spent)[0] == STATUS_TIMED_OUT
 }
 
@@ -165,11 +165,11 @@ test "a server ping is answered with a result to its sender" {
 
 test "keepalive pings every 30 s and ends the link after 35 s of silence" {
     let s = Session.start(session_tests_creds()?, 0)
-    let pings: Vec<wa_binary.Node> = session_tests_sends(Session.on_tick(mut s, 30000))
+    let pings: Vec<wa_binary.Node> = session_tests_sends(Session.on_tick(mut s, 30000, false))
     assert pings.len() == 1
     assert get(pings[0].clone(), "xmlns") == "w:p"
-    assert session_tests_stops(Session.on_tick(mut s, 34999)).len() == 0
-    assert session_tests_stops(Session.on_tick(mut s, 35000))[0] == STATUS_CONNECTION_LOST
+    assert session_tests_stops(Session.on_tick(mut s, 34999, false)).len() == 0
+    assert session_tests_stops(Session.on_tick(mut s, 35000, false))[0] == STATUS_CONNECTION_LOST
 }
 
 test "login asks for pre-keys and media hosts, sets the link passive and active, and sends unified session" {
@@ -231,14 +231,14 @@ test "offline catch-up asks for a batch on the preview, again after 100 ms of qu
     let item: wa_binary.Node = element("message", [attr("id", "M-1"), attr("from", "1@s.whatsapp.net"), attr("offline", "1")], [])
     let handled: u64 = session_tests_messages(Session.on_stanza(mut s, item, 1100, session_tests_zeros()))
     assert handled == 1
-    assert session_tests_sends(Session.on_tick(mut s, 1150)).len() == 0
-    assert session_tests_sends(Session.on_tick(mut s, 1200)).len() == 1
+    assert session_tests_sends(Session.on_tick(mut s, 1150, false)).len() == 0
+    assert session_tests_sends(Session.on_tick(mut s, 1200, false)).len() == 1
 
     let done: wa_binary.Node = element("ib", [], [element("offline", [attr("count", "1")], [])])
     let _ = Session.on_stanza(mut s, done, 1300, session_tests_zeros())
     let late: wa_binary.Node = element("message", [attr("id", "M-2"), attr("from", "1@s.whatsapp.net"), attr("offline", "1")], [])
     let _ = Session.on_stanza(mut s, late, 1400, session_tests_zeros())
-    assert session_tests_sends(Session.on_tick(mut s, 1600)).len() == 0
+    assert session_tests_sends(Session.on_tick(mut s, 1600, false)).len() == 0
 }
 
 test "stream errors and failures end the link with the status Baileys gives" {

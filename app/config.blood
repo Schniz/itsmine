@@ -41,6 +41,8 @@ pub struct WhatsAppConfig {
     pub session: str,
     /// Directory for downloaded media. Never equal to, or inside, another connector's directory.
     pub media_dir: str,
+    /// Media downloads that run at once, from 2 to 16. See `whatsapp.Options.media_workers`.
+    pub media_workers: u64,
 }
 
 /// One connector instance, by kind. A new kind is a new variant here, a new case in
@@ -150,7 +152,7 @@ priv fn mcp_keys() -> Vec<str> {
 
 /// Keys a `[[whatsapp]]` table accepts.
 priv fn whatsapp_keys() -> Vec<str> {
-    ["name", "database", "session", "media_dir"]
+    ["name", "database", "session", "media_dir", "media_workers"]
 }
 
 /// Whether `key` names a connector kind, meaning it is written as `[[key]]`.
@@ -184,6 +186,17 @@ priv fn str_value(entries: Vec<toml.Entry>, section: str, key: str) -> Option<st
         .Some(value) => match value {
             toml.Value.Str { v } => .Some(v),
             _ => fail ConfigError { message: "${section}.${key} must be a string" },
+        },
+    }
+}
+
+/// The integer under `key`. A key with another type fails naming it.
+priv fn int_value(entries: Vec<toml.Entry>, section: str, key: str) -> Option<i64> fails { ConfigError } {
+    match find(entries, key) {
+        .None => .None,
+        .Some(value) => match value {
+            toml.Value.Int { v } => .Some(v),
+            _ => fail ConfigError { message: "${section}.${key} must be an integer" },
         },
     }
 }
@@ -399,7 +412,8 @@ priv fn parse_connector(kind: str, section: str, entries: Vec<toml.Entry>, dir: 
 }
 
 /// A `[[whatsapp]]` table, checked. `session` defaults to the database path with `.session.db` in
-/// place of `.db`. `media_dir` defaults to the database path with `.media` in place of `.db`.
+/// place of `.db`. `media_dir` defaults to the database path with `.media` in place of `.db`. `media_workers`
+/// defaults to `whatsapp.MEDIA_WORKERS_DEFAULT`.
 priv fn parse_whatsapp(section: str, entries: Vec<toml.Entry>, dir: str) -> WhatsAppConfig fails { ConfigError } {
     check_keys(entries, whatsapp_keys(), section)?
     let name: str = required_str(entries, section, "name")?
@@ -424,13 +438,29 @@ priv fn parse_whatsapp(section: str, entries: Vec<toml.Entry>, dir: str) -> What
     if media_dir.is_empty() {
         fail ConfigError { message: "${section}.media_dir must not be empty" }
     }
+    let media_workers: u64 = match int_value(entries, section, "media_workers")? {
+        .Some(n) => workers_value(section, n)?,
+        .None => whatsapp.MEDIA_WORKERS_DEFAULT,
+    }
     WhatsAppConfig {
         section: section.clone(),
         name,
         database: resolve(dir, database),
         session: resolve(dir, session),
         media_dir: resolve(dir, media_dir),
+        media_workers,
     }
+}
+
+/// `media_workers`, checked: a whole number from `whatsapp.MEDIA_WORKERS_MIN` to `whatsapp.MEDIA_WORKERS_MAX`.
+/// One is refused too: backfill would then take the only worker, and live media would wait behind it.
+priv fn workers_value(section: str, n: i64) -> u64 fails { ConfigError } {
+    let low: i64 = whatsapp.MEDIA_WORKERS_MIN.to_i64()
+    let high: i64 = whatsapp.MEDIA_WORKERS_MAX.to_i64()
+    if n < low || n > high {
+        fail ConfigError { message: "${section}.media_workers must be from ${whatsapp.MEDIA_WORKERS_MIN} to ${whatsapp.MEDIA_WORKERS_MAX}" }
+    }
+    n.to_u64()
 }
 
 /// The media directory when `media_dir` is absent: the database path with `.media` in place of

@@ -318,6 +318,45 @@ test "media_dir may be set explicitly and is resolved against the config directo
     }
 }
 
+/// The `media_workers` of a connector.
+priv fn workers_of(c: ConnectorConfig) -> u64 {
+    match c {
+        .WhatsApp { config } => config.media_workers,
+    }
+}
+
+test "media_workers defaults to 4" {
+    provide { EnvWith(move env_of([])) } {
+        let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'"), "/cfg")?
+        let four: u64 = 4
+        assert workers_of(cfg.connectors[0].clone()) == four
+    }
+}
+
+test "media_workers takes a whole number from 2 to 16" {
+    provide { EnvWith(move env_of([])) } {
+        let low: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_workers = 2"), "/cfg")?
+        let high: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_workers = 16"), "/cfg")?
+        let two: u64 = 2
+        let sixteen: u64 = 16
+        assert workers_of(low.connectors[0].clone()) == two
+        assert workers_of(high.connectors[0].clone()) == sixteen
+    }
+}
+
+test "media_workers refuses a number outside 2 to 16, and 1" {
+    let bad: Vec<str> = ["0", "1", "17", "-4"]
+    for n in bad {
+        assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_workers = ${n}"), []) == "whatsapp[0].media_workers must be from 2 to 16"
+    }
+}
+
+test "media_workers must be an integer" {
+    assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_workers = '4'"), []) == "whatsapp[0].media_workers must be an integer"
+    assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_workers = 4.0"), []) == "whatsapp[0].media_workers must be an integer"
+    assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_workers = true"), []) == "whatsapp[0].media_workers must be an integer"
+}
+
 test "media_dir must be a non-empty string" {
     assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'a.db'\nmedia_dir = ''"), []) == "whatsapp[0].media_dir must not be empty"
     assert error_with_env(with_whatsapp("name = 'p'\ndatabase = 'a.db'\nmedia_dir = 3"), []) == "whatsapp[0].media_dir must be a string"

@@ -32,6 +32,7 @@ See `itsmine.example.toml`. Every key is checked: an unknown key is an error, an
 | `database` | `[[whatsapp]]` | yes | archive file |
 | `session` | `[[whatsapp]]` | no | defaults to `database` with `.session.db` for `.db` |
 | `media_dir` | `[[whatsapp]]` | no | defaults to `database` with `.media` for `.db` |
+| `media_workers` | `[[whatsapp]]` | no (`4`) | whole number from 2 to 16 |
 
 Rules across connectors:
 

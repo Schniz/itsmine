@@ -1,17 +1,9 @@
-/// Downloads, decrypts and stores the media of one message as a `connector.Media` event.
-///
-/// A failure is returned, not raised. The caller logs it and goes on, so a missing file never holds back
-/// the message it came with.
+/// The media kinds and their size limit. The download, decrypt and store of one item is in `workers`, which
+/// classes each failure for its job. A failure never holds back the message it came with.
 namespace whatsapp;
 
-/// The largest media file accepted, in bytes.
+/// The largest media file accepted, in bytes. A download is held in memory whole, so this bounds each worker.
 pub const MEDIA_MAX_BYTES: u64 = 67108864
-
-/// Why one media item or history bundle was not imported. `what` names the step, never a key or a path.
-@derive(Eq, Show)
-pub struct ImportError {
-    pub what: str,
-}
 
 /// The key type that `wa_media` derives for a kind of media. History bundles use their own.
 pub fn media_type_of(kind: wa_events.MediaKind) -> wa_media.MediaType {
@@ -23,33 +15,4 @@ pub fn media_type_of(kind: wa_events.MediaKind) -> wa_media.MediaType {
         wa_events.MediaKind.Sticker => wa_media.MediaType.Sticker,
         wa_events.MediaKind.History => wa_media.MediaType.MdMsgHist,
     }
-}
-
-/// Downloads `request` and decrypts it with `kind`. Both hashes are checked before the plain bytes are
-/// returned, so a bad download never reaches the sink.
-pub fn media_fetch(request: wa_events.MediaRequest, hosts: [str], kind: wa_media.MediaType) -> Vec<u8> needs { http.Client } fails { ImportError } {
-    let found: wa_media.MediaRequest = if request.direct_path.len() > 0 {
-        wa_media.MediaRequest.from_path(request.direct_path, MEDIA_MAX_BYTES)
-    } else {
-        wa_media.MediaRequest.from_url(request.url, MEDIA_MAX_BYTES)
-    }
-    let blob: Vec<u8> = try { wa_media.fetch(found, hosts)? } catch { _ => fail ImportError { what: "download" } }
-    try {
-        wa_media.decrypt(blob.view_of(), request.media_key.view_of(), kind, request.file_enc_sha256.view_of(), request.file_sha256.view_of())?
-    } catch { _ => fail ImportError { what: "decrypt" } }
-}
-
-/// Downloads one media item and gives the sink one `connector.Media` event with its bytes.
-pub fn media_import(request: wa_events.MediaRequest, hosts: [str]) -> () needs { http.Client, connector.Sink } fails { ImportError } {
-    let kind: wa_media.MediaType = media_type_of(request.kind)
-    let data: Vec<u8> = media_fetch(request, hosts, kind)?
-    let media: connector.Media = connector.Media {
-        chat_id: request.chat_id.clone(),
-        message_id: request.message_id.clone(),
-        mime: request.mime.clone(),
-        file_name: request.file_name.clone(),
-        data: data,
-    }
-    let batch: Vec<connector.Event> = [connector.Event.Media(media)]
-    let _taken: u64 = try { connector.Sink.append(batch.view_of())? } catch { _ => fail ImportError { what: "sink" } }
 }

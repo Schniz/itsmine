@@ -1,0 +1,576 @@
+/// The protocol and the workers, run together on real time. A scripted `Inbound` stands for `wa_inbound`, and a
+/// client that waits stands for a download that hangs. The cases show that a slow download holds up neither the
+/// ping, the ack nor the stored message; that downloads never run more than the workers allow, and backfill never
+/// takes every worker; that a failed download is claimed again only after its backoff; that stale media hosts are
+/// asked for again, but not more often than the wait allows; that inbound media and history are queued with their
+/// state; and that a recorded job is still there after a restart.
+namespace whatsapp;
+
+/// The longest a case waits for one node or signal, in ns.
+priv const FLOW_WAIT_NS: u64 = 5000000000
+/// How long the hanging download blocks, in ms.
+priv const FLOW_HANG_MS: u64 = 2000
+/// How long each gauged download is held, in ms.
+priv const FLOW_GAUGE_MS: u64 = 200
+/// Under this a ping must be answered while the download still hangs, in ns.
+priv const FLOW_PROMPT_NS: u64 = 1000000000
+/// The media workers the concurrency cases run.
+priv const FLOW_GAUGE_WORKERS: u64 = 4
+
+/// What the gauge saw: how many downloads started, the most that ran at once, and how many still ran at the end.
+@derive(Copy)
+priv struct FlowGauge {
+    enters: u64,
+    peak: i64,
+    running: i64,
+}
+
+/// Scripted `Inbound`: every message becomes one stored message, the media it names, and one acknowledgement.
+priv layer FlowTestsInbound: Inbound {
+    fn receive(_node: wa_binary.Node, _me: wa_inbound.Me, _fresh: wa_inbound.Fresh) -> wa_inbound.Outcome fails { wa_inbound.InboundError } {
+        flow_tests_outcome()
+    }
+}
+
+/// A sink that takes every event and says nothing.
+priv layer FlowTestsSink: connector.Sink {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        events.len()
+    }
+}
+
+/// A sink that takes every event, and signals `landed` for each batch that holds a message.
+priv layer FlowTestsLanding(landed: std.sync.Channel<u8>): connector.Sink {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        for event in events {
+            if event is .Message(_) {
+                let _ = landed.try_send(1u8)
+            }
+        }
+        events.len()
+    }
+}
+
+/// A client that holds each request for `ms` before the client below it answers, and signals `entered` as each
+/// one starts. It stands for a download that hangs.
+priv layer FlowTestsHang(ms: u64, entered: std.sync.Channel<u8>): http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = entered.try_send(1u8)
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+/// A client that holds each request for `FLOW_GAUGE_MS`, and records its start as +1 and its end as -1 on `events`.
+/// The record is in the order the downloads ran, so a running sum of it is how many ran at once.
+priv layer FlowTestsGauge(events: std.sync.Channel<i64>): http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = events.send(1i64)
+        std.sys.Clock.sleep(std.time.millis(FLOW_GAUGE_MS.to_i64()))
+        let _ = events.send(-1i64)
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+/// A sink that holds each append for `FLOW_GAUGE_MS`, and records its start as +1 and its end as -1 on `records`.
+priv layer FlowTestsSinkGauge(records: std.sync.Channel<i64>): connector.Sink needs { std.sys.Clock } {
+    fn append(batch: [connector.Event]) -> u64 fails { connector.SinkError } {
+        let _ = records.send(1i64)
+        std.sys.Clock.sleep(std.time.millis(FLOW_GAUGE_MS.to_i64()))
+        let _ = records.send(-1i64)
+        batch.len()
+    }
+}
+
+/// One append of nothing, for the gauge sink. A failure is dropped: the gauge counts the calls.
+priv fn flow_tests_append_once() -> () needs { connector.Sink } {
+    let none: Vec<connector.Event> = []
+    let _ = try connector.Sink.append(none.view_of())
+}
+
+/// Four appends at once, through the sink in scope. Returns what `records` shows.
+priv fn flow_tests_run_appends(records: std.sync.Channel<i64>) -> FlowGauge needs { connector.Sink, std.tasks.Tasks } {
+    let seen: FlowGauge = FlowGauge { enters: 0u64, peak: 0i64, running: 0i64 }
+    scope {
+        let a: std.tasks.Task<(), std.tasks.NoError> = fork { flow_tests_append_once() }
+        let b: std.tasks.Task<(), std.tasks.NoError> = fork { flow_tests_append_once() }
+        let c: std.tasks.Task<(), std.tasks.NoError> = fork { flow_tests_append_once() }
+        let d: std.tasks.Task<(), std.tasks.NoError> = fork { flow_tests_append_once() }
+        seen = flow_tests_read_gauge(records, 8u64)
+        let _ = std.tasks.Task.join_ok(move a)
+        let _ = std.tasks.Task.join_ok(move b)
+        let _ = std.tasks.Task.join_ok(move c)
+        let _ = std.tasks.Task.join_ok(move d)
+    }
+    seen
+}
+
+/// `n` copies of `v`.
+priv fn flow_tests_bytes(n: u64, v: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0u64..n {
+        out.push(v)
+    }
+    out
+}
+
+/// The media request a scripted message names, for one message id.
+priv fn flow_tests_request_for(move message: str) -> wa_events.MediaRequest {
+    wa_events.MediaRequest {
+        chat_id: "c-1",
+        message_id: message,
+        kind: wa_events.MediaKind.Image,
+        mime: "image/jpeg",
+        file_name: "",
+        url: "https://mmg.whatsapp.net/v/x.enc",
+        direct_path: "/v/x.enc",
+        media_key: flow_tests_bytes(32u64, 3u8),
+        file_enc_sha256: flow_tests_bytes(32u64, 4u8),
+        file_sha256: flow_tests_bytes(32u64, 5u8),
+        file_length: 100u64,
+    }
+}
+
+/// The message a scripted outcome stores: an image in chat `c-1`, sent at a fixed time.
+priv fn flow_tests_stored(move message: str) -> connector.Message {
+    connector.Message {
+        id: message,
+        chat_id: "c-1",
+        sender_id: "c-1",
+        from_me: false,
+        timestamp_s: 1700000000i64,
+        kind: "image",
+        text: "",
+        target_id: "",
+        raw: [],
+    }
+}
+
+/// The outcome of one scripted message: the message as an event, the media it names, and one acknowledgement.
+priv fn flow_tests_outcome() -> wa_inbound.Outcome {
+    wa_inbound.Outcome {
+        events: [connector.Event.Message(flow_tests_stored("M-1"))],
+        changes: wa_store.Commit {},
+        replies: [element("ack", [attr("id", "A-1")], [])],
+        media: [flow_tests_request_for("M-1")],
+        history: [],
+    }
+}
+
+/// A history notice that carries neither a payload nor a media reference.
+priv fn flow_tests_empty_notice() -> wa_events.HistoryNotification {
+    wa_events.HistoryNotification {
+        sync_type: Option.None,
+        chunk_order: 0u32,
+        progress: 0u32,
+        peer_session: "",
+        inline_payload: [],
+        media: Option.None,
+    }
+}
+
+/// A stub client that answers every request with `status` and no body.
+priv fn flow_tests_stub(status: u16) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: status })
+}
+
+/// The message the scripted inbound takes.
+priv fn flow_tests_message() -> wa_binary.Node {
+    element("message", [attr("id", "M-1")], [])
+}
+
+/// A keepalive ping from the server, which the session answers with a result under the same id.
+priv fn flow_tests_ping() -> wa_binary.Node {
+    element("iq", [attr("id", "P-1"), attr("type", "get"), attr("xmlns", "urn:xmpp:ping"), attr("from", "s.whatsapp.net")], [])
+}
+
+/// Waits until `outbound` holds a node with this tag and id, and returns whether one came in time. Nodes with
+/// other tags or ids are passed over.
+priv fn flow_tests_await(outbound: std.sync.Channel<wa_binary.Node>, tag: str, id: str, timeout_ns: u64) -> bool needs { std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            return false
+        }
+        let got: Result<wa_binary.Node, std.sync.RecvTimeoutError> = outbound.recv_timeout(deadline - now)
+        match move got {
+            Result.Ok(node) => {
+                if node.tag == tag && get(node, "id") == id {
+                    return true
+                }
+            },
+            Result.Err(_) => return false,
+        }
+    }
+}
+
+/// Whether `ch` got a signal within `timeout_ns`.
+priv fn flow_tests_signalled(ch: std.sync.Channel<u8>, timeout_ns: u64) -> bool {
+    let got: Result<u8, std.sync.RecvTimeoutError> = ch.recv_timeout(timeout_ns)
+    match got {
+        Result.Ok(_) => true,
+        Result.Err(_) => false,
+    }
+}
+
+/// Reads `count` gauge records in order, and returns what they show. A record that does not come in time ends
+/// the reading early, and the counts then fall short.
+priv fn flow_tests_read_gauge(events: std.sync.Channel<i64>, count: u64) -> FlowGauge {
+    let seen: FlowGauge = FlowGauge { enters: 0u64, peak: 0i64, running: 0i64 }
+    for _ in 0u64..count {
+        let got: Result<i64, std.sync.RecvTimeoutError> = events.recv_timeout(FLOW_WAIT_NS)
+        match got {
+            Result.Ok(delta) => {
+                seen.running = seen.running + delta
+                if delta > 0i64 {
+                    seen.enters = seen.enters + 1u64
+                }
+                if seen.running > seen.peak {
+                    seen.peak = seen.running
+                }
+            },
+            Result.Err(_) => break,
+        }
+    }
+    seen
+}
+
+/// Runs `FLOW_GAUGE_WORKERS` media workers over `count` new jobs in `lane`, against a client that gauges each
+/// download. Returns what the gauge saw, once every job has been tried and the workers have stopped.
+priv fn flow_tests_run_downloads(lane: wa_store.Lane, count: u64, events: std.sync.Channel<i64>) -> FlowGauge needs { wa_store.Store, connector.Sink, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { wa_store.StoreError } {
+    let jobs: Vec<wa_store.JobSpec> = []
+    for i in 0u64..count {
+        jobs.push(media_job(flow_tests_request_for("G-${i}"), lane, 1i64))
+    }
+    wa_store.Store.commit(wa_store.Commit { jobs: jobs })?
+    let seen: FlowGauge = FlowGauge { enters: 0u64, peak: 0i64, running: 0i64 }
+    scope {
+        let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+        let wake: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WAKE_TOKENS)
+        let cell: std.sync.Shared<std.sync.Mutex<MediaView>> = media_cell_new()
+        let a: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker("flow", FLOW_GAUGE_WORKERS, wake, std.sync.Shared.share(cell), cancel) }
+        let b: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker("flow", FLOW_GAUGE_WORKERS, wake, std.sync.Shared.share(cell), cancel) }
+        let c: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker("flow", FLOW_GAUGE_WORKERS, wake, std.sync.Shared.share(cell), cancel) }
+        let d: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker("flow", FLOW_GAUGE_WORKERS, wake, std.sync.Shared.share(cell), cancel) }
+        wake_workers(wake)
+        seen = flow_tests_read_gauge(events, count * 2u64)
+        std.tasks.CancelToken.cancel(cancel)
+        std.sync.Channel.close<u8>(wake)
+        let _ = std.tasks.Task.join_ok(move a)
+        let _ = std.tasks.Task.join_ok(move b)
+        let _ = std.tasks.Task.join_ok(move c)
+        let _ = std.tasks.Task.join_ok(move d)
+        std.sync.Channel.release<u8>(move wake)
+        std.sync.Shared.release_mutex(move cell)
+    }
+    seen
+}
+
+/// Claims the next media job that is due at `now_ms`, with the backfill lane open to `backfill_limit`.
+priv fn flow_tests_claim(now_ms: i64, backfill_limit: u64) -> Option<wa_store.Job> needs { wa_store.Store } fails { wa_store.StoreError } {
+    wa_store.Store.claim(wa_store.ClaimRequest {
+        kind: wa_store.JobKind.Media,
+        now_ms: now_ms,
+        lease_ms: MEDIA_LEASE_MS,
+        backfill_limit: backfill_limit,
+    })?
+}
+
+test "a hanging download holds up neither the pong, nor the ack, nor the stored message" {
+    let config: http.ClientStubConfig = flow_tests_stub(503u16)
+    let landed: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WAKE_TOKENS)
+    defer std.sync.Channel.release<u8>(move landed)
+    let entered: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WAKE_TOKENS)
+    defer std.sync.Channel.release<u8>(move entered)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, wa_store.Store.Memory, FlowTestsInbound } {
+        provide { FlowTestsLanding(landed) } {
+            provide { http.Client.Stub(move config) } {
+                provide { FlowTestsHang(FLOW_HANG_MS, entered) } {
+                    let creds: wa_store.Credentials = session_tests_creds()?
+                    wa_store.Store.commit(wa_store.Commit { credentials: Option.Some(creds.clone()) })?
+                    let acked: bool = false
+                    let stored: bool = false
+                    let entered_ok: bool = false
+                    let ponged: bool = false
+                    let elapsed: u64 = 0u64
+                    scope {
+                        let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+                        let wake: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WAKE_TOKENS)
+                        let cell: std.sync.Shared<std.sync.Mutex<MediaView>> = media_cell_new()
+                        let inbound: std.sync.Channel<wa_binary.Node> = std.sync.Channel.new<wa_binary.Node>(LINK_INBOUND_CAP)
+                        let outbound: std.sync.Channel<wa_binary.Node> = std.sync.Channel.unbounded<wa_binary.Node>()
+                        let worker: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker("flow", 2u64, wake, std.sync.Shared.share(cell), cancel) }
+                        let proto: std.tasks.Task<LinkEnd, std.tasks.NoError> = fork { protocol_task("flow", creds.clone(), inbound, outbound, wake, std.sync.Shared.share(cell), cancel) }
+                        let _ = inbound.send(flow_tests_message())
+                        acked = flow_tests_await(outbound, "ack", "A-1", FLOW_WAIT_NS)
+                        // The ack comes after the sink took the message, so the message is stored by now. Its job
+                        // wakes a worker, and the worker enters the hanging download. The ping goes in only then.
+                        stored = flow_tests_signalled(landed, FLOW_WAIT_NS)
+                        entered_ok = flow_tests_signalled(entered, FLOW_WAIT_NS)
+                        let started: u64 = std.sys.Clock.now()
+                        let _ = inbound.send(flow_tests_ping())
+                        ponged = flow_tests_await(outbound, "iq", "P-1", FLOW_WAIT_NS)
+                        elapsed = std.sys.Clock.now() - started
+                        std.tasks.CancelToken.cancel(cancel)
+                        std.sync.Channel.close<u8>(wake)
+                        let _ = std.tasks.Task.join_ok(move worker)
+                        let _ = std.tasks.Task.join_ok(move proto)
+                        std.sync.Channel.release<u8>(move wake)
+                        std.sync.Shared.release_mutex(move cell)
+                        std.sync.Channel.release<wa_binary.Node>(move inbound)
+                        std.sync.Channel.release<wa_binary.Node>(move outbound)
+                    }
+                    // The download ran and failed with a retryable status, so the job waits for its backoff.
+                    let claimed: Option<wa_store.Job> = flow_tests_claim(wall_ms() + 3600000i64, 2u64)?
+                    let retried: bool = match claimed {
+                        Option.Some(job) => job.attempts == 1u64,
+                        Option.None => false,
+                    }
+                    let prompt: bool = elapsed < FLOW_PROMPT_NS
+                    assert acked
+                    assert stored
+                    assert entered_ok
+                    assert ponged
+                    assert prompt
+                    assert retried
+                }
+            }
+        }
+    }
+}
+
+test "a transient download failure is claimed again only after its backoff" {
+    let config: http.ClientStubConfig = flow_tests_stub(503u16)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, wa_store.Store.Memory, connector.Sink = FlowTestsSink } {
+        provide { http.Client.Stub(move config) } {
+            wa_store.Store.commit(wa_store.Commit { jobs: [media_job(flow_tests_request_for("M-1"), wa_store.Lane.Live, 1i64)] })?
+            flow_tests_worker_for(300u64)
+            let now: i64 = wall_ms()
+            let soon: Option<wa_store.Job> = flow_tests_claim(now, 2u64)?
+            assert soon is .None
+            let later: Option<wa_store.Job> = flow_tests_claim(now + JOB_BACKOFF_BASE_MS + 1000i64, 2u64)?
+            let attempts: u64 = match later {
+                Option.Some(job) => job.attempts,
+                Option.None => 99u64,
+            }
+            assert attempts == 1u64
+        }
+    }
+}
+
+test "a permanent download failure is never claimed again" {
+    let config: http.ClientStubConfig = flow_tests_stub(404u16)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, wa_store.Store.Memory, connector.Sink = FlowTestsSink } {
+        provide { http.Client.Stub(move config) } {
+            wa_store.Store.commit(wa_store.Commit { jobs: [media_job(flow_tests_request_for("M-1"), wa_store.Lane.Live, 1i64)] })?
+            flow_tests_worker_for(300u64)
+            let far: Option<wa_store.Job> = flow_tests_claim(wall_ms() + 31536000000i64, 2u64)?
+            assert far is .None
+        }
+    }
+}
+
+test "live media downloads run at most media_workers at once, and more than one at a time" {
+    // A 404 is not retried inside the fetch, so each job opens exactly one request. A 503 would be retried, and
+    // the gauge would count those requests too.
+    let config: http.ClientStubConfig = flow_tests_stub(404u16)
+    let events: std.sync.Channel<i64> = std.sync.Channel.unbounded<i64>()
+    defer std.sync.Channel.release<i64>(move events)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, wa_store.Store.Memory, connector.Sink = FlowTestsSink } {
+        provide { http.Client.Stub(move config) } {
+            provide { FlowTestsGauge(events) } {
+                let seen: FlowGauge = flow_tests_run_downloads(wa_store.Lane.Live, 8u64, events)?
+                let most: i64 = FLOW_GAUGE_WORKERS.to_i64()
+                assert seen.enters == 8u64
+                assert seen.running == 0i64
+                assert seen.peak <= most
+                assert seen.peak >= 2i64
+            }
+        }
+    }
+}
+
+test "backfill media downloads never take every worker" {
+    let config: http.ClientStubConfig = flow_tests_stub(404u16)
+    let events: std.sync.Channel<i64> = std.sync.Channel.unbounded<i64>()
+    defer std.sync.Channel.release<i64>(move events)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, wa_store.Store.Memory, connector.Sink = FlowTestsSink } {
+        provide { http.Client.Stub(move config) } {
+            provide { FlowTestsGauge(events) } {
+                let seen: FlowGauge = flow_tests_run_downloads(wa_store.Lane.Backfill, 8u64, events)?
+                // Written out, not read from `backfill_limit_for`: with four workers, backfill takes two, so two
+                // stay free for live media.
+                let backfill_most: i64 = 2i64
+                assert seen.enters == 8u64
+                assert seen.running == 0i64
+                assert seen.peak <= backfill_most
+                assert seen.peak >= 1i64
+            }
+        }
+    }
+}
+
+test "appends through the gate never overlap" {
+    let records: std.sync.Channel<i64> = std.sync.Channel.unbounded<i64>()
+    defer std.sync.Channel.release<i64>(move records)
+    let gate: std.sync.Shared<std.sync.Mutex<()>> = std.sync.Shared.new_mutex<()>(())
+    defer std.sync.Shared.release_mutex(move gate)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { FlowTestsSinkGauge(records) } {
+            provide { GatedSink(gate) } {
+                let seen: FlowGauge = flow_tests_run_appends(records)
+                assert seen.enters == 4u64
+                assert seen.running == 0i64
+                assert seen.peak == 1i64
+            }
+        }
+    }
+}
+
+test "without the gate, the same appends overlap, so the gauge does see overlap" {
+    let records: std.sync.Channel<i64> = std.sync.Channel.unbounded<i64>()
+    defer std.sync.Channel.release<i64>(move records)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { FlowTestsSinkGauge(records) } {
+            let seen: FlowGauge = flow_tests_run_appends(records)
+            assert seen.enters == 4u64
+            assert seen.peak >= 2i64
+        }
+    }
+}
+
+test "backfill takes at most its limit, and a live job is still claimed while it is full" {
+    provide { std.sys.Host, wa_store.Store.Memory } {
+        wa_store.Store.commit(wa_store.Commit {
+            jobs: [
+                media_job(flow_tests_request_for("L-1"), wa_store.Lane.Live, 3i64),
+                media_job(flow_tests_request_for("B-1"), wa_store.Lane.Backfill, 2i64),
+                media_job(flow_tests_request_for("B-2"), wa_store.Lane.Backfill, 1i64),
+            ],
+        })?
+        let first: Option<wa_store.Job> = flow_tests_claim(wall_ms(), 1u64)?
+        let second: Option<wa_store.Job> = flow_tests_claim(wall_ms(), 1u64)?
+        let third: Option<wa_store.Job> = flow_tests_claim(wall_ms(), 1u64)?
+        let first_live: bool = match first {
+            Option.Some(job) => job.lane == wa_store.Lane.Live,
+            Option.None => false,
+        }
+        let second_backfill: bool = match second {
+            Option.Some(job) => job.lane == wa_store.Lane.Backfill,
+            Option.None => false,
+        }
+        assert first_live
+        assert second_backfill
+        assert third is .None
+    }
+}
+
+test "the backfill limit leaves at least one worker free for live media" {
+    assert backfill_limit_for(2u64) == 1u64
+    assert backfill_limit_for(3u64) == 2u64
+    assert backfill_limit_for(16u64) == 2u64
+}
+
+test "stale media hosts ask for a refresh once, and taking the request clears it" {
+    let cell: std.sync.Shared<std.sync.Mutex<MediaView>> = media_cell_new()
+    let hosts: Vec<str> = ["mmg.example.test"]
+    media_cell_publish(cell, hosts, 1000u64)
+    let fresh: Vec<str> = media_cell_read(cell, 500u64)
+    assert fresh.len() == 1u64
+    assert !media_cell_take_refresh(cell)
+    let _ = media_cell_read(cell, 2000u64)
+    assert media_cell_take_refresh(cell)
+    assert !media_cell_take_refresh(cell)
+    std.sync.Shared.release_mutex(move cell)
+}
+
+test "media hosts are asked for once while the ask is out, and again only after the wait" {
+    let creds: wa_store.Credentials = session_tests_creds()?
+    let t0: u64 = 100000u64
+    let s: Session = Session.start(creds, t0)
+    s.logged_in = true
+    let _ = Session.on_tick(mut s, t0, false)
+    assert s.pending.len() == 1u64
+    let _ = Session.on_tick(mut s, t0 + 1000u64, true)
+    assert s.pending.len() == 1u64
+    // The answer comes back, so the ask is no longer out. A refresh inside the wait still waits.
+    s.pending = []
+    let _ = Session.on_tick(mut s, t0 + 1000u64, true)
+    assert s.pending.len() == 0u64
+    let _ = Session.on_tick(mut s, t0 + MEDIA_ASK_MIN_MS, true)
+    assert s.pending.len() == 1u64
+}
+
+test "media in an outcome is queued with its state, and the job is claimable" {
+    provide { std.sys.Host, connector.Sink = FlowTestsSink, wa_store.Store.Memory } {
+        let applied: Result<Applied, ApplyError> = inbound_apply(flow_tests_outcome(), 1700000000i64)
+        let queued: u64 = match applied {
+            Result.Ok(a) => a.queued,
+            Result.Err(_) => 99u64,
+        }
+        assert queued == 1u64
+        let claimed: Option<wa_store.Job> = flow_tests_claim(wall_ms() + 1000i64, 2u64)?
+        let found: bool = match claimed {
+            Option.Some(job) => job.key == media_key("c-1", "M-1"),
+            Option.None => false,
+        }
+        assert found
+    }
+}
+
+test "a history notice with no payload is skipped with its reason, and the message still applies" {
+    provide { std.sys.Host, connector.Sink = FlowTestsSink, wa_store.Store.Memory } {
+        let outcome: wa_inbound.Outcome = flow_tests_outcome()
+        outcome.history = [flow_tests_empty_notice()]
+        let applied: Result<Applied, ApplyError> = inbound_apply(outcome, 1700000000i64)
+        let ok: bool = match applied {
+            Result.Ok(a) => a.queued == 1u64 && a.skipped.len() == 1u64 && a.skipped[0] == "the history notification has no payload" && a.replies.len() == 1u64,
+            Result.Err(_) => false,
+        }
+        assert ok
+    }
+}
+
+/// Runs one media worker on real time for `ms`, then stops it. The worker claims whatever is due, and waits
+/// for more until it is stopped.
+priv fn flow_tests_worker_for(ms: u64) -> () needs { wa_store.Store, connector.Sink, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+        let wake: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WAKE_TOKENS)
+        let cell: std.sync.Shared<std.sync.Mutex<MediaView>> = media_cell_new()
+        let worker: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker("flow", 2u64, wake, std.sync.Shared.share(cell), cancel) }
+        wake_workers(wake)
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        std.tasks.CancelToken.cancel(cancel)
+        std.sync.Channel.close<u8>(wake)
+        let _ = std.tasks.Task.join_ok(move worker)
+        std.sync.Channel.release<u8>(move wake)
+        std.sync.Shared.release_mutex(move cell)
+    }
+}
+
+test "a media job recorded before a restart is still there, and due, after it" {
+    provide { std.sys.Host, connector.Sink = FlowTestsSink } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("wa-flow-restart")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { wa_store.Store.Sqlite(path) } {
+            let applied: Result<Applied, ApplyError> = inbound_apply(flow_tests_outcome(), 1700000000i64)
+            assert applied is .Ok(_)
+        }
+        // The process ends here. A new one opens the same file.
+        provide { wa_store.Store.Sqlite(path) } {
+            let recovered: Option<wa_store.Job> = flow_tests_claim(wall_ms() + 1000i64, 2u64)?
+            let same_job: bool = match recovered {
+                Option.Some(job) => job.key == media_key("c-1", "M-1") && job.attempts == 0u64,
+                Option.None => false,
+            }
+            assert same_job
+        }
+    }
+}
