@@ -22,6 +22,7 @@ priv const STALE_SKIP_MS: i64 = 25000
 priv const ANSWER: [u8; 8] = [0xfe, 0xca, 0x0d, 0x60, 1, 2, 3, 4]
 
 /// One API request that arrived.
+@derive(Copy)
 priv struct Seen {
     dc: i32,
     /// The outermost constructor.
@@ -171,6 +172,7 @@ priv fn reply(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, mut c: Conn, dc: i32, c
 }
 
 /// What the server does with one request.
+@derive(Copy)
 priv enum Act {
     Ignore
     HangUp

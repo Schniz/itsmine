@@ -28,7 +28,7 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 | `packages/tg_mtproto` | MTProto key exchange, transport and encrypted session. Sans-I/O. |
 | `packages/tg_live` | Manual check of `tg_mtproto` against a Telegram test server |
 | `packages/tg_store` | Telegram session state (keys, update positions, backfill, media jobs) in its own SQLite file |
-| `packages/telegram` | The Telegram connector: QR login, history, updates, media. Not wired into `app` yet. |
+| `packages/telegram` | The Telegram connector: QR login, history, updates, media |
 | `app` | TOML config, connector wiring, `main` |
 
 The connectors are receive-only: they never send user messages.
@@ -56,5 +56,5 @@ Test vectors are in `fixtures/`.
 
 ## Product decisions
 
-- There is no required pairing step. When the server runs and a connector has no session, or WhatsApp logs it out, it prints a QR code to stdout and keeps serving (MCP and other connectors).
+- There is no required pairing step. When the server runs and a connector has no session, or WhatsApp or Telegram logs it out, it prints a QR code to stdout and keeps serving (MCP and other connectors).
 - A database is pinned to the first account that pairs. A different account is refused.

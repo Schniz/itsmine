@@ -22,10 +22,10 @@ pub fn schema_text() -> str fails { std.json.Bad } {
 /// The whole document as compact JSON. [[schema_text]] pretty-prints it.
 priv fn root_schema() -> str {
     let props: Vec<str> = []
-    let required: Vec<str> = []
+    let connectors: Vec<str> = []
     for section in sections() {
-        if section.required {
-            required.push(q(section.name))
+        if section.connector {
+            connectors.push(one_of_kind(section.name))
         }
         props.push(field(section.name, section_schema(section)))
     }
@@ -36,10 +36,17 @@ priv fn root_schema() -> str {
         field("type", q("object")),
         field("additionalProperties", "false"),
     ]
-    if !required.is_empty() {
-        members.push(field("required", arr(required)))
-    }
+    // At least one connector, of any kind.
+    members.push(field("anyOf", arr(connectors)))
     members.push(field("properties", obj(props)))
+    obj(members)
+}
+
+/// "The file holds at least one `[[name]]` table."
+priv fn one_of_kind(name: str) -> str {
+    let some: Vec<str> = [field("minItems", "1")]
+    let tables: Vec<str> = [field(name, obj(some))]
+    let members: Vec<str> = [field("required", arr([q(name)])), field("properties", obj(tables))]
     obj(members)
 }
 
@@ -64,9 +71,6 @@ priv fn section_schema(section: Section) -> str {
             field("description", q(section.doc)),
             field("items", obj(table)),
         ]
-        if section.required {
-            members.push(field("minItems", "1"))
-        }
         obj(members)
     } else {
         table.push(field("description", q(section.doc)))
@@ -89,12 +93,14 @@ priv fn key_schema(key: Key) -> str {
             field("minimum", "${min}"),
             field("maximum", "${max}"),
         ],
+        .Bool => [field("type", q("boolean"))],
     }
     members.push(field("description", q(description_of(key))))
     match key.fallback {
         .Text { value } => members.push(field("default", q(value))),
         .Int { value } => members.push(field("default", "${value}")),
         .Empty => members.push(field("default", "[]")),
+        .Flag { value } => members.push(field("default", if value { "true" } else { "false" })),
         _ => {},
     }
     obj(members)

@@ -113,7 +113,7 @@ priv fn check_timeout(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api, st
     assert accepts(mtp) == 2
 }
 
-priv fn check_stale(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api, std.sys.Clock } {
+priv fn check_stale(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api } {
     tune(mtp, |mut m: Mtp| { m.silent = true })
     assert call_on(2) == "offline"
     // Each unanswered ping ends its connection.

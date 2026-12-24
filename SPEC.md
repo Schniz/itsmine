@@ -61,10 +61,10 @@ MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog �
 | `tg_crypto` | MTProto 2.0 cryptography, SRP proof | ✅ |
 | `tg_mtproto` | MTProto key exchange, transport, encrypted session | ✅ (key exchange and ping are 🟢, test DC) |
 | `tg_store` | Telegram keys, update positions, backfill, media jobs | ✅ |
-| `telegram` | Login, history, updates, media | ✅ against a scripted server only. Not in `app` |
+| `telegram` | Login, history, updates, media | ✅ against scripted and fake servers only |
 | `app` | TOML config, wiring, `main` | ✅ |
 
-**A new source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change.
+**A new source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change. In `app`: a section in `spec.blood`, a `ConnectorConfig` variant and parser in `config.blood`, and an arm in `connectors.blood`.
 
 ## 3. Configuration
 
@@ -74,11 +74,20 @@ TOML. `itsmine.schema.json` is generated from the same definitions as the parser
 |---|---|
 | `[mcp] listen` | `127.0.0.1:8765` |
 | `[mcp] allowed_origins` | `[]` |
-| `[[whatsapp]] name` | required, `[a-z0-9_-]+`, unique |
-| `[[whatsapp]] database` | required |
-| `[[whatsapp]] session` | `<database>.session.db` |
-| `[[whatsapp]] media_dir` | `<database>.media` |
+| `[[whatsapp]]`, `[[telegram]]`: `name` | required, `[a-z0-9_-]+`, unique across kinds |
+| `database` | required |
+| `session` | `<database>.session.db` |
+| `media_dir` | `<database>.media` |
 | `[[whatsapp]] media_workers` | 4 (2 to 16) |
+| `[[telegram]] api_id`, `api_hash` | required |
+| `[[telegram]] password` | none |
+| `[[telegram]] media_workers` | 2 (1 to 8) |
+| `[[telegram]] max_media_mb` | 64 (1 to 4096) |
+| `[[telegram]] channel_media` | `false` |
+
+- At least one connector table, of any kind. ✅
+- Secrets are plain text in the file. No environment, secret file or password manager support. A start warns when the file holds one and the group or others can read it. ✅
+- The container creates its default config with mode `600`. ✅
 
 ## 4. WhatsApp connector
 
@@ -131,7 +140,7 @@ The order is mandatory. A crash then causes redelivery, not loss.
 
 ### 4.5 Telegram
 
-`packages/telegram` is a receive-only client for a user account. `app` does not start it yet. It never sends a message, never marks one as read and never sets the account online. It shows as "itsmine" in the account's device list.
+`packages/telegram` is a receive-only client for a user account. It never sends a message, never marks one as read and never sets the account online. It shows as "itsmine" in the account's device list.
 
 | Behaviour | Status |
 |---|---|
@@ -145,7 +154,10 @@ The order is mandatory. A crash then causes redelivery, not loss.
 | Media: queue, workers, other data centres, expired references, size cap (`max_media_mb`, default 64) | ✅ |
 | Files of a broadcast channel's history | recorded only, unless `channel_media`. New posts are downloaded |
 | Link over MTProto: key, saved key, `rpc_error`, unknown key (404) | ✅ 🟢 test DC 2 only |
-| Test data centres (`test_mode`) | ✅ |
+| Test data centres (`test_mode`, not a config key) | ✅ |
+| A wrong `api_id` or `api_hash`: said once, no further requests until a restart | ✅ |
+| A media worker that fails ends the run, and the app starts the connector again with backoff | ✅ |
+| Reconnect, request time limit, silent server, 404, salt change, bad frames, cancellation | ✅ against a fake server on loopback |
 
 The parts below it are built and tested offline.
 
@@ -168,8 +180,8 @@ The parts below it are built and tested offline.
 
 Not verified:
 
-- Any request that needs an `api_id`: login, history, updates and media against a real server.
-- Reconnect of the link, and a request that runs into its time limit.
+- Login, history, updates and media with a real account.
+- Reconnect of the link and request time limits against a real server.
 
 ## 5. Storage
 
