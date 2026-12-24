@@ -84,7 +84,7 @@ priv fn talk(fd: std.os.Fd, mut t: tg_mtproto.Transport, move state: tg_mtproto.
                     tg_mtproto.Event.Result { token, body } => say("result for token ${token}: ${std.enc.hex_str(body.view_of())}"),
                     tg_mtproto.Event.Failed { token, code, message } => say("rpc_error for token ${token}: ${code} ${message}"),
                     tg_mtproto.Event.Update { body } => say("update: ${body.len()} bytes"),
-                    tg_mtproto.Event.NewSession => say("new_session_created"),
+                    tg_mtproto.Event.UpdatesLost => say("updates lost: a new server session"),
                 }
             }
         }

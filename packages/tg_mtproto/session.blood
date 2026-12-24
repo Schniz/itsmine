@@ -51,8 +51,9 @@ pub enum Event {
     Failed { token: u64, code: i32, message: str },
     /// An API object that the server pushed: TL bytes, inflated.
     Update { body: Vec<u8> },
-    /// The server started a new session. Updates can be lost: fetch the difference.
-    NewSession,
+    /// Updates can be lost: fetch the difference. The server started a new session, or sent a
+    /// message that could not be read.
+    UpdatesLost,
 }
 
 priv struct Request {
@@ -704,12 +705,22 @@ priv fn on_rpc_result(mut s: Session, body: [u8], mut into: Intake) fails { MtEr
         into.events.push(Event.Result { token: token, body: plain })
         return
     }
-    let e = std.bytes.Reader.new(plain.view_of())
+    // The request is gone already, so a broken error still has to answer it.
+    let failed: Result<Event, MtError> = try rpc_failure(token, plain.view_of())
+    match failed {
+        .Ok(event) => into.events.push(event.clone()),
+        .Err(_) => into.events.push(Event.Failed { token: token, code: 0, message: "UNREADABLE" }),
+    }
+}
+
+/// `rpc_error` as the answer to `token`.
+priv fn rpc_failure(token: u64, body: [u8]) -> Event fails { MtError } {
+    let e = std.bytes.Reader.new(body)
     read_id(mut e, ID_RPC_ERROR)?
     let code = read_u32(mut e)?
     let raw = read_bytes(mut e)?
     let message: str = if raw.len() > 512 { "" } else { std.bytes.to_str(raw.view_of()) ?? "" }
-    into.events.push(Event.Failed { token: token, code: signed_code(code), message: message })
+    Event.Failed { token: token, code: signed_code(code), message: message }
 }
 
 /// `bad_msg_notification` and `bad_server_salt`.
@@ -770,7 +781,7 @@ priv fn on_new_session(mut s: Session, body: [u8], mut into: Intake) fails { MtE
         }
         i += 1
     }
-    into.events.push(Event.NewSession)
+    into.events.push(Event.UpdatesLost)
 }
 
 /// `future_salts`: a bare vector of `valid_since:int valid_until:int salt:long`.
@@ -873,6 +884,17 @@ priv fn take_message(mut s: Session, msg_id: u64, seq_no: u32, body: [u8], mut i
     }
 }
 
+/// `take_message`, where a message that cannot be read costs only itself: the other messages of
+/// the packet keep their events.
+priv fn take_or_drop(mut s: Session, msg_id: u64, seq_no: u32, body: [u8], mut into: Intake) needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    try {
+        take_message(mut s, msg_id, seq_no, body, mut into)?
+    } catch {
+        MtError.Rejected => into.events.push(Event.UpdatesLost),
+        e => fail e,
+    }
+}
+
 /// The messages of a container. The whole container is checked before any of it is used.
 priv fn container_parts(body: [u8]) -> Vec<Part> fails { MtError } {
     let r = std.bytes.Reader.new(body)
@@ -934,9 +956,10 @@ priv fn open_packet(s: Session, packet: [u8]) -> Vec<u8> fails { MtError } {
 
 /// Takes one packet from the transport and returns what it says.
 ///
-/// Fails `Rejected` when a check fails. Nothing of that packet is used then, apart from the
-/// messages of a container that came before a bad service message. Close the connection, open a
-/// new one and call `reconnected`. A repeated or old message is dropped without a failure.
+/// Fails `Rejected` when a check on the packet or its container fails. Nothing of that packet is
+/// used then. Close the connection, open a new one and call `reconnected`. A repeated or old
+/// message is dropped without a failure. An authentic message that cannot be read gives
+/// `UpdatesLost`.
 pub fn Session.receive(mut s: Session, packet: [u8]) -> Vec<Event> needs { std.sys.Clock, std.sys.Random } fails { MtError } {
     let plain = open_packet(s, packet)?
     let msg_id = std.bytes.load_u64_le(plain.view_of(), 16)
@@ -976,10 +999,10 @@ pub fn Session.receive(mut s: Session, packet: [u8]) -> Vec<Event> needs { std.s
     if is_container {
         // A repeated container carries only repeated messages.
         for p in parts {
-            take_message(mut s, p.msg_id, p.seq_no, body[p.from..p.to], mut into)?
+            take_or_drop(mut s, p.msg_id, p.seq_no, body[p.from..p.to], mut into)?
         }
     } else {
-        take_message(mut s, msg_id, seq_no, body, mut into)?
+        take_or_drop(mut s, msg_id, seq_no, body, mut into)?
     }
     std.mem.replace(mut into.events, [])
 }

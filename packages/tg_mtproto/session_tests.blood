@@ -233,7 +233,7 @@ priv fn shown(move events: Vec<Event>) -> str {
             Event.Result { token, body } => out.push("result ${token} ${hex(body.view_of())};"),
             Event.Failed { token, code, message } => out.push("failed ${token} ${code} ${message};"),
             Event.Update { body } => out.push("update ${hex(body.view_of())};"),
-            Event.NewSession => out.push("new_session;"),
+            Event.UpdatesLost => out.push("updates_lost;"),
         }
     }
     out
@@ -393,9 +393,29 @@ test "session: inflation is bounded" {
         let bomb = gzipped(huge.view_of())
         let body = rpc_result(id_of_request(sent, 1), bomb.view_of())
         assert feed(mut s, sid(0, 1), body.view_of()) == "failed 1 0 UNREADABLE;"
-        assert feed(mut s, sid(0, 2), bomb.view_of()) == "rejected"
+        assert feed(mut s, sid(0, 2), bomb.view_of()) == "updates_lost;"
         let junk: Vec<u8> = unhex("a1cf723008000000")
-        assert feed(mut s, sid(0, 3), junk.view_of()) == "rejected"
+        assert feed(mut s, sid(0, 3), junk.view_of()) == "updates_lost;"
+    }
+}
+
+test "session: a message that cannot be read costs only itself" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        queue(mut s, 2, 2)?
+        let sent = flushed(mut s)?
+        let answer = api_object(9)
+        // An `rpc_error` that stops after its constructor.
+        let broken = unhex("19ca4421")
+        let parts: Vec<Msg> = [
+            Msg { msg_id: sid(0, 1), seq_no: 1, body: rpc_result(id_of_request(sent, 1), answer.view_of()) },
+            Msg { msg_id: sid(0, 2), seq_no: 3, body: unhex("a1cf723008000000") },
+            Msg { msg_id: sid(0, 3), seq_no: 5, body: rpc_result(id_of_request(sent, 2), broken.view_of()) },
+        ]
+        let body = container(parts)
+        assert feed(mut s, sid(0, 4), body.view_of()) == "result 1 4042ae7409000000;updates_lost;failed 2 0 UNREADABLE;"
+        assert s.pending() == 0
     }
 }
 
@@ -560,7 +580,7 @@ test "session: new_session_created resends what came before, once" {
         queue(mut s, 2, 2)?
         let second = flushed(mut s)?
         let notice = new_session(id_of_request(second, 2), 77, 3333)
-        assert feed(mut s, sid(0, 1), notice.view_of()) == "new_session;"
+        assert feed(mut s, sid(0, 1), notice.view_of()) == "updates_lost;"
         assert s.state().server_salt == 3333
         let again = flushed(mut s)?
         assert id_of_request(again, 1) > id_of_request(first, 1)
@@ -575,7 +595,7 @@ test "session: future salts are asked for, and used when their time comes" {
         let s = test_session()?
         let _ = flushed(mut s)?
         let notice = new_session(0, 77, 3333)
-        assert feed(mut s, sid(0, 1), notice.view_of()) == "new_session;"
+        assert feed(mut s, sid(0, 1), notice.view_of()) == "updates_lost;"
         let sent = flushed(mut s)?
         let ask = id_of(sent, ID_GET_FUTURE_SALTS)
         assert ask != 0
@@ -607,7 +627,7 @@ test "session: an empty salt answer does not cause a loop" {
         let s = test_session()?
         let _ = flushed(mut s)?
         let notice = new_session(0, 77, 3333)
-        assert feed(mut s, sid(0, 1), notice.view_of()) == "new_session;"
+        assert feed(mut s, sid(0, 1), notice.view_of()) == "updates_lost;"
         let sent = flushed(mut s)?
         let longs: [u64; 1] = [id_of(sent, ID_GET_FUTURE_SALTS)]
         let answer = tl(ID_FUTURE_SALTS, longs)
