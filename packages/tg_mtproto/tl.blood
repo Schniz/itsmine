@@ -1,0 +1,140 @@
+/// The part of the TL binary format that the service types of `mtproto_api.tl` need
+/// (https://core.telegram.org/mtproto/serialize). Every read checks the length.
+namespace tg_mtproto;
+
+priv const ID_VECTOR: u32 = 0x1cb5c415
+
+priv const ID_REQ_PQ_MULTI: u32 = 0xbe7e8ef1
+priv const ID_RES_PQ: u32 = 0x05162463
+priv const ID_P_Q_INNER_DATA_DC: u32 = 0xa9f55f95
+priv const ID_REQ_DH_PARAMS: u32 = 0xd712e4be
+priv const ID_SERVER_DH_PARAMS_OK: u32 = 0xd0e8075c
+priv const ID_SERVER_DH_INNER_DATA: u32 = 0xb5890dba
+priv const ID_CLIENT_DH_INNER_DATA: u32 = 0x6643b654
+priv const ID_SET_CLIENT_DH_PARAMS: u32 = 0xf5045f1f
+priv const ID_DH_GEN_OK: u32 = 0x3bcbf734
+priv const ID_DH_GEN_RETRY: u32 = 0x46dc1fb9
+priv const ID_DH_GEN_FAIL: u32 = 0xa69dae02
+
+priv const ID_RPC_RESULT: u32 = 0xf35c6d01
+priv const ID_RPC_ERROR: u32 = 0x2144ca19
+priv const ID_MSG_CONTAINER: u32 = 0x73f1f8dc
+priv const ID_GZIP_PACKED: u32 = 0x3072cfa1
+priv const ID_MSGS_ACK: u32 = 0x62d6b459
+priv const ID_BAD_MSG_NOTIFICATION: u32 = 0xa7eff811
+priv const ID_BAD_SERVER_SALT: u32 = 0xedab447b
+priv const ID_NEW_SESSION_CREATED: u32 = 0x9ec20908
+priv const ID_PONG: u32 = 0x347773c5
+priv const ID_PING_DELAY_DISCONNECT: u32 = 0xf3427b8c
+priv const ID_GET_FUTURE_SALTS: u32 = 0xb921bd04
+priv const ID_FUTURE_SALTS: u32 = 0xae500895
+priv const ID_MSG_DETAILED_INFO: u32 = 0x276d3ec6
+priv const ID_MSG_NEW_DETAILED_INFO: u32 = 0x809db6df
+priv const ID_MSG_RESEND_REQ: u32 = 0x7d861a08
+priv const ID_MSGS_STATE_REQ: u32 = 0xda69fb52
+priv const ID_MSGS_STATE_INFO: u32 = 0x04deb57d
+priv const ID_MSGS_ALL_INFO: u32 = 0x8cc0d131
+priv const ID_DESTROY_SESSION_OK: u32 = 0xe22045fc
+priv const ID_DESTROY_SESSION_NONE: u32 = 0x62d350c9
+priv const ID_RPC_ANSWER_UNKNOWN: u32 = 0x5e2ad36e
+priv const ID_RPC_ANSWER_DROPPED_RUNNING: u32 = 0xcd78e586
+priv const ID_RPC_ANSWER_DROPPED: u32 = 0xa43ad8b7
+
+/// Reads an `int`.
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { MtError } {
+    let .Some(v) = r.u32_le() else { fail MtError.Rejected }
+    v
+}
+
+/// Reads a `long`.
+priv fn read_u64(mut r: std.bytes.Reader) -> u64 fails { MtError } {
+    let .Some(v) = r.u64_le() else { fail MtError.Rejected }
+    v
+}
+
+/// Reads exactly `n` bytes into a new vector.
+priv fn read_fixed(mut r: std.bytes.Reader, n: u64) -> Vec<u8> fails { MtError } {
+    let .Some(view) = r.take(n) else { fail MtError.Rejected }
+    copy_bytes(view)
+}
+
+/// Reads a `string` or `bytes`.
+priv fn read_bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { MtError } {
+    let .Some(first) = r.u8() else { fail MtError.Rejected }
+    let n: u64 = first.to_u64()
+    let head: u64 = 1
+    if first == 254 {
+        let .Some(a) = r.u8() else { fail MtError.Rejected }
+        let .Some(b) = r.u8() else { fail MtError.Rejected }
+        let .Some(c) = r.u8() else { fail MtError.Rejected }
+        n = a.to_u64() | (b.to_u64() << 8) | (c.to_u64() << 16)
+        head = 4
+    } else if first == 255 {
+        fail MtError.Rejected
+    }
+    let out = read_fixed(mut r, n)?
+    let pad = (4 - (head + n) % 4) % 4
+    let .Some(_) = r.skip(pad) else { fail MtError.Rejected }
+    out
+}
+
+/// Fails unless the next `int` is `id`.
+priv fn read_id(mut r: std.bytes.Reader, id: u32) fails { MtError } {
+    if read_u32(mut r)? != id {
+        fail MtError.Rejected
+    }
+}
+
+/// Reads `Vector<long>` with at most `max` items.
+priv fn read_long_vector(mut r: std.bytes.Reader, max: u64) -> Vec<u64> fails { MtError } {
+    read_id(mut r, ID_VECTOR)?
+    let n = read_u32(mut r)?.to_u64()
+    if n > max || n > r.remaining() / 8 {
+        fail MtError.Rejected
+    }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _i in 0..n {
+        out.push(read_u64(mut r)?)
+    }
+    out
+}
+
+/// Appends a `string` or `bytes`. The data must be shorter than 16 MiB.
+priv fn write_bytes(mut out: std.bytes.Bytes, data: [u8]) requires data.len < 0x1000000 {
+    let used: u64 = 0
+    if data.len < 254 {
+        out.push_byte(data.len.to_u8())
+        used = 1 + data.len
+    } else {
+        out.push_byte(254)
+        out.push_byte((data.len & 0xff).to_u8())
+        out.push_byte(((data.len >> 8) & 0xff).to_u8())
+        out.push_byte(((data.len >> 16) & 0xff).to_u8())
+        used = 4 + data.len
+    }
+    out.push_bytes(data)
+    while used % 4 != 0 {
+        out.push_byte(0)
+        used += 1
+    }
+}
+
+/// Appends `Vector<long>`.
+priv fn write_long_vector(mut out: std.bytes.Bytes, items: [u64]) requires items.len < 0x100000 {
+    out.push_u32_le(ID_VECTOR)
+    out.push_u32_le(items.len.to_u32())
+    for i in 0..items.len {
+        out.push_u64_le(items[i])
+    }
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len)
+    for i in 0..src.len {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Whether two byte strings are equal. Constant time in the content.
+priv fn same(a: [u8], b: [u8]) -> bool { std.crypto.ct_eq(a, b) }

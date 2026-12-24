@@ -1,0 +1,399 @@
+/// The key exchange against the worked example of
+/// https://core.telegram.org/mtproto/samples-auth_key (production key, data centre 2), with the
+/// random bytes of the example. Message ids differ, so they are not compared.
+///
+/// `req_DH_params` cannot be compared past `encrypted_data`: the example does not give the
+/// temporary key of `RSA_PAD`.
+namespace tg_mtproto;
+
+priv fn sample_res_pq() -> Vec<u8> {
+    let parts: Vec<str> = [
+        "000000000000000001f4ccc26170466a500000006324160551a1143fc7a3666be4be54d6890a02dc63248f6748214eab",
+        "8a2f4cc876e11974082e9cdb98c80cda4b00000015c4b51c0300000085fd64de851d9dd0a5b7f709355fc30b216be86c",
+        "022bb4c3",
+    ]
+    let out: Vec<u8> = []
+    for p in parts {
+        for b in unhex(p) { out.push(b) }
+    }
+    out
+}
+
+priv fn sample_inner() -> Vec<u8> {
+    let parts: Vec<str> = [
+        "955ff5a9082e9cdb98c80cda4b000000046a794259000000047012c54300000051a1143fc7a3666be4be54d6890a02dc",
+        "63248f6748214eab8a2f4cc876e11974bf8cb5bd9c5b4fe7cf24d64d281f89311576d53c0da65a83267e57315414c9a6",
+        "02000000",
+    ]
+    let out: Vec<u8> = []
+    for p in parts {
+        for b in unhex(p) { out.push(b) }
+    }
+    out
+}
+
+priv fn sample_req_dh() -> Vec<u8> {
+    let parts: Vec<str> = [
+        "0000000000000000f4dd0b006170466a40010000bee412d751a1143fc7a3666be4be54d6890a02dc63248f6748214eab",
+        "8a2f4cc876e11974046a794259000000047012c54300000085fd64de851d9dd0fe00010007fb235b4c7728558405705e",
+        "3f18b09e5e2434977c42112e50dde7c339d5893f966e40d8c951e37d9e32538189a83d59e005502b7cc125fbcd346ee7",
+        "5e33d0a26edfff456914245ac707b427e1da7c7eaadbe1dd868b81b675d516e8dd20193fd51cacde5a2281dcc57a724c",
+        "77872511f7d156aaa032c7e731f971f3f4c9be9233a3a1ee782c3311b0d380c0639386b57366ab38ca232b08805095d1",
+        "82c1382f1e0274d3eae59f08ab7c8f50bb9ce75ab7a2b727a052f720b115be65f455128b02bf182d243255894e1d376c",
+        "4b287d45218012fba1b9cd7619b1cf827feab4e00eb9722a126cc022a1ddcc094f3b7f258fdee75fa21c8da61f4136c2",
+        "3baddb0c",
+    ]
+    let out: Vec<u8> = []
+    for p in parts {
+        for b in unhex(p) { out.push(b) }
+    }
+    out
+}
+
+priv fn sample_dh_params() -> Vec<u8> {
+    let parts: Vec<str> = [
+        "000000000000000001c863f46170466a780200005c07e8d051a1143fc7a3666be4be54d6890a02dc63248f6748214eab",
+        "8a2f4cc876e11974fe500200c334d313064174f443ce90e13c835faea6ae9677089a0781cc8c17adc8ff5b5072934c1d",
+        "fb1f2b9222197de806186e6612e0cfa2593809b4b91b49f006ffbbd9eaaade1eedca046f500a77bb538e3c2f02a4a681",
+        "4df0bc77993e493b7f2c98344f674455a90a541070740f4b811fff4b80b161737e0e867ff20d03be6b52ba66f7319d03",
+        "b621732e1c880202eaf61df31de831e7ac97b0ffdbffffa7019d399553f37b645913238443f4c560a59a5ba6aa6bfaeb",
+        "159fd2291fcda49a23e8009196b8062dd424f45d3b43538c68b2c070a845c260052dd3c266659fa6c0c6a8ff36fbff8d",
+        "ab36e06beb5e18afe38027fda45e65884a503402840e21c1869101f4c613e9eda61c2eb0aa987046f8069c2c002ee48a",
+        "95844dd62e0e4b612257391b014d3b043d7c193f936352f9d799cc4017ca544896bb09b3b5b8b70c2c5e48295a82cf13",
+        "bcf5fb0ba52991ec5c25188ab783cbced3573babb255e82741eaf4941609aeff960a4f2b41f92e78595141ebc73677e0",
+        "9104b8690d3e3c30fca78bb0f97b4336e925bcb0c85a805458ee7b8dad7599388c338394fb317c0c6bd5ec2cd564177e",
+        "c059e9705efaf2048ed0b014ea89c60ee48cc547fe51ce4d0f13dea2abea9f2425b3fa2987d960edef619b67921b2e92",
+        "219c81f709c2924414932257d5f3eeb12d0aaf2b29511988dacc966792d7e26f04ef5f78cc18f8a9c620668fd76a668a",
+        "c6e6d43474bfb5cfc927c15b5d1fd531f50b7edffcd50f6f04a0884566cc858d05a2b846d69a8799d36022112accca56",
+        "7d6b5efe799ac93de439a7d16ce61c16b02f89ad9acbd045111bc5f1",
+    ]
+    let out: Vec<u8> = []
+    for p in parts {
+        for b in unhex(p) { out.push(b) }
+    }
+    out
+}
+
+priv fn sample_set_dh() -> Vec<u8> {
+    let parts: Vec<str> = [
+        "0000000000000000e0730e006170466a780100001f5f04f551a1143fc7a3666be4be54d6890a02dc63248f6748214eab",
+        "8a2f4cc876e11974fe500100136ca7e1f58c243372404792d3519f815aa6ec5e0324b2b11d89197ce5ffcdc2e53c5444",
+        "a399e9c2111c143d1dfda34932fc5f290ef51e28be6ad31f68fb6ce9a8273ead64262d78a5e132e5789e2620cd9c6e4c",
+        "0a259e8b154fb07ba4725e9f883d2fa8ec59caa7f683586cc35c3231b2023675c2759cb4194f6bbbc46ea47827cf2b07",
+        "242357b6fc300ef086af41d98e06c4de2fcc41cd9216af01d30a0dba421d928d1d7386eca1d18ca6772466169173425c",
+        "272a22d78d9e55bea4db25eb9bd32d31115563ae2bfcd0374ceaef3e42661f9059228bfca3df79f2e77c4aa5cbcf0396",
+        "3783ce0d6257399f7a4dd644bf1e57f19a9df46172eced9610c4f6a5a57fa4d08173732b1ba95b992b8b633a474a9d8f",
+        "d18bdc673077178c5c20506fd226399c1f87d022c5c395428d92b8e4e39218ea68d3d6e010bbffe839f8d124c5c458bc",
+        "df8fe5f25190f97c0c46c206",
+    ]
+    let out: Vec<u8> = []
+    for p in parts {
+        for b in unhex(p) { out.push(b) }
+    }
+    out
+}
+
+priv fn sample_dh_gen() -> Vec<u8> {
+    let parts: Vec<str> = [
+        "000000000000000001a44aef6270466a3400000034f7cb3b51a1143fc7a3666be4be54d6890a02dc63248f6748214eab",
+        "8a2f4cc876e11974aa404b58df404d8f363772b14ce5a56f",
+    ]
+    let out: Vec<u8> = []
+    for p in parts {
+        for b in unhex(p) { out.push(b) }
+    }
+    out
+}
+
+priv fn sample_auth_key() -> Vec<u8> {
+    let parts: Vec<str> = [
+        "8e1081a1b5ca1b399a9a9d7e08bb9a9182ab634f8c03f2a49f944e2f944a9c71edba61a32a70d3dadeb33752ae515b16",
+        "b2d8e75039c40ebe18136775c3727372a8df486606d671fd63842df0a44acc31e68b7b1ec6a731a1dc5c748f0cb46ac0",
+        "0fde363f0520b51d9b59eae519ea511a8e8591fc7010df0b07cdbab04013dd85172cb54555dc5c982ea0a5dcf4411e79",
+        "8d338b823161fd8c93100b7a426186b4c16f9113521081c8d2075872f4a0cf238034843dc01f2c26828721a2e2ffd93a",
+        "9b0142b8df6355c43d9aef5b448f1cc0d84e0e72a7ff494d4cc3b1650050ddec5dc321ada68e420f45098280ceab58a1",
+        "cbfaa60fff3218e56b4741143ac5a6f0",
+    ]
+    let out: Vec<u8> = []
+    for p in parts {
+        for b in unhex(p) { out.push(b) }
+    }
+    out
+}
+
+priv fn sample_req_pq() -> Vec<u8> {
+    let parts: Vec<str> = [
+        "000000000000000078f404006170466a14000000f18e7ebe51a1143fc7a3666be4be54d6890a02dc",
+    ]
+    let out: Vec<u8> = []
+    for p in parts {
+        for b in unhex(p) { out.push(b) }
+    }
+    out
+}
+
+priv fn sample_script() -> Vec<Vec<u8>> {
+    let queue: Vec<Vec<u8>> = [
+        unhex("51a1143fc7a3666be4be54d6890a02dc"),
+        unhex("bf8cb5bd9c5b4fe7cf24d64d281f89311576d53c0da65a83267e57315414c9a6"),
+        unhex("caa2ee40a79783204c32be8cb0eb37f550e2b037c8d587641f0aa0cc5a00ed9a482d035c8535ecc4e1d7fd961765525ad4e09497f9152c013cc14e9d50357a280f33e60e86aef0b92775947bdf76d95966ccd0ff47e06fa6f2c8acdf"),
+        unhex("96e8d3d298d05aa574b92495f566d0c71c2ca5e1a1fcb18ceff2408cc57f9e5d5ebd18f3dafb5fa3da41f6a73adb14cf36642882d403a39fd640b9a3b4dead433db0ffa55262ebc89a44324e6f3bedea1eb9ca19e465e1135b73497b8567ed842dfcc8f02eb2a8e4c8f923826cdf98d717fbf6f6d55313779163d40e3b18289a7bbcd9cc2b2280b888dcc36117e342d352be67944cc9c723d928339877e7cb47917a582ab8dab59a9bffbec88a21eccaf93baef9afb4ee3fb69fff55a1d7efae03328c585e39750506d7c795e5737afc3ff6ca79c7c205269a8bcb3f03d74df36ce727e8e3d52663f208ae31b786ec852f1ba4c36efee2f8528ad1945e2c7ecf"),
+        unhex("a813b31f76cd0d537283454a"),
+    ]
+    queue
+}
+
+priv const PRODUCTION_DC2: HandshakeOptions = HandshakeOptions { dc_id: 2, test_mode: false, media: false }
+
+priv fn sent(move step: HandshakeStep) -> Vec<u8> {
+    match step {
+        HandshakeStep.Send(m) => m.clone(),
+        HandshakeStep.Done(_) => [],
+    }
+}
+
+/// Runs the exchange up to the stage that waits for message number `stage` of the server.
+priv fn advance_to(mut h: Handshake, stage: u64) needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    if stage >= 1 {
+        let res = sample_res_pq()
+        let _ = h.receive(res.view_of())?
+    }
+    if stage >= 2 {
+        let params = sample_dh_params()
+        let _ = h.receive(params.view_of())?
+    }
+}
+
+priv fn server_message(mut h: Handshake, stage: u64) -> Vec<u8> {
+    if stage == 0 {
+        sample_res_pq()
+    } else if stage == 1 {
+        sample_dh_params()
+    } else {
+        sample_dh_gen()
+    }
+}
+
+/// Every byte after the header matches.
+priv fn same_body(a: [u8], b: [u8]) -> bool {
+    a.len == b.len && hex(a[0..8]) == hex(b[0..8]) && hex(a[16..a.len]) == hex(b[16..b.len])
+}
+
+test "handshake: the documented example, byte for byte" {
+    provide { std.sys.Clock.Test, Script(sample_script()) } {
+        let started = Handshake.start(PRODUCTION_DC2)?
+        let h = started.0
+        let first = started.1
+        let want = sample_req_pq()
+        assert same_body(first.view_of(), want.view_of())
+
+        let res = sample_res_pq()
+        let second = sent(h.receive(res.view_of())?)
+        let req = sample_req_dh()
+        assert second.len() == req.len()
+        assert hex(second[16..80]) == hex(req[16..80])
+
+        let params = sample_dh_params()
+        let third = sent(h.receive(params.view_of())?)
+        let set = sample_set_dh()
+        assert same_body(third.view_of(), set.view_of())
+        // The message id comes from the server's clock.
+        assert std.bytes.load_u64_le(third.view_of(), 8) >> 32 == 1783001185
+
+        let done = sample_dh_gen()
+        let step = h.receive(done.view_of())?
+        match step {
+            HandshakeStep.Send(_) => assert false,
+            HandshakeStep.Done(state) => {
+                let key = sample_auth_key()
+                assert hex(state.auth_key.view_of()) == hex(key.view_of())
+                assert state.server_salt == 5476793676472166620u64
+                assert state.time_offset == 1783001185
+            },
+        }
+        // It works once.
+        assert (try h.receive(done.view_of())).is_err()
+    }
+}
+
+test "handshake: p_q_inner_data_dc of the example" {
+    provide { std.sys.Clock.Test, Script(sample_script()) } {
+        let started = Handshake.start(PRODUCTION_DC2)?
+        let h = started.0
+        let res = sample_res_pq()
+        let _ = h.receive(res.view_of())?
+        let want = sample_inner()
+        let pq = unhex("2e9cdb98c80cda4b")
+        let p = unhex("6a794259")
+        let q = unhex("7012c543")
+        let got = pq_inner_data(h, want[5..13], p.view_of(), q.view_of())
+        assert hex(got.view_of()) == hex(want.view_of())
+        assert pq.len() == 8
+    }
+}
+
+test "handshake: test and media data centres in p_q_inner_data_dc" {
+    provide { std.sys.Clock.Test, Script(sample_script()) } {
+        let cases: Vec<(bool, bool, str)> = [
+            (false, false, "02000000"), (true, false, "12270000"), (false, true, "feffffff"), (true, true, "eed8ffff"),
+        ]
+        for c in cases {
+            let started = Handshake.start(HandshakeOptions { dc_id: 2, test_mode: c.0, media: c.1 })?
+            let h = started.0
+            let got = pq_inner_data(h, [], [], [])
+            assert hex(got[(got.len() - 4)..got.len()]) == c.2
+        }
+    }
+}
+
+test "handshake: the server must offer the built-in key of the environment" {
+    provide { std.sys.Clock.Test, Script(sample_script()) } {
+        let started = Handshake.start(HandshakeOptions { dc_id: 2, test_mode: true, media: false })?
+        let h = started.0
+        let res = sample_res_pq()
+        let out = try h.receive(res.view_of())
+        assert out is .Err(e) && e == MtError.UnknownServerKey
+    }
+}
+
+test "handshake: every truncation of every server message is refused" {
+    for stage in 0u64..3 {
+        provide { std.sys.Clock.Test, Script(sample_script()) } {
+            let started = Handshake.start(PRODUCTION_DC2)?
+            let h = started.0
+            let message = server_message(mut h, stage)
+            let step: u64 = if stage == 1 { 37 } else { 1 }
+            for n in 0..(message.len() / step) {
+                let again = Handshake.start(PRODUCTION_DC2)?
+                let g = again.0
+                // A fresh handshake draws other nonces, so only the first can pass stage 0.
+                assert (try g.receive(message[0..(n * step)])).is_err()
+            }
+            advance_to(mut h, stage)?
+            assert (try h.receive(message[0..(message.len() - 4)])).is_err()
+        }
+    }
+}
+
+/// Changes one bit of each tried byte of the server message of `stage`. The message id is left
+/// out: an unencrypted message has no check on it.
+priv fn flip_is_refused(stage: u64, from: u64, step: u64) -> u64 fails { MtError } {
+    let tried: u64 = 0
+    let at: u64 = from
+    let len: u64 = server_len(stage)
+    while at < len {
+        if at < 8 || at >= 16 {
+            provide { std.sys.Clock.Test, Script(sample_script()) } { flip_once(stage, at)? }
+            tried += 1
+        }
+        at += step
+    }
+    tried
+}
+
+priv fn refuses(mut h: Handshake, message: [u8]) -> bool needs { std.sys.Clock, std.sys.Random } {
+    let out = try h.receive(message)
+    out is .Err(_)
+}
+
+priv fn flip_once(stage: u64, at: u64) needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    let started = Handshake.start(PRODUCTION_DC2)?
+    let h = started.0
+    let message = server_message(mut h, stage)
+    advance_to(mut h, stage)?
+    message[at] = message[at] ^ 0x02
+    assert refuses(mut h, message.view_of())
+}
+
+priv fn server_len(stage: u64) -> u64 {
+    if stage == 0 {
+        40
+    } else if stage == 1 {
+        sample_dh_params().len()
+    } else {
+        sample_dh_gen().len()
+    }
+}
+
+test "handshake: a changed resPQ is refused" {
+    // The header, the constructor and the nonce: the first 40 bytes. A changed `server_nonce`,
+    // `pq` or fingerprint of an unused key is only seen by the server.
+    assert flip_is_refused(0, 0, 1)? == 32
+}
+
+test "handshake: a changed server_DH_params_ok is refused" {
+    assert flip_is_refused(1, 0, 23)? > 20
+}
+
+test "handshake: a changed dh_gen_ok is refused" {
+    assert flip_is_refused(2, 0, 1)? == 64
+}
+
+/// The server's answer number `kind` (1 ok, 2 retry, 3 fail), for the example exchange.
+priv fn dh_answer(kind: u8) -> Vec<u8> {
+    let key = sample_auth_key()
+    let key_hash: [u8; 20] = std.crypto.sha1(key.view_of())
+    let inner = unhex("bf8cb5bd9c5b4fe7cf24d64d281f89311576d53c0da65a83267e57315414c9a6")
+    inner.push(kind)
+    for i in 0u64..8 { inner.push(key_hash[i]) }
+    let digest: [u8; 20] = std.crypto.sha1(inner.view_of())
+    let message = sample_dh_gen()
+    let id: u32 = if kind == 1 { ID_DH_GEN_OK } else if kind == 2 { ID_DH_GEN_RETRY } else { ID_DH_GEN_FAIL }
+    for i in 0u64..4 { message[20 + i] = ((id >> (8 * i.to_u32())) & 0xff).to_u8() }
+    for i in 0u64..16 { message[56 + i] = digest[4 + i] }
+    message
+}
+
+test "handshake: dh_gen_fail ends it" {
+    provide { std.sys.Clock.Test, Script(sample_script()) } {
+        let ok = dh_answer(1)
+        let original = sample_dh_gen()
+        assert hex(ok.view_of()) == hex(original.view_of())
+        let started = Handshake.start(PRODUCTION_DC2)?
+        let h = started.0
+        advance_to(mut h, 2)?
+        let fail_message = dh_answer(3)
+        let out = try h.receive(fail_message.view_of())
+        assert out is .Err(e) && e == MtError.HandshakeFailed
+    }
+}
+
+test "handshake: dh_gen_retry sends new values, five times at most" {
+    provide { std.sys.Clock.Test, Script(sample_script()) } {
+        let started = Handshake.start(PRODUCTION_DC2)?
+        let h = started.0
+        advance_to(mut h, 1)?
+        let params = sample_dh_params()
+        let first = sent(h.receive(params.view_of())?)
+        // The key hash of the retry belongs to the current key.
+        let key: Vec<u8> = h.auth_key.clone()
+        let retry = retry_for(key.view_of())
+        let second = sent(h.receive(retry.view_of())?)
+        assert second.len() == first.len()
+        assert hex(second[56..second.len()]) != hex(first[56..first.len()])
+        let count: u64 = 1
+        loop {
+            let current: Vec<u8> = h.auth_key.clone()
+            let again = retry_for(current.view_of())
+            let out = try h.receive(again.view_of())
+            if out is .Err(e) {
+                assert e == MtError.HandshakeFailed
+                break
+            }
+            count += 1
+        }
+        assert count == 5
+    }
+}
+
+priv fn retry_for(key: [u8]) -> Vec<u8> {
+    let key_hash: [u8; 20] = std.crypto.sha1(key)
+    let inner = unhex("bf8cb5bd9c5b4fe7cf24d64d281f89311576d53c0da65a83267e57315414c9a6")
+    inner.push(2)
+    for i in 0u64..8 { inner.push(key_hash[i]) }
+    let digest: [u8; 20] = std.crypto.sha1(inner.view_of())
+    let message = sample_dh_gen()
+    for i in 0u64..4 { message[20 + i] = ((ID_DH_GEN_RETRY >> (8 * i.to_u32())) & 0xff).to_u8() }
+    for i in 0u64..16 { message[56 + i] = digest[4 + i] }
+    message
+}

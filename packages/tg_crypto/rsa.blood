@@ -1,0 +1,117 @@
+/// The built-in Telegram server keys and `RSA_PAD`
+/// (https://core.telegram.org/mtproto/auth_key, step 4.1). The keys are the two current public
+/// keys, as listed in mtcute `packages/core/src/tl/binary/rsa-keys.js` (MIT). `rsa_pad` is ported
+/// from mtcute `packages/core/src/network/authorization.ts` (MIT).
+namespace tg_crypto;
+
+/// Most bytes `rsa_pad` can protect.
+pub const RSA_PAD_MAX_DATA: u64 = 144
+/// Length of the data and its padding together.
+pub const RSA_PAD_LEN: u64 = 192
+/// Length of the random temporary key.
+pub const RSA_PAD_TEMP_KEY_LEN: u64 = 32
+
+/// The key of the production data centres.
+priv const PRODUCTION_KEY_HEX: str = "e8bb3305c0b52c6cf2afdf7637313489e63e05268e5badb601af417786472e5f93b85438968e20e6729a301c0afc121bf7151f834436f7fda680847a66bf64accec78ee21c0b316f0edafe2f41908da7bd1f4a5107638eeb67040ace472a14f90d9f7c2b7def99688ba3073adb5750bb02964902a359fe745d8170e36876d4fd8a5d41b2a76cbff9a13267eb9580b2d06d10357448d20d9da2191cb5d8c93982961cdfdeda629e37f1fb09a0722027696032fe61ed663db7a37f6f263d370f69db53a0dc0a1748bdaaff6209d5645485e6e001d1953255757e4b8e42813347b11da6ab500fd0ace7e6dfa3736199ccaf9397ed0745a427dcfa6cd67bcb1acff3"
+/// The key of the test data centres.
+priv const TEST_KEY_HEX: str = "c8c11d635691fac091dd9489aedced2932aa8a0bcefef05fa800892d9b52ed03200865c9e97211cb2ee6c7ae96d3fb0e15aeffd66019b44a08a240cfdd2868a85e1f54d6fa5deaa041f6941ddf302690d61dc476385c2fa655142353cb4e4b59f6e5b6584db76fe8b1370263246c010c93d011014113ebdf987d093f9d37c2be48352d69a1683f8f6e6c2167983c761e3ab169fde5daaa12123fa1beab621e4da5935e9c198f82f35eae583a99386d8110ea6bd1abb0f568759f62694419ea5f69847c43462abef858b4cb5edc84e7b9226cd7bd7e183aa974a712c079dde85b9dc063b8a5c08e8f859c0ee5dcd824c7807f20153361a7f63cfd2a433a1be7f5"
+
+/// An RSA public key of a Telegram data centre. The numbers are big-endian.
+pub struct RsaKey {
+    pub modulus: Vec<u8>,
+    pub exponent: Vec<u8>,
+    /// The number that names the key in `resPQ`.
+    pub fingerprint: u64,
+}
+
+/// Appends a TL `string`: the length, the bytes, and zero bytes to a multiple of 4.
+priv fn push_tl_bytes(mut out: std.bytes.Bytes, data: [u8]) requires data.len < 0x1000000 {
+    let used: u64 = 0
+    if data.len < 254 {
+        out.push_byte(data.len.to_u8())
+        used = 1 + data.len
+    } else {
+        out.push_byte(254)
+        out.push_byte((data.len & 0xff).to_u8())
+        out.push_byte(((data.len >> 8) & 0xff).to_u8())
+        out.push_byte(((data.len >> 16) & 0xff).to_u8())
+        used = 4 + data.len
+    }
+    out.push_bytes(data)
+    while used % 4 != 0 {
+        out.push_byte(0)
+        used += 1
+    }
+}
+
+/// The fingerprint of a key: the low 64 bits of SHA-1 of `rsa_public_key n:string e:string`.
+pub fn rsa_fingerprint(modulus: [u8], exponent: [u8]) -> u64 requires modulus.len < 0x1000000 && exponent.len < 0x1000000 {
+    let b = std.bytes.Bytes.new()
+    push_tl_bytes(mut b, modulus)
+    push_tl_bytes(mut b, exponent)
+    let h: [u8; 20] = std.crypto.sha1(b.view_of())
+    std.bytes.load_u64_le(h, 12)
+}
+
+/// The built-in key of the production or of the test data centres.
+pub fn server_key(test_mode: bool) -> RsaKey {
+    let hex: str = if test_mode { TEST_KEY_HEX } else { PRODUCTION_KEY_HEX }
+    let modulus: Vec<u8> = std.text.from_hex(hex) ?? []
+    let exponent: Vec<u8> = [1, 0, 1]
+    let fingerprint = rsa_fingerprint(modulus.view_of(), exponent.view_of())
+    RsaKey { modulus: modulus, exponent: exponent, fingerprint: fingerprint }
+}
+
+/// One `RSA_PAD` attempt. `padding` is random and completes `data` to 192 bytes, and `temp_key`
+/// is 32 random bytes.
+///
+/// Returns `.None` when the value is not below the modulus. Then call again with a new
+/// `temp_key`. The result is as long as the modulus.
+pub fn rsa_pad(data: [u8], padding: [u8], temp_key: [u8], key: RsaKey) -> Option<Vec<u8>> fails { CryptoError } {
+    if data.len > RSA_PAD_MAX_DATA || padding.len != RSA_PAD_LEN - data.len || temp_key.len != RSA_PAD_TEMP_KEY_LEN {
+        fail CryptoError.BadLength
+    }
+    if key.modulus.len() != 256 {
+        fail CryptoError.BadModulus
+    }
+    let padded = std.bytes.Bytes.with_capacity(RSA_PAD_LEN)
+    padded.push_bytes(data)
+    padded.push_bytes(padding)
+
+    let hash = std.crypto.Sha256.new()
+    hash.update(temp_key)
+    hash.update(padded.view_of())
+    let digest: [u8; 32] = hash.finish()
+
+    let with_hash = std.bytes.Bytes.with_capacity(RSA_PAD_LEN + 32)
+    for i in 0u64..RSA_PAD_LEN {
+        with_hash.push_byte(padded.view_of()[RSA_PAD_LEN - 1 - i])
+    }
+    with_hash.push_bytes(digest)
+
+    let zero_iv: [u8; 32] = [0; 32]
+    let encrypted: Vec<u8> = ige_encrypt(temp_key, zero_iv, with_hash.view_of())?
+    let mask: [u8; 32] = std.crypto.sha256(encrypted.view_of())
+
+    let block: Vec<u8> = Vec.with_capacity(256)
+    for i in 0u64..32 {
+        block.push(temp_key[i] ^ mask[i])
+    }
+    for b in encrypted {
+        block.push(b)
+    }
+    if !be_less(block.view_of(), key.modulus.view_of()) {
+        return .None
+    }
+    .Some(modpow(block.view_of(), key.exponent.view_of(), key.modulus.view_of())?)
+}
+
+/// Whether `a < b` for two big-endian numbers of one length.
+priv fn be_less(a: [u8], b: [u8]) -> bool requires a.len == b.len {
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    false
+}

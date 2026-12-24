@@ -7,7 +7,7 @@ Keep a private, queryable copy of your own chat data. Source connectors write it
 | Tag | Meaning |
 |---|---|
 | ✅ | Built and tested offline |
-| 🟢 | Also verified against the real WhatsApp servers |
+| 🟢 | Also verified against the real servers |
 | 🟡 | Built in part, or a known fault |
 | ❌ | Not built |
 | 💡 | Proposed. Not agreed yet. |
@@ -58,6 +58,8 @@ MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog �
 | `qr` | Terminal QR code | ✅ |
 | `tg_tl` | Telegram TL codec, API layer 236 | ✅ |
 | `tg_events` | Telegram API values to events | ✅ |
+| `tg_crypto` | MTProto 2.0 cryptography, SRP proof | ✅ |
+| `tg_mtproto` | MTProto key exchange, transport, encrypted session | ✅ (key exchange and ping are 🟢, test DC) |
 | `app` | TOML config, wiring, `main` | ✅ |
 
 **A new source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change.
@@ -139,6 +141,17 @@ There is no Telegram connector yet. The parts below are built and tested offline
 | Files inside polls, stories, paid media and web previews. Video of a live photo | ❌ |
 | Text inside rich messages. Kept in `raw` only | ❌ |
 | Secret chats, scheduled messages, poll votes | ❌ |
+| MTProto 2.0 cryptography | ✅ |
+| Key exchange, encrypted ping and pong, one API call and its `rpc_error` | ✅ 🟢 test DC 2 only |
+| Encrypted session: salts, rejected messages, resend, reconnect | ✅ |
+| PFS, MTProxy, WebSocket, CDN data centres | ❌ |
+
+Not verified:
+
+- Production data centres.
+- A login, and the SRP proof against a real server.
+- Salt rotation, `bad_server_salt`, `bad_msg_notification` and reconnect against a real server.
+- Timing properties of the cryptography. Source review only, no audit.
 
 ## 5. Storage
 

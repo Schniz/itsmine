@@ -24,6 +24,9 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 | `packages/whatsapp` | The connector: socket loop, pairing, login, history |
 | `packages/tg_tl` | Telegram TL codec: schema tables, decoder, request encoders |
 | `packages/tg_events` | Telegram API values to `connector.Event`. Pure. |
+| `packages/tg_crypto` | MTProto 2.0 cryptography and the SRP proof. Sans-I/O. |
+| `packages/tg_mtproto` | MTProto key exchange, transport and encrypted session. Sans-I/O. |
+| `packages/tg_live` | Manual check of `tg_mtproto` against a Telegram test server |
 | `app` | TOML config, connector wiring, `main` |
 
 The WhatsApp connector is receive-only: it never sends user messages.
@@ -36,7 +39,7 @@ Clone into `.tmp.dontcommit/`:
 - `whatsapp-rust`: https://github.com/oxidezap/whatsapp-rust at `ec30606e790b56e357213901eab07a3e2ebf18f4`
 - `blood-src`: https://github.com/anomalyco/blood
 - `tdlib`: https://github.com/tdlib/td at `c6174a257e2032d142c62eab429847989078ecca` (`packages/tg_tl/gen/telegram_api.tl` is its schema)
-- `mtcute`: https://github.com/mtcute/mtcute at `caa94e8379d9fb15ac5f02603b6c12cc00cae829` (the vector generators use its npm packages)
+- `mtcute`: https://github.com/mtcute/mtcute at `caa94e8379d9fb15ac5f02603b6c12cc00cae829` (the vector generators use its npm packages; `packages/tg_crypto` and `packages/tg_mtproto` are ported from it)
 
 Test vectors are in `fixtures/`.
 
