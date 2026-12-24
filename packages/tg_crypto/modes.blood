@@ -1,0 +1,132 @@
+/// AES-256 in IGE mode (messages and the key exchange) and in CTR mode (the obfuscated
+/// transport and CDN files).
+namespace tg_crypto;
+
+/// Appends one little-endian word.
+@inline
+priv fn push_word(mut out: std.bytes.Bytes, w: u64) {
+    out.push_u64_le(w)
+}
+
+/// AES-256-IGE encryption, as OpenSSL defines it: the first half of `iv` is the ciphertext block
+/// before the first one, and the second half is the plaintext block before the first one.
+///
+/// Fails `BadLength` unless `data` is a multiple of 16 bytes. IGE does not authenticate.
+pub fn ige_encrypt(key: [u8], iv: [u8], data: [u8]) -> Vec<u8> fails { CryptoError } {
+    if key.len != 32 || iv.len != 32 || data.len % 16 != 0 {
+        fail CryptoError.BadLength
+    }
+    let aes = Aes256.new(key)
+    let c0 = std.bytes.load_u64_le(iv, 0)
+    let c1 = std.bytes.load_u64_le(iv, 8)
+    let p0 = std.bytes.load_u64_le(iv, 16)
+    let p1 = std.bytes.load_u64_le(iv, 24)
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    for i in 0..(data.len / 16) {
+        let m0 = std.bytes.load_u64_le(data, 16 * i)
+        let m1 = std.bytes.load_u64_le(data, 16 * i + 8)
+        let (e0, e1) = aes_encrypt_words(aes, m0 ^ c0, m1 ^ c1)
+        c0 = e0 ^ p0
+        c1 = e1 ^ p1
+        p0 = m0
+        p1 = m1
+        push_word(mut out, c0)
+        push_word(mut out, c1)
+    }
+    out.into_vec()
+}
+
+/// AES-256-IGE decryption. The inverse of `ige_encrypt`, with the same `iv`.
+pub fn ige_decrypt(key: [u8], iv: [u8], data: [u8]) -> Vec<u8> fails { CryptoError } {
+    if key.len != 32 || iv.len != 32 || data.len % 16 != 0 {
+        fail CryptoError.BadLength
+    }
+    let aes = Aes256.new(key)
+    let c0 = std.bytes.load_u64_le(iv, 0)
+    let c1 = std.bytes.load_u64_le(iv, 8)
+    let p0 = std.bytes.load_u64_le(iv, 16)
+    let p1 = std.bytes.load_u64_le(iv, 24)
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    for i in 0..(data.len / 16) {
+        let e0 = std.bytes.load_u64_le(data, 16 * i)
+        let e1 = std.bytes.load_u64_le(data, 16 * i + 8)
+        let (d0, d1) = aes_decrypt_words(aes, e0 ^ p0, e1 ^ p1)
+        p0 = d0 ^ c0
+        p1 = d1 ^ c1
+        c0 = e0
+        c1 = e1
+        push_word(mut out, p0)
+        push_word(mut out, p1)
+    }
+    out.into_vec()
+}
+
+/// An AES-256-CTR keystream. The 16-byte counter block is one big-endian number.
+pub struct Ctr {
+    priv aes: Aes256,
+    priv counter_hi: u64,
+    priv counter_lo: u64,
+    priv stream: [u64; 8],
+    /// Bytes of `stream` that are used already. 64 means that none is left.
+    priv used: u64,
+}
+
+/// A keystream that starts at the counter block `iv`.
+pub fn Ctr.new(key: [u8], iv: [u8]) -> Ctr requires key.len == 32 && iv.len == 16 {
+    Ctr {
+        aes: Aes256.new(key),
+        counter_hi: std.bytes.load_u64_le(iv, 0).swap_bytes(),
+        counter_lo: std.bytes.load_u64_le(iv, 8).swap_bytes(),
+        stream: [0; 8],
+        used: 64,
+    }
+}
+
+/// Makes the next four blocks of keystream.
+priv fn ctr_refill(mut c: Ctr) {
+    let q: [u64; 8] = [0; 8]
+    for lane in 0u64..4 {
+        aes_pack(mut q, c.counter_hi.swap_bytes(), 16 * lane)
+        aes_pack(mut q, c.counter_lo.swap_bytes(), 16 * lane + 8)
+        c.counter_lo = c.counter_lo.wrapping_add(1)
+        if c.counter_lo == 0 {
+            c.counter_hi = c.counter_hi.wrapping_add(1)
+        }
+    }
+    aes_encrypt_planes(c.aes, mut q)
+    for i in 0u64..8 {
+        c.stream[i] = aes_unpack(q, 8 * i)
+    }
+    c.used = 0
+}
+
+@inline
+priv fn ctr_byte(mut c: Ctr) -> u8 {
+    if c.used == 64 {
+        ctr_refill(mut c)
+    }
+    let b = ((c.stream[c.used / 8] >> (8 * (c.used % 8))) & 0xff).to_u8()
+    c.used += 1
+    b
+}
+
+/// `data` XOR the next `data.len` bytes of the keystream. Encryption and decryption are the same.
+pub fn Ctr.apply(mut c: Ctr, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    let at: u64 = 0
+    while at < data.len {
+        // Whole words while both the input and the stream are on a word boundary.
+        if c.used == 64 {
+            ctr_refill(mut c)
+        }
+        if c.used % 8 == 0 && at + 8 <= data.len {
+            out.push_u64_le(std.bytes.load_u64_le(data, at) ^ c.stream[c.used / 8])
+            c.used += 8
+            at += 8
+        } else {
+            out.push_byte(data[at] ^ ctr_byte(mut c))
+            at += 1
+        }
+    }
+    out.into_vec()
+}

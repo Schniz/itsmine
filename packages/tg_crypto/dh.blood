@@ -1,0 +1,207 @@
+/// The Diffie-Hellman checks of the security guidelines
+/// (https://core.telegram.org/mtproto/security_guidelines). Ported from mtcute
+/// `packages/core/src/network/authorization.ts` and `utils/crypto/miller-rabin.ts` (MIT).
+namespace tg_crypto;
+
+/// Length of the Diffie-Hellman prime in bytes: 2048 bits.
+pub const DH_PRIME_LEN: u64 = 256
+/// Miller-Rabin rounds for each number. The error is at most 4^-20.
+pub const MILLER_RABIN_ROUNDS: u64 = 20
+/// Random bytes that `check_dh_prime` needs for a prime that is not the built-in one: the rounds
+/// for `p` and for `(p - 1) / 2`.
+pub const DH_WITNESS_LEN: u64 = 10240
+/// `g_a` and `g_b` must be further than `2^(2048 - 64)` from 0 and from the prime. That is the
+/// highest 8 bytes of a 256-byte number.
+priv const DH_MARGIN_LEN: u64 = 8
+
+/// The prime that Telegram sends today, from the security guidelines page. It is a safe prime, so
+/// a server that sends it needs no prime test.
+priv const DH_KNOWN_PRIME_HEX: str = "c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc5b"
+
+/// The built-in prime, big-endian.
+pub fn known_dh_prime() -> Vec<u8> {
+    std.text.from_hex(DH_KNOWN_PRIME_HEX) ?? []
+}
+
+/// `be mod d` for a small `d`.
+priv fn small_rem(be: [u8], d: u64) -> u64 requires d > 0 && d < 0x100000000 {
+    let r: u64 = 0
+    for i in 0..be.len {
+        r = (r * 256 + be[i].to_u64()) % d
+    }
+    r
+}
+
+/// Whether `g` generates the subgroup of order `(p - 1) / 2`: `g` must be a quadratic residue.
+/// The law of quadratic reciprocity makes this a condition on `p mod 4g`.
+priv fn generator_ok(prime: [u8], g: u32) -> bool {
+    if g == 2 {
+        small_rem(prime, 8) == 7
+    } else if g == 3 {
+        small_rem(prime, 3) == 2
+    } else if g == 4 {
+        true
+    } else if g == 5 {
+        let r = small_rem(prime, 5)
+        r == 1 || r == 4
+    } else if g == 6 {
+        let r = small_rem(prime, 24)
+        r == 19 || r == 23
+    } else if g == 7 {
+        let r = small_rem(prime, 7)
+        r == 3 || r == 5 || r == 6
+    } else {
+        false
+    }
+}
+
+/// `x - 1`, big-endian, for `x` above 0.
+priv fn be_minus_one(x: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(x.len)
+    for i in 0..x.len {
+        out.push(x[i])
+    }
+    let i = x.len
+    while i > 0 {
+        i -= 1
+        if out[i] != 0 {
+            out[i] = out[i] - 1
+            break
+        }
+        out[i] = 0xff
+    }
+    out
+}
+
+/// `x >> 1`, big-endian, without leading zero bytes.
+priv fn be_half(x: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(x.len)
+    let carry: u8 = 0
+    for i in 0..x.len {
+        let b = x[i]
+        let v = (b >> 1) | (carry << 7)
+        carry = b & 1
+        if v != 0 || !out.is_empty() {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn be_is_even(x: [u8]) -> bool { x.len == 0 || x[x.len - 1] & 1 == 0 }
+
+/// The Miller-Rabin test of `n`, a big-endian number.
+///
+/// `witnesses` is random bytes, read in pieces as long as `n`, up to `MILLER_RABIN_ROUNDS`
+/// pieces. Returns false for a composite, for `n` over 512 bytes or with a leading zero byte,
+/// and when `witnesses` holds no full piece.
+pub fn is_probable_prime(n: [u8], witnesses: [u8]) -> bool {
+    if n.len == 0 || n.len > MODULUS_MAX_LEN || n[0] == 0 {
+        return false
+    }
+    if n.len == 1 && n[0] < 4 {
+        return n[0] > 1
+    }
+    if be_is_even(n) || witnesses.len < n.len {
+        return false
+    }
+    let .Ok(m) = try modulus_new(n) else { return false }
+    let d = be_minus_one(n)
+    let n_minus_one = big_load(d, m.k)
+    let r: u64 = 0
+    while be_is_even(d) && !d.is_empty() {
+        d = be_half(d)
+        r += 1
+    }
+    let one = big_zero(m.k)
+    one[0] = 1
+
+    // The top byte of a witness is cut to the size of the top byte of `n`, one bit lower, so the
+    // base is below `n`.
+    let mask: u8 = n[0]
+    mask = mask | (mask >> 1)
+    mask = mask | (mask >> 2)
+    mask = mask | (mask >> 4)
+    mask = mask >> 1
+    let rounds = witnesses.len / n.len
+    let used = if rounds > MILLER_RABIN_ROUNDS { MILLER_RABIN_ROUNDS } else { rounds }
+    for round in 0..used {
+        let piece: Vec<u8> = Vec.with_capacity(n.len)
+        for i in 0..n.len {
+            piece.push(witnesses[round * n.len + i])
+        }
+        piece[0] = piece[0] & mask
+        let a = big_load(piece, m.k)
+        if big_less(a, one, m.k) || a == one {
+            a[0] = 2
+        }
+        let x = mod_pow(m, a, d)
+        if x == one || x == n_minus_one {
+            continue
+        }
+        // `n` is composite unless a square of `x` reaches `n - 1`.
+        let composite = for _i in 1..r {
+            x = mod_mul(m, x, x)
+            if x == n_minus_one {
+                break false
+            }
+        } else {
+            true
+        }
+        if composite {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `prime` is the built-in prime.
+pub fn is_known_dh_prime(prime: [u8]) -> bool {
+    let known = known_dh_prime()
+    std.crypto.ct_eq(prime, known.view_of())
+}
+
+/// Checks `dh_prime` and `g`: `2^2047 < p < 2^2048`, `p` and `(p - 1) / 2` are prime, `g` is 2
+/// to 7 and a quadratic residue of `p`.
+///
+/// The built-in prime passes without a prime test, and `witnesses` can be empty. Any other prime
+/// needs `DH_WITNESS_LEN` random bytes.
+pub fn check_dh_prime(prime: [u8], g: u32, witnesses: [u8]) fails { CryptoError } {
+    if g < 2 || g > 7 {
+        fail CryptoError.BadGenerator
+    }
+    if prime.len != DH_PRIME_LEN || prime[0] < 0x80 {
+        fail CryptoError.BadPrime
+    }
+    if !generator_ok(prime, g) {
+        fail CryptoError.BadGenerator
+    }
+    if is_known_dh_prime(prime) {
+        return
+    }
+    if witnesses.len < DH_WITNESS_LEN {
+        fail CryptoError.BadLength
+    }
+    let half = be_half(prime)
+    if !is_probable_prime(prime, witnesses[0..(DH_WITNESS_LEN / 2)])
+        || !is_probable_prime(half.view_of(), witnesses[(DH_WITNESS_LEN / 2)..DH_WITNESS_LEN]) {
+        fail CryptoError.BadPrime
+    }
+}
+
+/// Checks `g_a` or `g_b`: `2^1984 < value < prime - 2^1984`. This also gives
+/// `1 < value < prime - 1`. `value` can be shorter than the prime.
+pub fn check_dh_value(value: [u8], prime: [u8]) fails { CryptoError } {
+    if prime.len != DH_PRIME_LEN || value.len > DH_PRIME_LEN {
+        fail CryptoError.OutOfRange
+    }
+    let k = DH_PRIME_LEN / 8
+    let v = big_load(value, k)
+    let p = big_load(prime, k)
+    let margin = big_zero(k)
+    margin[k - DH_MARGIN_LEN / 8] = 1
+    let high = big_zero(k)
+    if big_sub(mut high, p, margin, k) != 0 || !big_less(margin, v, k) || !big_less(v, high, k) {
+        fail CryptoError.OutOfRange
+    }
+}

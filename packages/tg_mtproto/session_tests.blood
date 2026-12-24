@@ -1,0 +1,830 @@
+/// The encrypted session, against a small server written for the tests. Encryption and the
+/// rejection of bad messages are also checked against the vectors of mtcute (MIT)
+/// `packages/core/src/network/auth-key.test.ts`.
+namespace tg_mtproto;
+
+priv fn mtcute_key() -> Vec<u8> {
+    let chunk = unhex("98cb29c6ffa89e79da695a54f572e6cb101e81c688b63a4bf73c3622dec230e0")
+    let out: Vec<u8> = []
+    for _i in 0..8 {
+        for b in chunk { out.push(b) }
+    }
+    out
+}
+
+/// A session with mtcute's key, salt and session id, and its padding for one message.
+priv fn mtcute_script() -> Vec<Vec<u8>> {
+    let script: Vec<Vec<u8>> = [unhex("efbeedfeedfeefbe"), unhex("29afd26df40fb8ed10b6b4ad6d56ef5d")]
+    script
+}
+
+priv fn mtcute_session() -> Session needs { std.sys.Random } fails { MtError } {
+    Session.new(AuthState { auth_key: mtcute_key(), server_salt: 0xbeefdeaddeadbeef, time_offset: 0 })?
+}
+
+test "session: mtcute, encrypt a message" {
+    provide { Script(mtcute_script()) } {
+        let s = mtcute_session()?
+        let text = std.bytes.of_str("hello, world!!!!")
+        let packet = seal(s, Outgoing { msg_id: 0x1234beefbeef1234, seq_no: 777, body: copy_bytes(text.view_of()) })?
+        assert hex(packet.view_of()) == "40fa5bb7cb56a895f6f5a88914892aadf87c68031cc953ba29d68e118021f329be386a620d49f3ad3a50c60dcef3733f214e8cefa3e403c11d193637d4971dc15db7f74b26fd16cb0e8fee30bf7e3f68858fe82927e2cd06"
+    }
+}
+
+priv fn opens(s: Session, wire: str) -> bool {
+    let packet = unhex(wire)
+    let out = try open_packet(s, packet.view_of())
+    out is .Ok(_)
+}
+
+test "session: mtcute, which messages of the server are accepted" {
+    provide { Script(mtcute_script()) } {
+        let s = mtcute_session()?
+        assert opens(s, "40fa5bb7cb56a8950c394b884f1529efc42fea22d972fea650a714ce6d2d1bdb3d98ff5929b8768c401771a69795f36a7e720dcafac2efbccd0ba368e8a7f48b07362cac1a32ffcabe188b51a36cc4d54e1d0633cf9eaf35")
+        // Bytes after the message, a wrong msg_key, a wrong session id, a length that is too
+        // large or not a multiple of 4, and bad padding.
+        assert !opens(s, "40fa5bb7cb56a8950c394b884f1529efc42fea22d972fea650a714ce6d2d1bdb3d98ff5929b8768c401771a69795f36a7e720dcafac2efbccd0ba368e8a7f48b07362cac1a32ffcabe188b51a36cc4d54e1d0633cf9eaf35deadbeef")
+        assert !opens(s, "40fa5bb7cb56a8950000000000000000000000000000000050a714ce6d2d1bdb3d98ff5929b8768c401771a69795f36a7e720dcafac2efbccd0ba368e8a7f48b07362cac1a32ffcabe188b51a36cc4d54e1d0633cf9eaf35")
+        assert !opens(s, "40fa5bb7cb56a895a986a7e97f4e90aa2769b5e702c6e86f5e1e82c6ff0c68292521a2ba9704fa37fb341d895cf32662c6cf47ba31cbf27c30d5c03f6c2930f430fd8858b836b73fe32d4a95b8ebcdbc9ca8908f7964c40a")
+        assert !opens(s, "40fa5bb7cb56a8950d19412233dd5d24be697c73274e08fbe515cf65e0c5f70cad75fd2badc18c9f999f287351144eeb1cfcaa9bea33ef5058999ad96a49830608d2859425685a55b21fab413bfabc42ec5da283853b28c0")
+        assert !opens(s, "40fa5bb7cb56a8957b4e4bec561eee4a5a1025bc8a35d3d0c79a3685d2b90ff05f638e9c42c9fd9448b0ce8e7d49e7ea1ce458e47b825b5c7fd8ddf5b4fded462a4bcc02f3ff2e89de6764d6d219f575e457fdcf8c163cdf")
+        assert !opens(s, "40fa5bb7cb56a895133671d1c637a9836e2c64b4d1a0521d8a25a6416fd4dc9e79f9478fb837703cc9efa0a19d12143c2a26e57cb4bc64d7bc972dd8f19c53c590cc258162f44afc")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A server
+// ---------------------------------------------------------------------------------------------
+
+priv const T0: u64 = 1700000000
+
+priv fn test_key() -> Vec<u8> { std.rand.stream_bytes(42, 256) }
+
+priv fn test_session() -> Session needs { std.sys.Random } fails { MtError } {
+    Session.new(AuthState { auth_key: test_key(), server_salt: 1111, time_offset: T0.to_i64() })?
+}
+
+/// The `n`th message id of the server, `at` seconds after the start of the test.
+priv fn sid(at: i64, n: u64) -> u64 { ((T0.to_i64() + at).to_u64() << 32) | (n * 4 + 1) }
+
+priv struct Msg {
+    msg_id: u64,
+    seq_no: u32,
+    body: Vec<u8>,
+}
+
+/// One packet of the client, decrypted.
+priv struct Sent {
+    salt: u64,
+    session_id: u64,
+    msg_id: u64,
+    seq_no: u32,
+    body: Vec<u8>,
+}
+
+priv fn client_open(packet: [u8]) -> Sent {
+    let key = test_key()
+    assert std.bytes.load_u64_le(packet, 0) == tg_crypto.auth_key_id(key.view_of())
+    let mk = packet[8..24]
+    let kv = tg_crypto.message_key_iv(key.view_of(), mk, tg_crypto.Side.Client)
+    let plain: Vec<u8> = (try tg_crypto.ige_decrypt(kv.key, kv.iv, packet[24..packet.len])).ok() ?? []
+    let again = tg_crypto.msg_key(key.view_of(), plain.view_of(), tg_crypto.Side.Client)
+    assert hex(again) == hex(mk)
+    let len = std.bytes.load_u32_le(plain.view_of(), 28).to_u64()
+    let padding = plain.len() - 32 - len
+    assert padding >= 12 && padding < 28
+    Sent {
+        salt: std.bytes.load_u64_le(plain.view_of(), 0),
+        session_id: std.bytes.load_u64_le(plain.view_of(), 8),
+        msg_id: std.bytes.load_u64_le(plain.view_of(), 16),
+        seq_no: std.bytes.load_u32_le(plain.view_of(), 24),
+        body: copy_bytes(plain[32..(32 + len)]),
+    }
+}
+
+/// The messages of a packet of the client, containers opened.
+priv fn messages(packet: [u8]) -> Vec<Msg> {
+    let sent = client_open(packet)
+    let out: Vec<Msg> = []
+    if !starts_with_id(sent.body.view_of(), ID_MSG_CONTAINER) {
+        out.push(Msg { msg_id: sent.msg_id, seq_no: sent.seq_no, body: sent.body.clone() })
+        return out
+    }
+    let n = std.bytes.load_u32_le(sent.body.view_of(), 4).to_u64()
+    let at: u64 = 8
+    for _i in 0..n {
+        let id = std.bytes.load_u64_le(sent.body.view_of(), at)
+        let seq = std.bytes.load_u32_le(sent.body.view_of(), at + 8)
+        let len = std.bytes.load_u32_le(sent.body.view_of(), at + 12).to_u64()
+        out.push(Msg { msg_id: id, seq_no: seq, body: copy_bytes(sent.body[(at + 16)..(at + 16 + len)]) })
+        at += 16 + len
+        // Inside a container, every id is below the container's.
+        assert id < sent.msg_id
+    }
+    assert at == sent.body.len()
+    out
+}
+
+/// The packet the server would send, for the session of `session_id`.
+priv fn server_packet(session_id: u64, msg_id: u64, seq_no: u32, body: [u8]) -> Vec<u8> {
+    let key = test_key()
+    let plain = std.bytes.Bytes.new()
+    plain.push_u64_le(1111)
+    plain.push_u64_le(session_id)
+    plain.push_u64_le(msg_id)
+    plain.push_u32_le(seq_no)
+    plain.push_u32_le(body.len.to_u32())
+    plain.push_bytes(body)
+    let padding = 12 + (16 - (plain.len() + 12) % 16) % 16
+    for _i in 0..padding { plain.push_byte(0) }
+    let mk = tg_crypto.msg_key(key.view_of(), plain.view_of(), tg_crypto.Side.Server)
+    let kv = tg_crypto.message_key_iv(key.view_of(), mk, tg_crypto.Side.Server)
+    let data: Vec<u8> = (try tg_crypto.ige_encrypt(kv.key, kv.iv, plain.view_of())).ok() ?? []
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(tg_crypto.auth_key_id(key.view_of()))
+    out.push_bytes(mk)
+    out.push_bytes(data.view_of())
+    out.into_vec()
+}
+
+priv fn tl(id: u32, longs: [u64]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(id)
+    for i in 0..longs.len { b.push_u64_le(longs[i]) }
+    b
+}
+
+priv fn rpc_result(request: u64, result: [u8]) -> Vec<u8> {
+    let longs: [u64; 1] = [request]
+    let b = tl(ID_RPC_RESULT, longs)
+    b.push_bytes(result)
+    b.into_vec()
+}
+
+priv fn rpc_error(code: u32, message: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(ID_RPC_ERROR)
+    b.push_u32_le(code)
+    let text = std.bytes.of_str(message)
+    write_bytes(mut b, text.view_of())
+    b.into_vec()
+}
+
+priv fn pong(ping: u64) -> Vec<u8> {
+    let longs: [u64; 2] = [ping, 5]
+    tl(ID_PONG, longs).into_vec()
+}
+
+priv fn bad_message(bad_id: u64, code: u32) -> Vec<u8> {
+    let longs: [u64; 1] = [bad_id]
+    let b = tl(ID_BAD_MSG_NOTIFICATION, longs)
+    b.push_u32_le(1)
+    b.push_u32_le(code)
+    b.into_vec()
+}
+
+priv fn bad_salt(bad_id: u64, salt: u64) -> Vec<u8> {
+    let longs: [u64; 1] = [bad_id]
+    let b = tl(ID_BAD_SERVER_SALT, longs)
+    b.push_u32_le(1)
+    b.push_u32_le(48)
+    b.push_u64_le(salt)
+    b.into_vec()
+}
+
+priv fn new_session(first: u64, unique: u64, salt: u64) -> Vec<u8> {
+    let longs: [u64; 3] = [first, unique, salt]
+    tl(ID_NEW_SESSION_CREATED, longs).into_vec()
+}
+
+priv fn container(parts: Vec<Msg>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(ID_MSG_CONTAINER)
+    b.push_u32_le(parts.len().to_u32())
+    for m in parts {
+        b.push_u64_le(m.msg_id)
+        b.push_u32_le(m.seq_no)
+        b.push_u32_le(m.body.len().to_u32())
+        b.push_bytes(m.body.view_of())
+    }
+    b.into_vec()
+}
+
+priv fn gzipped(data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(ID_GZIP_PACKED)
+    let packed = std.compress.gzip.compress(data)
+    write_bytes(mut b, packed.view_of())
+    b.into_vec()
+}
+
+/// An API object with a constructor that is not an MTProto service type.
+priv fn api_object(n: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x74ae4240)
+    b.push_u32_le(n)
+    b.into_vec()
+}
+
+priv fn shown(move events: Vec<Event>) -> str {
+    let out = ""
+    for e in events {
+        match e {
+            Event.Result { token, body } => out.push("result ${token} ${hex(body.view_of())};"),
+            Event.Failed { token, code, message } => out.push("failed ${token} ${code} ${message};"),
+            Event.Update { body } => out.push("update ${hex(body.view_of())};"),
+            Event.UpdatesLost => out.push("updates_lost;"),
+        }
+    }
+    out
+}
+
+/// What `receive` says for one message of the server, or `rejected`.
+priv fn feed(mut s: Session, msg_id: u64, body: [u8]) -> str needs { std.sys.Clock, std.sys.Random } {
+    let packet = server_packet(s.session_id, msg_id, 1, body)
+    feed_packet(mut s, packet.view_of())
+}
+
+priv fn feed_packet(mut s: Session, packet: [u8]) -> str needs { std.sys.Clock, std.sys.Random } {
+    let out = try s.receive(packet)
+    match out {
+        .Ok(events) => shown(events.clone()),
+        .Err(_) => "rejected",
+    }
+}
+
+/// The only packet `flush` has to send, as messages.
+priv fn flushed(mut s: Session) -> Vec<Msg> needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    let packets = s.flush()?
+    let out: Vec<Msg> = []
+    for p in packets {
+        for m in messages(p.view_of()) {
+            out.push(Msg { msg_id: m.msg_id, seq_no: m.seq_no, body: m.body.clone() })
+        }
+    }
+    out
+}
+
+priv fn kind(m: Msg) -> u32 { std.bytes.load_u32_le(m.body.view_of(), 0) }
+
+/// The id of the sent message of type `id`, or 0.
+priv fn id_of(sent: Vec<Msg>, id: u32) -> u64 {
+    for i in 0..sent.len() {
+        if std.bytes.load_u32_le(sent[i].body.view_of(), 0) == id {
+            return sent[i].msg_id
+        }
+    }
+    0
+}
+
+priv fn request(n: u32) -> Vec<u8> { api_object(n) }
+
+priv fn queue(mut s: Session, token: u64, n: u32) fails { MtError } {
+    let body = request(n)
+    s.send(token, body.view_of())?
+}
+
+/// The id of the sent message that carries `request(n)`, or 0.
+priv fn id_of_request(sent: Vec<Msg>, n: u32) -> u64 {
+    let want = request(n)
+    for i in 0..sent.len() {
+        if hex(sent[i].body.view_of()) == hex(want.view_of()) {
+            return sent[i].msg_id
+        }
+    }
+    0
+}
+
+priv fn wait(seconds: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.millis(seconds.to_i64() * 1000))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+test "session: the first flush carries a ping and the request in a container" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 7, 1)?
+        let packets = s.flush()?
+        assert packets.len() == 1
+        let sent = client_open(packets[0].view_of())
+        assert sent.salt == 1111
+        assert sent.session_id == s.session_id
+        assert sent.msg_id >> 32 == T0
+        assert sent.msg_id % 4 == 0
+        // The container is not content-related: an even number above the two inside.
+        assert sent.seq_no == 4
+        let inner = messages(packets[0].view_of())
+        assert inner.len() == 2
+        assert kind(inner[0]) == ID_PING_DELAY_DISCONNECT && inner[0].seq_no == 1
+        assert inner[1].seq_no == 3 && inner[0].msg_id < inner[1].msg_id
+        assert hex(inner[1].body.view_of()) == "4042ae7401000000"
+        let nothing = s.flush()?
+        assert nothing.is_empty()
+        assert s.pending() == 1
+    }
+}
+
+test "session: a result comes out with its token, then it is acknowledged" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 7, 1)?
+        let sent = flushed(mut s)?
+        let id = id_of_request(sent, 1)
+        let answer = api_object(9)
+        let body = rpc_result(id, answer.view_of())
+        assert feed(mut s, sid(0, 1), body.view_of()) == "result 7 4042ae7409000000;"
+        assert s.pending() == 0
+        let pong_body = pong(id_of(sent, ID_PING_DELAY_DISCONNECT))
+        assert feed(mut s, sid(0, 2), pong_body.view_of()) == ""
+
+        // Acknowledgements wait for company, then go alone.
+        let early = s.flush()?
+        assert early.is_empty()
+        assert s.wait_ms() == 10000
+        wait(10)
+        let acks = flushed(mut s)?
+        assert acks.len() == 1 && kind(acks[0]) == ID_MSGS_ACK
+        assert acks[0].seq_no % 2 == 0
+        let want = std.bytes.Bytes.new()
+        want.push_u32_le(ID_MSGS_ACK)
+        let ids: [u64; 2] = [sid(0, 1), sid(0, 2)]
+        write_long_vector(mut want, ids)
+        assert hex(acks[0].body.view_of()) == hex(want.view_of())
+    }
+}
+
+test "session: rpc_error, also a negative code" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        queue(mut s, 2, 2)?
+        let sent = flushed(mut s)?
+        let flood = rpc_error(420, "FLOOD_WAIT_30")
+        let one = rpc_result(id_of_request(sent, 1), flood.view_of())
+        assert feed(mut s, sid(0, 1), one.view_of()) == "failed 1 420 FLOOD_WAIT_30;"
+        let timeout = rpc_error(0xfffffe09, "Timeout")
+        let two = rpc_result(id_of_request(sent, 2), timeout.view_of())
+        assert feed(mut s, sid(0, 2), two.view_of()) == "failed 2 -503 Timeout;"
+    }
+}
+
+test "session: gzip, in a result and in an update" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        let sent = flushed(mut s)?
+        let answer = api_object(9)
+        let packed = gzipped(answer.view_of())
+        let body = rpc_result(id_of_request(sent, 1), packed.view_of())
+        assert feed(mut s, sid(0, 1), body.view_of()) == "result 1 4042ae7409000000;"
+        assert feed(mut s, sid(0, 2), packed.view_of()) == "update 4042ae7409000000;"
+    }
+}
+
+test "session: inflation is bounded" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        let sent = flushed(mut s)?
+        let huge: Vec<u8> = Vec.filled(INFLATE_MAX_LEN + 4, 0)
+        let bomb = gzipped(huge.view_of())
+        let body = rpc_result(id_of_request(sent, 1), bomb.view_of())
+        assert feed(mut s, sid(0, 1), body.view_of()) == "failed 1 0 UNREADABLE;"
+        assert feed(mut s, sid(0, 2), bomb.view_of()) == "updates_lost;"
+        let junk: Vec<u8> = unhex("a1cf723008000000")
+        assert feed(mut s, sid(0, 3), junk.view_of()) == "updates_lost;"
+    }
+}
+
+test "session: a message that cannot be read costs only itself" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        queue(mut s, 2, 2)?
+        let sent = flushed(mut s)?
+        let answer = api_object(9)
+        // An `rpc_error` that stops after its constructor.
+        let broken = unhex("19ca4421")
+        let parts: Vec<Msg> = [
+            Msg { msg_id: sid(0, 1), seq_no: 1, body: rpc_result(id_of_request(sent, 1), answer.view_of()) },
+            Msg { msg_id: sid(0, 2), seq_no: 3, body: unhex("a1cf723008000000") },
+            Msg { msg_id: sid(0, 3), seq_no: 5, body: rpc_result(id_of_request(sent, 2), broken.view_of()) },
+        ]
+        let body = container(parts)
+        assert feed(mut s, sid(0, 4), body.view_of()) == "result 1 4042ae7409000000;updates_lost;failed 2 0 UNREADABLE;"
+        assert s.pending() == 0
+    }
+}
+
+test "session: a repeated message is dropped and acknowledged again" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        let _ = flushed(mut s)?
+        let update = api_object(1)
+        assert feed(mut s, sid(0, 1), update.view_of()) == "update 4042ae7401000000;"
+        assert feed(mut s, sid(0, 1), update.view_of()) == ""
+        assert s.acks.len() == 2
+    }
+}
+
+test "session: reordered messages are each delivered once" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        let order: Vec<u64> = [5, 1, 9, 3, 7, 2, 8, 4, 6, 0]
+        let seen = 0u64
+        for _round in 0..2 {
+            for n in order {
+                let update = api_object(n.to_u32())
+                if feed(mut s, sid(0, n), update.view_of()) != "" {
+                    seen += 1
+                }
+            }
+        }
+        assert seen == 10
+    }
+}
+
+test "session: an id below everything that is remembered is dropped" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        for n in 0u64..1001 {
+            let update = api_object(1)
+            assert feed(mut s, sid(0, n + 1), update.view_of()) != ""
+        }
+        let update = api_object(1)
+        assert feed(mut s, sid(0, 0), update.view_of()) == ""
+        assert s.seen.len() == 1000
+    }
+}
+
+test "session: old and future messages are ignored" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        let update = api_object(1)
+        assert feed(mut s, sid(-301, 1), update.view_of()) == ""
+        assert feed(mut s, sid(31, 2), update.view_of()) == ""
+        assert feed(mut s, sid(-300, 3), update.view_of()) != ""
+        assert feed(mut s, sid(30, 4), update.view_of()) != ""
+        // An even id is not from a server.
+        assert feed(mut s, sid(0, 5) + 1, update.view_of()) == "rejected"
+    }
+}
+
+test "session: an answer to a waiting request corrects a wrong clock" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        let sent = flushed(mut s)?
+        let answer = api_object(9)
+        let body = rpc_result(id_of_request(sent, 1), answer.view_of())
+        assert feed(mut s, sid(1000, 1), body.view_of()) == "result 1 4042ae7409000000;"
+        assert s.time_offset == T0.to_i64() + 1000
+
+        // The same answer again, much later, proves nothing: the request no longer waits.
+        wait(1000)
+        assert feed(mut s, sid(1000, 1), body.view_of()) == ""
+        assert s.time_offset == T0.to_i64() + 1000
+    }
+}
+
+test "session: bad_server_salt sends the request again with the new salt" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        let packets = s.flush()?
+        let outer = client_open(packets[0].view_of())
+        let sent = messages(packets[0].view_of())
+        // The notice names the container.
+        let notice = bad_salt(outer.msg_id, 2222)
+        assert feed(mut s, sid(0, 1), notice.view_of()) == ""
+        assert s.state().server_salt == 2222
+        let again = s.flush()?
+        assert client_open(again[0].view_of()).salt == 2222
+        let resent = messages(again[0].view_of())
+        assert id_of_request(resent, 1) > id_of_request(sent, 1)
+        assert id_of(resent, ID_PING_DELAY_DISCONNECT) != 0
+    }
+}
+
+test "session: a notice about a message that is not ours changes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        let _ = flushed(mut s)?
+        let notice = bad_salt(12345, 2222)
+        assert feed(mut s, sid(0, 1), notice.view_of()) == ""
+        assert s.state().server_salt == 1111
+    }
+}
+
+test "session: msg_id too low sets the clock from the server" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        let sent = flushed(mut s)?
+        let old_id = id_of_request(sent, 1)
+        let notice = bad_message(old_id, 16)
+        assert feed(mut s, sid(500, 1), notice.view_of()) == ""
+        let again = flushed(mut s)?
+        assert id_of_request(again, 1) >> 32 == T0 + 500
+    }
+}
+
+test "session: a wrong seq_no or a msg_id too high starts a new session" {
+    let codes: Vec<u32> = [17, 32, 33, 35, 64]
+    for code in codes {
+        provide { std.sys.Clock.Test, Script([]) } {
+            let s = test_session()?
+            queue(mut s, 1, 1)?
+            let sent = flushed(mut s)?
+            let before = s.session_id
+            let notice = bad_message(id_of_request(sent, 1), code)
+            assert feed(mut s, sid(0, 1), notice.view_of()) == ""
+            assert s.session_id != before
+            let packets = s.flush()?
+            assert client_open(packets[0].view_of()).session_id == s.session_id
+            let again = messages(packets[0].view_of())
+            assert id_of_request(again, 1) != 0
+            // The sequence starts again.
+            assert again[0].seq_no == 1
+        }
+    }
+}
+
+test "session: a request that is always rejected fails in the end" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 3, 1)?
+        let outcome = ""
+        let rounds = 0u64
+        while outcome == "" && rounds < 20 {
+            let sent = flushed(mut s)?
+            let notice = bad_salt(id_of_request(sent, 1), rounds)
+            outcome = feed(mut s, sid(0, rounds + 1), notice.view_of())
+            rounds += 1
+        }
+        assert outcome == "failed 3 0 MSG_REJECTED;"
+        assert rounds == 9
+        assert s.pending() == 0
+    }
+}
+
+test "session: new_session_created resends what came before, once" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        let first = flushed(mut s)?
+        queue(mut s, 2, 2)?
+        let second = flushed(mut s)?
+        let notice = new_session(id_of_request(second, 2), 77, 3333)
+        assert feed(mut s, sid(0, 1), notice.view_of()) == "updates_lost;"
+        assert s.state().server_salt == 3333
+        let again = flushed(mut s)?
+        assert id_of_request(again, 1) > id_of_request(first, 1)
+        assert id_of_request(again, 2) == 0
+        // The same notice with the same unique_id is not a new session.
+        assert feed(mut s, sid(0, 2), notice.view_of()) == ""
+    }
+}
+
+test "session: future salts are asked for, and used when their time comes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        let _ = flushed(mut s)?
+        let notice = new_session(0, 77, 3333)
+        assert feed(mut s, sid(0, 1), notice.view_of()) == "updates_lost;"
+        let sent = flushed(mut s)?
+        let ask = id_of(sent, ID_GET_FUTURE_SALTS)
+        assert ask != 0
+
+        let longs: [u64; 1] = [ask]
+        let answer = tl(ID_FUTURE_SALTS, longs)
+        answer.push_u32_le(T0.to_u32())
+        answer.push_u32_le(2)
+        // Out of order on the wire.
+        for entry in [(200u64, 800u64, 5555u64), (100u64, 700u64, 4444u64)] {
+            answer.push_u32_le((T0 + entry.0).to_u32())
+            answer.push_u32_le((T0 + entry.1).to_u32())
+            answer.push_u64_le(entry.2)
+        }
+        let body = answer.into_vec()
+        assert feed(mut s, sid(0, 2), body.view_of()) == ""
+        assert s.salts.len() == 2
+        wait(150)
+        let _ = flushed(mut s)?
+        assert s.state().server_salt == 4444
+        wait(100)
+        let _ = flushed(mut s)?
+        assert s.state().server_salt == 5555
+    }
+}
+
+test "session: an empty salt answer does not cause a loop" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        let _ = flushed(mut s)?
+        let notice = new_session(0, 77, 3333)
+        assert feed(mut s, sid(0, 1), notice.view_of()) == "updates_lost;"
+        let sent = flushed(mut s)?
+        let longs: [u64; 1] = [id_of(sent, ID_GET_FUTURE_SALTS)]
+        let answer = tl(ID_FUTURE_SALTS, longs)
+        answer.push_u32_le(T0.to_u32())
+        answer.push_u32_le(0)
+        let body = answer.into_vec()
+        assert feed(mut s, sid(0, 2), body.view_of()) == ""
+        let next = flushed(mut s)?
+        assert id_of(next, ID_GET_FUTURE_SALTS) == 0
+    }
+}
+
+test "session: ping every minute, stale without a pong" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        assert s.wait_ms() == 0
+        let sent = flushed(mut s)?
+        assert !s.is_stale() && s.awaiting_pong()
+        let reply = pong(id_of(sent, ID_PING_DELAY_DISCONNECT))
+        assert feed(mut s, sid(0, 1), reply.view_of()) == ""
+        assert !s.awaiting_pong()
+        wait(59)
+        let early = flushed(mut s)?
+        assert id_of(early, ID_PING_DELAY_DISCONNECT) == 0
+        wait(1)
+        let next = flushed(mut s)?
+        assert id_of(next, ID_PING_DELAY_DISCONNECT) != 0
+        wait(21)
+        assert s.is_stale()
+        assert s.wait_ms() > 0
+        s.reconnected()
+        assert !s.is_stale()
+    }
+}
+
+test "session: after a reconnect a request keeps its message id" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        let sent = flushed(mut s)?
+        s.reconnected()
+        wait(1)
+        let again = flushed(mut s)?
+        assert id_of_request(again, 1) == id_of_request(sent, 1)
+    }
+}
+
+test "session: msg_detailed_info asks for the answer, or acknowledges a known one" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        let _ = flushed(mut s)?
+        let longs: [u64; 2] = [4, sid(0, 50)]
+        let info = tl(ID_MSG_DETAILED_INFO, longs)
+        info.push_u32_le(100)
+        info.push_u32_le(0)
+        let body = info.into_vec()
+        assert feed(mut s, sid(0, 1), body.view_of()) == ""
+        let sent = flushed(mut s)?
+        assert id_of(sent, ID_MSG_RESEND_REQ) != 0
+    }
+}
+
+test "session: a container delivers each message" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        let parts: Vec<Msg> = [
+            Msg { msg_id: sid(0, 1), seq_no: 1, body: api_object(1) },
+            Msg { msg_id: sid(0, 2), seq_no: 3, body: api_object(2) },
+        ]
+        let body = container(parts)
+        assert feed(mut s, sid(0, 3), body.view_of()) == "update 4042ae7401000000;update 4042ae7402000000;"
+        assert feed(mut s, sid(0, 3), body.view_of()) == ""
+    }
+}
+
+test "session: a malformed container is rejected as a whole" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        let inside: Vec<Msg> = [Msg { msg_id: sid(0, 1), seq_no: 1, body: api_object(1) }]
+        let nested = container(inside)
+        let cases: Vec<Vec<u8>> = [
+            container([Msg { msg_id: sid(0, 2), seq_no: 1, body: api_object(1) }, Msg { msg_id: sid(0, 3), seq_no: 1, body: nested }]),
+            unhex("dcf8f17301000000"),
+            unhex("dcf8f173ffffffff"),
+            unhex("dcf8f1730000000000000000"),
+        ]
+        for c in cases {
+            assert feed(mut s, sid(0, 9), c.view_of()) == "rejected"
+        }
+        assert s.seen.is_empty()
+    }
+}
+
+test "session: a packet with any bit changed, or cut short, is rejected" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        let update = api_object(1)
+        let good = server_packet(s.session_id, sid(0, 1), 1, update.view_of())
+        for at in 0..good.len() {
+            let bad = good.clone()
+            bad[at] = bad[at] ^ 0x10
+            assert feed_packet(mut s, bad.view_of()) == "rejected"
+        }
+        for n in 0..good.len() {
+            assert feed_packet(mut s, good[0..n]) == "rejected"
+        }
+        // Nothing of the bad copies was remembered.
+        assert feed_packet(mut s, good.view_of()) != "rejected"
+        assert s.seen.len() == 1
+    }
+}
+
+test "session: a packet of another session is rejected" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        let update = api_object(1)
+        let other = server_packet(s.session_id ^ 1, sid(0, 1), 1, update.view_of())
+        assert feed_packet(mut s, other.view_of()) == "rejected"
+    }
+}
+
+/// A server that holds the key, and sends nonsense.
+test "session: any authentic nonsense is handled without a trap" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let ids: Vec<u32> = [
+            ID_RPC_RESULT, ID_MSG_CONTAINER, ID_GZIP_PACKED, ID_MSGS_ACK, ID_BAD_MSG_NOTIFICATION,
+            ID_BAD_SERVER_SALT, ID_NEW_SESSION_CREATED, ID_PONG, ID_FUTURE_SALTS, ID_MSG_DETAILED_INFO,
+            ID_MSG_NEW_DETAILED_INFO, ID_RPC_ERROR, 0x12345678,
+        ]
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        let n: u64 = 0
+        for round in 0u64..60 {
+            for id in ids {
+                n += 1
+                let sent = flushed(mut s)?
+                let mine = id_of_request(sent, 1)
+                let body = std.bytes.Bytes.new()
+                body.push_u32_le(id)
+                // Half of the cases name our request, to reach further.
+                if round % 2 == 0 { body.push_u64_le(mine) }
+                let junk = std.rand.stream_bytes(n, (n % 24) * 4)
+                body.push_bytes(junk.view_of())
+                let _ = feed(mut s, sid(0, n), body.view_of())
+                if s.pending() == 0 { queue(mut s, 1, 1)? }
+            }
+        }
+    }
+}
+
+test "session: send checks its input" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        queue(mut s, 1, 1)?
+        assert send_error(mut s, 1, request(2)) == MtError.DuplicateToken
+        assert send_error(mut s, 2, unhex("010203")) == MtError.BadRequest
+        assert send_error(mut s, 2, []) == MtError.BadRequest
+        assert send_error(mut s, 2, Vec.filled(REQUEST_MAX_LEN + 4, 0)) == MtError.BadRequest
+        for t in 2u64..(PENDING_MAX + 1) {
+            queue(mut s, t, 1)?
+        }
+        assert send_error(mut s, 0, request(2)) == MtError.Busy
+        assert s.cancel(1)
+        assert !s.cancel(1)
+        assert s.pending() == PENDING_MAX - 1
+    }
+}
+
+priv fn send_error(mut s: Session, token: u64, body: Vec<u8>) -> MtError {
+    let out = try s.send(token, body.view_of())
+    match out {
+        .Ok(_) => MtError.BadState,
+        .Err(e) => e,
+    }
+}
+
+test "session: many requests split into containers, each sent once" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = test_session()?
+        for t in 0u64..2500 {
+            queue(mut s, t, t.to_u32())?
+        }
+        let packets = s.flush()?
+        assert packets.len() == 3
+        let total: u64 = 0
+        for p in packets {
+            let inner = messages(p.view_of())
+            assert inner.len() <= 1020
+            total += inner.len()
+        }
+        assert total == 2501
+    }
+}
+
+test "session: a key of the wrong size is refused" {
+    provide { std.sys.Random.Fixed } {
+        let out = try Session.new(AuthState { auth_key: unhex("00"), server_salt: 0, time_offset: 0 })
+        assert out is .Err(_)
+    }
+}

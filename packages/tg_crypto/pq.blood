@@ -1,0 +1,127 @@
+/// The proof of work of the key exchange: `pq` is a product of two primes below `2^63`. Brent's
+/// form of Pollard's rho, the method of mtcute `utils/crypto/factorization.ts` (MIT), with
+/// Montgomery multiplication for one word. All inputs are public.
+namespace tg_crypto;
+
+/// Most steps for one polynomial. A factor below `2^32` needs about `2^16`.
+priv const PQ_MAX_STEPS: u64 = 1048576
+/// Polynomials `y^2 + c` to try before giving up.
+priv const PQ_MAX_POLYNOMIALS: u64 = 24
+/// Differences that are multiplied together before one `gcd`.
+priv const PQ_BATCH: u64 = 128
+
+/// The two factors, `p < q`, as shortest big-endian byte strings.
+pub struct PqFactors {
+    pub p: Vec<u8>,
+    pub q: Vec<u8>,
+}
+
+/// `a * b / 2^64 mod n` for an odd `n` below `2^63` and `a`, `b` below `n`.
+@inline
+@overflow(wrap)
+priv fn pq_mul(a: u64, b: u64, n: u64, ninv: u64) -> u64 {
+    let t = a.mul_wide(b)
+    let u = (t.lo * ninv).mul_wide(n)
+    let (_, carry) = std.u64.carrying_add(t.lo, u.lo, false)
+    let r = t.hi + u.hi + (if carry { 1 } else { 0 })
+    if r >= n { r - n } else { r }
+}
+
+priv fn pq_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+priv fn pq_diff(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// A factor of `n` with the polynomial `y^2 + c`, or 1 when this polynomial finds none.
+@overflow(wrap)
+priv fn pq_rho(n: u64, ninv: u64, c: u64) -> u64 {
+    let y: u64 = 2
+    let x: u64 = 2
+    let saved: u64 = 2
+    let product: u64 = 1
+    let g: u64 = 1
+    let r: u64 = 1
+    let steps: u64 = 0
+    while g == 1 && steps < PQ_MAX_STEPS {
+        x = y
+        for _i in 0..r {
+            y = (pq_mul(y, y, n, ninv) + c) % n
+        }
+        let k: u64 = 0
+        while k < r && g == 1 {
+            saved = y
+            let left = r - k
+            let batch = if left < PQ_BATCH { left } else { PQ_BATCH }
+            for _i in 0..batch {
+                y = (pq_mul(y, y, n, ninv) + c) % n
+                product = pq_mul(product, pq_diff(x, y), n, ninv)
+            }
+            g = pq_gcd(product, n)
+            k += PQ_BATCH
+            steps += batch
+        }
+        r = r * 2
+    }
+    if g == n {
+        // The batch skipped over the factor. Go through it again one step at a time.
+        g = 1
+        let i: u64 = 0
+        while g == 1 && i <= PQ_BATCH {
+            saved = (pq_mul(saved, saved, n, ninv) + c) % n
+            g = pq_gcd(pq_diff(x, saved), n)
+            i += 1
+        }
+    }
+    if g == n { 1 } else { g }
+}
+
+/// The shortest big-endian form of `v`.
+priv fn pq_bytes(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8)
+    for i in 0u64..8 {
+        let b = ((v >> (56 - 8 * i)) & 0xff).to_u8()
+        if b != 0 || !out.is_empty() {
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// Splits `pq`, a big-endian number of at most 8 bytes, into `p < q`.
+///
+/// Fails `NotFactorable` when it is even, not below `2^63`, prime, a square, or not factored
+/// within the step limit.
+pub fn factorize_pq(pq: [u8]) -> PqFactors fails { CryptoError } {
+    if pq.len == 0 || pq.len > 8 {
+        fail CryptoError.BadLength
+    }
+    let n: u64 = 0
+    for i in 0..pq.len {
+        n = (n << 8) | pq[i].to_u64()
+    }
+    if n < 9 || n & 1 == 0 || n >= 0x8000000000000000 {
+        fail CryptoError.NotFactorable
+    }
+    let ninv = neg_inverse(n)
+    for c in 1u64..(PQ_MAX_POLYNOMIALS + 1) {
+        let g = pq_rho(n, ninv, c)
+        if g > 1 && g < n && n % g == 0 {
+            let other = n / g
+            if other == g {
+                fail CryptoError.NotFactorable
+            }
+            let p = if g < other { g } else { other }
+            let q = if g < other { other } else { g }
+            return PqFactors { p: pq_bytes(p), q: pq_bytes(q) }
+        }
+    }
+    fail CryptoError.NotFactorable
+}

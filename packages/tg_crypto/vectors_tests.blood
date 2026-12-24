@@ -1,0 +1,319 @@
+/// Vectors from outside this package. Sources:
+///
+/// - FIPS 197 appendix C.3.
+/// - mtcute (MIT): `packages/test/src/crypto.ts` and `packages/core/src/utils/crypto/*.test.ts`,
+///   `packages/core/src/network/auth-key.test.ts`.
+/// - https://core.telegram.org/mtproto/samples-auth_key
+/// - A node:crypto and BigInt script, for long inputs and for `RSA_PAD`.
+namespace tg_crypto;
+
+priv fn unhex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+priv fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
+
+priv fn arr16(s: str) -> [u8; 16] {
+    let v = unhex(s)
+    let out: [u8; 16] = [0; 16]
+    for i in 0u64..16 { out[i] = v[i] }
+    out
+}
+test "aes-256: FIPS 197 C.3" {
+    let key = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let aes = Aes256.new(key.view_of())
+    let cipher = aes.encrypt_block(arr16("00112233445566778899aabbccddeeff"))
+    assert hex(cipher) == "8ea2b7ca516745bfeafc49904b496089"
+    let plain = aes.decrypt_block(cipher)
+    assert hex(plain) == "00112233445566778899aabbccddeeff"
+}
+
+test "aes-256-ctr: mtcute, six calls on one stream" {
+    let key = unhex("d450aae0bf0060a4af1044886b42a13f7c506b35255d134a7e87ab3f23a9493b")
+    let iv = unhex("0182de2bd789c295c3c6c875c5e9e190")
+    let data = unhex("7baae571e4c2f4cfadb1931d5923aca7")
+    let ctr = Ctr.new(key.view_of(), iv.view_of())
+    let expected: Vec<str> = [
+        "df5647dbb70bc393f2fb05b72f42286f", "3917147082672516b3177150129bc579",
+        "2a7a9089270a5de45d5e3dd399cac725", "56d085217771398ac13583de4d677dd8",
+        "cc639b488126cf36e79c4515e8012b92", "01384d100646cd562cc5586ec3f8f8c4",
+    ]
+    for want in expected {
+        let got = ctr.apply(data.view_of())
+        assert hex(got.view_of()) == want
+    }
+}
+
+test "aes-256-ige: mtcute (OpenSSL)" {
+    let key = unhex("5468697320697320616E20696D706C655468697320697320616E20696D706C65")
+    let iv = unhex("6D656E746174696F6E206F6620494745206D6F646520666F72204F70656E5353")
+    let plain = unhex("99706487a1cde613bc6de0b6f24b1c7aa448c8b9c3403e3467a8cad89340f53b")
+    let cipher: Vec<u8> = ige_encrypt(key.view_of(), iv.view_of(), plain.view_of())?
+    assert hex(cipher.view_of()) == "792ea8ae577b1a66cb3bd92679b8030ca54ee631976bd3a04547fdcb4639fa69"
+    let back: Vec<u8> = ige_decrypt(key.view_of(), iv.view_of(), cipher.view_of())?
+    assert hex(back.view_of()) == hex(plain.view_of())
+}
+test "aes-256-ige: ten blocks against node:crypto" {
+    let key = unhex("6139e48dba054d93af3f6bdd8b1aca23e9550001a14bf159ffebe4e731bffe95")
+    let iv = unhex("2c77eecfd21ed996c8a706d089055da70f5b7c1fa5c173f7bb8fcc3dd362d9f8")
+    let plain = unhex("f6a59d547fe83f925a4a371d2e248475492ed3f4d8e46bff82545470621ca0d972f93bd11ef834a22a0d0fc90079175249170789d5b10dcee249263f093faf56585eba5e9d8f103c885cb676239d5d719c19f48581ed63de5da44015fdf8da8e4cf3e311597acf1279d520f5f2a80422967e3bc7af166818f14c17951a4610dec584b918c517a55856ba7e5fb0180dd492fee72d7c7318b872e7f1b9324d39b5")
+    let cipher: Vec<u8> = ige_encrypt(key.view_of(), iv.view_of(), plain.view_of())?
+    assert hex(cipher.view_of()) == "03789834224de76476fae5b433fdae6ffff06c70854ee2d4a277df98bb2d3480285f245418a8313ba669fb154032cd9608111decd6afa5408f4e6e0ff4d8af1c17566bc8224fe602bc142bf3c77b98d56d775a9f7b504c3d56b056ae2b8771c97b6d48887fa784bd1127317652530383754829dad24d0381e29b0698da42a3b14dea6398c5f0cab1b2f1e7422cdb809c5ea9d1054d4d53ca448adb8ca395f3aa"
+    let back: Vec<u8> = ige_decrypt(key.view_of(), iv.view_of(), cipher.view_of())?
+    assert hex(back.view_of()) == hex(plain.view_of())
+}
+test "aes-256-ctr: counter carry and split calls against node:crypto" {
+    let key = unhex("401d2125c6964b896c5202ff29762784beb7a75efd0dd13562aecaed8e8cefc3")
+    let iv = unhex("ffffffffffffffffffffffffffffffff")
+    let data = unhex("e9414c381b6c053b4d21598e0e95c9d53d2e3d016b7ceed136267f44188263e786d3d1611df5770615d0cfd60500a3714615f17eb20431342784815b483f551dddac1877a7ab729b767a4b9d0cb4b9f5563f6fc62ed5756c316303e2a3b592e482daeb7b027137c785022d6ab89ae84d044779457530274dfd5fce7a17e7d7ab41894f60d46ff64e92c994b3709eea3d784616282b11")
+    for split in 0u64..80 {
+        let ctr = Ctr.new(key.view_of(), iv.view_of())
+        let head = ctr.apply(data[0..split])
+        let tail = ctr.apply(data[split..data.len()])
+        assert "${hex(head.view_of())}${hex(tail.view_of())}" == "6cf867199a12b2b7ceeed100bb679ad91f6f389311e66df6be3d1292530ff6e29661a697d4071598fd2c6841d95dc8f804bfe70fff43453eb2eccbc6971b7b59f701f18977f3c7f1c1029fade1ba3d04b9de545d062e1d98fde3fb5550e23a7cbdd0ebdefa00cacd16d9c79c28ce34b117acce4c4f90dbf06dbb70cf26c4b03b63393ab2a5ae20652ffca5abc434e78931bd2f5a1c0e"
+    }
+    let iv2 = unhex("000000000000000afffffffffffffffe")
+    let ctr = Ctr.new(key.view_of(), iv2.view_of())
+    let out = ctr.apply(data.view_of())
+    assert hex(out.view_of()) == "2ee7eb5711e910830899fb8463f0a95887b23559ddcc35f018d325b50a83c4d7b3bed905589700bc4b0731335db6b6725ffea380c94397fe356c151720e3dd22cbb79e627107e016da371c682c204c76c9f65c79a74a5f046f7ca047e3c03bf221582ee72ba63ab6353acc7f9e0c174db5cc3c37b29475f6a64bf945c4fb3922bef2fd220a6e5905ce805634ded05654901c7595dcf4"
+}
+test "ige: the length of the input, the key and the iv are checked" {
+    let key = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let data: Vec<u8> = unhex("0001020304050607080910111213141516")
+    assert (try ige_encrypt(key.view_of(), key.view_of(), data.view_of())).is_err()
+    assert (try ige_decrypt(key.view_of(), key.view_of(), data.view_of())).is_err()
+    assert (try ige_decrypt(data.view_of(), key.view_of(), key.view_of())).is_err()
+    assert (try ige_decrypt(key.view_of(), data.view_of(), key.view_of())).is_err()
+    let empty: Vec<u8> = ige_encrypt(key.view_of(), key.view_of(), [])?
+    assert empty.is_empty()
+}
+
+/// mtcute's test key: one 32-byte chunk eight times.
+priv fn mtcute_auth_key() -> Vec<u8> {
+    let chunk = unhex("98cb29c6ffa89e79da695a54f572e6cb101e81c688b63a4bf73c3622dec230e0")
+    let out: Vec<u8> = []
+    for _i in 0..8 {
+        for b in chunk { out.push(b) }
+    }
+    out
+}
+
+test "kdf: mtcute, message key and iv in both directions" {
+    let auth_key = mtcute_auth_key()
+    let mk = unhex("25d701f2a29205526757825a99eb2d32")
+    let c = message_key_iv(auth_key.view_of(), mk.view_of(), Side.Client)
+    assert hex(c.key) == "af3f8e1ffa75f4c981eec33a3e5bbaa2ea48f9bb93e91597627eb1f67960a0c9"
+    assert hex(c.iv) == "9874d77f95155b35221bff94b7df4594c6996e2a62e44fcb7d93c8c4e41b79ee"
+    let s = message_key_iv(auth_key.view_of(), mk.view_of(), Side.Server)
+    assert hex(s.key) == "d4b378e1e0525f10ff9d4c42807ccce5b30a033a8088c0b922b5259421751648"
+    assert hex(s.iv) == "4d7194f42f0135d2fd83050b403265b4c40ee3e9e9fba56f0f4d8ea6bcb121f5"
+}
+
+test "kdf: mtcute, auth key id" {
+    let auth_key = mtcute_auth_key()
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(auth_key_id(auth_key.view_of()))
+    assert hex(b.view_of()) == "40fa5bb7cb56a895"
+}
+
+/// mtcute `auth-key.test.ts`: a server message. `msg_key` covers salt to padding.
+test "kdf: mtcute, decrypt a message and recompute its msg_key" {
+    let auth_key = mtcute_auth_key()
+    let wire = unhex("40fa5bb7cb56a8950c394b884f1529efc42fea22d972fea650a714ce6d2d1bdb3d98ff5929b8768c401771a69795f36a7e720dcafac2efbccd0ba368e8a7f48b07362cac1a32ffcabe188b51a36cc4d54e1d0633cf9eaf35")
+    let mk: Vec<u8> = unhex("0c394b884f1529efc42fea22d972fea6")
+    let kv = message_key_iv(auth_key.view_of(), mk.view_of(), Side.Server)
+    let plain: Vec<u8> = ige_decrypt(kv.key, kv.iv, wire[24..wire.len()])?
+    let again = msg_key(auth_key.view_of(), plain.view_of(), Side.Server)
+    assert hex(again) == hex(mk.view_of())
+    assert hex(plain[32..48]) == hex(std.bytes.of_str("hello, world!!!!").view_of())
+}
+test "kdf: the sample handshake, key and iv from the nonces" {
+    let server_nonce = unhex("63248f6748214eab8a2f4cc876e11974")
+    let new_nonce = unhex("bf8cb5bd9c5b4fe7cf24d64d281f89311576d53c0da65a83267e57315414c9a6")
+    let kv = nonce_key_iv(server_nonce.view_of(), new_nonce.view_of())
+    assert hex(kv.key) == "16f548177058e8d39c41cbad4d419446beb12eb9b8f5ad28ea824b8015f17d81"
+    assert hex(kv.iv) == "c4d14166c1378e35c698460047dbb6075441be9984611c28837357ebbf8cb5bd"
+}
+test "rsa: the fingerprints of the built-in keys" {
+    let production = server_key(false)
+    let testing = server_key(true)
+    assert production.fingerprint == 0xd09d1d85de64fd85
+    assert testing.fingerprint == 0xb25898df208d2603
+    assert production.modulus.len() == 256
+    assert testing.modulus.len() == 256
+}
+
+test "rsa: mtcute parsePublicKey fingerprint" {
+    let n = unhex("aeec36c8ffc109cb099624685b97815415657bd76d8c9c3e398103d7ad16c9bba6f525ed0412d7ae2c2de2b44e77d72cbf4b7438709a4e646a05c43427c7f184debf72947519680e651500890c6832796dd11f772c25ff8f576755afe055b0a3752c696eb7d8da0d8be1faf38c9bdd97ce0a77d3916230c4032167100edd0f9e7a3a9b602d04367b689536af0d64b613ccba7962939d3b57682beb6dae5b608130b2e52aca78ba023cf6ce806b1dc49c72cf928a7199d22e3d7ac84e47bc9427d0236945d10dbd15177bab413fbf0edfda09f014c7a7da088dde9759702ca760af2b8e4e97cc055c617bd74c3d97008635b98dc4d621b4891da9fb0473047927")
+    let e = unhex("010001")
+    assert rsa_fingerprint(n.view_of(), e.view_of()) == 0x0bc35f3509f7b7a5
+}
+test "rsa: RSA_PAD against the node oracle, and a temp_key that must be retried" {
+    let key = server_key(true)
+    let data = unhex("b0acb0374551e973fc959be0a5187d3c484c2c93259f6973be1d70ebea3d640c611c5807b96adccd12656a69bc4354788a89ba5648191281b7f3ae6755f4c768ba8e9c573135f1e5d5f7fc504a1f2136428063862d13fe240288c8862423100dd701b7b0")
+    let padding = unhex("214a4fe24ce1770466fadceaa93d50938093b1b20ecfb614f709e868922026e608b316056471aa44c85e971635ba46d9ac269e340e2601f30e0180cf633a0e713b8093b1663576344ba9fe65da36aa401a3e596f6e6ef5a0af773d71")
+    let temp = unhex("7c8182eb2be7eaea2b86f92466fcb2c3f193ee20b6edb0bda89687f9dee127ec")
+    let got: Option<Vec<u8>> = rsa_pad(data.view_of(), padding.view_of(), temp.view_of(), key)?
+    let .Some(block) = got else { assert false; return }
+    assert hex(block.view_of()) == "2d22c67a207e258383c84679899e79d86bd7e7b39778d2000197995587d7351158c858ca3e2a6d35f836ac51b9c53498b98a613a21812a3e77a4ae2543d89af8c8b334d739b1452a2fc22c6519ce7bd13068f71b5bccb6adcaff05472f45b48cda868d0811bc14cd1cfcd40327c5f2d8b1d85cfadc8492c954727dc762f9ab7f288394462589051d9d48a25cc5629a730e2c94310534230b2b39a3dbbf0230556971981cae4decfaceaa2712407935d8d9088425ae429b93d491a0842fa3bdda7eade4485112d7c1a886535e80f2577b021cf7d0773add691f27ea111836956d4c82ee5fff5da47dcad7d27d52982c2efde0403eb3240dec80b0e10e0d1aac14"
+    let reject = unhex("223efe444c3b654ec9c2f5743fc67815cac0fe3884a70fc5407972fe6f77aa87")
+    let again: Option<Vec<u8>> = rsa_pad(data.view_of(), padding.view_of(), reject.view_of(), key)?
+    assert again is .None
+    assert (try rsa_pad(data.view_of(), data.view_of(), temp.view_of(), key)).is_err()
+}
+test "pq: factorisation vectors of mtcute and of the sample handshake" {
+    let cases: Vec<(str, str, str)> = [
+        ("1d0306d78c292a69", "4256a217", "6ff4e77f"),
+        ("1468b766abd90e2d", "47e8a6a3", "48a854ef"),
+        ("26eaca03591bcca1", "5cb344c1", "6b791fe1"),
+        ("17ed48941a08f981", "494c553b", "53911073"),
+        ("14fcab4dfc861f45", "494c5c99", "494c778d"),
+        ("2e9cdb98c80cda4b", "6a794259", "7012c543"),
+        ("0f", "03", "05"),
+        ("3ffffff600000013", "7fffffed", "7fffffff"),
+    ]
+    for c in cases {
+        let pq = unhex(c.0)
+        let f: PqFactors = factorize_pq(pq.view_of())?
+        assert hex(f.p.view_of()) == c.1
+        assert hex(f.q.view_of()) == c.2
+    }
+}
+
+test "pq: a prime, a square, an even number and a long input are refused" {
+    let cases: Vec<str> = ["7fffffff", "000000000000007f", "3fffffff00000001", "10", "01", "ffffffffffffffff", "010000000000000000", ""]
+    for c in cases {
+        let pq = unhex(c)
+        assert (try factorize_pq(pq.view_of())).is_err()
+    }
+}
+test "modpow: 2048 bits against BigInt" {
+    let base = unhex("1d51f70f74c2566d8c1492f33d2b231f912e60c8935ed1309b0f223313865795c2d0da0251f952aa0a61276406d4a48ae94fd7eca84c0fddf94c89471790708cf80f514a2af03e24e1d757c6affdadd104f02e45aab583beac2c783810fa6e9833feb24d41c2abce69d6f0a2b032990c01a5f6fd9cfc469f39b1dbf526ec13be3422dac53a049e6f9983edca909d2ea76b9c8b416cc9e5649aff5f0485dd895d162b09dca80355fe965f1bdc82081dd43fb9d017ed92626f12f15ee05adaa9f0f20427b7be0001adb69a38d68bacd761d11fef0229c3ef349eb0568af808f6e100f0a631e768f3f78d34588846d86537bb48e8f76a9f76e157eab8df741ef31a")
+    let exp = unhex("c6dfc9d7201815ff2c9437197c550a6c993793dad602ca67094cc648ef103e543c907cae300581207f0af176bb5ddcd0fafa9e0794090153df83d61b33efaed7c93b800807f4d75fe17e8b6fad23d54869e2f1735fe80a15b88a2e9400baa72244c69cd0a9c4b82ce3d68700227afd8e7d95bc2153556fe93e23104422d73e37b7953d9cbb49370a05b31a933e87b3cb09722ff2b2e1a9f802a7a876da776e221affa3cc88cc5f0e47344b7fc6affccff15f820dbe7ea2ca1db7ae482d04854b3b465a45e712273f8ef41dec434a80c1d5f76f3fd532b4ad4663dfb22d7052f694d409883b6453f459b655307810876baca4f86f7cb133755ca45e30d9585953")
+    let modulus = unhex("eb0a68a3ee93011617695a8a1fc25ce7287dd50a011fc1cde0dbbf752870699e82d4f4cb4d38e5edc3485ac6bf1fcdef0bd211847e63281f2fb42d5151758e5f83375e7148e18bce0e9b3fb36c6d2a160195a4d543a2d4df1977b5990c5643d1b9cb59cc224e16ce251d4b277d51f22ece4106045d51d8c24ef1760cc3d731cde7b80955b99823f6e487f3a3534b3f8182a6d8a85e9a7b189c7d9fcf05b7e43f15f289acc4251c9899d9cb58edf981bafadc60990dccca2d8a5cfcaa586eaacb27c606e5e9939f393387932b8713dee8d7ab865b8dfd4f166955fd303d72f43f6325bca5338764046b7170f7c423b7ced37d195590eebc4381461da00363083b")
+    let got: Vec<u8> = modpow(base.view_of(), exp.view_of(), modulus.view_of())?
+    let digest: [u8; 32] = std.crypto.sha256(got.view_of())
+    assert hex(digest) == "e42d791bfec1de244c5e40c65b38274d1575c33b21157ff14c76fdb78ed5b852"
+}
+
+test "modpow: small cases and refusals" {
+    let m = unhex("f1")
+    let three = unhex("03")
+    let e = unhex("05")
+    let got: Vec<u8> = modpow(three.view_of(), e.view_of(), m.view_of())?
+    assert hex(got.view_of()) == "02"
+    let one: Vec<u8> = modpow(three.view_of(), [], m.view_of())?
+    assert hex(one.view_of()) == "01"
+    assert (try modpow(m.view_of(), e.view_of(), m.view_of())).is_err()
+    let even = unhex("f0")
+    assert (try modpow(three.view_of(), e.view_of(), even.view_of())).is_err()
+    let zero_top = unhex("00f1")
+    assert (try modpow(three.view_of(), e.view_of(), zero_top.view_of())).is_err()
+}
+
+priv fn witnesses(n: u64) -> Vec<u8> { std.rand.stream_bytes(7, n) }
+
+test "miller-rabin: small numbers" {
+    let w = witnesses(4096)
+    let primes: Vec<str> = ["02", "03", "05", "07", "0b", "0d", "11", "13", "17", "1d", "1f"]
+    for p in primes {
+        let n = unhex(p)
+        assert is_probable_prime(n.view_of(), w.view_of())
+    }
+    let composites: Vec<str> = ["00", "01", "04", "09", "0f", "15", "19", "1b", "21", "23", "0231", "a5e1"]
+    for c in composites {
+        let n = unhex(c)
+        assert !is_probable_prime(n.view_of(), w.view_of())
+    }
+}
+
+test "miller-rabin: mtcute 512-bit primes and composites" {
+    let w = witnesses(2048)
+    let p0 = unhex("a09a49fd5789646ab856f0161f2be1cbf6d0ad46b75588ae623ad278e1c96a051f9bbacc2d756c70108bfafc275f6795ace41e5ecae90a6143506a5d7554350f")
+    assert is_probable_prime(p0.view_of(), w.view_of())
+    let p1 = unhex("d539e7ec1d6396a23b969d32ebd6f44311287179311d09599559eb1465f4dab1aadc407fe9d44f38a9bd180d9f0bfbc7a4eb7686d36d50d9f4f76828924ab1d7")
+    assert is_probable_prime(p1.view_of(), w.view_of())
+    let c0 = unhex("a09a49fd5789646ab856f0161f2be1cbf6d0ad46b75588ae623ad278e1c96a051f9bbacc2d756c70108bfafc275f6795ace41e5ecae90a6143506a5d7554350d")
+    assert !is_probable_prime(c0.view_of(), w.view_of())
+    let c1 = unhex("d539e7ec1d6396a23b969d32ebd6f44311287179311d09599559eb1465f4dab1aadc407fe9d44f38a9bd180d9f0bfbc7a4eb7686d36d50d9f4f76828924ab1d5")
+    assert !is_probable_prime(c1.view_of(), w.view_of())
+}
+test "dh: the built-in prime passes for the generators that are residues" {
+    let p = known_dh_prime()
+    assert p.len() == 256
+    assert is_known_dh_prime(p.view_of())
+    check_dh_prime(p.view_of(), 3, [])?
+    check_dh_prime(p.view_of(), 4, [])?
+    check_dh_prime(p.view_of(), 7, [])?
+    let bad: Vec<u32> = [0, 1, 8, 2]
+    for g in bad {
+        assert (try check_dh_prime(p.view_of(), g, [])).is_err()
+    }
+}
+test "dh: an unknown number needs witnesses and must be a safe prime" {
+    // The built-in prime plus 12: the residue condition for g = 3 holds, and it is composite.
+    let p = unhex("c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc67")
+    assert (try check_dh_prime(p.view_of(), 3, [])).is_err()
+    let w = witnesses(DH_WITNESS_LEN)
+    assert (try check_dh_prime(p.view_of(), 3, w.view_of())).is_err()
+    let short = unhex("c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc")
+    assert (try check_dh_prime(short.view_of(), 4, w.view_of())).is_err()
+}
+test "dh: the range of g_a and g_b" {
+    let p = known_dh_prime()
+    let good: Vec<str> = ["00000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001", "c71caeb9c6b1c9038e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc5a", "638e575ce358e48247362917b8789fb9cc06a011c71f10e0a49a681bab1ec987a40cc50553e0a02c114a49e912987a6dfd19b7b705649289caa1d76a26673e1b907ea8fb4a2c382d63466a7f35b589d5ee4ba32894b499422a78c7d7c62cafb2123bff4b5d954a0eade68ea5646624c403847d4d9bc71e279d48305f733e7cd252534ac08828c83f0b13a9dab587b5a086dd3a6c5425950a598a2707789423aa7e8bf6ca86acb2da5ceea32c16d88bc68b4e35e232d86b7fce51c947f7adcd72720c7e0af41f5f507c3fd4ffaf76b80286f69424fa3dfcacecab42867494c28f86c08afb1ad882f717270ae825922a5fb7a7d6f81a58820188ce6c71dc97e62d"]
+    for g in good {
+        let v = unhex(g)
+        check_dh_value(v.view_of(), p.view_of())?
+    }
+    let bad: Vec<str> = ["", "01", "00000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "0000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "c71caeb9c6b1c9038e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc5b", "c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc5a", "c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc5b", "c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc5c"]
+    for b in bad {
+        let v = unhex(b)
+        assert (try check_dh_value(v.view_of(), p.view_of())).is_err()
+    }
+}
+priv fn mtcute_srp_algo() -> SrpAlgo {
+    SrpAlgo { salt1: unhex("9b3accc457c0d5288e8cff31eb21094048bc11902f6614dbb9afb839ee7641c37619537d8ebe749e"), salt2: unhex("6c619bb0786dc4ed1bf211d23f6e4065"), g: 3, p: known_dh_prime() }
+}
+
+test "srp: mtcute password hash" {
+    let algo = mtcute_srp_algo()
+    let password = std.bytes.of_str("qwe123")
+    let x = srp_password_hash(password.view_of(), algo.salt1.view_of(), algo.salt2.view_of())
+    assert hex(x) == "750f1fe282965e63ce17b98427b35549fb864465211840f6a7c1f2fb657cc33b"
+}
+
+test "srp: mtcute v for a new password" {
+    let salt1 = unhex("9b3accc457c0d5288e8cff31eb21094048bc11902f6614dbb9afb839ee7641c37619537d8ebe749e29afd26df40fb8ed10b6b4ad6d56ef5df9453f88e6ee6adb6e0544ba635dc6a8")
+    let salt2 = unhex("6c619bb0786dc4ed1bf211d23f6e4065")
+    let password = std.bytes.of_str("123qwe")
+    let x = srp_password_hash(password.view_of(), salt1.view_of(), salt2.view_of())
+    let p = known_dh_prime()
+    let g = unhex("03")
+    let v: Vec<u8> = modpow(g.view_of(), x, p.view_of())?
+    assert hex(v.view_of()) == "2540539ceeffd4543cd845bf319b8392e6b17bf7cf26bafcf6282ce9ae7953684ff49469c2863b17e6d65ddb16ae6f60bc07cc254c00e5ba389292f6cea0b3aac459d1d08984d65319df8c5d124042169bbe2ab8c0c93bc7178827f2ea84e7c3a4f2660099fb6a4c38984c914283d3015278369521a4b81ecf927669b8c89746ef49ec7b019af7f3addc746362f298d96409bef4677b9c3d8e5b5afe7a44c0bc130ebc7a79b5d5980966d88d3d9eba511b101b0703abd86df7410cd120edad122a7a3ccad92d906dbf6f43bba13555bafb626b45551275f3626a4ae26a14908d38d640680e501f52bd08a0e3ff9d9185eebdae890c167459449b2c205b3ecde4"
+}
+
+/// The upstream test for `v` above changes the shared `salt1` object, so its proof test runs
+/// with the longer salt.
+test "srp: mtcute proof" {
+    let algo = mtcute_srp_algo()
+    algo.salt1 = unhex("9b3accc457c0d5288e8cff31eb21094048bc11902f6614dbb9afb839ee7641c37619537d8ebe749e29afd26df40fb8ed10b6b4ad6d56ef5df9453f88e6ee6adb6e0544ba635dc6a8")
+    let password = std.bytes.of_str("qwe123")
+    let srp_b = unhex("1476a7b5991d7f028bbee33b3455cad3f2cd0eb3737409fcce92fa7d4cd5c733ec6d2cb3454e587d4c17eda2fd7ef9a57327215f38292cc8bd5dc77d3e1d31cddae2652f8347c4b0093f7c78242f70e6cc13137ee7acc257a49855a63113db8f163992b9101551f3b6f7eb5d196cee3647c359553b1bcbe82ba8933c0fb1ac350243c535b8e634613e1f626ba8a6d141ef957c859e71a117b557c0298bfbb107c91f71f5b4275fded58289aa1e87c612f44b7aa0b5e0de7def4458f58db80019d2e7b181eb66dc270374af2d160dd0c53edd677b2701694d71ea8718c49df6a9dbe2cbae051ffc1986336cd26f11a8ab426dfe0813d7b3f4eedf4e34182ccc3a")
+    let secret = unhex("29afd26df40fb8ed10b6b4ad6d56ef5df9453f88e6ee6adb6e0544ba635dc6a8a990c9b8b980c343936b33fa7f97bae025102532233abb269c489920ef99021b259ce3a2c964c5c8972b4a84ff96f3375a94b535a9468f2896e2080ac7a32ed58e910474a4b02415e07671cbb5bdd58a5dd26fd137c4c98b8c346571fae6ead39dfd612bd6b480b6723433f5218e9d6e271591153fb3ffefc089f7e848d3f4633459fff66b33cf939e5655813149fa34be8625f9bc4814d1ee6cf40e4d0de2291aa22e68c8ad8cc698103734f9aaf79f2bdc052a787a7a9b3629d1ed38750f88cb0481c0ba30a9c611672f9a4d1dc02637abb4e98913ee810a3b152d3d75f25d")
+    let proof: SrpProof = srp_prove(password.view_of(), algo, srp_b.view_of(), secret.view_of(), [])?
+    assert hex(proof.a.view_of()) == "363976f55edb57cc5cc0c4aaca9b7539eff98a43a93fa84be34860d18ac3a80fffd57c4617896ff667677d0552a079eb189d25d147ec96edd4495c946a18652d31d78eede40a8b29da340c19b32ccac78f8482406e392102c03d850d1db872232c144bfacadb58856971aafb70ca3aac4efa7f73977ddc50dfc0a2c76c0ac950728d58b8480fa89c701703855148fadd885aaf1ca313ae3a3b2942de58a9a6fb9e3e65c7ac7a1b7f4e6aa4742b957f81927bd8cc761b76f90229dec34d6f15d34fa454aa69d9219d9c5fa3625f5c6f1ac03892a70aa17269c76cd9bf2949a961fad2a71e5fa961824b32db037130c7e9aad4c1e9f02ebc5b832622f98b59597e"
+    assert hex(proof.m1.view_of()) == "25a91b21c634ad670a144165a9829192d152e131a716f676abc48cd817f508c6"
+}
+
+test "srp: a bad B, a short secret and a bad generator are refused" {
+    let password = std.bytes.of_str("qwe123")
+    let secret = unhex("29afd26df40fb8ed10b6b4ad6d56ef5df9453f88e6ee6adb6e0544ba635dc6a8a990c9b8b980c343936b33fa7f97bae025102532233abb269c489920ef99021b259ce3a2c964c5c8972b4a84ff96f3375a94b535a9468f2896e2080ac7a32ed58e910474a4b02415e07671cbb5bdd58a5dd26fd137c4c98b8c346571fae6ead39dfd612bd6b480b6723433f5218e9d6e271591153fb3ffefc089f7e848d3f4633459fff66b33cf939e5655813149fa34be8625f9bc4814d1ee6cf40e4d0de2291aa22e68c8ad8cc698103734f9aaf79f2bdc052a787a7a9b3629d1ed38750f88cb0481c0ba30a9c611672f9a4d1dc02637abb4e98913ee810a3b152d3d75f25d")
+    let p = known_dh_prime()
+    let zero: Vec<u8> = unhex("00")
+    assert (try srp_prove(password.view_of(), mtcute_srp_algo(), zero.view_of(), secret.view_of(), [])).is_err()
+    assert (try srp_prove(password.view_of(), mtcute_srp_algo(), p.view_of(), secret.view_of(), [])).is_err()
+    assert (try srp_prove(password.view_of(), mtcute_srp_algo(), secret.view_of(), secret[0..16], [])).is_err()
+    let algo = mtcute_srp_algo()
+    algo.g = 2
+    assert (try srp_prove(password.view_of(), algo, secret.view_of(), secret.view_of(), [])).is_err()
+}

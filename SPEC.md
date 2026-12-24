@@ -7,7 +7,7 @@ Keep a private, queryable copy of your own chat data. Source connectors write it
 | Tag | Meaning |
 |---|---|
 | ✅ | Built and tested offline |
-| 🟢 | Also verified against the real WhatsApp servers |
+| 🟢 | Also verified against the real servers |
 | 🟡 | Built in part, or a known fault |
 | ❌ | Not built |
 | 💡 | Proposed. Not agreed yet. |
@@ -56,6 +56,8 @@ MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog �
 | `wa_store` | Keys, sessions, job queue | ✅ |
 | `whatsapp` | Socket, pairing, login, workers | 🟢 up to the QR code |
 | `qr` | Terminal QR code | ✅ |
+| `tg_crypto` | MTProto 2.0 cryptography, SRP proof | ✅ |
+| `tg_mtproto` | MTProto key exchange, transport, encrypted session | ✅ (key exchange and ping are 🟢, test DC) |
 | `app` | TOML config, wiring, `main` | ✅ |
 
 **A new source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change.
@@ -122,6 +124,19 @@ The order is mandatory. A crash then causes redelivery, not loss.
 | One person under both a phone ID and a LID ID | 🟡 can appear twice |
 | Poll votes and event responses | ❌ |
 | Disappearing-message and view-once flags | ❌ |
+
+### 4.5 Telegram
+
+There is no Telegram connector yet. The parts below are built and tested offline.
+
+| Part | Status |
+|---|---|
+| MTProto 2.0 cryptography | ✅ |
+| Key exchange, encrypted ping and pong, one API call and its `rpc_error` | ✅ 🟢 test DC 2 only |
+| Salt rotation, `bad_server_salt`, `bad_msg_notification`, reconnect | ✅ not verified against a real server |
+| Login and the SRP proof against a real server. Production data centres | ❌ not verified |
+| Timing properties of the cryptography. Source review only, no audit | 🟡 |
+| PFS, MTProxy, WebSocket, CDN data centres | ❌ |
 
 ## 5. Storage
 

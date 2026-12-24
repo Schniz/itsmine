@@ -98,11 +98,27 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## mtcute
+
+https://github.com/mtcute/mtcute
+
+`packages/tg_crypto` and `packages/tg_mtproto` are ported from it, and test vectors there come from its test files. `authorization.ts` of mtcute says that it is heavily based on [Telethon](https://github.com/LonamiWebs/Telethon) (MIT), Copyright (c) 2016-Present LonamiWebs, under the same licence text.
+
+```
+Copyright 2023 alina sireneva
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
 ## Blood
 
 https://github.com/anomalyco/blood
 
-The language and its packages. `.agents/skills/blood/` is a copy of its agent skill.
+The language and its packages. `.agents/skills/blood/` is a copy of its agent skill. The AES S-box circuit (Boyar and Peralta, IACR 2011/332) in `packages/tg_crypto/aes.blood` follows the form in its `std/crypto/aes.blood`.
 
 ```
 MIT License

@@ -1,0 +1,1012 @@
+/// The encrypted session (https://core.telegram.org/mtproto/description and
+/// .../service_messages), with the checks of the security guidelines. Ported from mtcute
+/// `packages/core/src/network/session-connection.ts`, `auth-key.ts` and `mtproto-session.ts`
+/// (MIT).
+///
+/// A request goes in with a token of the caller. Its answer comes out with the same token.
+///
+/// A request can run twice on the server: when the server rejects a message, or forgets the
+/// session, the request goes out again with a new message id.
+namespace tg_mtproto;
+
+/// Largest request body. The server closes the connection for much larger ones.
+pub const REQUEST_MAX_LEN: u64 = 1044404
+/// Most requests that can wait for an answer.
+pub const PENDING_MAX: u64 = 4096
+/// Most bytes that one packet of the server can inflate to.
+pub const INFLATE_MAX_LEN: u64 = 16777216
+/// Message ids of the server that the replay check remembers.
+priv const SEEN_MAX: u64 = 1000
+/// Ids of sent messages that are remembered, to know that a notice is about our message.
+priv const SENT_MAX: u64 = 2048
+/// Most messages in one container, in either direction.
+priv const CONTAINER_MAX: u64 = 1020
+/// A container takes no more requests after this many bytes.
+priv const CONTAINER_BYTES: u64 = 524288
+/// Times one request is sent again before it fails.
+priv const RESEND_MAX: u64 = 8
+/// Ids in one `msgs_ack` or `msg_resend_req`.
+priv const IDS_MAX: u64 = 8192
+/// A server message is accepted from 300 seconds in the past to 30 seconds in the future.
+priv const PAST_LIMIT_S: i64 = 300
+priv const FUTURE_LIMIT_S: i64 = 30
+priv const PING_INTERVAL_MS: u64 = 60000
+/// The shortest time between two requests for salts.
+priv const SALTS_INTERVAL_MS: u64 = 60000
+/// The server drops the connection this long after the last ping.
+priv const PING_DISCONNECT_S: u32 = 75
+priv const PONG_TIMEOUT_MS: u64 = 20000
+/// Acknowledgements wait this long for another message to travel with.
+priv const ACK_DELAY_MS: u64 = 10000
+priv const ACK_BATCH: u64 = 16
+priv const FUTURE_SALTS: u32 = 32
+
+/// What the server said.
+pub enum Event {
+    /// The answer to the request with `token`: the TL bytes of the API result, inflated.
+    Result { token: u64, body: Vec<u8> },
+    /// The request with `token` failed with `rpc_error`, for example `SESSION_PASSWORD_NEEDED`,
+    /// `PHONE_MIGRATE_2` or `FLOOD_WAIT_30`. The code 0 means that this package gave up:
+    /// `MSG_REJECTED` or `UNREADABLE`.
+    Failed { token: u64, code: i32, message: str },
+    /// An API object that the server pushed: TL bytes, inflated.
+    Update { body: Vec<u8> },
+    /// Updates can be lost: fetch the difference. The server started a new session, or sent a
+    /// message that could not be read.
+    UpdatesLost,
+}
+
+priv struct Request {
+    token: u64,
+    body: Vec<u8>,
+    /// 0 until the request has a message id in this session.
+    msg_id: u64,
+    seq_no: u32,
+    /// The container that carried it last, or `msg_id`.
+    container_id: u64,
+    /// Whether it is on its way on the current connection.
+    sent: bool,
+    resends: u64,
+}
+
+@derive(Copy)
+priv struct FutureSalt {
+    valid_since: i64,
+    valid_until: i64,
+    salt: u64,
+}
+
+/// A message that goes out: the ids are chosen, the body is ready.
+priv struct Outgoing {
+    msg_id: u64,
+    seq_no: u32,
+    body: Vec<u8>,
+}
+
+/// One MTProto session with one data centre. Keep it across reconnects.
+pub struct Session {
+    priv auth_key: Vec<u8>,
+    priv key_id: u64,
+    priv session_id: u64,
+    priv salt: u64,
+    priv salts: Vec<FutureSalt>,
+    priv time_offset: i64,
+    priv last_msg_id: u64,
+    priv content_count: u32,
+    priv requests: Vec<Request>,
+    priv acks: Vec<u64>,
+    priv acks_since_ms: u64,
+    /// Server message ids to ask for again.
+    priv wanted: Vec<u64>,
+    /// Server message ids received, ascending.
+    priv seen: Vec<u64>,
+    /// Ids of the messages sent, oldest first.
+    priv sent_ids: Vec<u64>,
+    /// The outstanding ping: its message id (0 for none), its container and its time.
+    priv ping_msg_id: u64,
+    priv ping_container: u64,
+    priv ping_sent_ms: u64,
+    priv next_ping_ms: u64,
+    priv next_salts_ms: u64,
+    priv salts_msg_id: u64,
+    priv salts_container: u64,
+    /// `unique_id` of the last `new_session_created`.
+    priv server_session: u64,
+}
+
+/// A session on a saved key.
+pub fn Session.new(state: AuthState) -> Session needs { std.sys.Random } fails { MtError } {
+    if state.auth_key.len() != tg_crypto.AUTH_KEY_LEN {
+        fail MtError.BadState
+    }
+    Session {
+        auth_key: state.auth_key.clone(),
+        key_id: tg_crypto.auth_key_id(state.auth_key.view_of()),
+        session_id: random_u64()?,
+        salt: state.server_salt,
+        salts: [],
+        time_offset: state.time_offset,
+        last_msg_id: 0,
+        content_count: 0,
+        requests: [],
+        acks: [],
+        acks_since_ms: 0,
+        wanted: [],
+        seen: [],
+        sent_ids: [],
+        ping_msg_id: 0,
+        ping_container: 0,
+        ping_sent_ms: 0,
+        next_ping_ms: 0,
+        next_salts_ms: 0,
+        salts_msg_id: 0,
+        salts_container: 0,
+        server_session: 0,
+    }
+}
+
+/// The state to save. It changes with the salt and the clock, the key never changes.
+pub fn Session.state(s: Session) -> AuthState {
+    AuthState { auth_key: s.auth_key.clone(), server_salt: s.salt, time_offset: s.time_offset }
+}
+
+/// The number of requests without an answer.
+pub fn Session.pending(s: Session) -> u64 { s.requests.len() }
+
+/// Queues a request. `body` is one serialized API method. `flush` sends it.
+pub fn Session.send(mut s: Session, token: u64, body: [u8]) fails { MtError } {
+    if body.len == 0 || body.len % 4 != 0 || body.len > REQUEST_MAX_LEN {
+        fail MtError.BadRequest
+    }
+    if s.requests.len() >= PENDING_MAX {
+        fail MtError.Busy
+    }
+    for r in s.requests {
+        if r.token == token {
+            fail MtError.DuplicateToken
+        }
+    }
+    s.requests.push(Request { token: token, body: copy_bytes(body), msg_id: 0, seq_no: 0, container_id: 0, sent: false, resends: 0 })
+}
+
+/// Forgets a request. Its answer, if one comes, is ignored.
+pub fn Session.cancel(mut s: Session, token: u64) -> bool {
+    for i in 0..s.requests.len() {
+        if s.requests[i].token == token {
+            remove_request(mut s, i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_request(mut s: Session, i: u64) requires i < s.requests.len() {
+    let .Ok(_) = try s.requests.remove(i) else { return }
+}
+
+/// Call after a new connection: every request without an answer goes out again, with the same
+/// message id, so the server runs it once.
+pub fn Session.reconnected(mut s: Session) {
+    for r in mut s.requests {
+        r.sent = false
+    }
+    s.ping_msg_id = 0
+    s.next_ping_ms = 0
+    s.next_salts_ms = 0
+    s.salts_msg_id = 0
+}
+
+/// Whether a ping has no answer yet.
+pub fn Session.awaiting_pong(s: Session) -> bool { s.ping_msg_id != 0 }
+
+/// Whether a ping has had no answer for too long. The connection is dead: open a new one.
+pub fn Session.is_stale(s: Session) -> bool needs { std.sys.Clock } {
+    s.ping_msg_id != 0 && mono_ms() - s.ping_sent_ms > PONG_TIMEOUT_MS
+}
+
+/// Milliseconds until `flush` or `is_stale` has something new to do without new input.
+pub fn Session.wait_ms(s: Session) -> u64 needs { std.sys.Clock } {
+    for r in s.requests {
+        if !r.sent {
+            return 0
+        }
+    }
+    if !s.wanted.is_empty() || s.acks.len() >= ACK_BATCH {
+        return 0
+    }
+    let now = mono_ms()
+    let due: u64 = if s.ping_msg_id != 0 { s.ping_sent_ms + PONG_TIMEOUT_MS + 1 } else { s.next_ping_ms }
+    if !s.acks.is_empty() {
+        let ack_due = s.acks_since_ms + ACK_DELAY_MS
+        if ack_due <= now {
+            return 0
+        }
+        if due <= now || ack_due < due {
+            due = ack_due
+        }
+    }
+    if due > now {
+        due - now
+    } else if s.ping_msg_id != 0 {
+        // Stale: `is_stale` is true, and only the caller can act.
+        PING_INTERVAL_MS
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------------------------
+
+/// Server time in seconds.
+priv fn server_seconds(s: Session) -> i64 needs { std.sys.Clock } {
+    local_seconds() + s.time_offset
+}
+
+/// Takes the newest salt that is valid now, and drops the ones that are over.
+priv fn rotate_salt(mut s: Session) needs { std.sys.Clock } {
+    let now = server_seconds(s)
+    let kept: Vec<FutureSalt> = []
+    for f in s.salts {
+        if f.valid_since <= now {
+            if f.valid_until > now {
+                s.salt = f.salt
+            }
+        } else {
+            kept.push(f)
+        }
+    }
+    s.salts = kept
+}
+
+priv fn note_sent(mut s: Session, id: u64) {
+    if s.sent_ids.len() >= SENT_MAX {
+        let tail: Vec<u64> = []
+        for i in (SENT_MAX / 2)..s.sent_ids.len() {
+            tail.push(s.sent_ids[i])
+        }
+        s.sent_ids = tail
+    }
+    s.sent_ids.push(id)
+}
+
+/// The next `seq_no`. A content-related message needs an acknowledgement and counts.
+priv fn next_seq_no(mut s: Session, content: bool) -> u32 {
+    let seq = s.content_count.wrapping_mul(2)
+    if content {
+        s.content_count = s.content_count.wrapping_add(1)
+        seq.wrapping_add(1)
+    } else {
+        seq
+    }
+}
+
+/// A new message with a fresh id.
+priv fn outgoing(mut s: Session, content: bool, body: std.bytes.Bytes) -> Outgoing needs { std.sys.Clock } {
+    let id = next_msg_id(mut s.last_msg_id, s.time_offset)
+    note_sent(mut s, id)
+    Outgoing { msg_id: id, seq_no: next_seq_no(mut s, content), body: copy_bytes(body.view_of()) }
+}
+
+/// Removes and returns up to `IDS_MAX` ids.
+priv fn take_ids(mut ids: Vec<u64>) -> Vec<u64> {
+    let all = std.mem.replace(mut ids, [])
+    if all.len() <= IDS_MAX {
+        return all
+    }
+    let head: Vec<u64> = []
+    for i in 0..all.len() {
+        if i < IDS_MAX { head.push(all[i]) } else { ids.push(all[i]) }
+    }
+    head
+}
+
+priv fn has_unsent(s: Session) -> bool {
+    for r in s.requests {
+        if !r.sent {
+            return true
+        }
+    }
+    false
+}
+
+/// Encrypts `salt | session_id | msg_id | seq_no | length | body | padding`.
+priv fn seal(s: Session, m: Outgoing) -> Vec<u8> needs { std.sys.Random } fails { MtError } {
+    let plain = std.bytes.Bytes.with_capacity(64 + m.body.len())
+    plain.push_u64_le(s.salt)
+    plain.push_u64_le(s.session_id)
+    plain.push_u64_le(m.msg_id)
+    plain.push_u32_le(m.seq_no)
+    plain.push_u32_le(m.body.len().to_u32())
+    plain.push_bytes(m.body.view_of())
+    // 12 bytes at least, to a multiple of 16.
+    let padding = random_bytes(12 + (16 - (plain.len() + 12) % 16) % 16)?
+    plain.push_bytes(padding.view_of())
+
+    let key = tg_crypto.msg_key(s.auth_key.view_of(), plain.view_of(), tg_crypto.Side.Client)
+    let kv = tg_crypto.message_key_iv(s.auth_key.view_of(), key, tg_crypto.Side.Client)
+    let data: Vec<u8> = try {
+        tg_crypto.ige_encrypt(kv.key, kv.iv, plain.view_of())?
+    } catch { _ => fail MtError.BadRequest }
+    let out = std.bytes.Bytes.with_capacity(24 + data.len())
+    out.push_u64_le(s.key_id)
+    out.push_bytes(key)
+    out.push_bytes(data.view_of())
+    out.into_vec()
+}
+
+/// One packet with what is due, or `.None`.
+priv fn build_packet(mut s: Session) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    let now = mono_ms()
+    let ping_due = s.ping_msg_id == 0 && now >= s.next_ping_ms
+    // Ask for salts only after the server has answered once.
+    let salts_due = s.salts_msg_id == 0 && s.server_session != 0 && s.salts.len() < 2 && now >= s.next_salts_ms
+    let acks_due = !s.acks.is_empty() && (s.acks.len() >= ACK_BATCH || now - s.acks_since_ms >= ACK_DELAY_MS)
+    if !(ping_due || salts_due || acks_due || !s.wanted.is_empty() || has_unsent(s)) {
+        return .None
+    }
+
+    let messages: Vec<Outgoing> = []
+    // A message with an old id has to travel inside a container with a newer one.
+    let reused = false
+    if !s.acks.is_empty() {
+        let ids = take_ids(mut s.acks)
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(ID_MSGS_ACK)
+        write_long_vector(mut body, ids.view_of())
+        messages.push(outgoing(mut s, false, body))
+    }
+    if !s.wanted.is_empty() {
+        let ids = take_ids(mut s.wanted)
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(ID_MSG_RESEND_REQ)
+        write_long_vector(mut body, ids.view_of())
+        messages.push(outgoing(mut s, true, body))
+    }
+    let ping_id: u64 = 0
+    if ping_due {
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(ID_PING_DELAY_DISCONNECT)
+        body.push_u64_le(random_u64()?)
+        body.push_u32_le(PING_DISCONNECT_S)
+        let m = outgoing(mut s, true, body)
+        ping_id = m.msg_id
+        s.ping_msg_id = m.msg_id
+        s.ping_sent_ms = now
+        s.next_ping_ms = now + PING_INTERVAL_MS
+        messages.push(m)
+    }
+    let salts_id: u64 = 0
+    if salts_due {
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(ID_GET_FUTURE_SALTS)
+        body.push_u32_le(FUTURE_SALTS)
+        let m = outgoing(mut s, true, body)
+        salts_id = m.msg_id
+        s.salts_msg_id = m.msg_id
+        s.next_salts_ms = now + SALTS_INTERVAL_MS
+        messages.push(m)
+    }
+
+    let size: u64 = 0
+    let carried: Vec<u64> = []
+    for i in 0..s.requests.len() {
+        if s.requests[i].sent {
+            continue
+        }
+        if messages.len() >= CONTAINER_MAX || (size > 0 && size + s.requests[i].body.len() > CONTAINER_BYTES) {
+            break
+        }
+        if s.requests[i].msg_id == 0 {
+            let id = next_msg_id(mut s.last_msg_id, s.time_offset)
+            note_sent(mut s, id)
+            let seq = next_seq_no(mut s, true)
+            s.requests[i].msg_id = id
+            s.requests[i].seq_no = seq
+        } else {
+            reused = true
+        }
+        s.requests[i].sent = true
+        size += s.requests[i].body.len()
+        carried.push(i)
+        messages.push(Outgoing { msg_id: s.requests[i].msg_id, seq_no: s.requests[i].seq_no, body: s.requests[i].body.clone() })
+    }
+
+    if messages.is_empty() {
+        return .None
+    }
+    let container: u64 = 0
+    let packet: Vec<u8> = []
+    if messages.len() == 1 && !reused {
+        let .Some(only) = messages.get_view(0) else { return .None }
+        container = only.msg_id
+        packet = seal(s, Outgoing { msg_id: only.msg_id, seq_no: only.seq_no, body: only.body.clone() })?
+    } else {
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(ID_MSG_CONTAINER)
+        body.push_u32_le(messages.len().to_u32())
+        for m in messages {
+            body.push_u64_le(m.msg_id)
+            body.push_u32_le(m.seq_no)
+            body.push_u32_le(m.body.len().to_u32())
+            body.push_bytes(m.body.view_of())
+        }
+        let outer = outgoing(mut s, false, body)
+        container = outer.msg_id
+        packet = seal(s, outer)?
+    }
+    for i in carried {
+        s.requests[i].container_id = container
+    }
+    if ping_id != 0 {
+        s.ping_container = container
+    }
+    if salts_id != 0 {
+        s.salts_container = container
+    }
+    .Some(packet)
+}
+
+/// The packets to send now, in order. Empty when nothing is due.
+pub fn Session.flush(mut s: Session) -> Vec<Vec<u8>> needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    rotate_salt(mut s)
+    let out: Vec<Vec<u8>> = []
+    loop {
+        let next: Option<Vec<u8>> = build_packet(mut s)?
+        let .Some(packet) = next else { break }
+        out.push(packet.clone())
+        if !has_unsent(s) {
+            break
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receiving
+// ---------------------------------------------------------------------------------------------
+
+/// The state of one `receive`.
+priv struct Intake {
+    events: Vec<Event>,
+    /// Bytes that can still be inflated.
+    budget: u64,
+    /// The outer message id: the freshest server time of this packet.
+    server_msg_id: u64,
+    /// Whether the outer message id is inside the time window.
+    on_time: bool,
+}
+
+/// One message inside a packet: where its body is.
+@derive(Copy)
+priv struct Part {
+    msg_id: u64,
+    seq_no: u32,
+    from: u64,
+    to: u64,
+}
+
+@derive(Copy)
+priv enum Novelty {
+    New,
+    Duplicate,
+    TooOld,
+}
+
+/// The replay check: remembers the highest `SEEN_MAX` ids.
+priv fn remember(mut s: Session, id: u64) -> Novelty {
+    let low: u64 = 0
+    let high: u64 = s.seen.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if s.seen[mid] < id { low = mid + 1 } else { high = mid }
+    }
+    if low < s.seen.len() && s.seen[low] == id {
+        return Novelty.Duplicate
+    }
+    if low == 0 && s.seen.len() >= SEEN_MAX {
+        return Novelty.TooOld
+    }
+    // At the limit, the lowest id leaves.
+    let drop: u64 = if s.seen.len() >= SEEN_MAX { 1 } else { 0 }
+    let next: Vec<u64> = Vec.with_capacity(s.seen.len() + 1)
+    for i in drop..low {
+        next.push(s.seen[i])
+    }
+    next.push(id)
+    for i in low..s.seen.len() {
+        next.push(s.seen[i])
+    }
+    s.seen = next
+    Novelty.New
+}
+
+priv fn was_seen(s: Session, id: u64) -> bool {
+    for i in 0..s.seen.len() {
+        if s.seen[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `id` is a message that this session sent.
+priv fn is_ours(s: Session, id: u64) -> bool {
+    if id == 0 {
+        return false
+    }
+    for r in s.requests {
+        if r.msg_id == id || r.container_id == id {
+            return true
+        }
+    }
+    id == s.ping_msg_id || id == s.salts_msg_id || s.sent_ids.contains(id)
+}
+
+/// Whether `id` is a message that still waits for its answer.
+priv fn is_waiting(s: Session, id: u64) -> bool {
+    if id == 0 {
+        return false
+    }
+    for r in s.requests {
+        if r.msg_id == id || r.container_id == id {
+            return true
+        }
+    }
+    id == s.ping_msg_id || id == s.ping_container || id == s.salts_msg_id || id == s.salts_container
+}
+
+/// Whether this message answers one that still waits. An old copy cannot: the answer would
+/// have ended the wait. Notices and acknowledgements do not count.
+priv fn proves_fresh(s: Session, msg_id: u64, body: [u8]) -> bool {
+    !was_seen(s, msg_id) && !is_notice(body) && !starts_with_id(body, ID_MSGS_ACK) && is_waiting(s, answered_id(body))
+}
+
+/// The id of one of our messages that a service message answers, or 0.
+priv fn answered_id(body: [u8]) -> u64 {
+    if body.len < 12 {
+        return 0
+    }
+    let id = std.bytes.load_u32_le(body, 0)
+    if id == ID_RPC_RESULT || id == ID_PONG || id == ID_BAD_MSG_NOTIFICATION || id == ID_BAD_SERVER_SALT
+        || id == ID_NEW_SESSION_CREATED || id == ID_FUTURE_SALTS {
+        return std.bytes.load_u64_le(body, 4)
+    }
+    0
+}
+
+priv fn within_window(server_now: i64, msg_id: u64) -> bool {
+    let at: i64 = (msg_id >> 32).to_i64()
+    at >= server_now - PAST_LIMIT_S && at <= server_now + FUTURE_LIMIT_S
+}
+
+/// Sets the clock offset from the id of a fresh server message.
+priv fn sync_time(mut s: Session, server_msg_id: u64) needs { std.sys.Clock } {
+    s.time_offset = (server_msg_id >> 32).to_i64() - local_seconds()
+}
+
+priv fn queue_ack(mut s: Session, msg_id: u64) needs { std.sys.Clock } {
+    if s.acks.is_empty() {
+        s.acks_since_ms = mono_ms()
+    }
+    s.acks.push(msg_id)
+}
+
+/// Starts a new session: a new id, and every request goes out again.
+priv fn reset_session(mut s: Session) needs { std.sys.Random } fails { MtError } {
+    s.session_id = random_u64()?
+    s.content_count = 0
+    s.last_msg_id = 0
+    s.seen = []
+    s.sent_ids = []
+    s.acks = []
+    s.wanted = []
+    s.ping_msg_id = 0
+    s.next_ping_ms = 0
+    s.next_salts_ms = 0
+    s.salts_msg_id = 0
+    s.server_session = 0
+    for r in mut s.requests {
+        r.msg_id = 0
+        r.container_id = 0
+        r.sent = false
+    }
+}
+
+/// Puts request `i` back in the queue with a new message id, or fails it after too many times.
+/// Returns whether it was removed.
+priv fn requeue(mut s: Session, i: u64, mut into: Intake) -> bool requires i < s.requests.len() {
+    s.requests[i].resends += 1
+    if s.requests[i].resends > RESEND_MAX {
+        into.events.push(Event.Failed { token: s.requests[i].token, code: 0, message: "MSG_REJECTED" })
+        remove_request(mut s, i)
+        return true
+    }
+    s.requests[i].msg_id = 0
+    s.requests[i].container_id = 0
+    s.requests[i].sent = false
+    false
+}
+
+/// The server rejected `bad_id`: send again what that message or container carried.
+priv fn requeue_rejected(mut s: Session, bad_id: u64, mut into: Intake) {
+    let i: u64 = 0
+    while i < s.requests.len() {
+        if s.requests[i].msg_id == bad_id || s.requests[i].container_id == bad_id {
+            if requeue(mut s, i, mut into) {
+                continue
+            }
+        }
+        i += 1
+    }
+    if s.ping_msg_id != 0 && (s.ping_msg_id == bad_id || s.ping_container == bad_id) {
+        s.ping_msg_id = 0
+        s.next_ping_ms = 0
+    }
+    if s.salts_msg_id != 0 && (s.salts_msg_id == bad_id || s.salts_container == bad_id) {
+        s.salts_msg_id = 0
+        s.next_salts_ms = 0
+    }
+}
+
+/// Inflates a `gzip_packed` body within the budget of this packet.
+priv fn inflate(body: [u8], mut budget: u64) -> Vec<u8> fails { MtError } {
+    let r = std.bytes.Reader.new(body)
+    read_id(mut r, ID_GZIP_PACKED)?
+    let packed = read_bytes(mut r)?
+    let out: Vec<u8> = try {
+        std.compress.gzip.decompress(packed.view_of(), budget)?
+    } catch { _ => fail MtError.Rejected }
+    budget -= out.len()
+    out
+}
+
+priv fn starts_with_id(body: [u8], id: u32) -> bool {
+    body.len >= 4 && std.bytes.load_u32_le(body, 0) == id
+}
+
+/// An `int` as a signed number.
+priv fn signed_code(raw: u32) -> i32 {
+    let wide = raw.to_i64()
+    if raw >= 0x80000000 { (wide - 0x100000000).to_i32() } else { wide.to_i32() }
+}
+
+/// `rpc_result`.
+priv fn on_rpc_result(mut s: Session, body: [u8], mut into: Intake) fails { MtError } {
+    let r = std.bytes.Reader.new(body)
+    read_id(mut r, ID_RPC_RESULT)?
+    let request_id = read_u64(mut r)?
+    let at: u64 = s.requests.len()
+    for i in 0..s.requests.len() {
+        if s.requests[i].msg_id == request_id && request_id != 0 {
+            at = i
+            break
+        }
+    }
+    if at == s.requests.len() {
+        return
+    }
+    let token = s.requests[at].token
+    remove_request(mut s, at)
+
+    let result = body[12..body.len]
+    let plain: Vec<u8> = []
+    if starts_with_id(result, ID_GZIP_PACKED) {
+        let .Ok(out) = try inflate(result, mut into.budget) else {
+            into.events.push(Event.Failed { token: token, code: 0, message: "UNREADABLE" })
+            return
+        }
+        plain = out.clone()
+    } else {
+        plain = copy_bytes(result)
+    }
+    if !starts_with_id(plain.view_of(), ID_RPC_ERROR) {
+        into.events.push(Event.Result { token: token, body: plain })
+        return
+    }
+    // The request is gone already, so a broken error still has to answer it.
+    let failed: Result<Event, MtError> = try rpc_failure(token, plain.view_of())
+    match failed {
+        .Ok(event) => into.events.push(event.clone()),
+        .Err(_) => into.events.push(Event.Failed { token: token, code: 0, message: "UNREADABLE" }),
+    }
+}
+
+/// `rpc_error` as the answer to `token`.
+priv fn rpc_failure(token: u64, body: [u8]) -> Event fails { MtError } {
+    let e = std.bytes.Reader.new(body)
+    read_id(mut e, ID_RPC_ERROR)?
+    let code = read_u32(mut e)?
+    let raw = read_bytes(mut e)?
+    let message: str = if raw.len() > 512 { "" } else { std.bytes.to_str(raw.view_of()) ?? "" }
+    Event.Failed { token: token, code: signed_code(code), message: message }
+}
+
+/// `bad_msg_notification` and `bad_server_salt`.
+priv fn on_bad_message(mut s: Session, body: [u8], mut into: Intake) needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    let r = std.bytes.Reader.new(body)
+    let kind = read_u32(mut r)?
+    let bad_id = read_u64(mut r)?
+    let _seq_no = read_u32(mut r)?
+    let code = read_u32(mut r)?
+    if !is_ours(s, bad_id) {
+        return
+    }
+    if kind == ID_BAD_SERVER_SALT {
+        s.salt = read_u64(mut r)?
+        s.salts = []
+        requeue_rejected(mut s, bad_id, mut into)
+    } else if code == 16 {
+        // Our id is too low: the clock is behind.
+        sync_time(mut s, into.server_msg_id)
+        requeue_rejected(mut s, bad_id, mut into)
+    } else if code == 18 || code == 19 || code == 20 {
+        requeue_rejected(mut s, bad_id, mut into)
+    } else {
+        // 17: our id is too high, and ids cannot go back. Everything else: the session is
+        // inconsistent. Both need a new session.
+        if code == 17 {
+            sync_time(mut s, into.server_msg_id)
+        }
+        let i: u64 = 0
+        while i < s.requests.len() {
+            if s.requests[i].msg_id != 0 && requeue(mut s, i, mut into) {
+                continue
+            }
+            i += 1
+        }
+        reset_session(mut s)?
+    }
+}
+
+/// `new_session_created`: requests sent before `first_msg_id` are lost.
+priv fn on_new_session(mut s: Session, body: [u8], mut into: Intake) fails { MtError } {
+    let r = std.bytes.Reader.new(body)
+    read_id(mut r, ID_NEW_SESSION_CREATED)?
+    let first_msg_id = read_u64(mut r)?
+    let unique_id = read_u64(mut r)?
+    let salt = read_u64(mut r)?
+    if unique_id == s.server_session {
+        return
+    }
+    s.server_session = unique_id
+    s.salt = salt
+    let i: u64 = 0
+    while i < s.requests.len() {
+        if s.requests[i].sent && s.requests[i].container_id < first_msg_id {
+            if requeue(mut s, i, mut into) {
+                continue
+            }
+        }
+        i += 1
+    }
+    into.events.push(Event.UpdatesLost)
+}
+
+/// `future_salts`: a bare vector of `valid_since:int valid_until:int salt:long`.
+priv fn on_future_salts(mut s: Session, body: [u8]) fails { MtError } {
+    let r = std.bytes.Reader.new(body)
+    read_id(mut r, ID_FUTURE_SALTS)?
+    let request_id = read_u64(mut r)?
+    let _now = read_u32(mut r)?
+    let n = read_u32(mut r)?.to_u64()
+    if n > 64 {
+        fail MtError.Rejected
+    }
+    let salts: Vec<FutureSalt> = []
+    for _i in 0..n {
+        let since = read_u32(mut r)?
+        let until = read_u32(mut r)?
+        let salt = read_u64(mut r)?
+        // Kept in the order of `valid_since`, so the newest valid salt wins.
+        salts.push(FutureSalt { valid_since: since.to_i64(), valid_until: until.to_i64(), salt: salt })
+    }
+    if request_id != s.salts_msg_id || request_id == 0 {
+        return
+    }
+    s.salts_msg_id = 0
+    salts.sort_by({ (a: FutureSalt, b: FutureSalt) -> Ordering => a.valid_since.cmp(b.valid_since) })
+    s.salts = salts
+}
+
+/// The server has a message for us that we may not have.
+priv fn want(mut s: Session, answer_id: u64) needs { std.sys.Clock } {
+    if was_seen(s, answer_id) {
+        queue_ack(mut s, answer_id)
+    } else if s.wanted.len() < IDS_MAX {
+        s.wanted.push(answer_id)
+    }
+}
+
+/// Acts on one checked message.
+priv fn dispatch(mut s: Session, body: [u8], mut into: Intake) needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    let r = std.bytes.Reader.new(body)
+    let id = read_u32(mut r)?
+    if id == ID_RPC_RESULT {
+        on_rpc_result(mut s, body, mut into)?
+    } else if id == ID_PONG {
+        let ping_message = read_u64(mut r)?
+        if ping_message == s.ping_msg_id {
+            s.ping_msg_id = 0
+        }
+    } else if id == ID_BAD_SERVER_SALT || id == ID_BAD_MSG_NOTIFICATION {
+        on_bad_message(mut s, body, mut into)?
+    } else if id == ID_NEW_SESSION_CREATED {
+        on_new_session(mut s, body, mut into)?
+    } else if id == ID_FUTURE_SALTS {
+        on_future_salts(mut s, body)?
+    } else if id == ID_MSG_DETAILED_INFO {
+        let _msg_id = read_u64(mut r)?
+        want(mut s, read_u64(mut r)?)
+    } else if id == ID_MSG_NEW_DETAILED_INFO {
+        want(mut s, read_u64(mut r)?)
+    } else if id == ID_MSG_CONTAINER {
+        fail MtError.Rejected
+    } else if id == ID_MSGS_ACK || id == ID_MSGS_STATE_REQ || id == ID_MSG_RESEND_REQ
+        || id == ID_MSGS_STATE_INFO || id == ID_MSGS_ALL_INFO || id == ID_DESTROY_SESSION_OK
+        || id == ID_DESTROY_SESSION_NONE || id == ID_RPC_ANSWER_UNKNOWN
+        || id == ID_RPC_ANSWER_DROPPED_RUNNING || id == ID_RPC_ANSWER_DROPPED || id == ID_RPC_ERROR {
+        // Nothing to do. An acknowledged request still waits for its result.
+        return
+    } else {
+        into.events.push(Event.Update { body: copy_bytes(body) })
+    }
+}
+
+/// The time window, the replay check and the acknowledgement of one message, then `dispatch`.
+priv fn take_message(mut s: Session, msg_id: u64, seq_no: u32, body: [u8], mut into: Intake) needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    // A notice about the clock or the salt is read even when the time looks wrong.
+    let notice = (starts_with_id(body, ID_BAD_MSG_NOTIFICATION) || starts_with_id(body, ID_BAD_SERVER_SALT))
+        && is_ours(s, answered_id(body))
+    if !into.on_time && !notice {
+        return
+    }
+    let novelty = remember(mut s, msg_id)
+    if novelty is .TooOld {
+        return
+    }
+    // The server repeats a message until it is acknowledged.
+    if seq_no & 1 == 1 {
+        queue_ack(mut s, msg_id)
+    }
+    if novelty is .Duplicate {
+        return
+    }
+    if starts_with_id(body, ID_GZIP_PACKED) {
+        let plain = inflate(body, mut into.budget)?
+        if starts_with_id(plain.view_of(), ID_GZIP_PACKED) {
+            fail MtError.Rejected
+        }
+        dispatch(mut s, plain.view_of(), mut into)?
+    } else {
+        dispatch(mut s, body, mut into)?
+    }
+}
+
+/// `take_message`, where a message that cannot be read costs only itself: the other messages of
+/// the packet keep their events.
+priv fn take_or_drop(mut s: Session, msg_id: u64, seq_no: u32, body: [u8], mut into: Intake) needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    try {
+        take_message(mut s, msg_id, seq_no, body, mut into)?
+    } catch {
+        MtError.Rejected => into.events.push(Event.UpdatesLost),
+        e => fail e,
+    }
+}
+
+/// The messages of a container. The whole container is checked before any of it is used.
+priv fn container_parts(body: [u8]) -> Vec<Part> fails { MtError } {
+    let r = std.bytes.Reader.new(body)
+    read_id(mut r, ID_MSG_CONTAINER)?
+    let n = read_u32(mut r)?.to_u64()
+    if n > CONTAINER_MAX {
+        fail MtError.Rejected
+    }
+    let parts: Vec<Part> = []
+    for _i in 0..n {
+        let msg_id = read_u64(mut r)?
+        let seq_no = read_u32(mut r)?
+        let len = read_u32(mut r)?.to_u64()
+        let from = r.pos()
+        if len < 4 || len % 4 != 0 || len > r.remaining() || msg_id & 1 != 1 {
+            fail MtError.Rejected
+        }
+        let .Some(_) = r.skip(len) else { fail MtError.Rejected }
+        if starts_with_id(body[from..(from + len)], ID_MSG_CONTAINER) {
+            fail MtError.Rejected
+        }
+        parts.push(Part { msg_id: msg_id, seq_no: seq_no, from: from, to: from + len })
+    }
+    if r.remaining() != 0 {
+        fail MtError.Rejected
+    }
+    parts
+}
+
+/// Decrypts a packet and checks `msg_key`, `session_id`, the lengths and the padding.
+priv fn open_packet(s: Session, packet: [u8]) -> Vec<u8> fails { MtError } {
+    // auth_key_id, msg_key, then at least the 32 bytes of the header and 12 of padding.
+    if packet.len < 72 || (packet.len - 24) % 16 != 0 || std.bytes.load_u64_le(packet, 0) != s.key_id {
+        fail MtError.Rejected
+    }
+    let key = packet[8..24]
+    let kv = tg_crypto.message_key_iv(s.auth_key.view_of(), key, tg_crypto.Side.Server)
+    let plain: Vec<u8> = try {
+        tg_crypto.ige_decrypt(kv.key, kv.iv, packet[24..packet.len])?
+    } catch { _ => fail MtError.Rejected }
+    // Before anything in the plaintext is read.
+    let expected = tg_crypto.msg_key(s.auth_key.view_of(), plain.view_of(), tg_crypto.Side.Server)
+    if !same(expected, key) {
+        fail MtError.Rejected
+    }
+    if std.bytes.load_u64_le(plain.view_of(), 8) != s.session_id {
+        fail MtError.Rejected
+    }
+    let length = std.bytes.load_u32_le(plain.view_of(), 28).to_u64()
+    if length < 4 || length % 4 != 0 || length > plain.len() - 32 {
+        fail MtError.Rejected
+    }
+    let padding = plain.len() - 32 - length
+    if padding < 12 || padding > 1024 {
+        fail MtError.Rejected
+    }
+    plain
+}
+
+/// Takes one packet from the transport and returns what it says.
+///
+/// Fails `Rejected` when a check on the packet or its container fails. Nothing of that packet is
+/// used then. Close the connection, open a new one and call `reconnected`. A repeated or old
+/// message is dropped without a failure. An authentic message that cannot be read gives
+/// `UpdatesLost`.
+pub fn Session.receive(mut s: Session, packet: [u8]) -> Vec<Event> needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    let plain = open_packet(s, packet)?
+    let msg_id = std.bytes.load_u64_le(plain.view_of(), 16)
+    let seq_no = std.bytes.load_u32_le(plain.view_of(), 24)
+    let length = std.bytes.load_u32_le(plain.view_of(), 28).to_u64()
+    if msg_id & 1 != 1 {
+        fail MtError.Rejected
+    }
+    let body = plain[32..(32 + length)]
+    let parts: Vec<Part> = []
+    let is_container = starts_with_id(body, ID_MSG_CONTAINER)
+    if is_container {
+        parts = container_parts(body)?
+    }
+
+    let on_time = within_window(server_seconds(s), msg_id)
+    if !on_time {
+        // An answer to a waiting message proves that the packet is new, so the clock is wrong
+        // and not the packet.
+        let proven = false
+        if is_container {
+            for p in parts {
+                if !was_seen(s, msg_id) && proves_fresh(s, p.msg_id, body[p.from..p.to]) {
+                    proven = true
+                }
+            }
+        } else {
+            proven = proves_fresh(s, msg_id, body)
+        }
+        if proven {
+            sync_time(mut s, msg_id)
+            on_time = true
+        }
+    }
+
+    let into = Intake { events: [], budget: INFLATE_MAX_LEN, server_msg_id: msg_id, on_time: on_time }
+    if is_container {
+        // A repeated container carries only repeated messages.
+        for p in parts {
+            take_or_drop(mut s, p.msg_id, p.seq_no, body[p.from..p.to], mut into)?
+        }
+    } else {
+        take_or_drop(mut s, msg_id, seq_no, body, mut into)?
+    }
+    std.mem.replace(mut into.events, [])
+}
+
+priv fn is_notice(body: [u8]) -> bool {
+    starts_with_id(body, ID_BAD_MSG_NOTIFICATION) || starts_with_id(body, ID_BAD_SERVER_SALT)
+}
