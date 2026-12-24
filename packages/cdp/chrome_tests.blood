@@ -78,7 +78,7 @@ test "navigate, wait, type, click and select" {
         defer stop.close()
         let token: std.tasks.CancelToken = stop.token()
         scope {
-            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, "localhost", token) }
             let ran: Result<(), Error> = try run_drive(base, root)
             token.cancel()
             std.tasks.Task.join_ok(move server)
@@ -124,7 +124,7 @@ priv fn scenario_failures(base: str) needs { Browser, std.test.Asserts } fails {
     let refused: Result<Option<Response>, Error> = try page.goto("http://127.0.0.1:1/x?token=secret")
     match refused {
         Result.Err(.Navigation { url, reason }) => {
-            assert url == "http://127.0.0.1:1/x"
+            assert url == "http://127.0.0.1:1"
             assert reason.contains("ERR_")
         },
         _ => assert false,
@@ -149,7 +149,7 @@ test "script arguments are data, and failures are typed" {
         defer stop.close()
         let token: std.tasks.CancelToken = stop.token()
         scope {
-            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, "localhost", token) }
             let ran: Result<(), Error> = try run_failures(base, root)
             token.cancel()
             std.tasks.Task.join_ok(move server)
@@ -163,19 +163,25 @@ test "script arguments are data, and failures are typed" {
     }
 }
 
-priv fn scenario_frames(base: str) needs { Browser, std.test.Asserts } fails { Error } {
+/// `other` is the same test site under the name of another site.
+priv fn scenario_frames(base: str, other: str) needs { Browser, std.test.Asserts } fails { Error } {
     let page: Page = new_page()?
     let main: Frame = page.main_frame()
     let _ = page.goto("${base}/frames")?
     let same: Frame = page.wait_for_frame({ f => f.name == "same" })?
-    let cross: Frame = page.wait_for_frame({ f => f.url.contains("//localhost") })?
+    let base_host: str = parse_endpoint(base)?.host.clone()
+    let other_host: str = parse_endpoint(other)?.host.clone()
+    let cross_prefix: str = "${other}/"
+    let cross: Frame = page.wait_for_frame({ f => f.url.starts_with(cross_prefix) })?
+    let same_text: str = "${base_host}:typed:trusted"
+    let cross_text: str = "${other_host}:typed:trusted"
     for frame in [same.clone(), cross.clone()] {
         frame.wait_for_selector("#inner", .Visible)?
         frame.type_text("#inner", "typed")?
         frame.click("#press")?
         let result: std.json.Value = frame.wait_for_function("function () { return document.querySelector('#result').textContent; }")?
-        let host: str = if frame.id == same.id { "127.0.0.1" } else { "localhost" }
-        assert result.as_str() == Option.Some("${host}:typed:trusted")
+        let got: str = result.as_str() ?? ""
+        assert if frame.id == same.id { got == same_text } else { got == cross_text }
     }
     assert page.frames()?.len() == 3
     // The settings of the page reach the process of the other origin.
@@ -187,10 +193,9 @@ priv fn scenario_frames(base: str) needs { Browser, std.test.Asserts } fails { E
     let gone = try cross.evaluate("function () { return 1; }")
     assert gone is .Err(.NotFound { selector: _ })
     // A top navigation to another site moves the page to another process.
-    let other: str = base.replace("127.0.0.1", "localhost")
     let _ = page.goto("${other}/child")?
     let host: std.json.Value = main.evaluate("function () { return location.hostname; }")?
-    assert host.as_str() == Option.Some("localhost")
+    assert host.as_str() == Option.Some(other_host.clone())
     // A popup is not followed, and it must not stop the page that opened it.
     let opened: std.json.Value = main.evaluate("function (url) { return !!window.open(url); }", [arg("${other}/second")])?
     assert truthy(opened)
@@ -200,7 +205,7 @@ priv fn scenario_frames(base: str) needs { Browser, std.test.Asserts } fails { E
 
 priv fn run_frames(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
     provide { Browser.Live(test_config(root)) } {
-        scenario_frames(base)?
+        scenario_frames(base, base.replace("127.0.0.1", "localhost"))?
     }
 }
 
@@ -216,7 +221,7 @@ test "frames of the same and of another origin" {
         defer stop.close()
         let token: std.tasks.CancelToken = stop.token()
         scope {
-            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, "localhost", token) }
             let ran: Result<(), Error> = try run_frames(base, root)
             token.cancel()
             std.tasks.Task.join_ok(move server)
@@ -276,7 +281,7 @@ test "requests, responses, bodies and blocking" {
         defer stop.close()
         let token: std.tasks.CancelToken = stop.token()
         scope {
-            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, "localhost", token) }
             let ran: Result<(), Error> = try run_network(base, root)
             token.cancel()
             std.tasks.Task.join_ok(move server)
@@ -296,7 +301,7 @@ priv fn scenario_settings(base: str) needs { Browser, std.test.Asserts } fails {
     let _ = page.goto("${base}/cookie")?
     let cookies: Vec<Cookie> = page.cookies()?
     assert cookies.len() == 1 && cookies[0].name == "XSRF-TOKEN" && cookies[0].value == "fictitious"
-    page.set_cookies([Cookie { name: "extra", value: "1", domain: "127.0.0.1" }])?
+    page.set_cookies([Cookie { name: "extra", value: "1", domain: parse_endpoint(base)?.host.clone() }])?
     assert page.cookies()?.len() == 2
 
     let size: std.json.Value = main.evaluate("function () { return [window.innerWidth, window.innerHeight]; }")?
@@ -342,7 +347,7 @@ test "cookies, headers, viewport, screenshot and isolation" {
         defer stop.close()
         let token: std.tasks.CancelToken = stop.token()
         scope {
-            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, "localhost", token) }
             let ran: Result<(), Error> = try run_settings(base, root)
             token.cancel()
             std.tasks.Task.join_ok(move server)

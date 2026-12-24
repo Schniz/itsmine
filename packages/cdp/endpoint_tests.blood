@@ -58,11 +58,18 @@ test "the browser listens on loopback with its own profile" {
     assert !chrome_args(LaunchOptions { headless: false }, "/p").contains("--headless=new")
 }
 
-test "a URL in an error has no query, fragment or user" {
-    assert redact_url("https://a.example/p?token=secret#x") == "https://a.example/p"
-    assert redact_url("https://user:pw@a.example/p@q") == "https://a.example/p@q"
+test "a URL in an error keeps only its scheme and host" {
+    assert redact_url("https://bank.example/accounts/12-345/list?token=secret#x") == "https://bank.example"
+    assert redact_url("http://127.0.0.1:8080/a") == "http://127.0.0.1:8080"
+    assert redact_url("https://user:pw@bank.example/p@q") == "https://bank.example"
+    assert redact_url("https://bank.example?id=1") == "https://bank.example"
+    assert redact_url("https://bank.example\\accounts\\1") == "https://bank.example"
+    assert redact_url("  https://bank.example/1 ") == "https://bank.example"
     assert redact_url("data:text/html,secret") == "data:"
-    assert redact_url("about:blank") == "about:blank"
+    assert redact_url("about:blank") == "about:"
+    assert redact_url("bank.example/accounts/1?next=https://x") == "a URL with no scheme"
+    assert redact_url("/accounts/1") == "a URL with no scheme"
+    assert redact_url("") == "a URL with no scheme"
 }
 
 test "showing a script error does not repeat its text" {

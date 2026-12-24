@@ -64,7 +64,8 @@ function () {
 
 priv const FOCUS_JS: str = "function () { this.focus(); }"
 
-/// As `Frame.select` of Puppeteer (Apache-2.0), `packages/puppeteer-core/src/api/Frame.ts`.
+/// Follows `ElementHandle.select` of Puppeteer (Apache-2.0, Copyright 2023 Google Inc.),
+/// `packages/puppeteer-core/src/api/ElementHandle.ts`. Changed: rewritten for `this`, with another loop.
 priv const SELECT_JS: str = """
 function (values) {
   if (this.nodeName.toLowerCase() !== 'select') throw new Error('the element is not a select');
