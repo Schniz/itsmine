@@ -1,0 +1,4 @@
+Package {
+    name: "tg_mtproto"
+    deps: [Dep { name: "tg_crypto" }]
+}

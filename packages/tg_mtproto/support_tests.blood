@@ -1,0 +1,40 @@
+/// Test helpers: scripted random bytes and small conversions.
+namespace tg_mtproto;
+
+priv fn unhex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+priv fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len + b.len)
+    for i in 0..a.len { out.push(a[i]) }
+    for i in 0..b.len { out.push(b[i]) }
+    out
+}
+
+priv struct ScriptState {
+    queue: Vec<Vec<u8>>,
+    calls: u64,
+}
+
+priv fn script_state(move chunks: Vec<Vec<u8>>) -> std.sync.Shared<std.sync.Mutex<ScriptState>> {
+    std.sync.Shared.new_mutex<ScriptState>(ScriptState { queue: chunks, calls: 0 })
+}
+
+/// `std.sys.Random` that answers with the next scripted chunk when its length is the one
+/// asked for, and with a different deterministic stream on every other call.
+priv layer Script(move chunks: Vec<Vec<u8>>): std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<ScriptState>> = script_state(chunks)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.sync.Shared.with_mutex<ScriptState, Vec<u8>>(state, |mut st: ScriptState| -> Vec<u8> {
+            st.calls += 1
+            let fits = st.queue.get_view(0) is .Some(front) && front.len() == n
+            if fits {
+                if (try st.queue.remove(0)) is .Ok(front) {
+                    return front.clone()
+                }
+            }
+            std.rand.stream_bytes(st.calls, n)
+        })
+    }
+}
