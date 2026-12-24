@@ -1,34 +1,41 @@
-# itsmine in a container. Usage: see README.md, "Docker".
+# itsmine. Usage: see README.md, "Docker".
 #
 #   docker compose up -d --build
-#   docker compose logs -f itsmine                        # the QR code prints here on first run
-name: itsmine
-
+#   docker compose logs -f itsmine      # the pairing QR prints here on first start
+---
 services:
   itsmine:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     image: itsmine:0.0.20
-    restart: unless-stopped
-    # itsmine handles SIGTERM itself and exits 0. It is PID 1 here, so no `init: true`.
-    stop_grace_period: 30s
-    ports:
-      # Host loopback only. Other machines cannot reach the endpoint. Local processes can:
-      # the endpoint has no authentication (see README, "Security").
-      - "127.0.0.1:8765:8765"
+    container_name: itsmine
+    environment:
+      # The uid and gid that own /config, /data and /state, and the umask.
+      - PUID=911
+      - PGID=911
+      - UMASK=022
+      - TZ=Etc/UTC
     volumes:
-      # Archives, WhatsApp session and media: owned by uid 10001.
-      - itsmine-data:/data
-      # Config: read-only on the host, at the path the image expects.
-      - ./docker/itsmine.docker.toml:/data/itsmine.toml:ro
+      - ./config:/config     # itsmine.toml and the schema
+      - ./data:/data         # archive databases and media
+      - ./state:/state       # WhatsApp login state (keys): owner-only
+    # MCP has no authentication. Publish on loopback only: any local program can reach it.
+    ports:
+      - 127.0.0.1:8765:8765
+    restart: unless-stopped
+    # The root filesystem is read-only. Writes go to the three volumes and to /tmp.
     read_only: true
     tmpfs:
       - /tmp
+    # Drop everything, then add back only what the entrypoint uses before it drops to PUID:PGID.
+    # itsmine itself runs with none. See README, "Capabilities".
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN            # chown the volumes (on first start and when PUID or PGID change)
+      - DAC_READ_SEARCH  # walk directories owned by another user, even those with mode 700
+      - FOWNER           # chmod and chown files owned by another user
+      - SETUID           # setpriv: become PUID
+      - SETGID           # setpriv: become PGID
+      - SETPCAP          # setpriv: empty the bounding set before exec
     security_opt:
       - no-new-privileges:true
-
-volumes:
-  itsmine-data:

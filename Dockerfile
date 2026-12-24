@@ -5,16 +5,14 @@
 #   toolchain  Debian, Clang, and Blood $BLOOD_VERSION. Changes rarely.
 #   deps       `blood pkg fetch`, from the manifests and lock only. Changes with dependencies.
 #   build      the release binary, from the full source.
-#   data       an empty /data owned by the runtime user.
-#   runtime    distroless cc: glibc, CA certificates, and the binary. No shell.
+#   runtime    Debian slim with the binary, an entrypoint and tzdata. The same Debian release as
+#              the builder, so the glibc the binary links against is the one it runs on.
 #
 # The pins below move together. $BLOOD_INSTALL_SHA256 is the SHA-256 of
 # tools/install/install.sh at tag v$BLOOD_VERSION. install.sh checks the archive against
-# that release's SHA256SUMS.txt. Both base images are trixie, so the builder's glibc
-# is the runtime's glibc.
+# that release's SHA256SUMS.txt.
 
 ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
-ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
 ARG BLOOD_VERSION=0.0.20
 ARG BLOOD_INSTALL_SHA256=2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8
 
@@ -77,30 +75,31 @@ FROM deps AS build
 # arm64 (armv8-a) run on every CPU of that architecture.
 ENV BLOOD_CPU=generic
 COPY . .
+# The committed schema must match what the binary prints. A stale one fails the build here.
 RUN blood build app -o /out/itsmine \
- && /out/itsmine --help
+ && /out/itsmine --help \
+ && /out/itsmine schema | cmp - itsmine.schema.json
 
 # ---------------------------------------------------------------------------
-# data: an empty /data owned by the runtime user. The runtime image has no shell,
-# so it cannot make this directory itself.
+# runtime
 # ---------------------------------------------------------------------------
-FROM ${DEBIAN_IMAGE} AS data
-RUN install -d -o 10001 -g 10001 -m 0700 /data
+FROM ${DEBIAN_IMAGE} AS runtime
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates netbase tzdata \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /config /data /state /defaults
 
-# ---------------------------------------------------------------------------
-# runtime: glibc, CA certificates, /etc/nsswitch.conf and the binary. No shell,
-# no package manager. Same glibc release (trixie) as the builder, so the binary
-# finds the libc it was linked against.
-# ---------------------------------------------------------------------------
-FROM ${RUNTIME_IMAGE} AS runtime
-COPY --from=data --chown=10001:10001 /data /data
 COPY --from=build --chmod=0555 /out/itsmine /usr/local/bin/itsmine
+COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/entrypoint
+COPY docker/itsmine.default.toml /defaults/itsmine.default.toml
 
-# Config and data live in /data. Mount a config at /data/itsmine.toml (see
-# docker/itsmine.docker.toml). The image holds neither a config nor a secret.
-WORKDIR /data
-USER 10001:10001
-VOLUME ["/data"]
+# Like linuxserver.io images: the entrypoint maps the volumes to PUID:PGID and applies UMASK.
+# The container starts as root so that it can do that. See README, "Docker".
+ENV PUID=911 \
+    PGID=911 \
+    UMASK=022
+VOLUME ["/config", "/data", "/state"]
 EXPOSE 8765
-ENTRYPOINT ["/usr/local/bin/itsmine"]
-CMD ["--config", "/data/itsmine.toml"]
+ENTRYPOINT ["/usr/local/bin/entrypoint"]
+CMD ["--config", "/config/itsmine.toml"]

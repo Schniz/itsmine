@@ -30,7 +30,10 @@ itsmine.toml
 fixtures
 tools
 .agents
-docker
 Dockerfile
 compose.yaml
 .dockerignore
+# The bind mounts of compose.yaml, created beside it
+/config
+/data
+/state

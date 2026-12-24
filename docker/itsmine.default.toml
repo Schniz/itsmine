@@ -1,0 +1,17 @@
+#:schema ./itsmine.schema.json
+# itsmine configuration for the container. The entrypoint writes this file to /config on the first
+# start, and never overwrites it. Edit /config/itsmine.toml to change the setup.
+#
+# The paths below are absolute, so they point at the volumes: /data for the archive and media,
+# /state for the login state. A relative path would resolve against /config, the directory of this file.
+
+[mcp]
+# Inside the container, listen on every interface, so Docker can forward the published port. The
+# host publishes it on 127.0.0.1 only. The endpoint has no authentication: see the README, "Security".
+listen = "0.0.0.0:8765"
+
+[[whatsapp]]
+name = "personal"
+database = "/data/personal.db"
+session = "/state/personal.session.db"
+media_dir = "/data/personal.media"

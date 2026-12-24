@@ -19,52 +19,134 @@ A bad command line exits 2.
 
 ## Docker
 
-The image runs itsmine as uid 10001 on distroless `cc` (glibc, CA certificates, the binary, no shell). Config and data live in `/data`.
+A Debian slim image, configured like the linuxserver.io images: `PUID`, `PGID`, `UMASK` and `TZ` are environment variables, and the state lives in three volumes.
+
+| Volume | Holds |
+|---|---|
+| `/config` | `itsmine.toml`, written on first start and never overwritten. `itsmine.schema.json`, rewritten on every start so it matches the binary. |
+| `/data` | Archive databases and media. |
+| `/state` | WhatsApp session state. It holds keys, so it is owner-only. |
+
+`compose.yaml` in this repository:
+
+```yaml
+services:
+  itsmine:
+    build: .
+    image: itsmine:0.0.20
+    container_name: itsmine
+    environment:
+      - PUID=911
+      - PGID=911
+      - UMASK=022
+      - TZ=Etc/UTC
+    volumes:
+      - ./config:/config     # itsmine.toml and the schema
+      - ./data:/data         # archive databases and media
+      - ./state:/state       # WhatsApp login state (keys): owner-only
+    ports:
+      - 127.0.0.1:8765:8765
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+      - FOWNER
+      - SETUID
+      - SETGID
+      - SETPCAP
+    security_opt:
+      - no-new-privileges:true
+```
 
 ```sh
 docker compose up -d --build
-docker compose logs -f itsmine                        # the pairing QR prints here
+docker compose logs -f itsmine    # the pairing QR prints here on first start
 ```
-
-`compose.yaml`:
-
-- publishes the endpoint on `127.0.0.1:8765` only;
-- mounts `docker/itsmine.docker.toml` read-only at `/data/itsmine.toml`. Relative paths in it resolve against `/data`, so `personal.db` is `/data/personal.db`;
-- keeps the archive, WhatsApp session and media in the named volume `itsmine-data`;
-- runs read-only, with all capabilities dropped and `no-new-privileges`.
-
-The image holds no config and no secret. Inside the container the server listens on `0.0.0.0`, so it prints the non-loopback warning at start-up. The host publishes the port on loopback only, which is the setting that matters. Read [Security](#security) before you publish it any wider.
-
-**Pairing.** On first start, itsmine prints a QR code to stdout. It shows in `docker compose logs` and `docker logs`. Scan the last block in WhatsApp, under Linked devices. The code refreshes while it waits for a scan, so older blocks have expired.
-
-**Stop.** `docker compose stop` sends SIGTERM. itsmine is PID 1, handles the signal, and exits 0. No `init:` is needed.
-
-**Data.** The volume is owned by uid 10001, the image's user. To keep data in a host directory instead, mount it at `/data` and make it writable by uid 10001. On Linux, that means `sudo chown -R 10001:10001 ./data`. Mount the config at `/data/itsmine.toml` as well. On macOS (OrbStack), a plain host directory worked as is.
 
 Without compose:
 
 ```sh
 docker build -t itsmine:0.0.20 .
-docker run -d --name itsmine \
+docker run -d --name=itsmine \
+  -e PUID=911 -e PGID=911 -e UMASK=022 -e TZ=Etc/UTC \
+  -v "$PWD/config:/config" -v "$PWD/data:/data" -v "$PWD/state:/state" \
   -p 127.0.0.1:8765:8765 \
-  -v itsmine-data:/data \
-  -v "$PWD/docker/itsmine.docker.toml:/data/itsmine.toml:ro" \
-  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+  --restart unless-stopped \
+  --read-only --tmpfs /tmp \
+  --cap-drop ALL \
+  --cap-add CHOWN --cap-add DAC_READ_SEARCH --cap-add FOWNER \
+  --cap-add SETUID --cap-add SETGID --cap-add SETPCAP \
+  --security-opt no-new-privileges:true \
   itsmine:0.0.20
 ```
 
-Platforms: `linux/arm64` and `linux/amd64`, selected with `docker build --platform ...`. A multi-platform build with `docker buildx build --platform linux/amd64,linux/arm64 .` needs a registry to push to. See "Limits of what was checked" below for what was verified.
+### Parameters
 
-**Layers.** `toolchain` (Debian trixie, Clang, Blood `0.0.20`, installed by `tools/install/install.sh` after a SHA-256 check) and `deps` (`blood pkg fetch` on the manifests and `package.lock` only) change rarely. Source edits rebuild from `build` onward. Base images and the installer checksum are pinned in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together.
+| Parameter | Function |
+|---|---|
+| `-p 127.0.0.1:8765:8765` | The MCP endpoint. Keep it on loopback: it has no authentication. See [Security](#security). |
+| `-v /config` | `itsmine.toml` and `itsmine.schema.json`. |
+| `-v /data` | Archive databases and media. |
+| `-v /state` | WhatsApp session state (keys). |
+| `-e PUID=911` | The user id that owns the volumes and runs itsmine. Default `911`. |
+| `-e PGID=911` | The group id that owns the volumes and runs itsmine. Default `911`. |
+| `-e UMASK=022` | The umask for files itsmine creates. Session files are `0600` whatever the umask. |
+| `-e TZ=Etc/UTC` | The time zone, an IANA name such as `Europe/Amsterdam`. |
+
+### Behaviour
+
+**Ownership.** The container starts as root. It sets the owner of `/config`, `/data` and `/state` to `PUID:PGID`, then drops to that user and `exec`s itsmine, which runs as PID 1 and receives SIGTERM directly. The owner it applied is kept in `/config/.owner`. When `PUID` or `PGID` changes, all three volumes are walked once, so the new user can write into the existing media folders. A normal start walks nothing, so a large library costs no time per start. The first start after a change can take a while on a large library.
+
+**Another user.** If the container starts as a non-root user (`user:` in compose, or `--user`), the entrypoint changes no ownership and ignores `PUID` and `PGID`. The volumes must already be writable by that user. The capabilities are then not needed, so `cap_drop: ALL` with no `cap_add` works.
+
+**Config.** Edit `config/itsmine.toml` on the host. Its paths are absolute and point into the volumes: `/data` for the archive and media, `/state` for the session. The first line, `#:schema ./itsmine.schema.json`, lets editors that support TOML schemas complete the keys.
+
+**Pairing.** On first start, itsmine prints a QR code to stdout. It shows in `docker compose logs` and `docker logs`. Scan the last block in WhatsApp, under Linked devices. The code refreshes while it waits for a scan, so older blocks have expired.
+
+**Stop.** `docker compose stop` sends SIGTERM. itsmine handles it and exits 0. No `init:` is needed.
+
+**Capabilities.** The entrypoint needs these before it drops to `PUID:PGID`. itsmine itself runs with none, and `no-new-privileges` is set.
+
+- `CHOWN`: change the owner of files in the volumes.
+- `DAC_READ_SEARCH`: walk directories that the target user owns with mode `700` (`/state`), which root cannot otherwise search.
+- `FOWNER`: change the mode and owner of files that root does not own.
+- `SETUID`, `SETGID`: `setpriv` switches to `PUID:PGID`.
+- `SETPCAP`: `setpriv` empties the bounding set before the `exec`.
+
+**Read-only root.** The root filesystem is read-only. Writes go to the three volumes and to `/tmp`.
+
+### Build
+
+**Layers.** `toolchain` (Debian trixie, Clang, Blood `0.0.20`, installed by `tools/install/install.sh` after a SHA-256 check) and `deps` (`blood pkg fetch` on the manifests and `package.lock` only) change rarely. Source edits rebuild from `build` onward. The build fails if the committed `itsmine.schema.json` differs from what `itsmine schema` prints. `runtime` is Debian slim with `tzdata`, `ca-certificates`, the binary and the entrypoint. Base images and the installer checksum are pinned in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together.
+
+**Platforms.** `linux/arm64` and `linux/amd64`, selected with `docker build --platform ...`. A multi-platform build with `docker buildx build --platform linux/amd64,linux/arm64 .` needs a registry to push to.
 
 **CPU target.** The build sets `BLOOD_CPU=generic`. Blood's default is `x86-64-v3` (AVX2) on amd64 and `armv8.2-a` with dot product on arm64. Those fail on older CPUs and under emulators without AVX, such as Rosetta. `generic` gives SSE2 on amd64 and ARMv8.0 on arm64, which runs on every CPU of its architecture. Checked with `objdump`:
 
 - amd64: no AVX, no ymm/zmm registers. The AES-NI, PCLMUL and SHA-NI code is reached only after `cpuid` says the CPU has it.
 - arm64: the LSE atomics are compiler-rt helpers that check `__aarch64_have_lse_atomics`. The crypto kernels run only when `getauxval` reports the matching HWCAP.
 
-**Limits of what was checked.** On an arm64 Mac, the arm64 image was built, run, queried and stopped as described above. The amd64 binary was cross-compiled from the arm64 builder and run in the amd64 runtime image under emulation. A full amd64 build did not finish here: Rosetta cannot load Blood's compiler binary. A full amd64 build through QEMU is untested.
+### What was checked
 
-The runtime image has no shell. Use `docker logs`, or a debugging container that mounts the volume.
+On an arm64 Mac, with named volumes (a Linux filesystem in the Docker VM):
+
+- First start: the three volumes are owned by `911:911`, `/state` is `700`, the session files are `0600`, the config is seeded, and the schema matches `itsmine schema`.
+- The QR code in the logs decodes. The MCP endpoint answers `list_sources` without credentials.
+- `docker stop` exits 0. After `docker start`, the config, the session and the archive are byte-identical, and the files written into all three volumes are still there.
+- `PUID=1234 PGID=2345`: all three volumes and the files in them are re-owned, including a media folder two levels below `/data` with a foreign owner. The session files stay `0600`. A new file written into that media folder as `1234` succeeds.
+- A restart with the same ids does not walk the volumes.
+- PID 1 is `/usr/local/bin/itsmine`. Its effective capability set is empty and `NoNewPrivs` is `1`.
+
+On macOS, bind mounts (the default compose file) start and serve, but the container sees every entry as `root`. Docker Desktop and OrbStack do not carry the ownership of a bind mount into the container, so the ownership behaviour above is not confirmed for bind mounts on a Mac. On a Linux host, a bind mount is a direct host directory, and the entrypoint's `chown` applies to it. That is not tested here. To use a bind mount with a non-default `PUID`, make the host directory owned by `PUID:PGID` first.
+
+A full amd64 build did not finish here: Rosetta cannot load Blood's compiler binary. The amd64 runtime was not run from a full build. A full amd64 build through QEMU is untested.
+
+The runtime image has no shell beyond `sh` for the entrypoint. Use `docker logs`, or a debugging container that mounts the volumes.
 
 ## Config
 
