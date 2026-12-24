@@ -161,17 +161,15 @@ The parts below it are built and tested offline.
 | Secret chats, scheduled messages, poll votes | ❌ |
 | MTProto 2.0 cryptography | ✅ |
 | Key exchange, encrypted ping and pong, one API call and its `rpc_error` | ✅ 🟢 test DC 2 only |
-| Encrypted session: salts, rejected messages, resend, reconnect | ✅ |
+| Salt rotation, `bad_server_salt`, `bad_msg_notification`, reconnect | ✅ not verified against a real server |
+| Login and the SRP proof against a real server. Production data centres | ❌ not verified |
+| Timing properties of the cryptography. Source review only, no audit | 🟡 |
 | PFS, MTProxy, WebSocket, CDN data centres | ❌ |
 
 Not verified:
 
-- Production data centres.
-- A login, and the SRP proof against a real server.
 - Any request that needs an `api_id`: login, history, updates and media against a real server.
 - Reconnect of the link, and a request that runs into its time limit.
-- Salt rotation, `bad_server_salt`, `bad_msg_notification` and reconnect against a real server.
-- Timing properties of the cryptography. Source review only, no audit.
 
 ## 5. Storage
 
