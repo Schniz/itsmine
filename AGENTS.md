@@ -1,6 +1,7 @@
 # itsmine
 
 Archives your own chat data into SQLite and serves it over MCP. Written in Blood.
+SPEC.md is the source of truth for scope and status. Update it when behaviour changes.
 Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing Blood.
 `export PATH="$HOME/.blood/bin:$PATH"`
 

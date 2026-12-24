@@ -1,0 +1,196 @@
+# itsmine: specification
+
+Keep a private, queryable copy of your own chat data. Source connectors write it to SQLite and files. MCP serves it.
+
+**Status key**
+
+| Tag | Meaning |
+|---|---|
+| ✅ | Built and tested offline |
+| 🟢 | Also verified against the real WhatsApp servers |
+| 🟡 | Built in part, or a known fault |
+| ❌ | Not built |
+| 💡 | Proposed. Not agreed yet. |
+
+## 1. Scope
+
+**Goals**
+
+- Archive all data that a linked WhatsApp device can get: history, live messages, media, chats, contacts, groups.
+- Append to the same SQLite file on each run. A redelivered message adds nothing.
+- Support more than one account, and later more than one source type.
+- Serve the archive to AI clients with MCP over HTTP.
+- Write it in Blood. No FFI. No `unsafe`.
+
+**Non-goals**
+
+- Sending user messages. The connector is receive-only.
+- Calls, business catalogue, newsletter management, group administration.
+
+## 2. Architecture
+
+```
+WhatsApp ──WebSocket──▶ socket actor ──▶ connector.Sink ──▶ archive (SQLite)
+                          │                                   ▲
+                          ▼                                   │
+                    session.db (keys, job queue)              │
+                          │                                   │
+                          ▼                                   │
+             history worker + media workers ──HTTPS──▶ media files
+
+MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog ──▶ archive (read)
+```
+
+| Package | Responsibility | Status |
+|---|---|---|
+| `connector` | Contract: events, `Sink`, `Catalog` | ✅ |
+| `archive` | SQLite store and media files | ✅ |
+| `mcp` | MCP Streamable HTTP server, `Auth` service | ✅ |
+| `wa_noise` | Noise XX handshake and framing | 🟢 |
+| `wa_binary` | Binary XML nodes and JIDs | 🟢 handshake path only |
+| `wa_signal` | Curve25519, XEdDSA, sessions, sender keys | ✅ (certificate check is 🟢) |
+| `wa_proto` | Protobuf subset | ✅ |
+| `wa_inbound` | Message stanza to events, state changes, replies | ✅ |
+| `wa_events` | Decrypted payload to events | ✅ |
+| `wa_media` | Media download and decrypt | ✅ |
+| `wa_store` | Keys, sessions, job queue | ✅ |
+| `whatsapp` | Socket, pairing, login, workers | 🟢 up to the QR code |
+| `qr` | Terminal QR code | ✅ |
+| `app` | TOML config, wiring, `main` | ✅ |
+
+**A new source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change.
+
+## 3. Configuration
+
+TOML. `itsmine.schema.json` is generated from the same definitions as the parser (`itsmine schema`). ✅
+
+| Key | Default |
+|---|---|
+| `[mcp] listen` | `127.0.0.1:8765` |
+| `[mcp] allowed_origins` | `[]` |
+| `[[whatsapp]] name` | required, `[a-z0-9_-]+`, unique |
+| `[[whatsapp]] database` | required |
+| `[[whatsapp]] session` | `<database>.session.db` |
+| `[[whatsapp]] media_dir` | `<database>.media` |
+| `[[whatsapp]] media_workers` | 4 (2 to 16) |
+
+## 4. WhatsApp connector
+
+### 4.1 Link and login
+
+- No session: print a QR code to stdout. Keep MCP and the other accounts running. ✅ 🟢
+- Verify both server certificate signatures. ✅ 🟢
+- Verify the pairing signatures, sign the device identity, log in. ✅
+- Logged out: erase keys, keep messages, print a new QR code. ✅
+- One database belongs to one account. Refuse a different account. ✅
+- Reconnect with backoff. Do not retry after a ban. ✅
+
+### 4.2 Receive
+
+The order is mandatory. A crash then causes redelivery, not loss.
+
+1. Decrypt.
+2. Write the message to the archive.
+3. Save key state and download jobs in one transaction.
+4. Acknowledge.
+
+- Direct, group and own-device messages. ✅
+- Retry receipts when decryption fails. ✅ (retry count is not stored 🟡)
+- Reactions, edits and deletes are new rows that point at the target. ✅
+- Unknown types are kept as `other` with the raw bytes. ✅
+
+### 4.3 History and media
+
+- The socket never downloads. One socket per device; downloads run in workers. ✅
+- History first. Then media: live before backfill, newest first. ✅
+- Jobs survive a restart. ✅
+- 404 and 410 are final. 401 and 403 get bounded retries. 🟡 (in progress)
+
+### 4.4 Data completeness
+
+| Data | Status |
+|---|---|
+| Message history and live messages | ✅ |
+| Media | ✅ |
+| Names that people chose (push names) | ✅ |
+| Address book names and labels (app state sync) | ❌ |
+| Group names | 🟡 from history and quoted context only |
+| Group members and settings | ❌ |
+| One person under both a phone ID and a LID ID | 🟡 can appear twice |
+| Poll votes and event responses | ❌ |
+| Disappearing-message and view-once flags | ❌ |
+
+## 5. Storage
+
+**Archive** (one for each account)
+
+| Table | Key | Content |
+|---|---|---|
+| `messages` | `chat_id, id` | sender, time, kind, text, target, raw protobuf |
+| `chats` | `chat_id` | name, group flag, last message time |
+| `contacts` | `contact_id` | address book name, push name |
+| `media` | `chat_id, message_id` | mime, file name, size, SHA-256, relative path |
+
+Media files are `media_dir/<2 hex>/<sha256>.<ext>`.
+
+**Session** (one for each account): device keys, pre-keys, Signal sessions, sender keys, account pin, job queue. MCP never reads it.
+
+## 6. MCP
+
+- `POST /mcp`, protocol `2025-06-18`. ✅
+- Tools: `list_sources`, `list_chats`, `list_contacts`, `search_messages`. ✅
+- Read media files. ❌
+- Full-text search. ❌ (substring only, case folding for ASCII only)
+- `Auth` service decides each request. The only layer allows all. ✅
+- `Origin` and loopback `Host` checks stay. ✅
+- A real authentication layer. ❌ (design to come from you)
+
+## 7. Deployment
+
+- Local binary on macOS arm64. ✅ 🟢
+- Docker, linuxserver style: `/config`, `/data`, `/state`, `PUID`, `PGID`, `UMASK`, `TZ`. ✅ on arm64
+- amd64 image build. ❌ not verified
+- TLS for remote access: use a proxy or tunnel. Not part of the app.
+
+## 8. Quality requirements
+
+- Untrusted input never stops the process. ✅
+- Protocol code has no I/O and is verified against upstream vectors. ✅
+- Session files are owner-only. ✅ Media files are owner-only. ✅
+- Archive database is owner-only. ❌
+- Constant-time secret handling: source review only. No timing test. 🟡
+- Blood cryptography and TLS are pre-alpha and not audited. Accepted risk.
+- IPv4 only.
+
+## 9. Remaining work
+
+**M1: first real use**
+1. Finish the 401/403 retry.
+2. Scan the QR code. Verify pairing, login, history, live messages, media.
+3. Fix what breaks.
+
+**M2: complete data**
+1. App state sync (address book names, labels).
+2. Group metadata.
+3. Join phone IDs and LID IDs.
+4. Poll votes.
+
+**M3: operate it** 💡
+1. CI: check, test, lint, image build on amd64 and arm64.
+2. Owner-only archive files.
+3. Health endpoint and job queue status. Command to requeue failed jobs.
+4. Backup and restore instructions.
+
+**M4: access**
+1. Authentication layer.
+2. Media over MCP. 💡
+3. Full-text search. 💡
+
+**M5: more sources.** Not chosen yet.
+
+## 10. Acceptance for M1
+
+- A scan links the device, and history arrives in the database.
+- A new text, group message and image appear in MCP search within 10 seconds. 💡
+- A restart does not lose or duplicate a message.
+- A stop during a download resumes the download.
