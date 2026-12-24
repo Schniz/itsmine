@@ -1,0 +1,434 @@
+/// `MtprotoApi` and `run` against the fake MTProto server: what happens when the network or the
+/// server misbehaves.
+namespace telegram;
+
+@derive(Copy)
+priv enum Case {
+    Reconnect,
+    Timeout,
+    StalePing,
+    UnknownHomeKey,
+    UnknownMediaKey,
+    NotInited,
+    Salt,
+    Garbage,
+    Refused,
+    Cancel,
+    CancelRun,
+}
+
+priv fn link_to(port: u16, request_timeout_ms: i64) -> LinkConfig {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port)
+    LinkConfig { api_id: 7, test_mode: false, updates: true, address: .Some(address), request_timeout_ms: request_timeout_ms }
+}
+
+priv fn tune(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, change: |mut Mtp| -> ()) {
+    std.sync.Shared.with_mutex<Mtp, ()>(mtp, |mut m: Mtp| { change(mut m) })
+}
+
+priv fn accepts(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) -> u64 {
+    std.sync.Shared.with_mutex<Mtp, u64>(mtp, |mut m: Mtp| { m.accepts })
+}
+
+priv fn seen(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) -> Vec<Seen> {
+    std.sync.Shared.with_mutex<Mtp, Vec<Seen>>(mtp, |mut m: Mtp| {
+        let out: Vec<Seen> = []
+        for s in m.requests { out.push(Seen { dc: s.dc, ctor: s.ctor, msg_id: s.msg_id, salt: s.salt }) }
+        out
+    })
+}
+
+priv fn put_keys() needs { tg_store.Store } {
+    for dc in [2i32, 4i32] {
+        let saved: Result<(), tg_store.StoreError> = try tg_store.Store.save_dc_key(tg_store.DcKey { dc: dc, auth_key: test_key(dc), server_salt: FIRST_SALT, time_offset: 0 })
+        assert saved is .Ok(_)
+    }
+}
+
+priv fn has_key(dc: i32) -> bool needs { tg_store.Store } {
+    let got: Result<Option<tg_store.DcKey>, tg_store.StoreError> = try tg_store.Store.dc_key(dc)
+    match got {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// One request. "ok", or the failure.
+priv fn call_on(dc: i32) -> str needs { Api } {
+    let query: [u8; 4] = [0x78, 0x56, 0x34, 0x12]
+    let got: Result<Vec<u8>, ApiError> = try Api.call(dc, query)
+    match move got {
+        .Ok(body) => if body.len() == 8 && body[0] == ANSWER[0] && body[7] == ANSWER[7] { "ok" } else { "another answer" },
+        .Err(ApiError.Offline) => "offline",
+        .Err(ApiError.Rpc { code, message }) => "${code} ${message}",
+    }
+}
+
+/// The `Push.Missed` of the listens of `ms` in all.
+priv fn missed_in(ms: i64) -> u64 needs { Api, std.sys.Clock } {
+    let until = now_ms() + ms
+    let n: u64 = 0
+    while now_ms() < until {
+        for p in Api.listen(2, 100) {
+            if p is .Missed { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn check_reconnect(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api, std.sys.Clock } {
+    assert call_on(2) == "ok"
+    assert missed_in(200) == 0
+    // The connection breaks while a request waits for its answer.
+    tune(mtp, |mut m: Mtp| { m.hang_up = 1 })
+    assert call_on(2) == "ok"
+    assert accepts(mtp) == 2
+    let requests = seen(mtp)
+    assert requests.len() == 3
+    // The same message goes out again, so the server runs it once.
+    assert requests[1].msg_id == requests[2].msg_id
+    assert missed_in(500) == 1
+    // The connection breaks while nothing is asked.
+    tune(mtp, |mut m: Mtp| { m.drop_all = true })
+    assert missed_in(2500) == 1
+    assert accepts(mtp) == 3
+    assert call_on(2) == "ok"
+    // A server that forgot the session says so too. It is still one Missed.
+    tune(mtp, |mut m: Mtp| {
+        m.forgets = true
+        m.hang_up = 1
+    })
+    assert call_on(2) == "ok"
+    assert missed_in(500) == 1
+}
+
+priv fn check_timeout(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api, std.sys.Clock } {
+    tune(mtp, |mut m: Mtp| { m.mute = true })
+    let before = now_ms()
+    assert call_on(2) == "offline"
+    let took = now_ms() - before
+    assert took >= 1500 && took < 6000
+    tune(mtp, |mut m: Mtp| { m.mute = false })
+    assert call_on(2) == "ok"
+    assert accepts(mtp) == 2
+}
+
+priv fn check_stale(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api, std.sys.Clock } {
+    tune(mtp, |mut m: Mtp| { m.silent = true })
+    assert call_on(2) == "offline"
+    // Each unanswered ping ends its connection.
+    assert accepts(mtp) >= 2 && accepts(mtp) <= 5
+    tune(mtp, |mut m: Mtp| { m.silent = false })
+    assert call_on(2) == "ok"
+}
+
+priv fn check_unknown_home(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api, tg_store.Store, std.sys.Clock } {
+    assert call_on(2) == "ok"
+    tune(mtp, |mut m: Mtp| { m.unknown = [2] })
+    assert call_on(2) == "401 AUTH_KEY_UNREGISTERED"
+    assert !has_key(2) && has_key(4)
+    // The same while only listening: the reconnect's ping finds it out.
+    tune(mtp, |mut m: Mtp| { m.unknown = [] })
+    put_keys()
+    assert call_on(2) == "ok"
+    let _ = missed_in(300)
+    tune(mtp, |mut m: Mtp| {
+        m.unknown = [2]
+        m.drop_all = true
+    })
+    assert missed_in(2500) >= 1
+    assert !has_key(2) && has_key(4)
+}
+
+priv fn check_unknown_media(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api, tg_store.Store } {
+    assert call_on(2) == "ok"
+    assert call_on(4) == "ok"
+    tune(mtp, |mut m: Mtp| { m.unknown = [4] })
+    assert call_on(4) == "401 AUTH_KEY_UNREGISTERED"
+    assert has_key(2) && !has_key(4)
+    assert call_on(2) == "ok"
+}
+
+priv fn check_not_inited(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api } {
+    assert call_on(2) == "ok"
+    tune(mtp, |mut m: Mtp| { m.not_inited = 1 })
+    assert call_on(2) == "ok"
+    let requests = seen(mtp)
+    assert requests.len() == 3
+    assert requests[0].ctor == INVOKE_WITH_LAYER
+    assert requests[1].ctor != INVOKE_WITH_LAYER
+    assert requests[2].ctor == INVOKE_WITH_LAYER
+}
+
+priv fn check_salt(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api, tg_store.Store } {
+    tune(mtp, |mut m: Mtp| { m.new_salt = 2222 })
+    assert call_on(2) == "ok"
+    let requests = seen(mtp)
+    assert requests.len() == 2
+    assert requests[0].salt == FIRST_SALT && requests[1].salt == 2222
+    let got: Result<Option<tg_store.DcKey>, tg_store.StoreError> = try tg_store.Store.dc_key(2)
+    let salt: u64 = if got is .Ok(.Some(k)) { k.server_salt } else { 0 }
+    assert salt == 2222
+}
+
+priv fn check_garbage(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api } {
+    assert call_on(2) == "ok"
+    for how in 1u64..4 {
+        let before = accepts(mtp)
+        std.sync.Shared.with_mutex<Mtp, ()>(mtp, |mut m: Mtp| { m.garble = how })
+        assert call_on(2) == "ok"
+        assert accepts(mtp) == before + 1
+    }
+}
+
+priv fn check_refused(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>) needs { Api, std.sys.Clock } {
+    // A server that closes each connection at once.
+    tune(mtp, |mut m: Mtp| { m.slam = true })
+    let before = now_ms()
+    for _i in 0..3 {
+        assert Api.listen(2, 700).len() == 0
+    }
+    assert now_ms() - before >= 1500
+    assert accepts(mtp) <= 4
+    assert call_on(2) == "offline"
+    assert accepts(mtp) <= 12
+}
+
+priv fn run_case(which: Case, path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let mtp = std.sync.Shared.new_mutex<Mtp>(new_mtp())
+    defer std.sync.Shared.release_mutex(move mtp)
+    let skip = std.sync.Shared.new_mutex<i64>(0)
+    defer std.sync.Shared.release_mutex(move skip)
+    let server_mtp = std.sync.Shared.share(mtp)
+    defer std.sync.Shared.release_mutex(move server_mtp)
+    let server_skip = std.sync.Shared.share(skip)
+    defer std.sync.Shared.release_mutex(move server_skip)
+    let clock_skip = std.sync.Shared.share(skip)
+    defer std.sync.Shared.release_mutex(move clock_skip)
+    provide { SkipClock(clock_skip) } {
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let done: Result<(), std.sys.IoError> = try serve_mtproto(server_mtp, server_skip)
+                assert done is .Ok(_)
+            }
+            run_client(which, mtp, path)
+            tune(mtp, |mut m: Mtp| { m.stop = true })
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+/// Waits for the server, then runs the case with a seeded session file.
+priv fn run_client(which: Case, mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let port: u16 = 0
+    while port == 0 {
+        std.sys.Clock.sleep(std.time.millis(2))
+        port = std.sync.Shared.with_mutex<Mtp, u16>(mtp, |mut m: Mtp| { m.port })
+    }
+    let done: Result<(), tg_store.StoreError> = try {
+        provide { tg_store.Store.Sqlite(path) } {
+            put_keys()
+            drive_case(which, mtp, port, path)
+        }
+    }
+    assert done is .Ok(_)
+}
+
+priv fn drive_case(which: Case, mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, port: u16, path: str) needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if which is .CancelRun {
+        check_cancel_run(mtp, port, path)
+        return
+    }
+    let timeout: i64 = match which {
+        .Timeout => 1500,
+        .Refused => 2500,
+        _ => REQUEST_TIMEOUT_MS,
+    }
+    scope {
+        let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+        provide { MtprotoApi(link_to(port, timeout), cancel) } {
+            match which {
+                .Reconnect => check_reconnect(mtp),
+                .Timeout => check_timeout(mtp),
+                .StalePing => check_stale(mtp),
+                .UnknownHomeKey => check_unknown_home(mtp),
+                .UnknownMediaKey => check_unknown_media(mtp),
+                .NotInited => check_not_inited(mtp),
+                .Salt => check_salt(mtp),
+                .Garbage => check_garbage(mtp),
+                .Refused => check_refused(mtp),
+                .Cancel => check_cancel(mtp, cancel),
+                .CancelRun => {},
+            }
+        }
+    }
+}
+
+priv fn check_cancel(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, cancel: std.tasks.CancelToken) needs { Api, std.sys.Clock, std.tasks.Tasks } {
+    tune(mtp, |mut m: Mtp| { m.mute = true })
+    scope {
+        let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+            std.sys.Clock.sleep(std.time.millis(500))
+            std.tasks.CancelToken.cancel(cancel)
+        }
+        let before = now_ms()
+        let got = call_on(2)
+        let took = now_ms() - before
+        std.tasks.Task.join_ok(move timer)
+        assert got == "offline"
+        assert took < 3000
+    }
+}
+
+priv fn run_to_the_end(options: Options, link: LinkConfig) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let ended: Result<(), Error> = try run_with(options, link)
+    assert ended is .Ok(_)
+}
+
+/// The whole connector stops soon after its scope is cancelled, also in the middle of a request.
+priv fn check_cancel_run(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, port: u16, path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    tune(mtp, |mut m: Mtp| { m.mute = true })
+    let options = test_options(path.clone())
+    let link = link_to(port, REQUEST_TIMEOUT_MS)
+    provide { NullSink } {
+        let before = now_ms()
+        scope {
+            let outer: std.tasks.CancelToken = std.tasks.scope_token()
+            let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+                std.sys.Clock.sleep(std.time.millis(800))
+                std.tasks.CancelToken.cancel(outer)
+            }
+            run_to_the_end(options, link)
+            std.tasks.Task.join_ok(move timer)
+        }
+        assert now_ms() - before < 5000
+        assert seen(mtp).len() >= 1
+    }
+}
+
+priv fn a_file() -> tg_store.Media {
+    tg_store.Media {
+        chat_id: "2", message_id: "1", msg_id: 1, mime: "text/plain", file_name: "a.txt", size: 10, dc_id: 2,
+        file_id: 5, photo: false, access_hash: 6, file_reference: [1u8], thumb_size: "",
+    }
+}
+
+priv layer NullSink: connector.Sink {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        events.len
+    }
+}
+
+test "link: a broken connection is replaced, the request is answered, and one Missed is told each time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.Reconnect, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "link: a request with no answer times out, and the next one works" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.Timeout, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "link: a server that never answers a ping gets a new connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.StalePing, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "link: transport error 404 on the home data centre discards its key" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.UnknownHomeKey, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "link: transport error 404 on a media data centre discards only its key" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.UnknownMediaKey, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "link: CONNECTION_NOT_INITED sends the request again with initConnection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.NotInited, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "link: a new server salt is used and saved" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.Salt, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "link: garbage and truncated frames cost one connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.Garbage, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "link: a server that drops connections does not make a busy loop" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.Refused, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "link: a cancel ends a waiting request" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.Cancel, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "link: a cancel ends the whole run" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_case(Case.CancelRun, std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    }
+}
+
+test "run: a media worker that fails ends the run with its error" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-worker")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.path.join(std.r#test.TempDir.path(dir), "session.db")
+        provide { tg_store.Store.Sqlite(path) } {
+            let media = tg_store.MediaSpec {
+                media: a_file(),
+                lane: tg_store.LANE_LIVE,
+                sort_s: 1,
+                skip: "",
+            }
+            tg_store.Store.commit(tg_store.Commit { numbers: [("authorized", 1), ("home_dc", 2), ("self_id", 1)], media: [media] })?
+        }
+        // A value that no reader of the table accepts: the worker's claim fails.
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+            sql.exec_script("UPDATE media SET dc_id = 'broken'")?
+        }
+        provide { NullSink } {
+            // Nothing listens on port 1: the sync task stays offline.
+            let ended: Result<(), Error> = try run_with(test_options(path.clone()), link_to(1, 1000))
+            assert ended is .Err(.Store { .. })
+        }
+    }
+}

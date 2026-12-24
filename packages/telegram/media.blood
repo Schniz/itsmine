@@ -157,6 +157,9 @@ priv fn download(policy: Policy, home: i32, job: tg_store.MediaJob, cancel: std.
                     dc = new_dc
                     reference = new_reference.clone()
                     data = []
+                } else if is_setup_error(message) {
+                    // Not the file's fault: the job waits and keeps its attempts.
+                    return .Err(Stop.Settle(tg_store.Settle.Retry { next_ms: now_ms() + BACKOFF_MAX_MS, error: message.clone(), count: false }))
                 } else if is_revoked(code, message) || code >= 500 || code < 0 {
                     return .Err(Stop.Settle(retry(job, message.clone())))
                 } else {

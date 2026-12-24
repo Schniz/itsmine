@@ -221,3 +221,44 @@ test "a revoked session shows a new code and keeps the archive" {
         }
     }
 }
+
+test "a wrong api_id after the login is said once, and nothing is skipped" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    login(options, cancel)?
+                    let e = engine_start(options, number("self_id")?, number("home_dc")?.to_i32())?
+                    let _ = drive(mut e, 6)?
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        w.faults.push(Fault { method: tg_tl.method.MESSAGES_GET_HISTORY, code: 400, message: "CONNECTION_API_ID_INVALID" })
+                    })
+                    let _ = drive(mut e, 500)?
+                    let before = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { w.calls.len() })
+                    let _ = drive(mut e, 500)?
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { w.calls.len() }) == before
+                    let logged = std.sys.Stdio.Capture.stderr_text()?
+                    assert logged.split("api_id or api_hash is wrong").len() == 2
+                    // After a restart with the right value, the whole history is there.
+                    let again = engine_start(options, number("self_id")?, number("home_dc")?.to_i32())?
+                    let _ = drive(mut again, 500)?
+                }
+            }
+        }
+        let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { world_rows(w) })
+        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+        assert got == want
+    }
+}

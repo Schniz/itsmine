@@ -222,7 +222,7 @@ priv fn login(options: Options, cancel: std.tasks.CancelToken) needs { Api, Srp,
                     let removed: Result<(), tg_store.StoreError> = try tg_store.Store.remove_dc_key(dc)
                     if removed is .Err(e) { fail store_error(e) }
                     Api.reset()
-                } else if message == "API_ID_INVALID" || message == "CONNECTION_API_ID_INVALID" {
+                } else if is_setup_error(message) {
                     give_up(name, dc, "api_id or api_hash is wrong. Get them from https://my.telegram.org and restart", cancel)
                     return
                 } else {

@@ -141,6 +141,9 @@ priv fn back_off(mut e: Engine) needs { std.sys.Clock } {
     e.not_before_ms = now_ms() + e.backoff_ms
 }
 
+/// Later than any run lasts, in ms of the wall clock.
+priv const NEVER_MS: i64 = 9000000000000000
+
 priv fn moved_to(message: str) -> Option<i32> {
     for prefix in ["USER_MIGRATE_", "NETWORK_MIGRATE_", "PHONE_MIGRATE_"] {
         if suffix_number(message, prefix) is .Some(dc) { return .Some(dc.to_i32()) }
@@ -176,6 +179,11 @@ priv fn request(mut e: Engine, query: Vec<u8>) -> Reply needs { Api, tg_store.St
                 say(e.name, "the server asks to wait ${seconds} s")
                 e.not_before_ms = now_ms() + seconds * MS_PER_S
                 save_number("flood_sync", e.not_before_ms)?
+                Reply.Later
+            } else if is_setup_error(message) {
+                // No retry can change the answer, so the engine waits for a restart.
+                say(e.name, "api_id or api_hash is wrong. Get them from https://my.telegram.org and restart")
+                e.not_before_ms = NEVER_MS
                 Reply.Later
             } else if is_revoked(code, message) {
                 say(e.name, "the login was revoked: ${message}")

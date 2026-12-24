@@ -8,5 +8,8 @@ Package {
         Dep { name: "tg_crypto" }
         Dep { name: "tg_mtproto" }
         Dep { name: "tg_store", caps: [.Clock, .Fs, .Stdio] }
+        // For the tests, which damage a session file.
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

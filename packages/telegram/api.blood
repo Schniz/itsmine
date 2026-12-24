@@ -63,6 +63,11 @@ priv fn flood_seconds(message: str) -> Option<i64> {
     }
 }
 
+/// The server refuses the application itself: a wrong `api_id` or `api_hash`.
+priv fn is_setup_error(message: str) -> bool {
+    message == "API_ID_INVALID" || message == "CONNECTION_API_ID_INVALID"
+}
+
 /// The login is over: the key was revoked, or the account can no longer use it.
 priv fn is_revoked(code: i32, message: str) -> bool {
     if code == 406 { return message == "AUTH_KEY_DUPLICATED" }

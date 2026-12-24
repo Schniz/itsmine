@@ -2,7 +2,8 @@
 /// to. The keys are in the session file. Each task has its own layer, so it shares no connection.
 namespace telegram;
 
-priv const CONNECT_TIMEOUT_S: i64 = 10
+/// A blocking connect is the one thing a cancel cannot end, so it is short.
+priv const CONNECT_TIMEOUT_S: i64 = 5
 priv const HANDSHAKE_TIMEOUT_MS: i64 = 30000
 priv const REQUEST_TIMEOUT_MS: i64 = 60000
 /// The longest one read waits before the session's timers run again, in ms.
@@ -24,6 +25,10 @@ priv struct LinkConfig {
     test_mode: bool,
     /// Whether this task wants the server's updates.
     updates: bool,
+    /// Where every data centre is, instead of Telegram's addresses. Only tests set it.
+    address: Option<std.sys.SocketAddr>,
+    /// How long one request may take, in ms.
+    request_timeout_ms: i64,
 }
 
 /// The connection to one data centre.
@@ -69,6 +74,7 @@ priv fn link_say(line: str) needs { std.sys.Stdio } {
 }
 
 priv fn address_of(config: LinkConfig, dc: i32) -> Option<std.sys.SocketAddr> {
+    if config.address is .Some(a) { return .Some(a) }
     let bits: u32 = if config.test_mode {
         if dc < 1 || dc > 3 { return .None }
         TEST[(dc - 1).to_u64()]
@@ -168,13 +174,13 @@ priv fn read(mut s: Sock, ms: i64) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.
 }
 
 /// Creates the authorization key of a data centre over a new connection.
-priv fn handshake(config: LinkConfig, mut s: Sock) -> tg_mtproto.AuthState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkFault } {
+priv fn handshake(config: LinkConfig, cancel: std.tasks.CancelToken, mut s: Sock) -> tg_mtproto.AuthState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { LinkFault } {
     let options = tg_mtproto.HandshakeOptions { dc_id: s.dc.cast_unsigned(), test_mode: config.test_mode, media: false }
     let started = try { tg_mtproto.Handshake.start(options)? } catch { _ => fail LinkFault.Broken }
     let exchange = started.0
     write(mut s, started.1.view_of())?
     let until = now_ms() + HANDSHAKE_TIMEOUT_MS
-    while now_ms() < until {
+    while now_ms() < until && !cancel.is_cancelled() {
         for packet in read(mut s, READ_SLICE_MS)? {
             let next: tg_mtproto.HandshakeStep = try { exchange.receive(packet.view_of())? } catch { _ => fail LinkFault.Broken }
             match next {
@@ -198,7 +204,7 @@ priv fn save_key(config: LinkConfig, c: Center) needs { tg_store.Store, std.sys.
 
 /// Makes the session and the connection of `dc` ready. A connection that replaces one of this
 /// session adds `Push.Missed`.
-priv fn ensure(config: LinkConfig, mut l: Link, dc: i32) needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LinkFault } {
+priv fn ensure(config: LinkConfig, cancel: std.tasks.CancelToken, mut l: Link, dc: i32) needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { LinkFault } {
     let got: Result<Option<tg_store.DcKey>, tg_store.StoreError> = try tg_store.Store.dc_key(key_id(config, dc))
     let stored: Option<tg_store.DcKey> = match move got {
         .Ok(k) => k,
@@ -217,7 +223,7 @@ priv fn ensure(config: LinkConfig, mut l: Link, dc: i32) needs { tg_store.Store,
             tg_mtproto.AuthState { auth_key: k.auth_key.clone(), server_salt: k.server_salt, time_offset: k.time_offset }
         } else {
             let s = open_sock(config, dc)?
-            let made: Result<tg_mtproto.AuthState, LinkFault> = try handshake(config, mut s)
+            let made: Result<tg_mtproto.AuthState, LinkFault> = try handshake(config, cancel, mut s)
             match move made {
                 .Ok(state) => {
                     l.socks.push(move s)
@@ -239,7 +245,7 @@ priv fn ensure(config: LinkConfig, mut l: Link, dc: i32) needs { tg_store.Store,
         l.socks.push(move s)
         let .Some(i) = center_of(l, dc) else { fail LinkFault.Broken }
         l.centers[i].session.reconnected()
-        if l.centers[i].initialized && config.updates { l.pushes.push(Push.Missed) }
+        if l.centers[i].initialized && config.updates { note_missed(mut l) }
     }
 }
 
@@ -303,18 +309,29 @@ priv enum CallResult {
     Failed(ApiError)
 }
 
-/// Keeps what the server pushed.
-priv fn keep(mut l: Link, event: tg_mtproto.Event) {
+/// One `Push.Missed` until the next listen, however many reasons there are.
+priv fn note_missed(mut l: Link) {
+    for p in l.pushes {
+        if p is .Missed { return }
+    }
+    l.pushes.push(Push.Missed)
+}
+
+/// Keeps what the server pushed. A task that does not want updates never listens, so nothing is
+/// kept for it.
+priv fn keep(config: LinkConfig, mut l: Link, event: tg_mtproto.Event) {
+    if !config.updates { return }
     match event {
         tg_mtproto.Event.Update { body } => l.pushes.push(Push.Update(body.clone())),
-        tg_mtproto.Event.UpdatesLost => l.pushes.push(Push.Missed),
+        tg_mtproto.Event.UpdatesLost => note_missed(mut l),
         _ => {},
     }
 }
 
-priv fn link_call(config: LinkConfig, mut l: Link, dc: i32, query: [u8]) -> CallResult needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn link_call(config: LinkConfig, cancel: std.tasks.CancelToken, mut l: Link, dc: i32, query: [u8]) -> CallResult needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     for _attempt in 0..CALL_ATTEMPTS {
-        let ready: Result<(), LinkFault> = try ensure(config, mut l, dc)
+        if cancel.is_cancelled() { break }
+        let ready: Result<(), LinkFault> = try ensure(config, cancel, mut l, dc)
         if ready is .Err(_) {
             drop_sock(mut l, dc)
             return CallResult.Failed(ApiError.Offline)
@@ -328,11 +345,11 @@ priv fn link_call(config: LinkConfig, mut l: Link, dc: i32, query: [u8]) -> Call
             drop_center(mut l, dc)
             continue
         }
-        let until = now_ms() + REQUEST_TIMEOUT_MS
+        let until = now_ms() + config.request_timeout_ms
         let again = false
         while !again {
             let left = until - now_ms()
-            if left <= 0 {
+            if left <= 0 || cancel.is_cancelled() {
                 let .Some(at) = center_of(l, dc) else { break }
                 let _ = l.centers[at].session.cancel(token)
                 drop_sock(mut l, dc)
@@ -366,7 +383,7 @@ priv fn link_call(config: LinkConfig, mut l: Link, dc: i32, query: [u8]) -> Call
                                     return CallResult.Failed(ApiError.Rpc { code: code, message: message.clone() })
                                 }
                             },
-                            _ => keep(mut l, event),
+                            _ => keep(config, mut l, event),
                         }
                     }
                 },
@@ -378,7 +395,7 @@ priv fn link_call(config: LinkConfig, mut l: Link, dc: i32, query: [u8]) -> Call
                     drop_sock(mut l, dc)
                     // The session keeps the request, so a new connection sends it again.
                     let key: Vec<u8> = if center_of(l, dc) is .Some(at) { l.centers[at].key.clone() } else { [] }
-                    let reopened: Result<(), LinkFault> = try ensure(config, mut l, dc)
+                    let reopened: Result<(), LinkFault> = try ensure(config, cancel, mut l, dc)
                     if reopened is .Err(_) {
                         if center_of(l, dc) is .Some(at) { let _ = l.centers[at].session.cancel(token) }
                         drop_sock(mut l, dc)
@@ -394,11 +411,11 @@ priv fn link_call(config: LinkConfig, mut l: Link, dc: i32, query: [u8]) -> Call
     CallResult.Failed(ApiError.Offline)
 }
 
-priv fn link_listen(config: LinkConfig, mut l: Link, dc: i32, ms: i64) -> Vec<Push> needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn link_listen(config: LinkConfig, cancel: std.tasks.CancelToken, mut l: Link, dc: i32, ms: i64) -> Vec<Push> needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let until = now_ms() + ms
     loop {
         let left = until - now_ms()
-        let ready: Result<(), LinkFault> = try ensure(config, mut l, dc)
+        let ready: Result<(), LinkFault> = try ensure(config, cancel, mut l, dc)
         if ready is .Err(_) {
             drop_sock(mut l, dc)
             if left > 0 { std.sys.Clock.sleep(std.time.millis(left)) }
@@ -406,18 +423,18 @@ priv fn link_listen(config: LinkConfig, mut l: Link, dc: i32, ms: i64) -> Vec<Pu
         }
         let pumped: Result<Vec<tg_mtproto.Event>, LinkFault> = try pump(config, mut l, dc, if left > 0 { left } else { 0 })
         match move pumped {
-            .Ok(events) => { for event in events { keep(mut l, event) } },
+            .Ok(events) => { for event in events { keep(config, mut l, event) } },
             .Err(LinkFault.KeyUnknown) => {
                 forget_key(config, mut l, dc)
                 // The next request with a new key shows that the login is gone.
-                l.pushes.push(Push.Missed)
+                if config.updates { note_missed(mut l) }
             },
             .Err(LinkFault.Broken) => {
                 drop_sock(mut l, dc)
                 if left > 0 { std.sys.Clock.sleep(std.time.millis(if left > READ_SLICE_MS { READ_SLICE_MS } else { left })) }
             },
         }
-        if !l.pushes.is_empty() || now_ms() >= until { break }
+        if !l.pushes.is_empty() || now_ms() >= until || cancel.is_cancelled() { break }
     }
     std.mem.replace(mut l.pushes, [])
 }
@@ -429,13 +446,13 @@ priv fn close_link(move state: std.sync.Shared<std.sync.Mutex<Link>>) needs { st
     }
 }
 
-priv layer MtprotoApi(config: LinkConfig): Api needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv layer MtprotoApi(config: LinkConfig, cancel: std.tasks.CancelToken): Api needs { tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let state: std.sync.Shared<std.sync.Mutex<Link>> = std.sync.Shared.new_mutex<Link>(link_new())
     defer close_link(move state)
 
     fn call(dc: i32, query: [u8]) -> Vec<u8> fails { ApiError } {
         let got: CallResult = std.sync.Shared.with_mutex<Link, CallResult>(state, |mut l: Link| {
-            link_call(config, mut l, dc, query)
+            link_call(config, cancel, mut l, dc, query)
         })
         match move got {
             .Body(b) => b,
@@ -445,7 +462,7 @@ priv layer MtprotoApi(config: LinkConfig): Api needs { tg_store.Store, std.sys.N
 
     fn listen(dc: i32, timeout_ms: u64) -> Vec<Push> {
         std.sync.Shared.with_mutex<Link, Vec<Push>>(state, |mut l: Link| {
-            link_listen(config, mut l, dc, timeout_ms.to_i64())
+            link_listen(config, cancel, mut l, dc, timeout_ms.to_i64())
         })
     }
 

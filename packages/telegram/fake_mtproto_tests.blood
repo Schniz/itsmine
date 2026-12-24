@@ -1,0 +1,432 @@
+/// A small MTProto server on loopback TCP, for the tests of the link. It does no key exchange: the
+/// test puts a known key in the session file, and the server encrypts with it. Switches make it
+/// misbehave.
+namespace telegram;
+
+priv const PING_DELAY_DISCONNECT: u32 = 0xf3427b8c
+priv const PONG: u32 = 0x347773c5
+priv const MSG_CONTAINER: u32 = 0x73f1f8dc
+priv const MSGS_ACK: u32 = 0x62d6b459
+priv const MSG_RESEND_REQ: u32 = 0x7d861a08
+priv const GET_FUTURE_SALTS: u32 = 0xb921bd04
+priv const RPC_RESULT: u32 = 0xf35c6d01
+priv const RPC_ERROR: u32 = 0x2144ca19
+priv const BAD_SERVER_SALT: u32 = 0xedab447b
+priv const INVOKE_WITH_LAYER: u32 = 0xda9b0d0d
+priv const NEW_SESSION_CREATED: u32 = 0x9ec20908
+
+priv const FIRST_SALT: u64 = 1111
+/// The clock jumps this far at each ping of a silent server: past the pong timeout.
+priv const STALE_SKIP_MS: i64 = 25000
+/// What every request is answered with.
+priv const ANSWER: [u8; 8] = [0xfe, 0xca, 0x0d, 0x60, 1, 2, 3, 4]
+
+/// One API request that arrived.
+priv struct Seen {
+    dc: i32,
+    /// The outermost constructor.
+    ctor: u32,
+    msg_id: u64,
+    salt: u64,
+}
+
+priv struct Mtp {
+    port: u16,
+    stop: bool,
+    /// Close each connection as soon as it is accepted.
+    slam: bool,
+    /// Read and answer nothing. Each ping skips the clock past the pong timeout.
+    silent: bool,
+    /// Answer pings only.
+    mute: bool,
+    /// Close the connection on this many requests, without an answer.
+    hang_up: u64,
+    /// Close every open connection now.
+    drop_all: bool,
+    /// Answer this many requests with `CONNECTION_NOT_INITED`.
+    not_inited: u64,
+    /// Refuse the next request and ask for this salt. 0 for none.
+    new_salt: u64,
+    /// What goes out instead of the next answer: 1 an impossible frame length, 2 a packet that does
+    /// not open, 3 half a frame and then the end of the connection. 0 for none.
+    garble: u64,
+    /// Data centres whose key the server does not know.
+    unknown: Vec<i32>,
+    accepts: u64,
+    pings: u64,
+    requests: Vec<Seen>,
+    /// Server messages so far.
+    sent: u64,
+    /// Say `new_session_created` before each answer, as a server that forgot the session does.
+    forgets: bool,
+}
+
+priv fn new_mtp() -> Mtp {
+    Mtp {
+        port: 0, stop: false, slam: false, silent: false, mute: false, hang_up: 0, drop_all: false,
+        not_inited: 0, new_salt: 0, garble: 0, unknown: [], accepts: 0, pings: 0, requests: [], sent: 0, forgets: false,
+    }
+}
+
+priv fn test_key(dc: i32) -> Vec<u8> { std.rand.stream_bytes(dc.cast_unsigned().to_u64(), 256) }
+
+/// A clock that a test can move forward. Sleeps are real.
+priv layer SkipClock(skip_ms: std.sync.Shared<std.sync.Mutex<i64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        let skip: i64 = std.sync.Shared.with_mutex<i64, i64>(skip_ms, |mut s: i64| { s })
+        std.sys.Clock.now() + skip.cast_unsigned() * 1000000
+    }
+    fn wall() -> std.time.Timestamp {
+        let skip: i64 = std.sync.Shared.with_mutex<i64, i64>(skip_ms, |mut s: i64| { s })
+        std.time.Timestamp { ns: std.sys.Clock.wall().ns + skip * 1000000 }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        std.sys.Clock.zone_offset(t)?
+    }
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+    }
+}
+
+/// One accepted connection.
+priv linear struct Conn {
+    fd: std.os.Fd,
+    /// The 64 bytes that open a connection, while they arrive.
+    head: Vec<u8>,
+    ready: bool,
+    rx: tg_crypto.Ctr,
+    tx: tg_crypto.Ctr,
+    pending: Vec<u8>,
+    session_id: u64,
+}
+
+priv fn new_conn(move fd: std.os.Fd) -> Conn {
+    let key: [u8; 32] = [0u8; 32]
+    let iv: [u8; 16] = [0u8; 16]
+    Conn { fd: fd, head: [], ready: false, rx: tg_crypto.Ctr.new(key, iv), tx: tg_crypto.Ctr.new(key, iv), pending: [], session_id: 0 }
+}
+
+priv fn close_conn(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, head: _, ready: _, rx: _, tx: _, pending: _, session_id: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn fd_readable(fd: std.os.BorrowedFd, ms: u64) -> bool needs { std.sys.Poll } {
+    let ready: Result<bool, std.sys.IoError> = try poll_once(fd, ms)
+    match ready {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+priv fn poll_once(fd: std.os.BorrowedFd, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer close_poller(mut p)
+    std.sys.Poll.register_fd(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut p, mut events, .Some(ms * 1000000))? > 0
+}
+
+/// Writes one frame.
+priv fn put_frame(mut c: Conn, body: [u8]) needs { std.sys.Net } {
+    let plain = std.bytes.Bytes.new()
+    plain.push_u32_le(body.len.to_u32())
+    plain.push_bytes(body)
+    let wire = c.tx.apply(plain.view_of())
+    let done: Result<(), std.sys.IoError> = try std.sys.Net.send(c.fd, wire.view_of())
+    // The client may have gone already.
+    if done is .Err(_) { c.pending = [] }
+}
+
+/// `body` as an encrypted message of the server.
+priv fn server_packet(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, c: Conn, dc: i32, content: bool, body: [u8]) -> Vec<u8> needs { std.sys.Clock } {
+    let n: u64 = std.sync.Shared.with_mutex<Mtp, u64>(mtp, |mut m: Mtp| {
+        m.sent += 1
+        m.sent
+    })
+    let key = test_key(dc)
+    let at: u64 = (std.sys.Clock.wall().ns / 1000000000).cast_unsigned()
+    let plain = std.bytes.Bytes.new()
+    plain.push_u64_le(FIRST_SALT)
+    plain.push_u64_le(c.session_id)
+    plain.push_u64_le((at << 32) | (n * 4 + 1))
+    plain.push_u32_le((n * 2).to_u32() + if content { 1u32 } else { 0u32 })
+    plain.push_u32_le(body.len.to_u32())
+    plain.push_bytes(body)
+    let padding = 12 + (16 - (plain.len() + 12) % 16) % 16
+    for _i in 0..padding { plain.push_byte(0) }
+    let mk = tg_crypto.msg_key(key.view_of(), plain.view_of(), tg_crypto.Side.Server)
+    let kv = tg_crypto.message_key_iv(key.view_of(), mk, tg_crypto.Side.Server)
+    let data: Vec<u8> = (try tg_crypto.ige_encrypt(kv.key, kv.iv, plain.view_of())).ok() ?? []
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(tg_crypto.auth_key_id(key.view_of()))
+    out.push_bytes(mk)
+    out.push_bytes(data.view_of())
+    out.into_vec()
+}
+
+priv fn reply(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, mut c: Conn, dc: i32, content: bool, body: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    let packet = server_packet(mtp, c, dc, content, body)
+    put_frame(mut c, packet.view_of())
+}
+
+/// What the server does with one request.
+priv enum Act {
+    Ignore
+    HangUp
+    Salt(u64)
+    NotInited
+    Garble(u64)
+    Answer
+}
+
+/// One message of the client. False ends the connection.
+priv fn take_one(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, skip: std.sync.Shared<std.sync.Mutex<i64>>, mut c: Conn, dc: i32, salt: u64, msg_id: u64, seq_no: u32, body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let ctor = std.bytes.load_u32_le(body, 0)
+    if ctor == MSGS_ACK || ctor == MSG_RESEND_REQ || ctor == GET_FUTURE_SALTS { return true }
+    if ctor == PING_DELAY_DISCONNECT {
+        let silent: bool = std.sync.Shared.with_mutex<Mtp, bool>(mtp, |mut m: Mtp| {
+            m.pings += 1
+            m.silent
+        })
+        if silent {
+            std.sync.Shared.with_mutex<i64, ()>(skip, |mut s: i64| { s += STALE_SKIP_MS })
+            return true
+        }
+        let pong = std.bytes.Bytes.new()
+        pong.push_u32_le(PONG)
+        pong.push_u64_le(msg_id)
+        pong.push_u64_le(std.bytes.load_u64_le(body, 4))
+        reply(mtp, mut c, dc, false, pong.view_of())
+        return true
+    }
+    let act: Act = std.sync.Shared.with_mutex<Mtp, Act>(mtp, |mut m: Mtp| {
+        m.requests.push(Seen { dc: dc, ctor: ctor, msg_id: msg_id, salt: salt })
+        if m.silent || m.mute { return Act.Ignore }
+        if m.hang_up > 0 {
+            m.hang_up -= 1
+            return Act.HangUp
+        }
+        if m.new_salt != 0 {
+            let next = m.new_salt
+            m.new_salt = 0
+            return Act.Salt(next)
+        }
+        if m.not_inited > 0 {
+            m.not_inited -= 1
+            return Act.NotInited
+        }
+        if m.garble != 0 {
+            let how = m.garble
+            m.garble = 0
+            return Act.Garble(how)
+        }
+        Act.Answer
+    })
+    let result = std.bytes.Bytes.new()
+    result.push_u32_le(RPC_RESULT)
+    result.push_u64_le(msg_id)
+    result.push_bytes(ANSWER)
+    match act {
+        .Ignore => {},
+        .HangUp => return false,
+        .Salt(next) => {
+            let out = std.bytes.Bytes.new()
+            out.push_u32_le(BAD_SERVER_SALT)
+            out.push_u64_le(msg_id)
+            out.push_u32_le(seq_no)
+            out.push_u32_le(48)
+            out.push_u64_le(next)
+            reply(mtp, mut c, dc, false, out.view_of())
+        },
+        .NotInited => {
+            let out = std.bytes.Bytes.new()
+            out.push_u32_le(RPC_RESULT)
+            out.push_u64_le(msg_id)
+            out.push_u32_le(RPC_ERROR)
+            out.push_u32_le(400)
+            let name: str = "CONNECTION_NOT_INITED"
+            out.push_byte(name.len().to_u8())
+            let letters: Vec<u8> = std.bytes.of_str(name)
+            out.push_bytes(letters.view_of())
+            while out.len() % 4 != 0 { out.push_byte(0) }
+            reply(mtp, mut c, dc, true, out.view_of())
+        },
+        .Garble(how) => {
+            if how == 1 {
+                // A length of 4 GB.
+                let huge: [u8; 4] = [0xff, 0xff, 0xff, 0xff]
+                let wire = c.tx.apply(huge)
+                let _sent: Result<(), std.sys.IoError> = try std.sys.Net.send(c.fd, wire.view_of())
+            } else if how == 2 {
+                let junk = std.rand.stream_bytes(msg_id, 88)
+                put_frame(mut c, junk.view_of())
+            } else {
+                let packet = server_packet(mtp, c, dc, true, result.view_of())
+                let plain = std.bytes.Bytes.new()
+                plain.push_u32_le(packet.len().to_u32())
+                plain.push_bytes(packet.view_of())
+                let wire = c.tx.apply(plain.view_of())
+                let _sent: Result<(), std.sys.IoError> = try std.sys.Net.send(c.fd, wire[0..20])
+                return false
+            }
+        },
+        .Answer => {
+            let (forgets, unique) = std.sync.Shared.with_mutex<Mtp, (bool, u64)>(mtp, |mut m: Mtp| { (m.forgets, m.sent + 1) })
+            if forgets {
+                let notice = std.bytes.Bytes.new()
+                notice.push_u32_le(NEW_SESSION_CREATED)
+                notice.push_u64_le(0)
+                notice.push_u64_le(unique)
+                notice.push_u64_le(FIRST_SALT)
+                reply(mtp, mut c, dc, true, notice.view_of())
+            }
+            reply(mtp, mut c, dc, true, result.view_of())
+        },
+    }
+    true
+}
+
+/// Opens one packet of the client and takes its messages. False ends the connection.
+priv fn take_packet(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, skip: std.sync.Shared<std.sync.Mutex<i64>>, mut c: Conn, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if packet.len < 24 { return false }
+    let key_id = std.bytes.load_u64_le(packet, 0)
+    let dc: i32 = 0
+    for candidate in [2i32, 4i32] {
+        let key = test_key(candidate)
+        if tg_crypto.auth_key_id(key.view_of()) == key_id { dc = candidate }
+    }
+    // A key exchange, which this server cannot do.
+    if dc == 0 { return false }
+    let known: bool = std.sync.Shared.with_mutex<Mtp, bool>(mtp, |mut m: Mtp| { !m.unknown.contains(dc) })
+    if !known {
+        let code: [u8; 4] = [0x6c, 0xfe, 0xff, 0xff]
+        put_frame(mut c, code)
+        return false
+    }
+    let key = test_key(dc)
+    let kv = tg_crypto.message_key_iv(key.view_of(), packet[8..24], tg_crypto.Side.Client)
+    let plain: Vec<u8> = (try tg_crypto.ige_decrypt(kv.key, kv.iv, packet[24..packet.len])).ok() ?? []
+    if plain.len() < 32 { return false }
+    let salt = std.bytes.load_u64_le(plain.view_of(), 0)
+    c.session_id = std.bytes.load_u64_le(plain.view_of(), 8)
+    let msg_id = std.bytes.load_u64_le(plain.view_of(), 16)
+    let seq_no = std.bytes.load_u32_le(plain.view_of(), 24)
+    let len = std.bytes.load_u32_le(plain.view_of(), 28).to_u64()
+    let body: Vec<u8> = []
+    for i in 32..(32 + len) { body.push(plain[i]) }
+    if std.bytes.load_u32_le(body.view_of(), 0) != MSG_CONTAINER {
+        return take_one(mtp, skip, mut c, dc, salt, msg_id, seq_no, body.view_of())
+    }
+    let n = std.bytes.load_u32_le(body.view_of(), 4).to_u64()
+    let at: u64 = 8
+    for _i in 0..n {
+        let inner_id = std.bytes.load_u64_le(body.view_of(), at)
+        let inner_seq = std.bytes.load_u32_le(body.view_of(), at + 8)
+        let inner_len = std.bytes.load_u32_le(body.view_of(), at + 12).to_u64()
+        if !take_one(mtp, skip, mut c, dc, salt, inner_id, inner_seq, body[(at + 16)..(at + 16 + inner_len)]) { return false }
+        at += 16 + inner_len
+    }
+    true
+}
+
+/// Takes what arrived on `c`. False ends the connection.
+priv fn serve_conn(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, skip: std.sync.Shared<std.sync.Mutex<i64>>, mut c: Conn) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.new()
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut chunk, 65536)
+    let arrived: u64 = match got {
+        .Ok(n) => n,
+        .Err(_) => 0,
+    }
+    if arrived == 0 { return false }
+    if c.ready {
+        let plain = c.rx.apply(chunk.view_of())
+        for i in 0..plain.len() { c.pending.push(plain[i]) }
+    } else {
+        for i in 0..chunk.len() { c.head.push(chunk.view_of()[i]) }
+        if c.head.len() < 64 { return true }
+        let reversed: Vec<u8> = []
+        for i in 0u64..48 { reversed.push(c.head[55 - i]) }
+        c.rx = tg_crypto.Ctr.new(c.head[8..40], c.head[40..56])
+        c.tx = tg_crypto.Ctr.new(reversed[0..32], reversed[32..48])
+        // The header passes through the cipher too.
+        let _ = c.rx.apply(c.head[0..64])
+        let rest = c.rx.apply(c.head[64..c.head.len()])
+        for i in 0..rest.len() { c.pending.push(rest[i]) }
+        c.ready = true
+    }
+    while c.pending.len() >= 4 {
+        let len = std.bytes.load_u32_le(c.pending.view_of(), 0).to_u64()
+        if c.pending.len() - 4 < len { break }
+        let packet: Vec<u8> = []
+        for i in 4..(4 + len) { packet.push(c.pending[i]) }
+        let rest: Vec<u8> = []
+        for i in (4 + len)..c.pending.len() { rest.push(c.pending[i]) }
+        c.pending = rest
+        if !take_packet(mtp, skip, mut c, packet.view_of()) { return false }
+    }
+    true
+}
+
+/// A listener on some free loopback port, and the port.
+priv fn listen_somewhere() -> (std.os.Fd, u16) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    let at = std.sys.Ipv4Addr.from_bits(0x7f000001)
+    for _i in 0..50 {
+        let raw: Vec<u8> = (try std.sys.Random.bytes(2)).ok() ?? [0u8, 0u8]
+        let port: u16 = (20000 + (raw[0].to_u64() * 256 + raw[1].to_u64()) % 20000).to_u16()
+        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(std.sys.SocketAddr.v4(at, port), std.sys.ListenOptions {})
+        match move got {
+            .Ok(fd) => return (fd, port),
+            .Err(_) => {},
+        }
+    }
+    (std.sys.Net.listen(std.sys.SocketAddr.v4(at, 19999), std.sys.ListenOptions {})?, 19999)
+}
+
+priv fn close_conns(move conns: Vec<Conn>) needs { std.sys.Net } {
+    for c in move conns { close_conn(move c) }
+}
+
+priv fn accept_one(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, listener: std.os.Fd, mut conns: Vec<Conn>) needs { std.sys.Net } {
+    let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+    match move got {
+        .Ok(fd) => {
+            let slam: bool = std.sync.Shared.with_mutex<Mtp, bool>(mtp, |mut m: Mtp| {
+                m.accepts += 1
+                m.slam
+            })
+            if slam { std.sys.Net.close_quiet(move fd) } else { conns.push(new_conn(move fd)) }
+        },
+        .Err(_) => {},
+    }
+}
+
+/// Serves until `stop`. The port goes to `mtp` once the server listens.
+priv fn serve_mtproto(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, skip: std.sync.Shared<std.sync.Mutex<i64>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let (listener, port) = listen_somewhere()?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.with_mutex<Mtp, ()>(mtp, |mut m: Mtp| { m.port = port })
+    let conns: Vec<Conn> = []
+    loop {
+        let (stop, drop_all) = std.sync.Shared.with_mutex<Mtp, (bool, bool)>(mtp, |mut m: Mtp| {
+            let drop_all = m.drop_all
+            m.drop_all = false
+            (m.stop, drop_all)
+        })
+        if stop { break }
+        if drop_all {
+            while (try conns.pop()) is .Ok(c) { close_conn(move c) }
+        }
+        if fd_readable(listener.borrow(), 5) { accept_one(mtp, listener, mut conns) }
+        let i: u64 = 0
+        while i < conns.len() {
+            if fd_readable(conns[i].fd.borrow(), 1) && !serve_conn(mtp, skip, mut conns[i]) {
+                let .Ok(c) = try conns.remove(i) else { break }
+                close_conn(move c)
+            } else {
+                i += 1
+            }
+        }
+    }
+    close_conns(move conns)
+}
