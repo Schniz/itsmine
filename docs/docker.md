@@ -1,6 +1,6 @@
 # Docker
 
-A Debian slim image, configured like the linuxserver.io images: `PUID`, `PGID`, `UMASK` and `TZ` are environment variables, and the state lives in three volumes.
+An Ubuntu image, configured like the linuxserver.io images: `PUID`, `PGID`, `UMASK` and `TZ` are environment variables, and the state lives in three volumes.
 
 ## Published image
 
@@ -120,7 +120,9 @@ docker run -d --name=itsmine \
 
 ### Build
 
-**Stages.** `toolchain` (Debian trixie, Clang, lld, Blood `0.0.20`, installed by `tools/install/install.sh` after a SHA-256 check), `deps` (`blood pkg fetch` on the manifests and `package.lock` only) and `rootfs` change rarely. They run on the build host (`$BUILDPLATFORM`). Source edits rebuild from `build` onward. `build` cross-compiles the binary for `$TARGETARCH` on the build host. `runtime` is Debian slim with the binary, the entrypoint and the files `rootfs` copies in (`tzdata`, the CA bundle and the service names). Only `COPY` runs for the target platform, so an image for the other architecture needs no emulator to build. Base images and the installer checksum are pinned in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together.
+**Base.** `ubuntu:26.04`, pinned by the digest of its multi-arch index. The build and the runtime use this same image, so the glibc the binary links against is the glibc it runs on.
+
+**Stages.** `toolchain` (Ubuntu 26.04, Clang, lld, Blood `0.0.20`, installed by `tools/install/install.sh` after a SHA-256 check), `deps` (`blood pkg fetch` on the manifests and `package.lock` only) and `rootfs` change rarely. They run on the build host (`$BUILDPLATFORM`). Source edits rebuild from `build` onward. `build` cross-compiles the binary for `$TARGETARCH` on the build host, against the cross glibc of the same Ubuntu release. `runtime` is Ubuntu with the binary, the entrypoint and the files `rootfs` copies in (`tzdata`, the CA bundle and the service names). Only `COPY` runs for the target platform, so an image for the other architecture needs no emulator to build. `binary` is an export helper: `docker buildx build --target binary -o type=local,dest=out .` writes the bare binary to `out/`. CI does not use it. Pins are in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together, and the Ubuntu digest when you move to a new release.
 
 **Platforms.** `linux/amd64` and `linux/arm64`, selected with `docker build --platform ...`. A multi-platform build with `docker buildx build --platform linux/amd64,linux/arm64 .` needs `--push` or an output such as `--output type=oci,dest=image.tar`.
 
@@ -128,6 +130,6 @@ The committed `itsmine.schema.json` is checked against `itsmine schema` by `dock
 
 **CPU target.** The build sets `BLOOD_CPU=generic`. Blood's default is `x86-64-v3` (AVX2) on amd64 and `armv8.2-a` with dot product on arm64. Those fail on older CPUs and under emulators without AVX, such as Rosetta. `generic` gives SSE2 on amd64. Checked on the amd64 binary with `objdump`: no AVX, VEX or ymm/zmm instruction.
 
-**Verified.** On an arm64 Mac (OrbStack), `docker buildx build --platform linux/amd64 --target binary` and `--platform linux/arm64` both complete. `file` reports `x86-64` and `ARM aarch64` ELF binaries. Each image passes `docker/smoke.sh`: the arm64 image natively, the amd64 image under OrbStack's x86 emulation.
+**Verified.** On an arm64 Mac (OrbStack), both platforms build on Ubuntu 26.04. `file` reports `x86-64` and `ARM aarch64` ELF binaries. The highest glibc symbol either binary uses is `GLIBC_2.38`, and the runtime's glibc is 2.43. Each image passes `docker/smoke.sh`: the arm64 image natively, the amd64 image under OrbStack's x86 emulation. The compressed images are about 45 MiB, of which the Ubuntu base is about 40 MiB.
 
 **Not verified.** The arm64 binary contains 15 LSE atomic instructions (`casa`, `casal`, `ldadd`), which need ARMv8.1. So `BLOOD_CPU=generic` does not give an image that runs on every arm64 CPU. The doc used to say it did. The source of those instructions is not known yet.
