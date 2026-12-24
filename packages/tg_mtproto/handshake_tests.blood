@@ -397,3 +397,66 @@ priv fn retry_for(key: [u8]) -> Vec<u8> {
     for i in 0u64..16 { message[56 + i] = digest[4 + i] }
     message
 }
+
+/// `server_DH_params_ok` for the example's nonces, with these Diffie-Hellman values. The hash and
+/// the encryption are right, so only the checks on the values can refuse it.
+priv fn dh_params_with(h: Handshake, g: u32, prime: [u8], g_a: [u8]) -> Vec<u8> fails { tg_crypto.CryptoError } {
+    let inner = std.bytes.Bytes.new()
+    inner.push_u32_le(ID_SERVER_DH_INNER_DATA)
+    inner.push_bytes(h.nonce.view_of())
+    inner.push_bytes(h.server_nonce.view_of())
+    inner.push_u32_le(g)
+    write_bytes(mut inner, prime)
+    write_bytes(mut inner, g_a)
+    inner.push_u32_le(1783001185)
+
+    let digest: [u8; 20] = std.crypto.sha1(inner.view_of())
+    let answer = std.bytes.Bytes.new()
+    answer.push_bytes(digest)
+    answer.push_bytes(inner.view_of())
+    while answer.len() % 16 != 0 { answer.push_byte(0) }
+    let kv = tg_crypto.nonce_key_iv(h.server_nonce.view_of(), h.new_nonce.view_of())
+    let encrypted: Vec<u8> = tg_crypto.ige_encrypt(kv.key, kv.iv, answer.view_of())?
+
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(ID_SERVER_DH_PARAMS_OK)
+    body.push_bytes(h.nonce.view_of())
+    body.push_bytes(h.server_nonce.view_of())
+    write_bytes(mut body, encrypted.view_of())
+
+    let message = std.bytes.Bytes.new()
+    message.push_u64_le(0)
+    message.push_u64_le(1)
+    message.push_u32_le(body.len().to_u32())
+    message.push_bytes(body.view_of())
+    message.into_vec()
+}
+
+priv fn dh_params_are_refused(g: u32, prime: [u8], g_a: [u8]) -> bool needs { std.sys.Clock, std.sys.Random } fails { MtError, tg_crypto.CryptoError } {
+    let started = Handshake.start(PRODUCTION_DC2)?
+    let h = started.0
+    advance_to(mut h, 1)?
+    let message = dh_params_with(h, g, prime, g_a)?
+    refuses(mut h, message.view_of())
+}
+
+test "handshake: a weak g_a or prime from the server is refused" {
+    let prime: Vec<u8> = tg_crypto.known_dh_prime()
+    let good: Vec<u8> = []
+    let composite: Vec<u8> = []
+    for _i in 0..256 {
+        good.push(0x11)
+        composite.push(0xff)
+    }
+    let one: Vec<u8> = [1]
+    // The control: the same message with a value in range passes.
+    provide { std.sys.Clock.Test, Script(sample_script()) } {
+        assert !dh_params_are_refused(3, prime.view_of(), good.view_of())?
+    }
+    provide { std.sys.Clock.Test, Script(sample_script()) } {
+        assert dh_params_are_refused(3, prime.view_of(), one.view_of())?
+    }
+    provide { std.sys.Clock.Test, Script(sample_script()) } {
+        assert dh_params_are_refused(4, composite.view_of(), good.view_of())?
+    }
+}
