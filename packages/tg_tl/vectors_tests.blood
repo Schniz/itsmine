@@ -1,0 +1,129 @@
+/// Values that mtcute serialized (gen/vectors.mjs): every constructor of the schema, with all and
+/// with none of its optional fields, and one call of every encoded method.
+namespace tg_tl;
+
+test "every constructor decodes to the value that mtcute serialized" {
+    provide { std.sys.Host } {
+        let failures: Vec<str> = []
+        let count: u64 = 0
+        for line in fixture_lines("constructors.tsv")? {
+            let parts = line.split("\t")
+            let decoded = try decode(unhex(parts[1])?)
+            match decoded {
+                .Ok(d) => {
+                    let text = dump(d)
+                    let b: [u8] = text
+                    let sum = std.bytes.Bytes.new()
+                    sum.push_hex(std.hash.fnv1a(b), 16, std.enc.Case.Lower)
+                    if sum.into_str_lossy() != parts[2] {
+                        failures.push("${parts[0]}: ${text}")
+                    }
+                },
+                .Err(e) => failures.push("${parts[0]}: ${e}"),
+            }
+            count += 1
+        }
+        assert failures == []
+        assert count == 2334
+    }
+}
+
+test "every truncation of every value fails without a trap" {
+    provide { std.sys.Host } {
+        for line in fixture_lines("constructors.tsv")? {
+            let parts = line.split("\t")
+            let data = unhex(parts[1])?
+            let step: u64 = if data.len() > 200 { 17 } else { 1 }
+            let n: u64 = 0
+            while n < data.len() {
+                let short: Vec<u8> = []
+                for i in 0..n { short.push(data[i]) }
+                assert (try decode(move short)).is_err()
+                n += step
+            }
+        }
+    }
+}
+
+priv fn channel() -> InputChannel {
+    InputChannel { channel_id: 1234567890123, access_hash: -9000000000000000001 }
+}
+
+priv fn peer_channel() -> InputPeer {
+    .Channel { channel_id: 1234567890123, access_hash: -9000000000000000001 }
+}
+
+priv fn peer_user() -> InputPeer {
+    .User { user_id: 5000000001, access_hash: 77 }
+}
+
+priv fn history(move peer: InputPeer, offset_id: i32, offset_date: i32, add_offset: i32, limit: i32, max_id: i32, min_id: i32, hash: i64) -> Vec<u8> {
+    messages_get_history(HistoryQuery { peer: peer, offset_id: offset_id, offset_date: offset_date, add_offset: add_offset, limit: limit, max_id: max_id, min_id: min_id, hash: hash })
+}
+
+priv fn small() -> Vec<u8> {
+    b"\x01\x02\x03\x04\x05".to_vec()
+}
+
+/// The bytes that a fixture line carries after the last occurrence of a marker: random content
+/// that the generator chose.
+priv fn slice_of(data: Vec<u8>, from: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in from..from + n { out.push(data[i]) }
+    out
+}
+
+priv fn built(name: str, want: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    let query = help_get_config()
+    match name {
+        "invoke_with_layer" => invoke_with_layer(query.view_of()),
+        "init_connection" => init_connection(
+            ClientInfo { api_id: 12345, device_model: "itsmine", system_version: "Linux", app_version: "0.1.0", system_lang_code: "en", lang_pack: "", lang_code: "en" },
+            query.view_of(),
+        ),
+        "help_get_config" => help_get_config(),
+        "auth_export_login_token" => auth_export_login_token(12345, "0123456789abcdef0123456789abcdef", [1, 5000000001]),
+        "auth_import_login_token" => auth_import_login_token(small().view_of()),
+        "account_get_password" => account_get_password(),
+        // id(4) input(4) srp_id(8) A(4 + 256) M1(1 + 32 + 3)
+        "auth_check_password" => auth_check_password(-5, slice_of(want.clone(), 20, 256).view_of(), slice_of(want, 277, 32).view_of()),
+        "auth_export_authorization" => auth_export_authorization(4),
+        // id(4) id(8) bytes(4 + 300)
+        "auth_import_authorization" => auth_import_authorization(99, slice_of(want, 16, 300).view_of()),
+        "users_get_users" => users_get_users([InputUser.Myself, InputUser.User { user_id: 5000000001, access_hash: 77 }]),
+        "dialogs_first" => messages_get_dialogs(DialogsQuery { exclude_pinned: false, folder_id: .None, offset_date: 0, offset_id: 0, offset_peer: .Empty, limit: 100, hash: 0 }),
+        "dialogs_next" => messages_get_dialogs(DialogsQuery { exclude_pinned: true, folder_id: .Some(1), offset_date: 1700000000, offset_id: 42, offset_peer: peer_channel(), limit: 20, hash: 0 }),
+        "history_user" => history(peer_user(), 100, 0, 0, 100, 0, 0, 0),
+        "history_chat" => history(.Chat { chat_id: 4242 }, 0, 1700000000, -1, 50, 9, 3, 123),
+        "history_self" => history(.Myself, 0, 0, 0, 1, 0, 0, 0),
+        "channels_get_messages" => channels_get_messages(channel(), [1, 2147483647]),
+        "messages_get_messages" => messages_get_messages([1, 2147483647]),
+        "contacts_get_contacts" => contacts_get_contacts(0),
+        "updates_get_state" => updates_get_state(),
+        "difference" => updates_get_difference(DifferenceQuery { pts: 10, pts_total_limit: .None, date: 1700000000, qts: 0 }),
+        "difference_limit" => updates_get_difference(DifferenceQuery { pts: 10, pts_total_limit: .Some(5000), date: 1700000000, qts: 2 }),
+        "channel_difference" => updates_get_channel_difference(channel(), 7, 100, false),
+        "channel_difference_force" => updates_get_channel_difference(channel(), 7, 100, true),
+        "file_photo" => upload_get_file(.Photo { id: 11, access_hash: -12, file_reference: small(), thumb_size: "y" }, 0, 524288, false),
+        // id(4) flags(4) input(4) id(8) hash(8) reference(4 + 260)
+        "file_document" => upload_get_file(.Document { id: 13, access_hash: 14, file_reference: slice_of(want, 32, 260), thumb_size: "" }, 1048576, 1048576, true),
+        "file_peer_photo" => upload_get_file(.PeerPhoto { peer: peer_user(), photo_id: 15, big: true }, 0, 4096, false),
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+test "every request is the bytes that mtcute writes" {
+    provide { std.sys.Host } {
+        let failures: Vec<str> = []
+        let count: u64 = 0
+        for line in fixture_lines("requests.tsv")? {
+            let parts = line.split("\t")
+            let want = unhex(parts[1])?
+            let got = built(parts[0], want.clone())?
+            if got != want { failures.push("${parts[0]}: ${std.enc.hex_str(got.view_of())}") }
+            count += 1
+        }
+        assert failures == []
+        assert count == 26
+    }
+}
