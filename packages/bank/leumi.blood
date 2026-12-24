@@ -7,20 +7,33 @@
 /// Upstream reads the savings list once for each current account, but the request names no account.
 /// Call `leumi_savings` once, with the first account.
 ///
-/// Loans, mortgages and investments are not read.
+/// Loans, mortgages and investments are not read. Upstream has no logout, so closing the page
+/// context ends the session.
 ///
-/// For the browser step. The numbers are open upstream pull requests that describe the faults.
-/// - Open the logon page itself, not the marketing site (1205). `login_form` does.
-/// - The transactions page is a hash route. Wait for `button[title="חיפוש מתקדם"]`. If it does not
-///   appear, navigate again and reload, three times at most, without a second login (1275).
-/// - Wait for the account list before reading it (1205).
-/// - An account label comes from the page. Quote it before it goes into a selector (1257).
-/// - The foreign currency page shows `אין ללקוח מוצרי` when there is no such account (1198).
-/// - One account that fails goes into `Scraped.failures`, and the others are still read (1291).
+/// The browser steps avoid faults that open upstream pull requests describe: they open the logon
+/// page itself (1205), open the transactions page again when it does not show (1275), wait for the
+/// account list (1205), quote an account label before it goes into a selector (1257), do not wait
+/// for foreign currency accounts that do not exist (1198), and read the other accounts when one
+/// fails (1291).
 namespace bank;
 
 /// The answer to watch for after the search button: a POST to this URL.
 pub const LEUMI_SEARCH_URL: str = "https://hb2.bankleumi.co.il/ChannelWCF/Broker.svc/ProcessRequest?moduleName=UC_SO_27_GetBusinessAccountTrx"
+
+priv const LEUMI_URL: str = "https://hb2.bankleumi.co.il"
+priv const LEUMI_TRANSACTIONS_URL: str = "https://hb2.bankleumi.co.il/eBanking/SO/SPA.aspx#/ts/BusinessAccountTrx?WidgetPar=1"
+priv const LEUMI_FOREX_URL: str = "https://hb2.bankleumi.co.il/eBanking/ForeignCurrency/DisplayForeignAccountsActivity.aspx"
+
+priv const LEUMI_SEARCH_PANEL: str = "button[title=\"חיפוש מתקדם\"]"
+priv const LEUMI_ACCOUNT_LIST: str = "app-masked-number-combo span.display-number-li"
+priv const LEUMI_FOREX_ACCOUNTS: str = "#ddlAccounts_m_ddl"
+priv const LEUMI_FOREX_TABLE: str = "#ctlActivityTable"
+priv const LEUMI_FOREX_NOTICE: str = "#NOINFORMATIONREGIONSERVERSIDEERROR"
+priv const LEUMI_FOREX_NO_ROWS: str = "לא קיימות תנועות מתאימות על פי הסינון שהוגדר"
+priv const LEUMI_FOREX_NO_ACCOUNTS: str = "אין ללקוח מוצרי"
+
+/// Times that the transactions page is opened.
+priv const LEUMI_OPEN_ATTEMPTS: u64 = 3
 
 priv const LEUMI_SAVINGS_URL: str = "https://hb2.bankleumi.co.il/uiapiproxy/v1/digital-retails/mobile/accounts/1/Deposits?operationList=true"
 
@@ -226,4 +239,255 @@ priv fn forex_amount(credit: Option<ledger.Money>, debit: Option<ledger.Money>, 
         .Some(money) => negated(money),
         .None => if credit is .Some(_) { zero(currency) } else { fail changed("forex amount") },
     }
+}
+
+priv fn leumi_browse(web: Site, credentials: Credentials, window: Window) -> Scraped needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+    let form: LoginForm = login_form_of("leumi")?
+    let page: cdp.Page = open_page(web, cdp.PageOptions {})?
+    defer close_page(page)
+    form_login(web, page, form, credentials, cdp.WaitUntil.NetworkIdle2)?
+
+    let labels: Vec<str> = leumi_accounts(web, page)?
+    let snapshots: Vec<ledger.Snapshot> = []
+    let failures: Vec<BankError> = []
+    for label in labels {
+        let outcome: Result<ledger.Snapshot, BankError> = try leumi_account(web, page, label, labels.len() > 1, window)
+        match move outcome {
+            Result.Ok(found) => snapshots.push(found.clone()),
+            Result.Err(error) => keep_going(error, mut failures)?,
+        }
+    }
+    if snapshots.len() == 0 {
+        fail failures[0].clone()
+    }
+
+    let savings: Result<Vec<ledger.Snapshot>, BankError> = try leumi_read_savings(web, page, labels[0], window)
+    match move savings {
+        Result.Ok(found) => Vec.append_move(mut snapshots, found.clone()),
+        Result.Err(error) => keep_going(error, mut failures)?,
+    }
+    let listed: Result<Vec<(str, str)>, BankError> = try leumi_forex_accounts(web, page)
+    match move listed {
+        Result.Ok(accounts) => {
+            for account in accounts {
+                let outcome: Result<Option<ledger.Snapshot>, BankError> = try leumi_forex_account(web, page, account.0, account.1, window)
+                match move outcome {
+                    Result.Ok(found) => {
+                        if found is .Some(snapshot) {
+                            snapshots.push(snapshot.clone())
+                        }
+                    },
+                    Result.Err(error) => keep_going(error, mut failures)?,
+                }
+            }
+        },
+        Result.Err(error) => keep_going(error, mut failures)?,
+    }
+    Scraped { snapshots: move snapshots, failures: move failures }
+}
+
+/// Opens the transactions page. It is a hash route of the page that the login shows, and a page that
+/// is still starting can miss the change, so it is loaded again.
+priv fn leumi_open_transactions(web: Site, page: cdp.Page) -> () needs { cdp.Browser } fails { BankError } {
+    for attempt in 0..LEUMI_OPEN_ATTEMPTS {
+        open(web, page, LEUMI_TRANSACTIONS_URL, cdp.WaitUntil.Load, "transactions page")?
+        if attempt > 0 {
+            let since: cdp.Mark = on(web, "transactions page", try cdp.mark())?
+            let _: str = page_text(web, page, "function () { setTimeout(() => location.reload(), 0); return 'ok'; }", [], "transactions page")?
+            let _: Option<cdp.Response> = on(web, "transactions page", try page.wait_for_navigation(since))?
+        }
+        let shown: Result<(), cdp.Error> = try page.main_frame().wait_for_selector(LEUMI_SEARCH_PANEL, cdp.SelectorState.Visible, web.route_wait_ms)
+        if shown is Result.Ok(_) {
+            return
+        }
+    }
+    fail BankError.ChangedPage { at: site_step(web, "transactions page") }
+}
+
+/// The text of each entry of the account list.
+priv fn leumi_accounts(web: Site, page: cdp.Page) -> Vec<str> needs { cdp.Browser } fails { BankError } {
+    leumi_open_transactions(web, page)?
+    on(web, "account list", try page.main_frame().wait_for_selector(LEUMI_ACCOUNT_LIST))?
+    // The page changes the numbers for a moment after it shows them.
+    settle(web, web.settle_ms, "account list")?
+    let answer: str = page_text(
+        web,
+        page,
+        "function (selector) { return JSON.stringify(Array.from(document.querySelectorAll(selector), e => e.textContent.trim())); }",
+        [LEUMI_ACCOUNT_LIST.clone()],
+        "account list",
+    )?
+    let labels: Vec<str> = []
+    for label in text_list(answer)? {
+        if label.len() > 0 && !labels.contains(label) {
+            labels.push(label.clone())
+        }
+    }
+    if labels.len() == 0 || labels.len() > 50 {
+        fail BankError.ChangedPage { at: site_step(web, "account list") }
+    }
+    labels
+}
+
+/// The XPath of the list entry with exactly this label. A part of a label must not select another
+/// account.
+priv fn leumi_account_path(label: str) -> str {
+    "xpath//app-masked-number-combo//span[contains(@class, \"display-number-li\") and normalize-space(.)=${xpath_literal(label)}]"
+}
+
+/// `text` as one XPath 1.0 string literal, whatever quotes it holds.
+priv fn xpath_literal(text: str) -> str {
+    if !text.contains("'") {
+        return "'${text}'"
+    }
+    if !text.contains("\"") {
+        return "\"${text}\""
+    }
+    let parts: Vec<str> = []
+    for part in text.split("'") {
+        parts.push("'${part}'")
+    }
+    "concat(${joined(parts.view_of(), ", \"'\", ")})"
+}
+
+priv fn leumi_account(web: Site, page: cdp.Page, label: str, several: bool, window: Window) -> ledger.Snapshot needs { cdp.Browser } fails { BankError } {
+    if several {
+        let combo: str = "xpath//*[contains(@class, \"number\") and contains(@class, \"combo-inner\")]"
+        visible(web, page, combo, "select the account")?
+        on(web, "select the account", try page.main_frame().click(combo))?
+        let entry_path: str = leumi_account_path(label)
+        visible(web, page, entry_path, "select the account")?
+        on(web, "select the account", try page.main_frame().click(entry_path))?
+        settle(web, web.settle_ms, "select the account")?
+    }
+    visible(web, page, LEUMI_SEARCH_PANEL, "search")?
+    press(web, page, LEUMI_SEARCH_PANEL, "search")?
+    visible(web, page, "bll-radio-button", "search")?
+    press(web, page, "bll-radio-button:not([checked])", "search")?
+    let from_field: str = "input[formcontrolname=\"txtInputFrom\"]"
+    visible(web, page, from_field, "search")?
+    fill(web, page, from_field, short_date(window.from_date, "."), "search")?
+    let filter: str = "button[aria-label='סנן']"
+    // The search uses the old date unless the field loses the focus.
+    on(web, "search", try page.main_frame().focus(filter))?
+    let since: cdp.Mark = on(web, "search", try cdp.mark())?
+    press(web, page, filter, "search")?
+    let answer: cdp.Response = on(web, "search answer", try page.wait_for_response(since, cdp.UrlMatch.Exact(site_address(web, LEUMI_SEARCH_URL)?), "POST"))?
+    if !answer.ok() {
+        fail BankError.Http { status: status_of(answer.status) }
+    }
+    let body: Vec<u8> = on(web, "search answer", try page.response_body(answer))?
+    leumi_snapshot(label, body.view_of(), window)?
+}
+
+priv fn leumi_read_savings(web: Site, page: cdp.Page, label: str, window: Window) -> Vec<ledger.Snapshot> needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+    provide { PageTransport(web, page) } {
+        leumi_fetch_savings(leumi_account_id(label)?, window)?
+    }
+}
+
+/// The value and the text of each foreign currency account. Empty when the customer has none.
+priv fn leumi_forex_accounts(web: Site, page: cdp.Page) -> Vec<(str, str)> needs { cdp.Browser } fails { BankError } {
+    open(web, page, LEUMI_FOREX_URL, cdp.WaitUntil.NetworkIdle2, "foreign currency page")?
+    settle(web, web.settle_ms, "foreign currency page")?
+    let args: Vec<std.json.Value> = [cdp.arg(LEUMI_FOREX_ACCOUNTS), cdp.arg(LEUMI_FOREX_NO_ACCOUNTS)]
+    let found: std.json.Value = on(web, "foreign currency page", try page.main_frame().wait_for_function(
+        "function (selector, notice) { if (document.querySelector(selector)) return 'list'; return (document.body.innerText || '').includes(notice) ? 'none' : ''; }",
+        args,
+    ))?
+    let which: str = match found.as_str() {
+        .Some(text) => text.clone(),
+        .None => fail BankError.ChangedPage { at: site_step(web, "foreign currency page") },
+    }
+    if which == "none" {
+        return []
+    }
+    let answer: str = page_text(
+        web,
+        page,
+        "function (selector) { return JSON.stringify(Array.from(document.querySelectorAll(selector + ' option')).filter(o => o.value).flatMap(o => [o.value, o.text])); }",
+        [LEUMI_FOREX_ACCOUNTS.clone()],
+        "foreign currency accounts",
+    )?
+    let texts: Vec<str> = text_list(answer)?
+    let accounts: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i + 1 < texts.len() && accounts.len() < 50 {
+        accounts.push((texts[i].clone(), texts[i + 1].clone()))
+        i += 2
+    }
+    accounts
+}
+
+priv fn leumi_forex_account(web: Site, page: cdp.Page, value: str, label: str, window: Window) -> Option<ledger.Snapshot> needs { cdp.Browser } fails { BankError } {
+    let step: str = "foreign currency search"
+    let _: Vec<str> = on(web, step, try page.main_frame().select(LEUMI_FOREX_ACCOUNTS, [value.clone()]))?
+    // `3` is the period by dates.
+    let _: Vec<str> = on(web, step, try page.main_frame().select("#ddlTransactionPeriod", ["3"]))?
+    fill(web, page, "#dtFromDate_textBox", short_date(window.from_date, "."), step)?
+    // The result of the account before is still on the page: mark it, and wait for a new one.
+    let both: str = "${LEUMI_FOREX_TABLE}, ${LEUMI_FOREX_NOTICE}"
+    let _: str = page_text(web, page, "function (selector) { document.querySelectorAll(selector).forEach(e => e.setAttribute('data-old', '')); return 'ok'; }", [both.clone()], step)?
+    press(web, page, "#btnDisplayDates", step)?
+    visible(web, page, "${LEUMI_FOREX_TABLE}:not([data-old]), ${LEUMI_FOREX_NOTICE}:not([data-old])", step)?
+    let answer: str = page_text(web, page, LEUMI_FOREX_READ_JS, [LEUMI_FOREX_ACCOUNTS.clone()], step)?
+    let root: std.json.Cursor = json_document(answer)?
+    // The figures must belong to the account that was asked for.
+    if json_text(root, "account")? != value {
+        fail BankError.ChangedPage { at: site_step(web, "foreign currency account") }
+    }
+    let rows: Option<Vec<Row>> = if json_text(root, "table")? == "yes" {
+        .Some(read_rows(mut json_array(root, "rows")?)?)
+    } else if clean(json_text(root, "notice")?).contains(LEUMI_FOREX_NO_ROWS) {
+        .None
+    } else {
+        fail BankError.ChangedPage { at: site_step(web, "foreign currency table") }
+    }
+    let shown: LeumiForexPage = LeumiForexPage {
+        account_label: label.clone(),
+        currency_label: json_text(root, "currency")?,
+        opening_balance: json_text(root, "opening")?,
+        rows: move rows,
+    }
+    leumi_forex_snapshot(shown, window)?
+}
+
+priv const LEUMI_FOREX_READ_JS: str = """
+function (list) {
+  const text = (selector) => { const e = document.querySelector(selector); return e ? e.innerText.trim() : ''; };
+  const table = document.querySelector('#ctlActivityTable:not([data-old])');
+  return JSON.stringify({
+    account: document.querySelector(list).value,
+    currency: text('#lblCurrencyVal'),
+    opening: text('#lblOpeningBalanceVal'),
+    notice: text('#NOINFORMATIONREGIONSERVERSIDEERROR:not([data-old])'),
+    table: table ? 'yes' : 'no',
+    rows: table ? Array.from(table.querySelectorAll('tr:not(.header)'), tr => Array.from(tr.querySelectorAll('td'), td => td.innerText.trim())) : [],
+  });
+}
+"""
+
+/// The strings of a JSON array that a script returned.
+priv fn text_list(answer: str) -> Vec<str> fails { BankError } {
+    let list: std.json.Cursor = json_document(answer)?
+    strings_of(mut list)?
+}
+
+priv fn strings_of(mut list: std.json.Cursor) -> Vec<str> fails { BankError } {
+    let out: Vec<str> = []
+    let count: u64 = 0
+    while json_next(mut list, mut count)? is .Some(item) {
+        out.push(json_scalar(item)?)
+    }
+    out
+}
+
+/// The rows of a table that a script returned as arrays of cell texts.
+priv fn read_rows(mut list: std.json.Cursor) -> Vec<Row> fails { BankError } {
+    let rows: Vec<Row> = []
+    let count: u64 = 0
+    while json_next(mut list, mut count)? is .Some(item) {
+        rows.push(Row { cells: strings_of(mut item)? })
+    }
+    rows
 }

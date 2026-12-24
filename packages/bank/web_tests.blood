@@ -1,0 +1,165 @@
+/// The failure paths of the browser steps, with a fake browser.
+namespace bank;
+
+/// What goes wrong in the fake browser.
+@derive(Copy, std.Eq)
+priv enum Broken {
+    /// The page that loads is on another host.
+    Redirected,
+    /// The site answers 403.
+    Forbidden,
+    /// The page does not load.
+    Offline,
+    /// The login form is not there.
+    NoForm,
+    /// The program stops while a page loads.
+    Stopped,
+    /// The browser is lost after the password was submitted.
+    LostAfterSubmit,
+    /// The site shows nothing that is known after the password was submitted.
+    Silent,
+}
+
+/// `log` gets `open`, `type`, `click`, `login` and `close`.
+priv layer FakeBrowser(broken: Broken, home: str, log: std.sync.Channel<str>): cdp.Browser {
+    fn perform(action: cdp.Action) -> cdp.Reply fails { cdp.Error } {
+        match action {
+            cdp.Action.NewPage { .. } => {
+                let _ = std.sync.Channel.send(log, "open")
+                cdp.Reply.Opened(cdp.Page { id: 1 })
+            },
+            cdp.Action.ClosePage { .. } => {
+                let _ = std.sync.Channel.send(log, "close")
+                cdp.Reply.Done
+            },
+            cdp.Action.Goto { url, .. } => {
+                if broken == Broken.Offline {
+                    fail cdp.Error.Navigation { url: url.clone(), reason: "no route" }
+                }
+                if broken == Broken.Stopped {
+                    fail cdp.Error.Cancelled
+                }
+                let status: u64 = if broken == Broken.Forbidden { 403 } else { 200 }
+                cdp.Reply.Navigated(.Some(cdp.Response { id: 1, url: url.clone(), method: "GET", status, headers: [] }))
+            },
+            cdp.Action.WaitForSelector { selector, .. } => {
+                if broken == Broken.NoForm {
+                    fail cdp.Error.Timeout { step: selector.clone() }
+                }
+                cdp.Reply.Done
+            },
+            cdp.Action.TypeText { .. } => {
+                let _ = std.sync.Channel.send(log, "type")
+                cdp.Reply.Done
+            },
+            cdp.Action.EvaluateOn { function, .. } => {
+                if function.contains("click()") {
+                    let _ = std.sync.Channel.send(log, "click")
+                }
+                cdp.Reply.Value(cdp.arg(""))
+            },
+            cdp.Action.Evaluate { function, .. } => {
+                if function.contains("return location.origin;") {
+                    cdp.Reply.Value(cdp.arg(if broken == Broken.Redirected { "https://bank.example" } else { home }))
+                } else if function.contains("return location.href;") {
+                    if broken == Broken.LostAfterSubmit {
+                        fail cdp.Error.ConnectionLost { what: "gone" }
+                    }
+                    cdp.Reply.Value(cdp.arg("${home}/wait"))
+                } else if function.contains("querySelector('pre')") {
+                    cdp.Reply.Value(cdp.arg("{\"ReturnCode\":0,\"Result\":{\"IsAuthenticated\":false,\"Version\":\"V1\"}}"))
+                } else if function.contains("post('login'") {
+                    let _ = std.sync.Channel.send(log, "login")
+                    fail cdp.Error.Script { message: "Error: the page changed" }
+                } else {
+                    cdp.Reply.Value(cdp.arg("n"))
+                }
+            },
+            cdp.Action.Idle { .. } => {
+                if broken == Broken.LostAfterSubmit {
+                    fail cdp.Error.ConnectionLost { what: "gone" }
+                }
+                cdp.Reply.Done
+            },
+            _ => cdp.Reply.Done,
+        }
+    }
+}
+
+priv fn home_of(institution: str) -> str {
+    if institution == "hapoalim" {
+        HAPOALIM_URL.clone()
+    } else if institution == "leumi" {
+        LEUMI_URL.clone()
+    } else if institution == "max" {
+        MAX_URL.clone()
+    } else {
+        isracard_site().url
+    }
+}
+
+/// The failure of a scrape and what the fake browser saw.
+priv fn failed_scrape(institution: str, broken: Broken) -> str needs { std.sys.Clock, std.sys.Random } fails { BankError } {
+    let home: str = home_of(institution)
+    let site: Site = Site { institution: institution.clone(), home: home.clone(), origin: home.clone(), settle_ms: 0, login_wait_ms: 0, route_wait_ms: 0, pause_ms: 0 }
+    let credentials: Credentials = fake_credentials(institution, GOOD_PASSWORD)?
+    let log: std.sync.Channel<str> = std.sync.Channel.new<str>(64)
+    defer std.sync.Channel.release<str>(move log)
+    provide { FakeBrowser(broken, home, log) } {
+        let outcome: Result<Scraped, BankError> = try bank_scrape_at(site, credentials, test_window()?)
+        seen(outcome, events(log))
+    }
+}
+
+priv fn seen(outcome: Result<Scraped, BankError>, events: str) -> str {
+    let text: str = match outcome {
+        Result.Ok(_) => "no failure",
+        Result.Err(error) => "${error}",
+    }
+    "${text} | ${events}"
+}
+
+test "a failure before the password is not final, and the page is closed" {
+    provide { std.sys.Host } {
+        assert failed_scrape("hapoalim", Broken.Redirected)? == "BankError.WrongHost { at: hapoalim } | open,close"
+        assert failed_scrape("leumi", Broken.Redirected)? == "BankError.WrongHost { at: leumi } | open,close"
+        assert failed_scrape("isracard", Broken.Redirected)? == "BankError.WrongHost { at: isracard } | open,close"
+        assert failed_scrape("max", Broken.Redirected)? == "BankError.WrongHost { at: max } | open,close"
+        assert failed_scrape("hapoalim", Broken.Forbidden)? == "BankError.Blocked | open,close"
+        assert failed_scrape("max", Broken.Offline)? == "BankError.Network | open,close"
+        assert failed_scrape("leumi", Broken.Stopped)? == "BankError.BrowserUnavailable { at: leumi: login page } | open,close"
+        assert failed_scrape("hapoalim", Broken.NoForm)? == "BankError.ChangedPage { at: hapoalim: login form } | open,close"
+    }
+}
+
+test "after the password, an outcome that is not known is final" {
+    provide { std.sys.Host } {
+        assert failed_scrape("hapoalim", Broken.LostAfterSubmit)? == "BankError.LoginUnrecognized | open,type,type,click,close"
+        assert failed_scrape("leumi", Broken.Silent)? == "BankError.LoginUnrecognized | open,type,type,click,close"
+        assert failed_scrape("max", Broken.Silent)? == "BankError.LoginUnrecognized | open,login,close"
+        assert BankError.is_final(BankError.LoginUnrecognized)
+        assert BankError.is_final(BankError.CodeRequired)
+    }
+}
+
+test "a browser that does not start is a typed failure" {
+    provide { std.sys.Host } {
+        let credentials: Credentials = fake_credentials("max", GOOD_PASSWORD)?
+        let source: cdp.Source = browser_source("", "/nonexistent/chrome", true)?
+        provide { Scraper.Live("max", credentials, source) } {
+            let outcome: Result<Scraped, BankError> = try Scraper.scrape(test_window()?)
+            assert summary(outcome) == "BankError.BrowserUnavailable { at: max: start the browser }"
+        }
+    }
+}
+
+test "the configuration keys and the browser choice" {
+    let names: Vec<str> = []
+    for key in bank_config_keys() {
+        names.push(key.name.clone())
+    }
+    assert joined(names.view_of(), " ") == "name company database credentials interval_minutes lookback_days browser_endpoint browser_executable headless"
+    assert (try browser_source("http://127.0.0.1:9222", "/usr/bin/chromium", true)) is .Err(_)
+    assert browser_source("http://127.0.0.1:9222", "", true)? is .Connect { endpoint: _ }
+    assert browser_source("", "", false)? is .Launch { options: _ }
+}

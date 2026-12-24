@@ -1,0 +1,300 @@
+/// The browser steps that every institution shares.
+///
+/// - Each scrape has its own isolated page context, closed on every way out.
+/// - A credential is typed or sent only when the page is on the institution's own https origin.
+/// - Nothing that the page holds (screenshot, HTML, body) is saved or logged. A failure names the
+///   institution and the step.
+/// - After the password leaves the browser, every outcome that is not known is final, because it can
+///   be a refused password.
+namespace bank;
+
+/// Where an institution is, and how long its pages need. Only tests change it: the public functions
+/// use the addresses of this package.
+priv struct Site {
+    institution: str,
+    /// The https origin that the addresses of this package name.
+    home: str,
+    /// The origin that the browser goes to. It is `home` outside tests.
+    origin: str,
+    /// The pause that upstream makes while a page still changes its own content.
+    settle_ms: u64,
+    /// How long a page can take to show the outcome of a login.
+    login_wait_ms: u64,
+    /// How long a page can miss a change of its route before it is loaded again.
+    route_wait_ms: u64,
+    /// The pause between requests that upstream makes for Isracard.
+    pause_ms: i64,
+}
+
+priv const SETTLE_MS: u64 = 4000
+priv const LOGIN_WAIT_MS: u64 = 60000
+priv const ROUTE_WAIT_MS: u64 = 20000
+priv const POLL_MS: u64 = 250
+
+priv fn site_of(institution: str, home: str) -> Site {
+    Site { institution: institution.clone(), home: home.clone(), origin: home.clone(), settle_ms: SETTLE_MS, login_wait_ms: LOGIN_WAIT_MS, route_wait_ms: ROUTE_WAIT_MS, pause_ms: ISRACARD_DELAY_MS }
+}
+
+/// `url` of this package as the browser must load it. An address of another host is a failure.
+priv fn site_address(web: Site, url: str) -> str fails { BankError } {
+    if url != web.home && !url.starts_with("${web.home}/") {
+        fail BankError.WrongHost { at: web.institution.clone() }
+    }
+    "${web.origin}${url[web.home.len()..url.len()]}"
+}
+
+priv fn site_step(web: Site, step: str) -> str {
+    "${web.institution}: ${step}"
+}
+
+/// The result of a browser operation. The text of the browser error is dropped: it can hold page
+/// data.
+priv fn on<T>(web: Site, step: str, move outcome: Result<T, cdp.Error>) -> T fails { BankError } {
+    match move outcome {
+        Result.Ok(value) => value,
+        Result.Err(error) => fail web_error(web, step, error),
+    }
+}
+
+priv fn web_error(web: Site, step: str, error: cdp.Error) -> BankError {
+    let at: str = site_step(web, step)
+    match error {
+        cdp.Error.Launch { .. } => BankError.BrowserUnavailable { at: move at },
+        cdp.Error.ConnectionLost { .. } => BankError.BrowserUnavailable { at: move at },
+        cdp.Error.Cancelled => BankError.BrowserUnavailable { at: move at },
+        cdp.Error.Navigation { .. } => BankError.Network,
+        _ => BankError.ChangedPage { at: move at },
+    }
+}
+
+/// An isolated page. Close it with `close_page` on every way out.
+priv fn open_page(web: Site, options: cdp.PageOptions) -> cdp.Page needs { cdp.Browser } fails { BankError } {
+    on(web, "open a page", try cdp.new_page(options))?
+}
+
+/// Closes the page and its context, and so ends its session in the browser.
+priv fn close_page(page: cdp.Page) needs { cdp.Browser } {
+    // Best effort: a browser that is gone holds no session.
+    let _closed: Result<(), cdp.Error> = try page.close()
+}
+
+/// Loads `url`, an address of this package. A status of 403 or 429 means that the site refuses this
+/// browser: run it with a visible window.
+priv fn open(web: Site, page: cdp.Page, url: str, until: cdp.WaitUntil, step: str) -> () needs { cdp.Browser } fails { BankError } {
+    let outcome: Result<Option<cdp.Response>, cdp.Error> = try page.goto(site_address(web, url)?, until)
+    let response: Option<cdp.Response> = match move outcome {
+        Result.Ok(found) => found,
+        Result.Err(cdp.Error.Timeout { .. }) => fail BankError.Timeout,
+        Result.Err(error) => fail web_error(web, step, error),
+    }
+    if response is .Some(answer) {
+        if answer.status == 403 || answer.status == 429 {
+            fail BankError.Blocked
+        }
+        if answer.status >= 400 {
+            fail BankError.Http { status: status_of(answer.status) }
+        }
+    }
+}
+
+priv fn status_of(status: u64) -> u16 {
+    if status > 999 { 0u16 } else { status.to_u16() }
+}
+
+/// Runs `function(...args)` in the main frame and returns its result, which must be a string.
+priv fn page_text(web: Site, page: cdp.Page, function: str, args: [str], step: str) -> str needs { cdp.Browser } fails { BankError } {
+    let values: Vec<std.json.Value> = []
+    for arg in args {
+        values.push(cdp.arg(arg))
+    }
+    let result: std.json.Value = on(web, step, try page.main_frame().evaluate(function, values))?
+    match result.as_str() {
+        .Some(text) => text.clone(),
+        .None => fail BankError.ChangedPage { at: site_step(web, step) },
+    }
+}
+
+/// Fails unless the page is on the origin of the institution.
+priv fn expect_origin(web: Site, page: cdp.Page) -> () needs { cdp.Browser } fails { BankError } {
+    if page_text(web, page, "function () { return location.origin; }", [], "read the address")? != web.origin {
+        fail BankError.WrongHost { at: web.institution.clone() }
+    }
+}
+
+priv fn visible(web: Site, page: cdp.Page, selector: str, step: str) -> () needs { cdp.Browser } fails { BankError } {
+    on(web, step, try page.main_frame().wait_for_selector(selector, cdp.SelectorState.Visible))?
+}
+
+/// Clicks as upstream does, with `element.click()`.
+priv fn press(web: Site, page: cdp.Page, selector: str, step: str) -> () needs { cdp.Browser } fails { BankError } {
+    on(web, step, try page.main_frame().dom_click(selector))?
+}
+
+/// Empties the field and types `text` into it.
+priv fn fill(web: Site, page: cdp.Page, selector: str, text: str, step: str) -> () needs { cdp.Browser } fails { BankError } {
+    on(web, step, try page.main_frame().set_value(selector, ""))?
+    on(web, step, try page.main_frame().type_text(selector, text))?
+}
+
+/// Lets the page work for a while.
+priv fn settle(web: Site, ms: u64, step: str) -> () needs { cdp.Browser } fails { BankError } {
+    on(web, step, try cdp.idle(ms))?
+}
+
+/// Fills the login form of the institution, submits it one time and reads the outcome.
+priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Credentials, until: cdp.WaitUntil) -> () needs { cdp.Browser } fails { BankError } {
+    let values: Vec<str> = []
+    for field in form.inputs {
+        let value: str = Credentials.get(credentials, field.field)?
+        // A line break would press Enter and submit the form early.
+        if value.contains("\n") || value.contains("\r") {
+            fail BankError.Setup { field: field.field.clone() }
+        }
+        values.push(move value)
+    }
+    open(web, page, form.url, until, "login page")?
+    // A redirect to another host is this failure, not a missing form.
+    expect_origin(web, page)?
+    for field in form.inputs {
+        visible(web, page, field.selector, "login form")?
+    }
+    visible(web, page, form.submit, "login form")?
+    for i in 0..values.len() {
+        expect_origin(web, page)?
+        fill(web, page, form.inputs[i].selector, values[i], "login form")?
+    }
+    expect_origin(web, page)?
+    let clicked: Result<(), cdp.Error> = try page.main_frame().dom_click(form.submit)
+    if clicked is Result.Err(cdp.Error.NotFound { .. }) {
+        fail BankError.ChangedPage { at: site_step(web, "submit button") }
+    }
+    // From here the password can have left the browser.
+    login_outcome(web, page, form)?
+}
+
+/// Waits for a sign of the form. No known sign in time is `LoginUnrecognized`.
+priv fn login_outcome(web: Site, page: cdp.Page, form: LoginForm) -> () needs { cdp.Browser } fails { BankError } {
+    let waited: u64 = 0
+    loop {
+        let state: Result<PageState, BankError> = try page_state(web, page, form)
+        // A page that is moving cannot be read: look again.
+        if state is Result.Ok(found) {
+            let judged: Result<(), BankError> = try login_judge(form, found)
+            match move judged {
+                Result.Ok(_) => return,
+                Result.Err(BankError.LoginUnrecognized) => (),
+                Result.Err(error) => fail error,
+            }
+            if asks_for_code(web, page) {
+                fail BankError.CodeRequired
+            }
+        }
+        if waited >= web.login_wait_ms {
+            fail BankError.LoginUnrecognized
+        }
+        let slept: Result<(), cdp.Error> = try cdp.idle(POLL_MS)
+        if slept is Result.Err(_) {
+            fail BankError.LoginUnrecognized
+        }
+        waited += POLL_MS
+    }
+}
+
+/// The address and the elements that the signs of the form name.
+priv fn page_state(web: Site, page: cdp.Page, form: LoginForm) -> PageState needs { cdp.Browser } fails { BankError } {
+    let here: str = page_text(web, page, "function () { return location.href; }", [], "read the address")?
+    // The signs name addresses of `home`.
+    let url: str = if here.starts_with("${web.origin}/") { "${web.home}${here[web.origin.len()..here.len()]}" } else { here.clone() }
+    let elements: Vec<PageElement> = []
+    for sign in form.signs {
+        if sign.kind == SignKind.Element || sign.kind == SignKind.Text {
+            let found: str = page_text(
+                web,
+                page,
+                "function (selector) { const e = document.querySelector(selector); return e ? 'y' + (e.innerText || '').slice(0, 100000) : 'n'; }",
+                [sign.value.clone()],
+                "read the outcome",
+            )?
+            if found.starts_with("y") {
+                elements.push(PageElement { selector: sign.value.clone(), text: found[1..found.len()].clone() })
+            }
+        }
+    }
+    PageState { url: move url, elements: move elements }
+}
+
+/// Whether the page shows a field for a one-time code. It is the standard attribute of such a field;
+/// upstream names no code page for these institutions.
+priv fn asks_for_code(web: Site, page: cdp.Page) -> bool needs { cdp.Browser } {
+    let found: Result<str, BankError> = try page_text(
+        web,
+        page,
+        "function () { const e = document.querySelector('input[autocomplete=\"one-time-code\"]'); return e && e.getClientRects().length ? 'y' : 'n'; }",
+        [],
+        "read the outcome",
+    )
+    match found {
+        Result.Ok(answer) => answer == "y",
+        Result.Err(_) => false,
+    }
+}
+
+priv const FETCH_JS: str = """
+async function (url, method, headers, body, origin) {
+  if (location.origin !== origin) return JSON.stringify({ outcome: 'host' });
+  const init = { method, headers: JSON.parse(headers), credentials: 'include', signal: AbortSignal.timeout(60000) };
+  init.redirect = method === 'GET' ? 'follow' : 'error';
+  if (body) init.body = body;
+  try {
+    const response = await fetch(url, init);
+    const text = response.status === 204 ? '' : await response.text();
+    if (text.length > 16000000) return JSON.stringify({ outcome: 'size' });
+    return JSON.stringify({ outcome: 'answer', status: response.status, body: text });
+  } catch (error) {
+    return JSON.stringify({ outcome: error.name === 'TimeoutError' ? 'timeout' : 'network' });
+  }
+}
+"""
+
+/// The headers of a request as a JSON array of pairs.
+priv fn header_list(headers: [Header]) -> str {
+    let pairs: Vec<str> = []
+    for header in headers {
+        pairs.push("[${json_quoted(header.name)},${json_quoted(header.value)}]")
+    }
+    "[${joined(pairs.view_of(), ",")}]"
+}
+
+/// `Transport` as a `fetch` inside the page that logged in, with its cookies. Every request goes to
+/// the origin of the institution, and only from a page of that origin.
+priv layer PageTransport(web: Site, page: cdp.Page): Transport needs { cdp.Browser } {
+    fn send(request: Request) -> Response fails { BankError } {
+        let method: str = if request.method == Method.Get { "GET" } else { "POST" }
+        let args: Vec<str> = [site_address(web, request.url)?, move method, header_list(request.headers.view_of()), request.body.clone(), web.origin.clone()]
+        let answer: str = page_text(web, page, FETCH_JS, args.view_of(), "request")?
+        let root: std.json.Cursor = json_document(answer)?
+        let outcome: str = json_text(root, "outcome")?
+        if outcome == "host" {
+            fail BankError.WrongHost { at: web.institution.clone() }
+        }
+        if outcome == "timeout" {
+            fail BankError.Timeout
+        }
+        if outcome == "network" {
+            fail BankError.Network
+        }
+        if outcome != "answer" {
+            fail BankError.ChangedPage { at: site_step(web, "answer size") }
+        }
+        let status: u16 = status_of(number_of(json_required_text(root, "status")?))
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        body.push_str(json_text(root, "body")?)
+        Response { status: status, body: body.view_of().to_vec() }
+    }
+}
+
+/// The value of a status number. 0 for other text.
+priv fn number_of(text: str) -> u64 {
+    let groups: Vec<u32> = digit_groups(text)
+    if groups.len() == 1 { groups[0].to_u64() } else { 0 }
+}

@@ -1,10 +1,7 @@
 /// Bank Hapoalim, request form. A port of `israeli-bank-scrapers`, `src/scrapers/hapoalim.ts`.
 ///
 /// The browser logs in, reads `window.bnhpApp.restContext` and the `XSRF-TOKEN` cookie, and sends
-/// the requests from the page.
-///
-/// For the browser step: wait until `restContext` has a value, not only until `bnhpApp` exists
-/// (upstream pull request 1304).
+/// the requests from the page. Upstream has no logout, so closing the page context ends the session.
 ///
 /// The extra `pfm` request per transaction of upstream is not made: it replaces the reference
 /// number, and upstream leaves it off by default.
@@ -60,6 +57,29 @@ priv fn hapoalim_account(api: str, id: str, xsrf_token: str, window: Window) -> 
     }
     let body: Vec<u8> = send_data(request)?
     hapoalim_snapshot(id, move balance, body.view_of(), window)?
+}
+
+priv fn hapoalim_browse(web: Site, credentials: Credentials, window: Window) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
+    let form: LoginForm = login_form_of("hapoalim")?
+    let page: cdp.Page = open_page(web, cdp.PageOptions {})?
+    defer close_page(page)
+    form_login(web, page, form, credentials, cdp.WaitUntil.Load)?
+    // `bnhpApp` can exist before `restContext` has a value (upstream pull request 1304).
+    let ready: std.json.Value = on(web, "application data", try page.main_frame().wait_for_function("function () { return window.bnhpApp && window.bnhpApp.restContext; }"))?
+    let context: str = match ready.as_str() {
+        .Some(text) => text.clone(),
+        .None => fail BankError.ChangedPage { at: site_step(web, "application data") },
+    }
+    let cookies: Vec<cdp.Cookie> = on(web, "cookies", try page.cookies())?
+    let token: str = ""
+    for cookie in cookies {
+        if cookie.name == "XSRF-TOKEN" {
+            token = cookie.value.clone()
+        }
+    }
+    provide { PageTransport(web, page) } {
+        hapoalim_scrape(HapoalimSession { rest_context: move context, xsrf_token: move token }, window)?
+    }
 }
 
 priv fn hapoalim_date(date: ledger.Date) -> str {

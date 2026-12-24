@@ -1,7 +1,7 @@
 /// Israeli banks and card companies. A port of `israeli-bank-scrapers` (MIT), `src/scrapers`.
 ///
-/// The package turns what an institution answers into `ledger.Snapshot` values. It does not drive a
-/// browser. The institutions are Hapoalim, Leumi, Max and Isracard. Another one is a new file with
+/// The package logs in with a browser and turns what an institution answers into `ledger.Snapshot`
+/// values (`bank_scrape`). The institutions are Hapoalim, Leumi, Max and Isracard. Another one is a new file with
 /// its parser and its `Company`, one line in `companies`, and a `login_form` when it has a form.
 ///
 /// An institution has one or two forms:
@@ -28,6 +28,8 @@ pub enum BankError {
     ChangePassword,
     /// The institution blocked the account or the client.
     Blocked,
+    /// The login asks for a one-time code, which nothing can enter yet.
+    CodeRequired,
     /// The login answered in a way that the connector does not know.
     LoginUnrecognized,
     /// The configuration lacks a value or holds a bad one.
@@ -38,6 +40,10 @@ pub enum BankError {
     Http { status: u16 },
     /// An answer or a page does not have the expected shape.
     ChangedPage { at: str },
+    /// The browser is on another host than the institution. Nothing was typed or sent there.
+    WrongHost { at: str },
+    /// The browser did not start or was lost.
+    BrowserUnavailable { at: str },
     /// The ledger did not store the snapshots.
     Storage,
 }
@@ -50,12 +56,15 @@ pub fn BankError.is_final(e: BankError) -> bool {
         BankError.InvalidPassword => true,
         BankError.ChangePassword => true,
         BankError.Blocked => true,
+        BankError.CodeRequired => true,
         BankError.LoginUnrecognized => true,
         BankError.Setup { .. } => true,
         BankError.Timeout => false,
         BankError.Network => false,
         BankError.Http { .. } => false,
         BankError.ChangedPage { .. } => false,
+        BankError.WrongHost { .. } => false,
+        BankError.BrowserUnavailable { .. } => false,
         BankError.Storage => false,
     }
 }

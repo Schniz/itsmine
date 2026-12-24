@@ -183,3 +183,9 @@ priv fn iso_date(text: str, at: str) -> ledger.Date fails { BankError } {
     let seconds: i64 = hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
     israel_date_at(day_number(date.year, date.month, date.day) * DAY_S + seconds - offset)?
 }
+
+/// `DD.MM.YY` with `separator`, as the search fields of the pages take it.
+priv fn short_date(date: ledger.Date, separator: str) -> str {
+    let text: str = ledger.Date.to_text(date)
+    "${text[8..10]}${separator}${text[5..7]}${separator}${text[2..4]}"
+}

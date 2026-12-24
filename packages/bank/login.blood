@@ -2,8 +2,7 @@
 /// each outcome. It is copied from the `getLoginOptions` of each upstream scraper. A browser step
 /// fills the form, submits it one time, reports what the page shows, and `login_judge` decides.
 ///
-/// Isracard and American Express log in by request (`isracard_login`). Max logs in by requests that
-/// the page sends (`max_login_result`).
+/// Isracard logs in by request (`isracard_login`). Max logs in by requests that the page sends.
 namespace bank;
 
 pub struct LoginInput {
@@ -167,5 +166,13 @@ pub fn login_form(institution: str) -> Option<LoginForm> {
         ))
     } else {
         .None
+    }
+}
+
+/// The form of an institution that has one.
+priv fn login_form_of(institution: str) -> LoginForm fails { BankError } {
+    match login_form(institution) {
+        .Some(form) => form.clone(),
+        .None => fail BankError.Setup { field: "company" },
     }
 }

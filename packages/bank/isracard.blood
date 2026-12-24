@@ -2,10 +2,11 @@
 /// and `isracard.ts`. American Express uses the same requests: it needs an `IsracardSite`, a
 /// `Company` and the parser of its own card list wording.
 ///
-/// The browser opens `/personalarea/Login` (upstream blocks `detector-dom.min.js`), and then every
-/// request, the login too, goes from that page. Keep the page cache enabled: with it disabled the
-/// login page answers 403 (upstream pull request 1234). The balances are text of the card list page,
-/// `/personalarea/cardlist/?WebPage=true`.
+/// The browser opens `/personalarea/Login` as upstream does (it blocks `detector-dom.min.js` and
+/// takes `Headless` out of the user agent), and then every request, the login too, goes from that
+/// page. The balances are text of the card list page. Upstream has no logout, so closing the page
+/// context ends the session. Unlike upstream, the page cache stays on: with it off the login page
+/// answers 403 (upstream pull request 1234).
 ///
 /// The extra request per transaction of upstream (the category) is not made.
 namespace bank;
@@ -18,6 +19,8 @@ pub struct IsracardSite {
     pub institution: str,
     pub url: str,
     pub company_code: str,
+    /// The pause before each request for a month. Upstream uses it to stay under the rate limit.
+    pub pause_ms: i64,
 }
 
 pub fn isracard_company() -> Company {
@@ -34,7 +37,7 @@ pub fn isracard_company() -> Company {
 }
 
 pub fn isracard_site() -> IsracardSite {
-    IsracardSite { institution: "isracard", url: "https://digital.isracard.co.il", company_code: "11" }
+    IsracardSite { institution: "isracard", url: "https://digital.isracard.co.il", company_code: "11", pause_ms: ISRACARD_DELAY_MS }
 }
 
 priv fn isracard_service(site: IsracardSite, query: str) -> str {
@@ -156,13 +159,13 @@ pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) 
 
 /// The rows of one month, by card.
 priv fn isracard_read_month(site: IsracardSite, year: u32, month: u32) -> Vec<Bucket> needs { Transport, std.sys.Clock } fails { BankError } {
-    std.sys.Clock.sleep(std.time.millis(ISRACARD_DELAY_MS))
+    std.sys.Clock.sleep(std.time.millis(site.pause_ms))
     let listed: Vec<u8> = send_data(Request.get(isracard_cards_url(site, year, month)))?
     let cards: Vec<IsracardCard> = match isracard_cards(listed.view_of())? {
         .Some(found) => found.clone(),
         .None => fail changed("cards answer"),
     }
-    std.sys.Clock.sleep(std.time.millis(ISRACARD_DELAY_MS))
+    std.sys.Clock.sleep(std.time.millis(site.pause_ms))
     let body: Vec<u8> = send_data(Request.get(isracard_month_url(site, year, month)))?
     let buckets: Vec<Bucket> = []
     if !isracard_month(body.view_of(), cards.view_of(), mut buckets)? {
@@ -485,4 +488,57 @@ priv fn isracard_frame_balances(text: str, today: ledger.Date, mut balances: Vec
         }
         set_balance(mut balances, block.card, block.remaining - block.frame, date)
     }
+}
+
+priv fn isracard_browse(web: Site, credentials: Credentials, window: Window) -> Scraped needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+    let listed_site: IsracardSite = isracard_site()
+    let site: IsracardSite = IsracardSite { institution: listed_site.institution.clone(), url: listed_site.url.clone(), company_code: listed_site.company_code.clone(), pause_ms: web.pause_ms }
+    let page: cdp.Page = open_page(web, cdp.PageOptions { cache_disabled: false })?
+    defer close_page(page)
+    on(web, "set up the page", try page.block_requests([cdp.UrlMatch.Contains("detector-dom.min.js")]))?
+    on(web, "set up the page", try page.mask_headless_user_agent())?
+    open(web, page, "${site.url}/personalarea/Login", cdp.WaitUntil.Load, "login page")?
+    expect_origin(web, page)?
+    isracard_sign_in(web, page, site, credentials)?
+    let cards: str = isracard_card_list(web, page, site)
+    provide { PageTransport(web, page) } {
+        isracard_scrape(site, cards, window)?
+    }
+}
+
+priv fn isracard_sign_in(web: Site, page: cdp.Page, site: IsracardSite, credentials: Credentials) -> () needs { cdp.Browser } fails { BankError } {
+    let outcome: Result<(), BankError> = try {
+        provide { PageTransport(web, page) } {
+            isracard_login(site, credentials)?
+        }
+    }
+    match move outcome {
+        Result.Ok(_) => (),
+        // A refused login request can be a refused password.
+        Result.Err(BankError.Http { status }) => {
+            if status >= 400 && status < 500 {
+                fail BankError.LoginUnrecognized
+            }
+            fail BankError.Http { status: status }
+        },
+        Result.Err(error) => fail error,
+    }
+}
+
+/// The text of the card list page. Empty when it does not show: the balances are then unknown, and
+/// the transactions are still read.
+priv fn isracard_card_list(web: Site, page: cdp.Page, site: IsracardSite) -> str needs { cdp.Browser } {
+    let outcome: Result<str, BankError> = try isracard_read_card_list(web, page, site)
+    match move outcome {
+        Result.Ok(text) => text.clone(),
+        Result.Err(_) => "",
+    }
+}
+
+priv fn isracard_read_card_list(web: Site, page: cdp.Page, site: IsracardSite) -> str needs { cdp.Browser } fails { BankError } {
+    open(web, page, "${site.url}/personalarea/cardlist/?WebPage=true", cdp.WaitUntil.DomContentLoaded, "card list")?
+    let _: std.json.Value = on(web, "card list", try page.main_frame().wait_for_function(
+        "function () { const text = document.body.innerText; return text.includes('עבור כרטיס שמסתיים ב') || text.includes('נותר לניצול:'); }",
+    ))?
+    page_text(web, page, "function () { return document.body.innerText; }", [], "card list")?
 }

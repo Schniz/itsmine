@@ -1,7 +1,7 @@
 /// Max, request form. A port of `israeli-bank-scrapers`, `src/scrapers/max.ts`.
 ///
-/// The browser logs in (upstream posts `/api/login/login` from the page and `max_login_result`
-/// reads the answer) and sends the requests from the page.
+/// The browser opens the client context page of the API host, posts the login from it as upstream
+/// does, sends the data requests from it, and logs off at the end.
 ///
 /// Differences from upstream: a card that the home page lists and that has no rows also gets a
 /// snapshot, so that its old pending rows go away. A month, the categories or the home page that
@@ -389,4 +389,114 @@ pub fn max_snapshots(move cards: Vec<MaxCard>, move rows: Vec<MaxRow>, complete:
         snapshots.push(snapshot_of(move account, window, complete, in_window(bucket.rows.clone(), window.from_date)))
     }
     snapshots
+}
+
+/// The application version from the client context page. It also shows that the API is not behind a
+/// block page.
+priv fn max_version(body: str) -> str fails { BankError } {
+    let root: std.json.Cursor = json_document(body)?
+    if json_text(root, "ReturnCode")? != "0" {
+        fail changed("max: login bootstrap")
+    }
+    let result: std.json.Cursor = json_need(root, "Result")?
+    let _ = json_need(result, "IsAuthenticated")?
+    json_text(result, "Version")?
+}
+
+/// `post` as upstream sends it, for the login and the logoff.
+priv const MAX_POST_JS: str = """
+  let token = null;
+  let sessionId = crypto.randomUUID();
+  const correlationId = crypto.randomUUID();
+  async function post(path, body) {
+    const headers = { 'Content-Type': 'application/json', SID: sessionId, CID: correlationId, URF: '', CAV: version };
+    const xsrf = document.cookie.split('; ').find(cookie => cookie.startsWith('OnlineLC-XSRF-TOKEN='));
+    if (xsrf) headers['X-OnlineLC-XSRF-TOKEN'] = xsrf.slice('OnlineLC-XSRF-TOKEN='.length);
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const response = await fetch(origin + '/api/login/' + path, {
+      method: 'POST', credentials: 'include', redirect: 'error', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(60000),
+    });
+    token = response.headers.get('Token');
+    return response;
+  }
+"""
+
+priv fn max_login_js() -> str {
+    "async function (origin, version, username, password) { if (location.origin !== origin) return JSON.stringify({ outcome: 'host' }); ${MAX_POST_JS} let sent = false; try { const off = await post('logoff', { logoff: true }); if (!off.ok) return JSON.stringify({ outcome: 'logoff', status: off.status }); sessionId = crypto.randomUUID(); sent = true; const response = await post('login', { username, password, id: null }); const type = response.headers.get('Content-Type') || ''; return JSON.stringify({ outcome: 'answer', status: response.status, json: type.includes('application/json') ? 'yes' : 'no', body: (await response.text()).slice(0, 65536) }); } catch (error) { return JSON.stringify({ outcome: sent ? 'unknown' : 'network' }); } }"
+}
+
+priv fn max_logoff_js() -> str {
+    "async function (origin, version) { if (location.origin !== origin) return 'host'; ${MAX_POST_JS} try { await post('logoff', { logoff: true }); return 'ok'; } catch (error) { return 'network'; } }"
+}
+
+/// Judges what the login script returned.
+priv fn max_login_answer(web: Site, answer: str) -> () fails { BankError } {
+    let root: std.json.Cursor = json_document(answer)?
+    let outcome: str = json_text(root, "outcome")?
+    if outcome == "host" {
+        fail BankError.WrongHost { at: web.institution.clone() }
+    }
+    if outcome == "network" {
+        // The password was not sent yet.
+        fail BankError.Network
+    }
+    if outcome != "answer" && outcome != "logoff" {
+        fail BankError.LoginUnrecognized
+    }
+    let status: u64 = number_of(json_text(root, "status")?)
+    if status == 429 {
+        fail BankError.Blocked
+    }
+    if outcome == "logoff" {
+        if status == 403 {
+            fail BankError.Blocked
+        }
+        fail BankError.Http { status: status_of(status) }
+    }
+    if status >= 500 {
+        fail BankError.Http { status: status_of(status) }
+    }
+    // A refused request or a challenge page.
+    if status < 200 || status > 299 || json_text(root, "json")? != "yes" {
+        fail BankError.LoginUnrecognized
+    }
+    let result: Result<(), BankError> = try max_login_result(std.bytes.of_str(json_text(root, "body")?).view_of())
+    match move result {
+        Result.Ok(_) => (),
+        Result.Err(BankError.ChangedPage { .. }) => fail BankError.LoginUnrecognized,
+        Result.Err(error) => fail error,
+    }
+}
+
+priv fn max_browse(web: Site, credentials: Credentials, window: Window) -> Scraped needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+    let username: str = Credentials.get(credentials, "username")?
+    let password: str = Credentials.get(credentials, "password")?
+    let page: cdp.Page = open_page(web, cdp.PageOptions {})?
+    defer close_page(page)
+    open(web, page, "${MAX_URL}/api/registered/clientcontext", cdp.WaitUntil.DomContentLoaded, "login page")?
+    expect_origin(web, page)?
+    let shown: str = page_text(web, page, "function () { const pre = document.querySelector('pre'); return pre ? pre.textContent : document.body.innerText; }", [], "login bootstrap")?
+    let version: str = max_version(shown)?
+    let args: Vec<str> = [web.origin.clone(), version.clone(), move username, move password]
+    let answered: Result<str, BankError> = try page_text(web, page, max_login_js(), args.view_of(), "login")
+    let answer: str = match move answered {
+        Result.Ok(text) => text.clone(),
+        // The password can have left the browser.
+        Result.Err(_) => fail BankError.LoginUnrecognized,
+    }
+    max_login_answer(web, answer)?
+
+    let scraped: Result<Scraped, BankError> = try max_read(web, page, window)
+    // Best effort: closing the page context ends the session in any case.
+    let _off: Result<str, BankError> = try page_text(web, page, max_logoff_js(), [web.origin.clone(), version.clone()], "logoff")
+    match move scraped {
+        Result.Ok(found) => found.clone(),
+        Result.Err(error) => fail error,
+    }
+}
+
+priv fn max_read(web: Site, page: cdp.Page, window: Window) -> Scraped needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+    provide { PageTransport(web, page) } {
+        max_scrape(window)?
+    }
 }
