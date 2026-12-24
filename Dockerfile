@@ -1,54 +1,57 @@
 # syntax=docker/dockerfile:1.10
 #
-# itsmine: a multi-stage image for linux/amd64 and linux/arm64.
+# itsmine: a multi-stage image for linux/amd64 and linux/arm64, on Ubuntu.
 #
-#   toolchain  Debian, Clang, and Blood $BLOOD_VERSION. Runs on the build host. Changes rarely.
+#   toolchain  Ubuntu, Clang, lld, and Blood $BLOOD_VERSION. Runs on the build host. Changes rarely.
 #   deps       `blood pkg fetch`, from the manifests and lock only. Runs on the build host.
 #   build      the release binary, cross-compiled for $TARGETARCH on the build host.
-#   rootfs     the Debian data the runtime needs (tzdata, CA bundle, services). Runs on the build host.
-#   runtime    Debian slim with the binary and an entrypoint. Only COPY runs for the target platform,
+#   rootfs     the data the runtime gets from packages it does not install. Runs on the build host.
+#   binary     the bare binary, for export. Not part of the runtime image.
+#   runtime    Ubuntu with the binary and an entrypoint. Only COPY runs for the target platform,
 #              so no emulator is needed to build an image for another architecture.
 #
-# The pins below move together. $BLOOD_INSTALL_SHA256 is the SHA-256 of
-# tools/install/install.sh at tag v$BLOOD_VERSION. install.sh checks the archive against
-# that release's SHA256SUMS.txt.
+# The build and the runtime use the same Ubuntu release and the same image digest, so the glibc the
+# binary links against is the glibc it runs on. The pins below move together. $BLOOD_INSTALL_SHA256
+# is the SHA-256 of tools/install/install.sh at tag v$BLOOD_VERSION. install.sh checks the archive
+# against that release's SHA256SUMS.txt.
 
-ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+# ubuntu:26.04, the multi-arch index digest.
+ARG UBUNTU_IMAGE=ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 ARG BLOOD_VERSION=0.0.20
 ARG BLOOD_INSTALL_SHA256=2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8
 
 # ---------------------------------------------------------------------------
 # toolchain: runs on the build host ($BUILDPLATFORM), whatever the target is.
 # ---------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM ${DEBIAN_IMAGE} AS toolchain
+FROM --platform=$BUILDPLATFORM ${UBUNTU_IMAGE} AS toolchain
 ARG BLOOD_VERSION
 ARG BLOOD_INSTALL_SHA256
 ARG TARGETARCH
 ARG BUILDARCH
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Clang 16+ (trixie ships 19). lld links every target. binutils, libc6-dev and the CA bundle are
-# for the build host. netbase and tzdata are copied into the runtime, see the rootfs stage.
+# Clang 16+ (resolute ships 21). lld links every target. binutils and libc6-dev are the build host's
+# own. netbase, tzdata and the CA bundle are copied into the runtime, see the rootfs stage.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl git clang lld binutils libc6-dev netbase tzdata \
  && rm -rf /var/lib/apt/lists/*
 
-# A different target needs the C library and the GCC start files of that architecture. Only the
-# target's libc and libgcc are installed here: the host's own are already present.
-# The triple is the GNU spelling of the target, and it names the directory Debian uses.
+# A different target needs the C library and the GCC start files of that architecture. The cross
+# packages are `Architecture: all` and come from the main archive for either host, so this needs no
+# multiarch and no ports mirror. Their glibc is the runtime's glibc: same Ubuntu release.
 RUN set -eux; \
     case "$TARGETARCH" in \
-      amd64) triple=x86_64-linux-gnu ;; \
-      arm64) triple=aarch64-linux-gnu ;; \
+      amd64) triple=x86_64-linux-gnu; gnu=x86-64; deb=amd64 ;; \
+      arm64) triple=aarch64-linux-gnu; gnu=aarch64; deb=arm64 ;; \
       *) echo "unsupported target architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
-      case "$TARGETARCH" in amd64) deb=amd64 ;; arm64) deb=arm64 ;; esac; \
       apt-get update; \
-      apt-get install -y --no-install-recommends "libc6-dev-${deb}-cross" "libgcc-14-dev-${deb}-cross"; \
+      apt-get install -y --no-install-recommends "gcc-${gnu}-linux-gnu" "libc6-dev-${deb}-cross"; \
       rm -rf /var/lib/apt/lists/*; \
-      gcc_dir="$(dirname "$(ls /usr/lib/gcc-cross/$triple/*/crtbeginS.o | head -n 1)")"; \
+      test -e "/usr/${triple}/lib/crt1.o"; \
+      gcc_dir="$(dirname "$(ls "/usr/lib/gcc-cross/${triple}"/*/crtbeginS.o | head -n 1)")"; \
       printf '%s\n' '#!/bin/sh' \
         '# Links the target with lld, against the cross C library and GCC start files.' \
         "exec clang -fuse-ld=lld -B$gcc_dir -L/usr/$triple/lib \"\$@\"" \
@@ -112,12 +115,8 @@ RUN set -eux; \
     esac; \
     blood build app --target "$triple" -o /out/itsmine
 
-# The binary alone, for `docker buildx build --target binary -o type=local,dest=...`.
-FROM scratch AS binary
-COPY --from=build /out/itsmine /itsmine
-
 # ---------------------------------------------------------------------------
-# rootfs: the files the runtime gets from the packages it does not install. All three packages are
+# rootfs: the files the runtime gets from the packages it does not install. The packages are
 # `Architecture: all`, so the build host's copies are the target's. Runs on the build host.
 # ---------------------------------------------------------------------------
 FROM --platform=$BUILDPLATFORM toolchain AS rootfs
@@ -130,9 +129,16 @@ RUN set -eux; \
       /rootfs/
 
 # ---------------------------------------------------------------------------
+# binary: the bare binary, not part of the runtime image. It exports the file for inspection:
+#   docker buildx build --target binary --platform linux/arm64 -o type=local,dest=out .
+# ---------------------------------------------------------------------------
+FROM scratch AS binary
+COPY --from=build /out/itsmine /itsmine
+
+# ---------------------------------------------------------------------------
 # runtime: the only stage for the target platform. COPY only, no RUN.
 # ---------------------------------------------------------------------------
-FROM ${DEBIAN_IMAGE} AS runtime
+FROM ${UBUNTU_IMAGE} AS runtime
 COPY --from=rootfs /rootfs/ /
 
 COPY --from=build --chmod=0555 /out/itsmine /usr/local/bin/itsmine
