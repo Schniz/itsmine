@@ -1,0 +1,759 @@
+/// The page operations over one [[Conn]].
+namespace cdp;
+
+/// How long a wait reads events before it looks at the page again, in ms.
+priv const POLL_MS: u64 = 50
+
+/// The group of the element handles that an operation holds until it ends.
+priv const OBJECT_GROUP: str = "cdp-client"
+
+/// The index of an open page.
+priv fn page_at(c: Conn, page: u64) -> u64 fails { Error } {
+    let at: u64 = c.model.page_index(page) ?? fail Error.Protocol { method: "page", code: 0, message: "the page is closed" }
+    if c.model.pages[at].crashed {
+        fail Error.ConnectionLost { what: "the page crashed" }
+    }
+    at
+}
+
+priv fn page_session(c: Conn, page: u64) -> str fails { Error } {
+    let at: u64 = page_at(c, page)?
+    c.model.pages[at].session.clone()
+}
+
+/// `timeout_ms`, or the page's default when it is 0.
+priv fn limit_of(c: Conn, page: u64, timeout_ms: u64) -> u64 fails { Error } {
+    if timeout_ms > 0 {
+        return timeout_ms
+    }
+    let at: u64 = page_at(c, page)?
+    c.model.pages[at].timeout_ms
+}
+
+/// The ms left before `until_ns`, at least 1.
+priv fn left_ms(until_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = now_ns()
+    if now >= until_ns {
+        return 1
+    }
+    std.num.max((until_ns - now) / NS_PER_MS, 1)
+}
+
+/// Reads events for one poll step, then fails if the time of `step` is over.
+priv fn wait_step(mut c: Conn, until_ns: u64, step: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.idle(std.num.min(POLL_MS, left_ms(until_ns)))?
+    if now_ns() >= until_ns {
+        fail Error.Timeout { step: step.clone() }
+    }
+}
+
+/// Where the scripts of a frame run.
+struct Place {
+    session: str,
+    context: u64,
+}
+
+/// Waits until the frame has a context to run scripts in.
+priv fn frame_place(mut c: Conn, frame: Frame, until_ns: u64) -> Place needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    loop {
+        let _ = page_at(c, frame.page)?
+        let at: u64 = c.model.frame_index(frame.page, frame.id) ?? fail Error.NotFound { selector: "the frame is gone" }
+        if c.model.frames[at].context != 0 {
+            return Place { session: c.model.frames[at].session.clone(), context: c.model.frames[at].context }
+        }
+        wait_step(mut c, until_ns, "wait for the frame to load")?
+    }
+}
+
+/// Whether the failure says that the document of the script went away.
+priv fn context_gone(e: Error) -> bool {
+    if e is .Protocol { message, .. } {
+        return message.contains("Cannot find context") || message.contains("Execution context was destroyed")
+            || message.contains("Inspected target navigated or closed") || message.contains("Cannot find object")
+            || message.contains("Session with given id not found")
+    }
+    false
+}
+
+/// The value of a `Runtime.callFunctionOn` reply, or the exception it reports.
+priv fn script_result(reply: std.json.Value) -> std.json.Value fails { Error } {
+    if reply.get_view("exceptionDetails") is .Some(details) {
+        let text: str = jstr(jget(details.to_owned(), "exception"), "description")
+        if text.len() == 0 {
+            text = jstr(details.to_owned(), "text")
+        }
+        fail Error.Script { message: clip(text) }
+    }
+    jget(reply, "result")
+}
+
+priv fn call_command(session: str, fields: Vec<(str, std.json.Value)>, args: [std.json.Value], objects: [str], by_value: bool) -> Command {
+    let arguments: Vec<std.json.Value> = []
+    for object in objects {
+        arguments.push(jobj([("objectId", js(object))]))
+    }
+    for arg in args {
+        arguments.push(jobj([("value", arg.clone())]))
+    }
+    let all: Vec<(str, std.json.Value)> = []
+    for field in fields {
+        all.push(field.clone())
+    }
+    all.push(("arguments", jlist(arguments.view_of())))
+    all.push(("returnByValue", jb(by_value)))
+    all.push(("awaitPromise", jb(true)))
+    all.push(("userGesture", jb(true)))
+    Command { method: "Runtime.callFunctionOn", params: jobj(all.view_of()), session: session.clone() }
+}
+
+/// Runs `function` in the frame and returns the reply's `result`.
+priv fn run_in_frame(mut c: Conn, frame: Frame, function: str, args: [std.json.Value], by_value: bool, step: str, until_ns: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    loop {
+        let place: Place = frame_place(mut c, frame, until_ns)?
+        let fields: Vec<(str, std.json.Value)> = [("functionDeclaration", js(function)), ("executionContextId", jn(place.context)), ("objectGroup", js(OBJECT_GROUP))]
+        let command: Command = call_command(place.session, fields, args, [], by_value)
+        let got: Result<std.json.Value, Error> = try c.call(command, step, left_ms(until_ns))
+        match move got {
+            Result.Ok(reply) => return script_result(reply)?,
+            Result.Err(e) => {
+                // Only a missing context is safe to try again: the script did not run.
+                if e is .Protocol { message, .. } {
+                    if message.contains("Cannot find context") {
+                        wait_step(mut c, until_ns, step)?
+                        continue
+                    }
+                }
+                fail e
+            },
+        }
+    }
+}
+
+/// Evaluates `function(...args)` in the frame.
+pub fn Conn.evaluate(mut c: Conn, frame: Frame, function: str, args: [std.json.Value]) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until: u64 = deadline_ns(limit_of(c, frame.page, 0)?)
+    let result: std.json.Value = run_in_frame(mut c, frame, function, args, true, "evaluate a script", until)?
+    jget(result, "value")
+}
+
+/// A handle of one element, in the session where it lives.
+struct Element {
+    session: str,
+    object: str,
+}
+
+priv fn element(mut c: Conn, frame: Frame, selector: str, index: u64, until_ns: u64) -> Element needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let args: Vec<std.json.Value> = [js(selector), jn(index)]
+    let result: std.json.Value = run_in_frame(mut c, frame, query_one_js(), args.view_of(), false, "find ${selector}", until_ns)?
+    let object: str = jstr(result, "objectId")
+    if object.len() == 0 {
+        fail Error.NotFound { selector: selector.clone() }
+    }
+    let at: u64 = c.model.frame_index(frame.page, frame.id) ?? fail Error.NotFound { selector: selector.clone() }
+    Element { session: c.model.frames[at].session.clone(), object: object }
+}
+
+/// Runs `function` with `this` bound to the object.
+priv fn on_object(mut c: Conn, target: Element, function: str, args: [std.json.Value], objects: [str], step: str, until_ns: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let fields: Vec<(str, std.json.Value)> = [("functionDeclaration", js(function)), ("objectId", js(target.object))]
+    let command: Command = call_command(target.session, fields, args, objects, true)
+    let reply: std.json.Value = c.call(command, step, left_ms(until_ns))?
+    let result: std.json.Value = script_result(reply)?
+    jget(result, "value")
+}
+
+priv fn release(mut c: Conn, session: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = c.send(Command { method: "Runtime.releaseObjectGroup", params: jobj([("objectGroup", js(OBJECT_GROUP))]), session: session.clone() }, Purpose.Nobody)?
+    } catch { _ => () }
+}
+
+/// `$eval` and `$$eval`: runs `function(element, ...args)`, or `function(elements, ...args)` when `all`.
+pub fn Conn.evaluate_on(mut c: Conn, frame: Frame, selector: str, all: bool, function: str, args: [std.json.Value]) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until: u64 = deadline_ns(limit_of(c, frame.page, 0)?)
+    let target: Element = if all {
+        let query: Vec<std.json.Value> = [js(selector)]
+        let result: std.json.Value = run_in_frame(mut c, frame, query_all_js(), query.view_of(), false, "find ${selector}", until)?
+        let at: u64 = c.model.frame_index(frame.page, frame.id) ?? fail Error.NotFound { selector: selector.clone() }
+        Element { session: c.model.frames[at].session.clone(), object: jstr(result, "objectId") }
+    } else {
+        element(mut c, frame, selector, 0, until)?
+    }
+    let value: std.json.Value = on_object(mut c, target, function, args, [target.object.clone()], "evaluate on ${selector}", until)?
+    release(mut c, target.session)
+    value
+}
+
+priv fn number(v: std.json.Value, i: u64) -> f64 {
+    if v.at_view(i) is .Some(item) {
+        return item.as_f64() ?? 0.0
+    }
+    0.0
+}
+
+/// Moves a point from the view of a frame in another process to the view of the page.
+priv fn page_point(mut c: Conn, page: u64, session: str, x: f64, y: f64, until_ns: u64) -> (f64, f64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let root: str = page_session(c, page)?
+    let current: str = session.clone()
+    let at_x: f64 = x
+    let at_y: f64 = y
+    for _ in 0..32 {
+        if current == root {
+            break
+        }
+        let parent: str = ""
+        let frame: str = ""
+        for child in c.model.children {
+            if child.session == current {
+                parent = child.parent.clone()
+                frame = child.frame.clone()
+            }
+        }
+        if parent.len() == 0 {
+            break
+        }
+        let owner: std.json.Value = c.call(Command { method: "DOM.getFrameOwner", params: jobj([("frameId", js(frame))]), session: parent.clone() }, "find the frame element", left_ms(until_ns))?
+        let node: std.json.Value = jobj([("backendNodeId", jget(owner, "backendNodeId"))])
+        let _ = c.call(Command { method: "DOM.scrollIntoViewIfNeeded", params: node.clone(), session: parent.clone() }, "scroll to the frame", left_ms(until_ns))?
+        let box: std.json.Value = c.call(Command { method: "DOM.getBoxModel", params: node, session: parent.clone() }, "measure the frame", left_ms(until_ns))?
+        let content: std.json.Value = jget(jget(box, "model"), "content")
+        at_x += number(content, 0)
+        at_y += number(content, 1)
+        current = parent
+    }
+    (at_x, at_y)
+}
+
+priv fn mouse(mut c: Conn, session: str, kind: str, x: f64, y: f64, buttons: u64, until_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let fields: Vec<(str, std.json.Value)> = [("type", js(kind)), ("x", jf(x)), ("y", jf(y))]
+    if kind != "mouseMoved" {
+        fields.push(("button", js("left")))
+        fields.push(("buttons", jn(buttons)))
+        fields.push(("clickCount", jn(1)))
+    }
+    let _ = c.call(Command { method: "Input.dispatchMouseEvent", params: jobj(fields.view_of()), session: session.clone() }, "click", left_ms(until_ns))?
+}
+
+/// The middle of the element in the view of the page.
+priv fn middle_of(mut c: Conn, page: u64, target: Element, selector: str, until_ns: u64) -> (f64, f64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let got: Result<std.json.Value, Error> = try c.call(Command { method: "DOM.getContentQuads", params: jobj([("objectId", js(target.object))]), session: target.session.clone() }, "click ${selector}", left_ms(until_ns))
+    let reply: std.json.Value = match move got {
+        Result.Ok(v) => v,
+        // An element with no box cannot be clicked.
+        Result.Err(e) => {
+            if e is .Protocol { .. } {
+                fail Error.NotFound { selector: selector.clone() }
+            }
+            fail e
+        },
+    }
+    let quads: std.json.Value = jget(reply, "quads")
+    let quad: std.json.Value = if quads.at_view(0) is .Some(first) { first.to_owned() } else { fail Error.NotFound { selector: selector.clone() } }
+    let x: f64 = (number(quad, 0) + number(quad, 2) + number(quad, 4) + number(quad, 6)) / 4.0
+    let y: f64 = (number(quad, 1) + number(quad, 3) + number(quad, 5) + number(quad, 7)) / 4.0
+    page_point(mut c, page, target.session, x, y, until_ns)?
+}
+
+/// Clicks the middle of the `index`th match with the mouse, so the page gets trusted events.
+pub fn Conn.click(mut c: Conn, frame: Frame, selector: str, index: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until: u64 = deadline_ns(limit_of(c, frame.page, 0)?)
+    let target: Element = element(mut c, frame, selector, index, until)?
+    let step: str = "click ${selector}"
+    let attached: std.json.Value = on_object(mut c, target, SCROLL_JS, [], [], step, until)?
+    if !truthy(attached) {
+        fail Error.NotFound { selector: selector.clone() }
+    }
+    let main: Frame = Frame { page: frame.page, id: "" }
+    let px: f64 = -1.0
+    let py: f64 = -1.0
+    // A frame in another process scrolls its parent some time after its own scroll, so the point is
+    // measured until it stays.
+    for _ in 0..20 {
+        let _ = on_object(mut c, target, DRAWN_JS, [], [], step, until)?
+        let _ = run_in_frame(mut c, main, DRAWN_JS, [], true, step, until)?
+        let (x, y): (f64, f64) = middle_of(mut c, frame.page, target, selector, until)?
+        let stayed: bool = x == px && y == py
+        px = x
+        py = y
+        if stayed {
+            break
+        }
+    }
+    release(mut c, target.session)
+    let root: str = page_session(c, frame.page)?
+    mouse(mut c, root, "mouseMoved", px, py, 0, until)?
+    mouse(mut c, root, "mousePressed", px, py, 1, until)?
+    mouse(mut c, root, "mouseReleased", px, py, 0, until)?
+}
+
+pub fn Conn.focus(mut c: Conn, frame: Frame, selector: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until: u64 = deadline_ns(limit_of(c, frame.page, 0)?)
+    let target: Element = element(mut c, frame, selector, 0, until)?
+    let _ = on_object(mut c, target, FOCUS_JS, [], [], "focus ${selector}", until)?
+    release(mut c, target.session)
+}
+
+/// The name, code and text of a key.
+priv fn key_parts(key: Key) -> (str, u64, str) {
+    match key {
+        Key.Enter => ("Enter", 13, "\r"),
+        Key.Tab => ("Tab", 9, ""),
+        Key.Escape => ("Escape", 27, ""),
+        Key.Backspace => ("Backspace", 8, ""),
+        Key.Delete => ("Delete", 46, ""),
+        Key.ArrowUp => ("ArrowUp", 38, ""),
+        Key.ArrowDown => ("ArrowDown", 40, ""),
+        Key.ArrowLeft => ("ArrowLeft", 37, ""),
+        Key.ArrowRight => ("ArrowRight", 39, ""),
+    }
+}
+
+/// One key down and up. The error of a failure never names the key, because it can be part of a password.
+priv fn stroke(mut c: Conn, session: str, key: str, code: u64, text: str, until_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let down: Vec<(str, std.json.Value)> = [("type", js(if text.len() > 0 { "keyDown" } else { "rawKeyDown" })), ("key", js(key)), ("windowsVirtualKeyCode", jn(code))]
+    if text.len() > 0 {
+        down.push(("text", js(text)))
+        down.push(("unmodifiedText", js(text)))
+    }
+    let _ = c.call(Command { method: "Input.dispatchKeyEvent", params: jobj(down.view_of()), session: session.clone() }, "send a key", left_ms(until_ns))?
+    let up: std.json.Value = jobj([("type", js("keyUp")), ("key", js(key)), ("windowsVirtualKeyCode", jn(code))])
+    let _ = c.call(Command { method: "Input.dispatchKeyEvent", params: up, session: session.clone() }, "send a key", left_ms(until_ns))?
+}
+
+/// The key code that a real keyboard sends for an ASCII letter, digit or space. 0 for others.
+priv fn char_code(ch: str) -> u64 {
+    if ch.len() != 1 {
+        return 0
+    }
+    let b: u8 = ch.byte(0)
+    if b >= 'a' && b <= 'z' {
+        return (b - 32).to_u64()
+    }
+    if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == ' ' {
+        return b.to_u64()
+    }
+    0
+}
+
+pub fn Conn.press(mut c: Conn, page: u64, key: Key) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until: u64 = deadline_ns(limit_of(c, page, 0)?)
+    let session: str = page_session(c, page)?
+    let (name, code, text): (str, u64, str) = key_parts(key)
+    stroke(mut c, session, name, code, text, until)?
+}
+
+/// Focuses the element and types `text` one key at a time.
+pub fn Conn.type_text(mut c: Conn, frame: Frame, selector: str, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.focus(frame, selector)?
+    let session: str = page_session(c, frame.page)?
+    let start: u64 = 0
+    for end in 1..=text.len() {
+        if !text.is_char_boundary(end) {
+            continue
+        }
+        let ch: str = text[start..end].clone()
+        start = end
+        let until: u64 = deadline_ns(limit_of(c, frame.page, 0)?)
+        if ch == "\n" {
+            stroke(mut c, session, "Enter", 13, "\r", until)?
+        } else {
+            stroke(mut c, session, ch, char_code(ch), ch, until)?
+        }
+    }
+}
+
+/// Selects the options with these values. Returns the values that are selected after it.
+pub fn Conn.select(mut c: Conn, frame: Frame, selector: str, values: [str]) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until: u64 = deadline_ns(limit_of(c, frame.page, 0)?)
+    let target: Element = element(mut c, frame, selector, 0, until)?
+    let wanted: Vec<std.json.Value> = []
+    for v in values {
+        wanted.push(js(v))
+    }
+    let args: Vec<std.json.Value> = [jlist(wanted.view_of())]
+    let chosen: std.json.Value = on_object(mut c, target, SELECT_JS, args.view_of(), [], "select in ${selector}", until)?
+    release(mut c, target.session)
+    chosen
+}
+
+priv fn state_name(state: SelectorState) -> str {
+    match state {
+        SelectorState.Present => "present",
+        SelectorState.Visible => "visible",
+        SelectorState.Hidden => "hidden",
+    }
+}
+
+/// Polls `function` until its value is truthy. A navigation or a frame that is not there yet does not end
+/// the wait. An exception of the function does.
+priv fn poll_function(mut c: Conn, frame: Frame, function: str, args: [std.json.Value], step: str, until_ns: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    loop {
+        let _ = page_at(c, frame.page)?
+        if c.model.frame_index(frame.page, frame.id) is .Some(_) {
+            let got: Result<std.json.Value, Error> = try run_in_frame(mut c, frame, function, args, true, step, until_ns)
+            match move got {
+                Result.Ok(result) => {
+                    let value: std.json.Value = jget(result, "value")
+                    if truthy(value) {
+                        return value
+                    }
+                },
+                Result.Err(e) => {
+                    if e is .Timeout { .. } {
+                        fail Error.Timeout { step: step.clone() }
+                    }
+                    if !context_gone(e) {
+                        fail e
+                    }
+                },
+            }
+        }
+        wait_step(mut c, until_ns, step)?
+    }
+}
+
+pub fn Conn.wait_for_function(mut c: Conn, frame: Frame, function: str, args: [std.json.Value], timeout_ms: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until: u64 = deadline_ns(limit_of(c, frame.page, timeout_ms)?)
+    poll_function(mut c, frame, function, args, "wait for a function", until)?
+}
+
+pub fn Conn.wait_for_selector(mut c: Conn, frame: Frame, selector: str, state: SelectorState, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until: u64 = deadline_ns(limit_of(c, frame.page, timeout_ms)?)
+    let args: Vec<std.json.Value> = [js(selector), js(state_name(state))]
+    let _ = poll_function(mut c, frame, probe_js(), args.view_of(), "wait for selector ${selector}", until)?
+}
+
+pub fn Conn.wait_for_url(mut c: Conn, frame: Frame, want: UrlMatch, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until: u64 = deadline_ns(limit_of(c, frame.page, timeout_ms)?)
+    loop {
+        let _ = page_at(c, frame.page)?
+        if c.model.frame_index(frame.page, frame.id) is .Some(at) {
+            if want.matches(c.model.frames[at].url) {
+                return
+            }
+        }
+        wait_step(mut c, until, "wait for the URL")?
+    }
+}
+
+/// The main frame first, then the others.
+pub fn Conn.frames(c: Conn, page: u64) -> Vec<FrameInfo> fails { Error } {
+    let at: u64 = page_at(c, page)?
+    let target: str = c.model.pages[at].target.clone()
+    let out: Vec<FrameInfo> = []
+    for f in c.model.frames {
+        if f.page == page && f.id == target {
+            out.push(FrameInfo { frame: Frame { page: page, id: "" }, parent: "", name: f.name.clone(), url: f.url.clone() })
+        }
+    }
+    for f in c.model.frames {
+        if f.page == page && f.id != target {
+            out.push(FrameInfo { frame: Frame { page: page, id: f.id.clone() }, parent: f.parent.clone(), name: f.name.clone(), url: f.url.clone() })
+        }
+    }
+    out
+}
+
+/// Sends a command for one page and waits for its reply.
+priv fn page_call(mut c: Conn, session: str, method: str, params: std.json.Value, step: str, timeout_ms: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.call(Command { method: method.clone(), params: params.clone(), session: session.clone() }, step, timeout_ms)?
+}
+
+/// Makes a page, sets up its session, and returns its id.
+pub fn Conn.new_page(mut c: Conn, options: PageOptions) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let limit: u64 = c.timeout_ms
+    let context: str = ""
+    if options.isolated {
+        let made: std.json.Value = page_call(mut c, "", "Target.createBrowserContext", jobj([("disposeOnDetach", jb(true))]), "make a browser context", limit)?
+        context = jstr(made, "browserContextId")
+    }
+    let fields: Vec<(str, std.json.Value)> = [("url", js("about:blank"))]
+    if context.len() > 0 {
+        fields.push(("browserContextId", js(context)))
+    }
+    let created: std.json.Value = page_call(mut c, "", "Target.createTarget", jobj(fields.view_of()), "open a page", limit)?
+    let target: str = jstr(created, "targetId")
+    let attached: std.json.Value = page_call(mut c, "", "Target.attachToTarget", jobj([("targetId", js(target)), ("flatten", jb(true))]), "attach to the page", limit)?
+    let session: str = jstr(attached, "sessionId")
+    if target.len() == 0 || session.len() == 0 {
+        fail Error.Protocol { method: "Target.attachToTarget", code: 0, message: "no page" }
+    }
+    let id: u64 = c.model.add_page(target, session, context, options)
+    let at: u64 = page_at(c, id)?
+    let setup: Vec<Command> = session_setup(session, c.model.pages[at].settings)
+    for command in setup {
+        let _ = c.call(Command { method: command.method.clone(), params: command.params.clone(), session: command.session.clone() }, "set up the page", limit)?
+    }
+    let tree: std.json.Value = page_call(mut c, session, "Page.getFrameTree", jobj([]), "read the frames", limit)?
+    c.model.apply_frame_tree(session, tree)
+    c.set_viewport(id, options.viewport)?
+    id
+}
+
+pub fn Conn.close_page(mut c: Conn, page: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let at: u64 = c.model.page_index(page) ?? return
+    let target: str = c.model.pages[at].target.clone()
+    let context: str = c.model.pages[at].context.clone()
+    c.model.remove_page(page)
+    if context.len() > 0 {
+        let _ = page_call(mut c, "", "Target.disposeBrowserContext", jobj([("browserContextId", js(context))]), "close the page", c.timeout_ms)?
+    } else {
+        let _ = page_call(mut c, "", "Target.closeTarget", jobj([("targetId", js(target))]), "close the page", c.timeout_ms)?
+    }
+}
+
+priv fn response_of(e: Exchange) -> Response {
+    let headers: Vec<Header> = []
+    for h in e.response_headers {
+        headers.push(h.clone())
+    }
+    Response { id: e.id, url: e.url.clone(), method: e.method.clone(), status: e.status, headers: headers }
+}
+
+priv fn request_of(e: Exchange) -> Request {
+    let headers: Vec<Header> = []
+    for h in e.headers {
+        headers.push(h.clone())
+    }
+    Request { id: e.id, url: e.url.clone(), method: e.method.clone(), headers: headers, post_data: e.post_data.clone() }
+}
+
+/// The response that made the current document of the main frame, if the browser reported one.
+priv fn document_response(c: Conn, page: u64) -> Option<Response> {
+    let at: u64 = c.model.frame_index(page, "") ?? return Option.None
+    let loader: str = c.model.frames[at].loader.clone()
+    // A redirect keeps the request id, so the newest match is the document.
+    let i: u64 = c.model.exchanges.len()
+    while i > 0 {
+        i -= 1
+        if c.model.exchanges[i].page == page && c.model.exchanges[i].request_id == loader && c.model.exchanges[i].response_seq > 0 {
+            return Option.Some(response_of(c.model.exchanges[i]))
+        }
+    }
+    Option.None
+}
+
+/// Loads `url` in the main frame. `.None` for a move inside the document and for a URL with no response.
+pub fn Conn.goto(mut c: Conn, page: u64, url: str, until: WaitUntil, timeout_ms: u64) -> Option<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let limit: u64 = limit_of(c, page, timeout_ms)?
+    let deadline: u64 = deadline_ns(limit)
+    let session: str = page_session(c, page)?
+    let main: u64 = c.model.frame_index(page, "") ?? fail Error.Protocol { method: "Page.navigate", code: 0, message: "no main frame" }
+    let before: str = c.model.frames[main].loader.clone()
+    let step: str = "navigate to ${redact_url(url)}"
+    let got: Result<std.json.Value, Error> = try page_call(mut c, session, "Page.navigate", jobj([("url", js(url))]), step, limit)
+    let reply: std.json.Value = match move got {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            if e is .Protocol { message, .. } {
+                fail Error.Navigation { url: redact_url(url), reason: message.clone() }
+            }
+            fail e
+        },
+    }
+    let problem: str = jstr(reply, "errorText")
+    if problem.len() > 0 {
+        fail Error.Navigation { url: redact_url(url), reason: problem }
+    }
+    if jstr(reply, "loaderId").len() == 0 {
+        return Option.None
+    }
+    let bit: u64 = life_bit(until)
+    loop {
+        let _ = page_at(c, page)?
+        let at: u64 = c.model.frame_index(page, "") ?? fail Error.Protocol { method: "Page.navigate", code: 0, message: "no main frame" }
+        // A redirect by the page itself starts another document. The wait then follows that one.
+        if c.model.frames[at].loader != before && (c.model.frames[at].life & bit) != 0 {
+            break
+        }
+        wait_step(mut c, deadline, step)?
+    }
+    document_response(c, page)
+}
+
+/// Waits for a navigation of the main frame after `since`. `.None` for a move inside the document.
+pub fn Conn.wait_for_navigation(mut c: Conn, page: u64, since: Mark, until: WaitUntil, timeout_ms: u64) -> Option<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline: u64 = deadline_ns(limit_of(c, page, timeout_ms)?)
+    let bit: u64 = life_bit(until)
+    loop {
+        let at: u64 = page_at(c, page)?
+        let document: u64 = c.model.pages[at].document_seq
+        if document > since.seq {
+            if c.model.frame_index(page, "") is .Some(main) {
+                if (c.model.frames[main].life & bit) != 0 {
+                    return document_response(c, page)
+                }
+            }
+        } else if c.model.pages[at].history_seq > since.seq {
+            return Option.None
+        }
+        wait_step(mut c, deadline, "wait for navigation")?
+    }
+}
+
+priv fn exchange_passes(e: Exchange, want: UrlMatch, method: str) -> bool {
+    (method.len() == 0 || e.method == method) && want.matches(e.url)
+}
+
+pub fn Conn.wait_for_request(mut c: Conn, page: u64, since: Mark, want: UrlMatch, method: str, timeout_ms: u64) -> Request needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline: u64 = deadline_ns(limit_of(c, page, timeout_ms)?)
+    loop {
+        let _ = page_at(c, page)?
+        for e in c.model.exchanges {
+            if e.page == page && e.sent_seq > since.seq && exchange_passes(e, want, method) {
+                return request_of(e)
+            }
+        }
+        wait_step(mut c, deadline, "wait for a request")?
+    }
+}
+
+pub fn Conn.wait_for_response(mut c: Conn, page: u64, since: Mark, want: UrlMatch, method: str, timeout_ms: u64) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline: u64 = deadline_ns(limit_of(c, page, timeout_ms)?)
+    loop {
+        let _ = page_at(c, page)?
+        for e in c.model.exchanges {
+            // A preflight has the URL of the real request but is not it.
+            if e.page == page && e.response_seq > since.seq && e.method != "OPTIONS" && exchange_passes(e, want, method) {
+                return response_of(e)
+            }
+        }
+        wait_step(mut c, deadline, "wait for a response")?
+    }
+}
+
+priv fn decode_base64(text: str) -> Vec<u8> fails { Error } {
+    try { std.enc.base64_decode_vec(std.bytes.of_str(text).view_of(), std.enc.Base64.Standard)? } catch { _ => fail Error.Protocol { method: "base64", code: 0, message: "bad base64" } }
+}
+
+/// The body of a response, once it has arrived in full. The browser drops bodies when the page moves on.
+pub fn Conn.response_body(mut c: Conn, page: u64, exchange: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline: u64 = deadline_ns(limit_of(c, page, 0)?)
+    loop {
+        let _ = page_at(c, page)?
+        let session: str = ""
+        let request: str = ""
+        let failed: str = ""
+        let finished: bool = false
+        for e in c.model.exchanges {
+            if e.page == page && e.id == exchange {
+                session = e.session.clone()
+                request = e.request_id.clone()
+                failed = e.failed.clone()
+                finished = e.finished
+            }
+        }
+        if request.len() == 0 {
+            fail Error.Protocol { method: "Network.getResponseBody", code: 0, message: "the response is not kept" }
+        }
+        if failed.len() > 0 {
+            fail Error.Protocol { method: "Network.getResponseBody", code: 0, message: failed }
+        }
+        if finished {
+            let reply: std.json.Value = page_call(mut c, session, "Network.getResponseBody", jobj([("requestId", js(request))]), "read a response body", left_ms(deadline))?
+            let body: str = jstr(reply, "body")
+            if jbool(reply, "base64Encoded") {
+                return decode_base64(body)?
+            }
+            return std.bytes.of_str(body)
+        }
+        wait_step(mut c, deadline, "wait for a response body")?
+    }
+}
+
+pub fn Conn.screenshot(mut c: Conn, page: u64, full_page: bool) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let limit: u64 = limit_of(c, page, 0)?
+    let session: str = page_session(c, page)?
+    let fields: Vec<(str, std.json.Value)> = [("format", js("png"))]
+    if full_page {
+        let metrics: std.json.Value = page_call(mut c, session, "Page.getLayoutMetrics", jobj([]), "measure the page", limit)?
+        let size: std.json.Value = jget(metrics, "cssContentSize")
+        fields.push(("captureBeyondViewport", jb(true)))
+        fields.push(("clip", jobj([("x", jn(0)), ("y", jn(0)), ("width", jget(size, "width")), ("height", jget(size, "height")), ("scale", jn(1))])))
+    }
+    let reply: std.json.Value = page_call(mut c, session, "Page.captureScreenshot", jobj(fields.view_of()), "take a screenshot", limit)?
+    decode_base64(jstr(reply, "data"))?
+}
+
+pub fn Conn.set_viewport(mut c: Conn, page: u64, viewport: Viewport) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let session: str = page_session(c, page)?
+    let params: std.json.Value = jobj([("width", jn(viewport.width)), ("height", jn(viewport.height)), ("deviceScaleFactor", jn(1)), ("mobile", jb(false))])
+    let _ = page_call(mut c, session, "Emulation.setDeviceMetricsOverride", params, "set the viewport", c.timeout_ms)?
+}
+
+/// Sends one command to the page and to each frame of it that lives in another process.
+priv fn every_session(mut c: Conn, page: u64, command: Command) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let sessions: Vec<str> = c.model.sessions(page)
+    for session in sessions {
+        let _ = c.call(Command { method: command.method.clone(), params: command.params.clone(), session: session.clone() }, "change the page settings", c.timeout_ms)?
+    }
+}
+
+pub fn Conn.set_user_agent(mut c: Conn, page: u64, user_agent: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let at: u64 = page_at(c, page)?
+    c.model.pages[at].settings.user_agent = user_agent.clone()
+    every_session(mut c, page, user_agent_command("", user_agent))?
+}
+
+pub fn Conn.set_headers(mut c: Conn, page: u64, headers: [Header]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let at: u64 = page_at(c, page)?
+    let kept: Vec<Header> = []
+    for h in headers {
+        kept.push(h.clone())
+    }
+    c.model.pages[at].settings.headers = kept
+    every_session(mut c, page, headers_command("", headers))?
+}
+
+/// Aborts each request whose URL passes one of `rules`. An empty list lets every request pass again.
+pub fn Conn.block(mut c: Conn, page: u64, rules: [UrlMatch]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let at: u64 = page_at(c, page)?
+    let kept: Vec<UrlMatch> = []
+    for rule in rules {
+        kept.push(rule.clone())
+    }
+    c.model.pages[at].settings.blocked = kept
+    let command: Command = if rules.len() > 0 { fetch_command("") } else { Command { method: "Fetch.disable", params: jobj([]), session: "" } }
+    every_session(mut c, page, command)?
+}
+
+priv fn cookie_of(v: std.json.Value) -> Cookie {
+    let expires: f64 = if v.get_view("expires") is .Some(e) { e.as_f64() ?? -1.0 } else { -1.0 }
+    Cookie {
+        name: jstr(v, "name"),
+        value: jstr(v, "value"),
+        domain: jstr(v, "domain"),
+        path: jstr(v, "path"),
+        expires: if expires < 0.0 { Option.None } else { Option.Some(expires) },
+        http_only: jbool(v, "httpOnly"),
+        secure: jbool(v, "secure"),
+        same_site: jstr(v, "sameSite"),
+    }
+}
+
+/// The cookies of the page's current URL.
+pub fn Conn.cookies(mut c: Conn, page: u64) -> Vec<Cookie> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let session: str = page_session(c, page)?
+    let reply: std.json.Value = page_call(mut c, session, "Network.getCookies", jobj([]), "read cookies", c.timeout_ms)?
+    let out: Vec<Cookie> = []
+    for item in jitems(jget(reply, "cookies")) {
+        out.push(cookie_of(item))
+    }
+    out
+}
+
+pub fn Conn.set_cookies(mut c: Conn, page: u64, cookies: [Cookie]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let session: str = page_session(c, page)?
+    let items: Vec<std.json.Value> = []
+    for k in cookies {
+        let fields: Vec<(str, std.json.Value)> = [("name", js(k.name)), ("value", js(k.value)), ("domain", js(k.domain)), ("path", js(k.path)), ("httpOnly", jb(k.http_only)), ("secure", jb(k.secure))]
+        if k.expires is .Some(at) {
+            fields.push(("expires", jf(at)))
+        }
+        if k.same_site.len() > 0 {
+            fields.push(("sameSite", js(k.same_site)))
+        }
+        items.push(jobj(fields.view_of()))
+    }
+    let _ = page_call(mut c, session, "Network.setCookies", jobj([("cookies", jlist(items.view_of()))]), "set cookies", c.timeout_ms)?
+}
