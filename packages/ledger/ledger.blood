@@ -39,7 +39,8 @@
 ///
 /// **An incomplete snapshot deletes and rewrites nothing.** It adds new completed rows and fills
 /// empty fields. Its pending transactions are ignored, because a changed one cannot replace the
-/// old one.
+/// old one. So a pending row that completed meanwhile shows twice until the next complete
+/// snapshot.
 ///
 /// Consequences for a connector:
 /// - A snapshot reaches the present. Do not write a historical window that stops early, because
