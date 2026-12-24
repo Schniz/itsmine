@@ -8,3 +8,8 @@ build/
 /itsmine.toml
 node_modules/
 .DS_Store
+# Bind mounts of compose.yaml: config, messages, media, session keys
+/config/
+/data/
+/state/
+*.media/
