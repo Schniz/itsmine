@@ -1,5 +1,5 @@
 Workspace {
-    members: ["app", "packages/*"]
+    members: ["app", "packages/*", "tools/tg_live"]
     grants: [
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
         Grant { via: ["http", "tls"], caps: [.Fs] },

@@ -195,6 +195,9 @@ pub fn Session.reconnected(mut s: Session) {
     s.salts_msg_id = 0
 }
 
+/// Whether a ping has no answer yet.
+pub fn Session.awaiting_pong(s: Session) -> bool { s.ping_msg_id != 0 }
+
 /// Whether a ping has had no answer for too long. The connection is dead: open a new one.
 pub fn Session.is_stale(s: Session) -> bool needs { std.sys.Clock } {
     s.ping_msg_id != 0 && mono_ms() - s.ping_sent_ms > PONG_TIMEOUT_MS

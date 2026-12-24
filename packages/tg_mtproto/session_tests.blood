@@ -625,9 +625,10 @@ test "session: ping every minute, stale without a pong" {
         let s = test_session()?
         assert s.wait_ms() == 0
         let sent = flushed(mut s)?
-        assert !s.is_stale()
+        assert !s.is_stale() && s.awaiting_pong()
         let reply = pong(id_of(sent, ID_PING_DELAY_DISCONNECT))
         assert feed(mut s, sid(0, 1), reply.view_of()) == ""
+        assert !s.awaiting_pong()
         wait(59)
         let early = flushed(mut s)?
         assert id_of(early, ID_PING_DELAY_DISCONNECT) == 0
