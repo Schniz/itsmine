@@ -1,0 +1,76 @@
+/// Bank Leumi. Fixtures are made up from the shapes in the upstream code. See `support_tests.blood`.
+namespace bank;
+
+test "leumi: pending and completed rows of the captured search, and the balance with a comma" {
+    let body: str = "{\"jsonResp\":\"{\\\"BalanceDisplay\\\":\\\"12,345.60\\\",\\\"TodayTransactionsItems\\\":[{\\\"DateUTC\\\":\\\"2024-03-14T22:00:00Z\\\",\\\"Amount\\\":-30,\\\"Description\\\":\\\"Test Kiosk\\\"}],\\\"HistoryTransactionsItems\\\":[{\\\"DateUTC\\\":\\\"2024-03-01T00:00:00\\\",\\\"Amount\\\":-99.9,\\\"Description\\\":\\\"Test Power\\\",\\\"ReferenceNumberLong\\\":9001,\\\"AdditionalData\\\":\\\"bill\\\"},{\\\"DateUTC\\\":\\\"2023-01-01T00:00:00\\\",\\\"Amount\\\":1}]}\"}"
+    let s: ledger.Snapshot = leumi_snapshot("123-45678/90\u{200e}", body, test_window()?)?
+    check_snapshot(s)
+    assert s.account.id == "123-45678_90"
+    assert balance_text(s) == "1234560ILS"
+    // The row from 2023 is before the window.
+    assert s.transactions.len() == 2
+    assert line_of(s.transactions[0]) == "2024-03-15 2024-03-15 -3000ILS -3000ILS pending - [] Test Kiosk"
+    assert line_of(s.transactions[1]) == "2024-03-01 2024-03-01 -9990ILS -9990ILS done - [9001] Test Power"
+    assert s.transactions[1].memo == "bill"
+    assert failure_of(try leumi_snapshot("1", "{\"jsonResp\":\"{}\"}", test_window()?)) == "BankError.ChangedPage { at: HistoryTransactionsItems }"
+}
+
+test "leumi: each savings deposit is an account with a balance and no rows" {
+    let body: str = "{\"depositsAndSavingsItems\":[{\"depositId\":\"d1\",\"currentBalance\":5000.5},{\"depositId\":\"d2\",\"currentBalance\":1}]}"
+    let found: Vec<ledger.Snapshot> = leumi_savings("123-45678_90", body, test_window()?)?
+    check_snapshots(found.view_of())
+    assert found.len() == 2
+    assert found[0].account.id == "123-45678_90-d1"
+    assert balance_text(found[0]) == "500050ILS"
+    assert leumi_savings("a", "{}", test_window()?)?.len() == 0
+}
+
+test "leumi forex: the balance is the running balance of the newest row, in the account currency" {
+    let page: LeumiForexPage = LeumiForexPage {
+        account_label: "123-456/78",
+        currency_label: "דולר ארה\"ב",
+        opening_balance: "100.00",
+        rows: .Some([
+            row(["10/03/24", "Test Wire", "77", "", "50.00", "150.00"]),
+            row(["12/03/24", "Test Fee", "", "2.50", "", "147.50"]),
+        ]),
+    }
+    if leumi_forex_snapshot(page, test_window()?)? is .Some(s) {
+        check_snapshot(s)
+        assert s.account.id == "123-456/78-USD"
+        assert s.account.currency == "USD"
+        assert balance_text(s) == "14750USD"
+        assert line_of(s.transactions[0]) == "2024-03-10 2024-03-10 5000USD 5000USD done - [77] Test Wire"
+        assert line_of(s.transactions[1]) == "2024-03-12 2024-03-12 -250USD -250USD done - [] Test Fee"
+    } else {
+        assert false
+    }
+    assert leumi_currency("דולר קנדי") == "CAD"
+    assert leumi_currency("unknown") == ""
+    let idle: LeumiForexPage = LeumiForexPage { account_label: "1", currency_label: "אירו", opening_balance: "0.00", rows: .None }
+    assert leumi_forex_snapshot(idle, test_window()?)?.is_none()
+}
+
+test "leumi: the bad password words are found in the page, and only their start counts" {
+    let form: LoginForm = listed_form("leumi")?
+    let page: PageState = PageState {
+        url: "https://hb2.bankleumi.co.il/authenticate/logon",
+        elements: [PageElement { selector: "body", text: "כניסה\nאחד או יותר מפרטי ההזדהות שהוקלדו שגויים\n" }],
+    }
+    assert failure_of(try login_judge(form, page)) == "BankError.InvalidPassword"
+    let home: PageState = PageState { url: "https://hb2.bankleumi.co.il/eBanking/SO/SPA.aspx#/hpsummary", elements: [PageElement { selector: "body", text: "שלום" }] }
+    assert failure_of(try login_judge(form, home)) == "ok"
+}
+
+test "leumi: printed amounts in the other negative forms, and malformed ones" {
+    for text in ["(1,234.56)", "1,234.56-", "\u{2212}1,234.56", "\u{200f}-₪1,234.56"] {
+        let read: Option<ledger.Money> = printed_amount(text, "ILS", "a")?
+        assert read is .Some(_)
+        if read is .Some(money) {
+            assert money.minor == -123456
+        }
+    }
+    for text in ["12-34", "1.2.3", "(-1)", "-1-", "()"] {
+        assert failure_of(try printed_amount(text, "ILS", "a")) == "BankError.ChangedPage { at: a }"
+    }
+}

@@ -135,21 +135,6 @@ priv fn amount_of(text: str, currency: str, at: str) -> ledger.Money fails { Ban
     money
 }
 
-/// Whether the member `key` is `true`. Absent or `null` is false.
-priv fn json_flag(c: std.json.Cursor, key: str) -> bool fails { BankError } {
-    match json_get(c, key)? {
-        .Some(value) => {
-            let flag: bool = try {
-                value.as_bool()?
-            } catch {
-                _ => fail changed(key),
-            }
-            flag
-        },
-        .None => false,
-    }
-}
-
 /// The source text of `c`, kept as `ledger.Transaction.raw`. Empty when it is too long to keep.
 priv fn json_source(c: std.json.Cursor) -> str {
     let source: Result<[u8], std.json.Bad> = try c.raw()

@@ -1,0 +1,91 @@
+/// Bank Hapoalim. Fixtures are made up from the shapes in the upstream code. See `support_tests.blood`.
+namespace bank;
+
+priv const POALIM_TXNS: str = """
+{"transactions":[
+ {"eventDate":20240310,"valueDate":20240311,"eventAmount":120.5,"eventActivityTypeCode":2,"serialNumber":3,"referenceNumber":555,"activityDescription":"Test Grocer",
+  "beneficiaryDetailsData":{"partyHeadline":"To","partyName":"Nobody","messageHeadline":"Note","messageDetail":"rent"}},
+ {"eventDate":20240314,"valueDate":20240314,"eventAmount":1000,"eventActivityTypeCode":1,"serialNumber":0,"activityDescription":"Test Salary"}
+]}
+"""
+
+test "hapoalim: debits are negative, serial number 0 is pending, the accounts are the open ones" {
+    let routes: Vec<Route> = [
+        route("/ServerServices/general/accounts", "[{\"bankNumber\":12,\"branchNumber\":345,\"accountNumber\":111111,\"accountClosingReasonCode\":0},{\"bankNumber\":12,\"branchNumber\":345,\"accountNumber\":222222,\"accountClosingReasonCode\":7}]"),
+        route("/ctx/current-account/composite/balanceAndCreditLimit?accountId=12-345-111111&", "{\"currentBalance\":-40.25}"),
+        route_with("/ctx/current-account/transactions?accountId=12-345-111111&numItemsPerPage=1000&retrievalEndDate=20240315&retrievalStartDate=20240115&", "[]", POALIM_TXNS),
+    ]
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { FakeBank(routes) } {
+            let scraped: Scraped = hapoalim_scrape(HapoalimSession { rest_context: "/ctx", xsrf_token: "t" }, test_window()?)?
+            assert scraped.failures.len() == 0
+            let snapshots: Vec<ledger.Snapshot> = scraped.snapshots.clone()
+            check_snapshots(snapshots.view_of())
+            assert snapshots.len() == 1
+            assert snapshots[0].account.id == "12-345-111111"
+            assert snapshots[0].complete
+            assert balance_text(snapshots[0]) == "-4025ILS"
+            assert line_of(snapshots[0].transactions[0]) == "2024-03-10 2024-03-11 -12050ILS -12050ILS done - [555] Test Grocer"
+            assert snapshots[0].transactions[0].memo == "To Nobody. Note rent."
+            assert line_of(snapshots[0].transactions[1]) == "2024-03-14 2024-03-14 100000ILS 100000ILS pending - [] Test Salary"
+        }
+    }
+}
+
+test "hapoalim: a full page of rows is an incomplete snapshot, an empty answer is a complete one" {
+    let many: std.bytes.Bytes = std.bytes.Bytes.new()
+    many.push_str("{\"transactions\":[")
+    for i in 0..1000u64 {
+        if i > 0 {
+            many.push_str(",")
+        }
+        many.push_str("{\"eventDate\":20240310,\"eventAmount\":1,\"eventActivityTypeCode\":2,\"serialNumber\":1}")
+    }
+    many.push_str("]}")
+    let full: ledger.Snapshot = hapoalim_snapshot("1-2-3", .None, many.view_of(), test_window()?)?
+    assert !full.complete
+    let empty: ledger.Snapshot = hapoalim_snapshot("1-2-3", .None, "", test_window()?)?
+    assert empty.complete
+    assert empty.transactions.len() == 0
+}
+
+test "hapoalim: a changed answer is a failure, not a short list" {
+    assert failure_of(try hapoalim_accounts("{\"accounts\":[]}")) == "BankError.ChangedPage { at: accounts }"
+    assert failure_of(try hapoalim_accounts("[{\"accountNumber\":1}]")) == "BankError.ChangedPage { at: accountClosingReasonCode }"
+    assert failure_of(try hapoalim_accounts("[{\"bankNumber\":\"1/../2\",\"branchNumber\":1,\"accountNumber\":1,\"accountClosingReasonCode\":0}]")) == "BankError.ChangedPage { at: bankNumber }"
+    assert failure_of(try hapoalim_snapshot("1-2-3", .None, "{}", test_window()?)) == "BankError.ChangedPage { at: transactions }"
+    assert failure_of(try hapoalim_snapshot("1-2-3", .None, "{\"transactions\":[{\"eventDate\":20240310,\"eventAmount\":1}]}", test_window()?)) == "BankError.ChangedPage { at: eventActivityTypeCode }"
+    assert failure_of(try hapoalim_context("a@b")) == "BankError.ChangedPage { at: rest context }"
+}
+
+test "hapoalim: an account that fails does not stop the other one" {
+    let accounts: str = "[{\"bankNumber\":1,\"branchNumber\":2,\"accountNumber\":3,\"accountClosingReasonCode\":0},{\"bankNumber\":1,\"branchNumber\":2,\"accountNumber\":4,\"accountClosingReasonCode\":0}]"
+    let session: HapoalimSession = HapoalimSession { rest_context: "ctx", xsrf_token: "" }
+    let good: Vec<Route> = [
+        route("/ServerServices/general/accounts", accounts),
+        route("balanceAndCreditLimit?accountId=1-2-4&", "{}"),
+        route("transactions?accountId=1-2-4&", "{\"transactions\":[]}"),
+    ]
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { FakeBank(good) } {
+            let scraped: Scraped = hapoalim_scrape(session, test_window()?)?
+            assert scraped.snapshots.len() == 1
+            assert scraped.snapshots[0].account.id == "1-2-4"
+            assert scraped.failures.len() == 1
+        }
+        provide { FakeBank([route("/ServerServices/general/accounts", accounts)]) } {
+            assert failure_of(try hapoalim_scrape(session, test_window()?)) == "BankError.Http { status: 404 }"
+        }
+        provide { FakeBank([route("/ServerServices/general/accounts", accounts), route_status("balanceAndCreditLimit", 429)]) } {
+            assert failure_of(try hapoalim_scrape(session, test_window()?)) == "BankError.Blocked"
+        }
+    }
+}
+
+test "hapoalim: a row with one of the two dates uses it for both" {
+    let body: str = "{\"transactions\":[{\"valueDate\":20240310,\"eventAmount\":1,\"eventActivityTypeCode\":2,\"serialNumber\":1}]}"
+    let s: ledger.Snapshot = hapoalim_snapshot("1-2-3", .None, body, test_window()?)?
+    assert line_of(s.transactions[0]) == "2024-03-10 2024-03-10 -100ILS -100ILS done - [] "
+    let undated: str = "{\"transactions\":[{\"eventAmount\":1,\"eventActivityTypeCode\":2}]}"
+    assert failure_of(try hapoalim_snapshot("1-2-3", .None, undated, test_window()?)) == "BankError.ChangedPage { at: eventDate }"
+}

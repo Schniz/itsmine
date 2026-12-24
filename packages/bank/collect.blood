@@ -1,4 +1,4 @@
-/// What every institution shares: the window of a scrape, page tables, and the step from rows to
+/// What every institution shares: the window of a scrape, page rows, and the step from rows to
 /// `ledger.Snapshot`.
 namespace bank;
 
@@ -7,6 +7,7 @@ priv const MAX_NAME_BYTES: u64 = 256
 priv const MAX_INSTALLMENTS: u32 = 999
 
 /// What one scrape covers.
+@derive(Copy)
 pub struct Window {
     /// The first date to fetch, in Israel.
     pub from_date: ledger.Date,
@@ -22,29 +23,9 @@ pub fn Window.of(now_s: i64, days: u32) -> Window fails { BankError } {
     Window { from_date: date_before(today, days)?, today, now_s }
 }
 
-/// One row of a page table.
+/// The text of each cell of one page table row, in page order.
 pub struct Row {
-    /// The `id` attribute of the row. Empty when it has none.
-    pub id: str,
-    /// The text of each cell, in page order.
     pub cells: Vec<str>,
-}
-
-/// A page table. Each institution says what `headers` holds.
-pub struct Table {
-    pub headers: Vec<str>,
-    pub rows: Vec<Row>,
-}
-
-/// The cell under the header `name`. `.None` when the table has no such header. A row that is too
-/// short gives an empty cell.
-priv fn cell(table: Table, row: Row, name: str) -> Option<str> {
-    for i in 0..table.headers.len() {
-        if table.headers[i] == name {
-            return .Some(if i < row.cells.len() { clean(row.cells[i]) } else { "" })
-        }
-    }
-    .None
 }
 
 /// A completed, normal transaction with `processed_date` equal to `date`.

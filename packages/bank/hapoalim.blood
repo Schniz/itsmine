@@ -3,6 +3,9 @@
 /// The browser logs in, reads `window.bnhpApp.restContext` and the `XSRF-TOKEN` cookie, and sends
 /// the requests from the page.
 ///
+/// For the browser step: wait until `restContext` has a value, not only until `bnhpApp` exists
+/// (upstream pull request 1304).
+///
 /// The extra `pfm` request per transaction of upstream is not made: it replaces the reference
 /// number, and upstream leaves it off by default.
 namespace bank;
@@ -19,27 +22,44 @@ pub struct HapoalimSession {
     pub xsrf_token: str,
 }
 
-pub fn hapoalim_scrape(session: HapoalimSession, window: Window) -> Vec<ledger.Snapshot> needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
+pub fn hapoalim_company() -> Company {
+    company_of("hapoalim", "Bank Hapoalim", [secret("user_code", "The user code of the online account."), password_field()], 364)
+}
+
+/// One account that fails does not stop the other accounts.
+pub fn hapoalim_scrape(session: HapoalimSession, window: Window) -> Scraped needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
     let context: str = hapoalim_context(session.rest_context)?
     let api: str = "${HAPOALIM_URL}/${context}"
     let accounts: Vec<str> = hapoalim_accounts(send_data(Request.get("${HAPOALIM_URL}/ServerServices/general/accounts"))?.view_of())?
     let snapshots: Vec<ledger.Snapshot> = []
+    let failures: Vec<BankError> = []
     for id in accounts {
-        let balance_url: str = "${api}/current-account/composite/balanceAndCreditLimit?accountId=${id}&view=details&lang=he"
-        let balance: Option<ledger.Money> = hapoalim_balance(send_data(Request.get(balance_url))?.view_of())?
-        let from: str = hapoalim_date(window.from_date)
-        let to: str = hapoalim_date(window.today)
-        let url: str = "${api}/current-account/transactions?accountId=${id}&numItemsPerPage=${HAPOALIM_PAGE}&retrievalEndDate=${to}&retrievalStartDate=${from}&sortCode=1"
-        let request: Request = Request.post(url, "application/json;charset=UTF-8", "[]")
-        request = Request.with_header(move request, "pageUuid", "/current-account/transactions")
-        request = Request.with_header(move request, "uuid", random_uuid()?)
-        if session.xsrf_token.len() > 0 {
-            request = Request.with_header(move request, "X-XSRF-TOKEN", session.xsrf_token)
+        let outcome: Result<ledger.Snapshot, BankError> = try hapoalim_account(api, id, session.xsrf_token, window)
+        match move outcome {
+            Result.Ok(snapshot) => snapshots.push(snapshot.clone()),
+            Result.Err(error) => keep_going(error, mut failures)?,
         }
-        let body: Vec<u8> = send_data(request)?
-        snapshots.push(hapoalim_snapshot(id, move balance, body.view_of(), window)?)
     }
-    snapshots
+    if snapshots.len() == 0 && failures.len() > 0 {
+        fail failures[0].clone()
+    }
+    Scraped { snapshots: move snapshots, failures: move failures }
+}
+
+priv fn hapoalim_account(api: str, id: str, xsrf_token: str, window: Window) -> ledger.Snapshot needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
+    let balance_url: str = "${api}/current-account/composite/balanceAndCreditLimit?accountId=${id}&view=details&lang=he"
+    let balance: Option<ledger.Money> = hapoalim_balance(send_data(Request.get(balance_url))?.view_of())?
+    let from: str = hapoalim_date(window.from_date)
+    let to: str = hapoalim_date(window.today)
+    let url: str = "${api}/current-account/transactions?accountId=${id}&numItemsPerPage=${HAPOALIM_PAGE}&retrievalEndDate=${to}&retrievalStartDate=${from}&sortCode=1"
+    let request: Request = Request.post(url, "application/json;charset=UTF-8", "[]")
+    request = Request.with_header(move request, "pageUuid", "/current-account/transactions")
+    request = Request.with_header(move request, "uuid", random_uuid()?)
+    if xsrf_token.len() > 0 {
+        request = Request.with_header(move request, "X-XSRF-TOKEN", xsrf_token)
+    }
+    let body: Vec<u8> = send_data(request)?
+    hapoalim_snapshot(id, move balance, body.view_of(), window)?
 }
 
 priv fn hapoalim_date(date: ledger.Date) -> str {
@@ -139,9 +159,11 @@ priv fn hapoalim_row(row: std.json.Cursor) -> ledger.Transaction fails { BankErr
     let magnitude: ledger.Money = json_amount(row, "eventAmount", "ILS")?
     let outbound: bool = json_required_text(row, "eventActivityTypeCode")? == "2"
     let amount: ledger.Money = if outbound { negated(magnitude) } else { magnitude }
-    let date: ledger.Date = compact_date(json_required_text(row, "eventDate")?, "eventDate")?
-    let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), json_text(row, "activityDescription")?)
+    // A row with one of the two dates uses it for both.
+    let event_date: str = json_text(row, "eventDate")?
     let value_date: str = json_text(row, "valueDate")?
+    let date: ledger.Date = compact_date(if event_date.len() > 0 { event_date.clone() } else { value_date.clone() }, "eventDate")?
+    let line: ledger.Transaction = entry(date, amount.clone(), amount.clone(), json_text(row, "activityDescription")?)
     if value_date.len() > 0 {
         line.processed_date = compact_date(value_date, "valueDate")?
     }

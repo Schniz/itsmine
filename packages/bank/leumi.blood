@@ -6,12 +6,27 @@
 ///
 /// Upstream reads the savings list once for each current account, but the request names no account.
 /// Call `leumi_savings` once, with the first account.
+///
+/// Loans, mortgages and investments are not read.
+///
+/// For the browser step. The numbers are open upstream pull requests that describe the faults.
+/// - Open the logon page itself, not the marketing site (1205). `login_form` does.
+/// - The transactions page is a hash route. Wait for `button[title="חיפוש מתקדם"]`. If it does not
+///   appear, navigate again and reload, three times at most, without a second login (1275).
+/// - Wait for the account list before reading it (1205).
+/// - An account label comes from the page. Quote it before it goes into a selector (1257).
+/// - The foreign currency page shows `אין ללקוח מוצרי` when there is no such account (1198).
+/// - One account that fails goes into `Scraped.failures`, and the others are still read (1291).
 namespace bank;
 
 /// The answer to watch for after the search button: a POST to this URL.
 pub const LEUMI_SEARCH_URL: str = "https://hb2.bankleumi.co.il/ChannelWCF/Broker.svc/ProcessRequest?moduleName=UC_SO_27_GetBusinessAccountTrx"
 
 priv const LEUMI_SAVINGS_URL: str = "https://hb2.bankleumi.co.il/uiapiproxy/v1/digital-retails/mobile/accounts/1/Deposits?operationList=true"
+
+pub fn leumi_company() -> Company {
+    company_of("leumi", "Bank Leumi", [secret("username", "The user name of the online account."), password_field()], 1095)
+}
 
 /// The account number from the text of the account list, such as `12-345/67`.
 pub fn leumi_account_id(label: str) -> str fails { BankError } {

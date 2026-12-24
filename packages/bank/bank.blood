@@ -1,7 +1,10 @@
 /// Israeli banks and card companies. A port of `israeli-bank-scrapers` (MIT), `src/scrapers`.
 ///
 /// The package turns what an institution answers into `ledger.Snapshot` values. It does not drive a
-/// browser. Each institution is one of two forms:
+/// browser. The institutions are Hapoalim, Leumi, Max and Isracard. Another one is a new file with
+/// its parser and its `Company`, one line in `companies`, and a `login_form` when it has a form.
+///
+/// An institution has one or two forms:
 ///
 /// - **Request form** (`Transport`): the institution has a JSON API. A `*_scrape` function builds
 ///   the requests, pages through the answers and returns the snapshots. A browser only has to log
@@ -15,7 +18,7 @@
 /// One `ledger` database holds one bank login.
 namespace bank;
 
-/// Why a scrape failed. No variant holds a credential, a code, an account number or text from the
+/// Why a scrape failed. No variant holds a credential, an account number or text from the
 /// institution. `at` and `field` are fixed names from this package.
 @derive(std.Eq, std.Show)
 pub enum BankError {
@@ -27,10 +30,6 @@ pub enum BankError {
     Blocked,
     /// The login answered in a way that the connector does not know.
     LoginUnrecognized,
-    /// A one-time code is necessary and nothing can supply it.
-    CodeRequired,
-    /// The institution refused the one-time code.
-    InvalidCode,
     /// The configuration lacks a value or holds a bad one.
     Setup { field: str },
     Timeout,
@@ -39,7 +38,7 @@ pub enum BankError {
     Http { status: u16 },
     /// An answer or a page does not have the expected shape.
     ChangedPage { at: str },
-    /// The ledger or the token file failed.
+    /// The ledger did not store the snapshots.
     Storage,
 }
 
@@ -52,8 +51,6 @@ pub fn BankError.is_final(e: BankError) -> bool {
         BankError.ChangePassword => true,
         BankError.Blocked => true,
         BankError.LoginUnrecognized => true,
-        BankError.CodeRequired => true,
-        BankError.InvalidCode => true,
         BankError.Setup { .. } => true,
         BankError.Timeout => false,
         BankError.Network => false,
@@ -76,4 +73,21 @@ pub fn BankError.is_network_fault(e: BankError) -> bool {
 /// The failure for data of an unexpected shape. `at` is a fixed name, never data.
 priv fn changed(at: str) -> BankError {
     BankError.ChangedPage { at: at.clone() }
+}
+
+/// What a scrape got.
+pub struct Scraped {
+    pub snapshots: Vec<ledger.Snapshot>,
+    /// Why parts of the login (an account, a month) could not be read. The snapshots that a missing
+    /// part touches are not `complete`.
+    pub failures: Vec<BankError>,
+}
+
+/// Keeps the failure of one part, so that the other parts are still read. A final failure ends the
+/// scrape.
+priv fn keep_going(error: BankError, mut failures: Vec<BankError>) fails { BankError } {
+    if BankError.is_final(error) {
+        fail error.clone()
+    }
+    failures.push(error.clone())
 }

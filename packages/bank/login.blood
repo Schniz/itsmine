@@ -1,0 +1,171 @@
+/// What a browser needs to log in to each institution, as data: the page, the form and the signs of
+/// each outcome. It is copied from the `getLoginOptions` of each upstream scraper. A browser step
+/// fills the form, submits it one time, reports what the page shows, and `login_judge` decides.
+///
+/// Isracard and American Express log in by request (`isracard_login`). Max logs in by requests that
+/// the page sends (`max_login_result`).
+namespace bank;
+
+pub struct LoginInput {
+    pub selector: str,
+    /// The name of the `Company` field to type.
+    pub field: str,
+}
+
+/// How a sign matches what the page shows.
+@derive(Copy, std.Eq, std.Show)
+pub enum SignKind {
+    /// The address is this one, without regard to case.
+    Url,
+    /// The address contains this text, without regard to case.
+    UrlPart,
+    /// An element matches this selector.
+    Element,
+    /// An element of the selector holds `text`.
+    Text,
+}
+
+pub struct Sign {
+    pub outcome: LoginOutcome,
+    pub kind: SignKind,
+    /// The URL, the URL part or the selector.
+    pub value: str,
+    /// The words to find, for `SignKind.Text`.
+    pub text: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LoginOutcome {
+    Success,
+    InvalidPassword,
+    ChangePassword,
+    Blocked,
+}
+
+pub struct LoginForm {
+    pub url: str,
+    pub inputs: Vec<LoginInput>,
+    /// The submit button. A button that upstream finds by its words is an XPath.
+    pub submit: str,
+    pub signs: Vec<Sign>,
+}
+
+/// What the page shows after the submit.
+pub struct PageState {
+    pub url: str,
+    /// The selectors of `LoginForm.signs` that match an element, each with the text of the element.
+    pub elements: Vec<PageElement>,
+}
+
+pub struct PageElement {
+    pub selector: str,
+    pub text: str,
+}
+
+/// Success passes. An outcome that no sign matches is `LoginUnrecognized`, which is final, because
+/// it can be a bad password that the page words in a new way. Failure signs win over success.
+pub fn login_judge(form: LoginForm, page: PageState) fails { BankError } {
+    if shows(form, page, LoginOutcome.Blocked) {
+        fail BankError.Blocked
+    }
+    if shows(form, page, LoginOutcome.InvalidPassword) {
+        fail BankError.InvalidPassword
+    }
+    if shows(form, page, LoginOutcome.ChangePassword) {
+        fail BankError.ChangePassword
+    }
+    if !shows(form, page, LoginOutcome.Success) {
+        fail BankError.LoginUnrecognized
+    }
+}
+
+priv fn shows(form: LoginForm, page: PageState, outcome: LoginOutcome) -> bool {
+    let url: str = std.text.lower(page.url)
+    for sign in form.signs {
+        if sign.outcome != outcome {
+            continue
+        }
+        let matched: bool = match sign.kind {
+            SignKind.Url => url == std.text.lower(sign.value),
+            SignKind.UrlPart => url.contains(std.text.lower(sign.value)),
+            SignKind.Element => element_text(page, sign.value) is .Some(_),
+            SignKind.Text => match element_text(page, sign.value) {
+                .Some(text) => clean(text).contains(sign.text),
+                .None => false,
+            },
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn element_text(page: PageState, selector: str) -> Option<str> {
+    for element in page.elements {
+        if element.selector == selector {
+            return .Some(element.text.clone())
+        }
+    }
+    .None
+}
+
+priv fn input(selector: str, field: str) -> LoginInput {
+    LoginInput { selector: selector.clone(), field: field.clone() }
+}
+
+priv fn url_sign(outcome: LoginOutcome, value: str) -> Sign {
+    Sign { outcome, kind: SignKind.Url, value: value.clone(), text: "" }
+}
+
+priv fn part_sign(outcome: LoginOutcome, value: str) -> Sign {
+    Sign { outcome, kind: SignKind.UrlPart, value: value.clone(), text: "" }
+}
+
+priv fn element_sign(outcome: LoginOutcome, value: str) -> Sign {
+    Sign { outcome, kind: SignKind.Element, value: value.clone(), text: "" }
+}
+
+priv fn text_sign(outcome: LoginOutcome, value: str, text: str) -> Sign {
+    Sign { outcome, kind: SignKind.Text, value: value.clone(), text: text.clone() }
+}
+
+priv fn form_of(url: str, move inputs: Vec<LoginInput>, submit: str, move signs: Vec<Sign>) -> LoginForm {
+    LoginForm { url: url.clone(), inputs: move inputs, submit: submit.clone(), signs: move signs }
+}
+
+/// The login form of a browser institution. `.None` for an institution that does not log in by a
+/// form.
+pub fn login_form(institution: str) -> Option<LoginForm> {
+    if institution == "hapoalim" {
+        let base: str = "https://login.bankhapoalim.co.il"
+        .Some(form_of(
+            "${base}/cgi-bin/poalwwwc?reqName=getLogonPage",
+            [input("#userCode", "user_code"), input("#password", "password")],
+            ".login-btn",
+            [
+                url_sign(LoginOutcome.Success, "${base}/portalserver/HomePage"),
+                url_sign(LoginOutcome.Success, "${base}/ng-portals-bt/rb/he/homepage"),
+                url_sign(LoginOutcome.Success, "${base}/ng-portals/rb/he/homepage"),
+                url_sign(LoginOutcome.InvalidPassword, "${base}/AUTHENTICATE/LOGON?flow=AUTHENTICATE&state=LOGON&errorcode=1.6&callme=false"),
+                url_sign(LoginOutcome.ChangePassword, "${base}/MCP/START?flow=MCP&state=START&expiredDate=null"),
+                part_sign(LoginOutcome.ChangePassword, "/ABOUTTOEXPIRE/START"),
+            ],
+        ))
+    } else if institution == "leumi" {
+        .Some(form_of(
+            "https://hb2.bankleumi.co.il/authenticate/logon",
+            [input("input[placeholder=\"שם משתמש\"]", "username"), input("input[placeholder=\"סיסמה\"]", "password")],
+            "button[type='submit']",
+            [
+                part_sign(LoginOutcome.Success, "ebanking/SO/SPA.aspx"),
+                // The words of the page changed (upstream pull request 1291), so only the start counts.
+                text_sign(LoginOutcome.InvalidPassword, "body", "אחד או יותר מפרטי ההזדהות"),
+                text_sign(LoginOutcome.Blocked, ".errHeader", "המנוי חסום"),
+                element_sign(LoginOutcome.ChangePassword, "form input[name=\"newPwd\"]"),
+            ],
+        ))
+    } else {
+        .None
+    }
+}

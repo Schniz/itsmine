@@ -41,12 +41,12 @@ pub fn Schedule.new(interval_s: u64, lookback_days: u32) -> Schedule fails { Ban
 
 /// One scrape of one login. A layer holds the credentials and the session of one institution.
 pub service Scraper {
-    fn scrape(window: Window) -> Vec<ledger.Snapshot> fails { BankError }
+    fn scrape(window: Window) -> Scraped fails { BankError }
 }
 
 /// What the run remembers between scrapes. It lives only as long as the process.
 pub struct RunState {
-    /// Unix seconds of the last scrape that the ledger stored.
+    /// Unix seconds of the last scrape that read everything and that the ledger stored.
     pub last_success_s: Option<i64>,
     /// The failure that ended scraping.
     pub stopped: Option<BankError>,
@@ -70,15 +70,22 @@ pub fn RunState.window(state: RunState, company: Company, schedule: Schedule, no
     Window.of(now_s, to_u32(kept))?
 }
 
+/// One stored scrape.
+pub struct Stored {
+    pub recorded: ledger.Recorded,
+    /// `Scraped.failures`. When there is one, the next window is as long as this one.
+    pub failures: Vec<BankError>,
+}
+
 /// Scrapes once and stores the snapshots. After a final failure it fails again without a request.
-pub fn run_once(company: Company, schedule: Schedule, mut state: RunState) -> ledger.Recorded needs { Scraper, ledger.LedgerSink, std.sys.Clock } fails { BankError } {
+pub fn run_once(company: Company, schedule: Schedule, mut state: RunState) -> Stored needs { Scraper, ledger.LedgerSink, std.sys.Clock } fails { BankError } {
     if state.stopped is .Some(reason) {
         fail reason.clone()
     }
     let now_s: i64 = std.sys.Clock.wall().ns / 1000000000i64
     let window: Window = RunState.window(state, company, schedule, now_s)?
-    let scraped: Result<Vec<ledger.Snapshot>, BankError> = try Scraper.scrape(window)
-    let snapshots: Vec<ledger.Snapshot> = match move scraped {
+    let outcome: Result<Scraped, BankError> = try Scraper.scrape(window)
+    let scraped: Scraped = match move outcome {
         Result.Ok(found) => found,
         Result.Err(error) => {
             if BankError.is_final(error) {
@@ -88,12 +95,14 @@ pub fn run_once(company: Company, schedule: Schedule, mut state: RunState) -> le
         },
     }
     let recorded: ledger.Recorded = try {
-        ledger.LedgerSink.record(snapshots.view_of())?
+        ledger.LedgerSink.record(scraped.snapshots.view_of())?
     } catch {
         _ => fail BankError.Storage,
     }
-    state.last_success_s = .Some(now_s)
-    recorded
+    if scraped.failures.len() == 0 {
+        state.last_success_s = .Some(now_s)
+    }
+    Stored { recorded: move recorded, failures: scraped.failures.clone() }
 }
 
 /// Scrapes on the schedule until `cancel`, and then returns. It returns the failure when a final
@@ -104,9 +113,14 @@ pub fn run(name: str, company: Company, schedule: Schedule, cancel: std.tasks.Ca
         if cancel.is_cancelled() {
             return
         }
-        let outcome: Result<ledger.Recorded, BankError> = try run_once(company, schedule, mut state)
+        let outcome: Result<Stored, BankError> = try run_once(company, schedule, mut state)
         match move outcome {
-            Result.Ok(recorded) => std.sys.Stdio.eprintln("bank ${name}: stored ${recorded.added} new and removed ${recorded.removed} pending transactions"),
+            Result.Ok(stored) => {
+                std.sys.Stdio.eprintln("bank ${name}: stored ${stored.recorded.added} new and removed ${stored.recorded.removed} pending transactions")
+                for failure in stored.failures {
+                    std.sys.Stdio.eprintln("bank ${name}: a part was not read: ${failure}")
+                }
+            },
             Result.Err(error) => {
                 std.sys.Stdio.eprintln("bank ${name}: scrape failed: ${error}")
                 if BankError.is_final(error) {

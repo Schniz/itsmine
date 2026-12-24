@@ -59,7 +59,7 @@ pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
 pub fn send_data(request: Request) -> Vec<u8> needs { Transport, std.sys.Clock } fails { BankError } {
     let attempt: u64 = 1
     loop {
-        let outcome: Result<Vec<u8>, BankError> = try send_once(request.clone())
+        let outcome: Result<Vec<u8>, BankError> = try send_once(request)
         match move outcome {
             Result.Ok(body) => return body,
             Result.Err(error) => {
@@ -100,40 +100,4 @@ priv fn body_says_blocked(body: [u8]) -> bool {
     }
     let text: str = std.text.ascii_lower_str(utf8_or_empty(body))
     text.contains("block automation") || text.contains("bot detection")
-}
-
-/// `Transport` over an HTTP client, for an institution that needs no browser. Redirects are not
-/// followed: do not wrap the client in `http.Client.Redirects`, because a redirect can carry the
-/// credentials to another host.
-pub layer Transport.Http: Transport needs { http.Client } {
-    fn send(request: Request) -> Response fails { BankError } {
-        let req: http.ClientRequest = if request.method == Method.Get {
-            http.ClientRequest.get(request.url)
-        } else {
-            http.ClientRequest.post(request.url).with_text_body(request.body)
-        }
-        for header in request.headers {
-            req = try {
-                http.ClientRequest.with_header(move req, header.name, header.value)?
-            } catch {
-                _ => fail BankError.Setup { field: "request header" },
-            }
-        }
-        let ready: http.ClientRequest = (move req).with_max_response_bytes(MAX_BODY_BYTES).with_timeout(http.ClientTimeout.default())
-        let outcome = try http.Client.execute(ready)
-        match move outcome {
-            .Ok(answer) => Response { status: answer.status, body: answer.body },
-            .Err(error) => fail error_of(error),
-        }
-    }
-}
-
-priv fn error_of(error: http.ClientError) -> BankError {
-    match error {
-        http.ClientError.Response { status, .. } => BankError.Http { status: status },
-        http.ClientError.Request { kind, .. } => match kind {
-            http.RequestError.Timeout { .. } => BankError.Timeout,
-            _ => BankError.Network,
-        },
-    }
 }

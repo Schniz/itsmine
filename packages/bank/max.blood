@@ -3,14 +3,18 @@
 /// The browser logs in (upstream posts `/api/login/login` from the page and `max_login_result`
 /// reads the answer) and sends the requests from the page.
 ///
-/// One difference from upstream: a card that the home page lists and that has no rows also gets a
-/// snapshot, so that its old pending rows go away.
+/// Differences from upstream: a card that the home page lists and that has no rows also gets a
+/// snapshot, so that its old pending rows go away. A month, the categories or the home page that
+/// cannot be read goes into `Scraped.failures`, and the rest is still read.
+///
+/// The website login that upstream pull request 1274 adds for a refused login request is not
+/// ported.
 namespace bank;
 
 priv const MAX_URL: str = "https://onlinelcapi.max.co.il"
 
-/// The plans that are one payment. Any other plan name is judged by its type number.
-priv const MAX_SINGLE_PLANS: [str; 20] = [
+/// The plans that are one payment. A plan name that is in neither list is judged by its type number.
+priv const MAX_SINGLE_PLANS: [str; 21] = [
     "חיוב עסקות מיידי",
     "רגילה",
     "חיוב חודשי",
@@ -31,9 +35,14 @@ priv const MAX_SINGLE_PLANS: [str; 20] = [
     "דמי כרטיס",
     "חיוב ארנק מטח",
     "חלוקת חיוב חודשי",
+    "העברה לסל מצטבר",
 ]
 
 priv const MAX_SPLIT_PLANS: [str; 3] = ["תשלומים", "קרדיט", "קרדיט-מחוץ למסגרת"]
+
+pub fn max_company() -> Company {
+    company_of("max", "Max", [secret("username", "The user name of the online account."), password_field()], 1460)
+}
 
 /// Judges the answer of the login request.
 pub fn max_login_result(body: [u8]) fails { BankError } {
@@ -73,30 +82,73 @@ pub struct MaxRow {
     pub transaction: ledger.Transaction,
 }
 
+pub struct MaxMonth {
+    pub rows: Vec<MaxRow>,
+    /// Whether the answer has a transaction list. A month without rows can lack it.
+    pub listed: bool,
+}
+
 pub fn max_month_url(year: u32, month: u32) -> str {
-    let filter: str = "{\"userIndex\":-1,\"cardIndex\":-1,\"monthView\":true,\"date\":\"${year}-${month}-01\",\"dates\":{\"startDate\":\"0\",\"endDate\":\"0\"},\"bankAccount\":{\"bankAccountIndex\":-1,\"cards\":null}}"
+    let two: str = if month < 10 { "0${month}" } else { "${month}" }
+    let filter: str = "{\"userIndex\":-1,\"cardIndex\":-1,\"monthView\":true,\"date\":\"${year}-${two}-01\",\"dates\":{\"startDate\":\"0\",\"endDate\":\"0\"},\"bankAccount\":{\"bankAccountIndex\":-1,\"cards\":null}}"
     "${MAX_URL}/api/registered/transactionDetails/getTransactionsAndGraphs?filterData=${url_encode(filter)}&firstCallCardIndex=-1"
 }
 
-pub fn max_scrape(window: Window) -> Vec<ledger.Snapshot> needs { Transport, std.sys.Clock } fails { BankError } {
-    let categories: Vec<MaxCategory> = max_categories(send_data(Request.get("${MAX_URL}/api/contents/getCategories"))?.view_of())?
-    let cards: Vec<MaxCard> = max_cards(send_data(Request.get("${MAX_URL}/api/registered/getHomePageData"))?.view_of())?
+pub fn max_scrape(window: Window) -> Scraped needs { Transport, std.sys.Clock } fails { BankError } {
+    let failures: Vec<BankError> = []
+    let categories: Vec<MaxCategory> = []
+    let named: Result<Vec<MaxCategory>, BankError> = try max_read_categories()
+    match move named {
+        Result.Ok(found) => Vec.append_move(mut categories, found.clone()),
+        Result.Err(error) => keep_going(error, mut failures)?,
+    }
+    let cards: Vec<MaxCard> = []
+    let home: Result<Vec<MaxCard>, BankError> = try max_read_cards()
+    match move home {
+        Result.Ok(found) => Vec.append_move(mut cards, found.clone()),
+        Result.Err(error) => keep_going(error, mut failures)?,
+    }
     let rows: Vec<MaxRow> = []
     let missing: u64 = 0
+    let listed: bool = false
     let months: Vec<Month> = months_of(window.from_date, window.today, 1)
     for month in months {
-        let body: Vec<u8> = send_data(Request.get(max_month_url(month.year, month.month)))?
-        match max_month(body.view_of(), categories.view_of())? {
-            .Some(found) => Vec.append_move(mut rows, move found),
-            .None => {
+        let outcome: Result<MaxMonth, BankError> = try max_read_month(month.year, month.month, categories.view_of())
+        match move outcome {
+            Result.Ok(found) => {
+                listed = listed || found.listed
+                Vec.append_move(mut rows, found.rows.clone())
+            },
+            Result.Err(error) => {
+                keep_going(error, mut failures)?
                 missing += 1
             },
         }
     }
     if missing == months.len() {
-        fail changed("result")
+        fail failures[failures.len() - 1].clone()
     }
-    max_snapshots(move cards, move rows, missing == 0, window)?
+    // A renamed list would look like months without rows.
+    if !listed {
+        fail changed("transactions")
+    }
+    Scraped { snapshots: max_snapshots(move cards, move rows, missing == 0, window)?, failures: move failures }
+}
+
+priv fn max_read_categories() -> Vec<MaxCategory> needs { Transport, std.sys.Clock } fails { BankError } {
+    max_categories(send_data(Request.get("${MAX_URL}/api/contents/getCategories"))?.view_of())?
+}
+
+priv fn max_read_cards() -> Vec<MaxCard> needs { Transport, std.sys.Clock } fails { BankError } {
+    max_cards(send_data(Request.get("${MAX_URL}/api/registered/getHomePageData"))?.view_of())?
+}
+
+priv fn max_read_month(year: u32, month: u32, categories: [MaxCategory]) -> MaxMonth needs { Transport, std.sys.Clock } fails { BankError } {
+    let body: Vec<u8> = send_data(Request.get(max_month_url(year, month)))?
+    match max_month(body.view_of(), categories)? {
+        .Some(found) => found.clone(),
+        .None => fail changed("result"),
+    }
 }
 
 pub fn max_categories(body: [u8]) -> Vec<MaxCategory> fails { BankError } {
@@ -164,7 +216,7 @@ priv fn max_balance_date(card: std.json.Cursor) -> Option<ledger.Date> fails { B
 }
 
 /// The rows of one month. `.None` when the answer has no result.
-pub fn max_month(body: [u8], categories: [MaxCategory]) -> Option<Vec<MaxRow>> fails { BankError } {
+pub fn max_month(body: [u8], categories: [MaxCategory]) -> Option<MaxMonth> fails { BankError } {
     if body.len == 0 {
         return .None
     }
@@ -173,8 +225,11 @@ pub fn max_month(body: [u8], categories: [MaxCategory]) -> Option<Vec<MaxRow>> f
         .Some(value) => value,
         .None => return .None,
     }
-    let list: std.json.Cursor = json_array(result, "transactions")?
     let rows: Vec<MaxRow> = []
+    if json_get(result, "transactions")? is .None {
+        return .Some(MaxMonth { rows: move rows, listed: false })
+    }
+    let list: std.json.Cursor = json_array(result, "transactions")?
     let count: u64 = 0
     while json_next(mut list, mut count)? is .Some(item) {
         // A summary row has no plan.
@@ -184,11 +239,13 @@ pub fn max_month(body: [u8], categories: [MaxCategory]) -> Option<Vec<MaxRow>> f
         let card: str = json_required_text(item, "shortCardNumber")?
         rows.push(MaxRow { card: move card, transaction: max_row(item, categories)? })
     }
-    .Some(move rows)
+    .Some(MaxMonth { rows: move rows, listed: true })
 }
 
-priv fn max_kind(plan: str, plan_type: str) -> ledger.Kind fails { BankError } {
-    let name: str = clean(plan.replace("\t", " "))
+/// An unknown plan with an unknown type is one payment: the amounts are still right, and one new
+/// plan name must not lose the month.
+priv fn max_kind(plan: str, plan_type: str) -> ledger.Kind {
+    let name: str = single_spaced(plan)
     for known in MAX_SINGLE_PLANS {
         if name == known {
             return ledger.Kind.Normal
@@ -201,11 +258,20 @@ priv fn max_kind(plan: str, plan_type: str) -> ledger.Kind fails { BankError } {
     }
     if plan_type == "2" || plan_type == "3" {
         ledger.Kind.Installments
-    } else if plan_type == "5" {
-        ledger.Kind.Normal
     } else {
-        fail changed("planName")
+        ledger.Kind.Normal
     }
+}
+
+/// `text` with one space between words.
+priv fn single_spaced(text: str) -> str {
+    let words: Vec<str> = []
+    for word in clean(text).replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") {
+        if word.len() > 0 {
+            words.push(word.clone())
+        }
+    }
+    joined(words.view_of(), " ")
 }
 
 /// The ISO code for the currency number that Max uses. Empty for another number and for `null`.
@@ -222,7 +288,7 @@ priv fn max_currency(number: str) -> str {
 }
 
 priv fn max_row(row: std.json.Cursor, categories: [MaxCategory]) -> ledger.Transaction fails { BankError } {
-    let kind: ledger.Kind = max_kind(json_text(row, "planName")?, json_text(row, "planTypeId")?)?
+    let kind: ledger.Kind = max_kind(json_text(row, "planName")?, json_text(row, "planTypeId")?)
     let comments: str = json_text(row, "comments")?
     let groups: Vec<u32> = digit_groups(comments)
     let installment: Option<ledger.Installment> = if groups.len() >= 2 {
@@ -250,11 +316,11 @@ priv fn max_row(row: std.json.Cursor, categories: [MaxCategory]) -> ledger.Trans
     line.kind = kind
     line.installment = installment
     let paid: str = json_text(row, "paymentDate")?
-    let pending: bool = json_has(row, "paymentDate")? && json_get(row, "paymentDate")? is .None
-    if pending {
+    // No payment date, in any form, is a row that is not billed yet.
+    if paid.len() == 0 {
         line.status = ledger.Status.Pending
         line.processed_date = purchase
-    } else if paid.len() > 0 {
+    } else {
         line.processed_date = iso_date(paid, "paymentDate")?
     }
     let reference: str = match json_get(row, "dealData")? {

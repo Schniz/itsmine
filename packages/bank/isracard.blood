@@ -1,8 +1,10 @@
-/// Isracard and American Express, request form. A port of `israeli-bank-scrapers`,
-/// `src/scrapers/base-isracard-amex.ts`, `isracard.ts` and `amex.ts`.
+/// Isracard, request form. A port of `israeli-bank-scrapers`, `src/scrapers/base-isracard-amex.ts`
+/// and `isracard.ts`. American Express uses the same requests: it needs an `IsracardSite`, a
+/// `Company` and the parser of its own card list wording.
 ///
 /// The browser opens `/personalarea/Login` (upstream blocks `detector-dom.min.js`), and then every
-/// request, the login too, goes from that page. The balances are text of the card list page,
+/// request, the login too, goes from that page. Keep the page cache enabled: with it disabled the
+/// login page answers 403 (upstream pull request 1234). The balances are text of the card list page,
 /// `/personalarea/cardlist/?WebPage=true`.
 ///
 /// The extra request per transaction of upstream (the category) is not made.
@@ -18,15 +20,21 @@ pub struct IsracardSite {
     pub company_code: str,
 }
 
-/// `institution` is `isracard` or `amex`.
-pub fn isracard_site(institution: str) -> IsracardSite fails { BankError } {
-    if institution == "isracard" {
-        IsracardSite { institution: "isracard", url: "https://digital.isracard.co.il", company_code: "11" }
-    } else if institution == "amex" {
-        IsracardSite { institution: "amex", url: "https://he.americanexpress.co.il", company_code: "77" }
-    } else {
-        fail BankError.Setup { field: "institution" }
-    }
+pub fn isracard_company() -> Company {
+    company_of(
+        "isracard",
+        "Isracard",
+        [
+            secret("id", "The Israeli ID number."),
+            secret("card6_digits", "The last six digits of one of the cards."),
+            password_field(),
+        ],
+        365,
+    )
+}
+
+pub fn isracard_site() -> IsracardSite {
+    IsracardSite { institution: "isracard", url: "https://digital.isracard.co.il", company_code: "11" }
 }
 
 priv fn isracard_service(site: IsracardSite, query: str) -> str {
@@ -110,31 +118,28 @@ pub fn isracard_month_url(site: IsracardSite, year: u32, month: u32) -> str {
 }
 
 /// Sends the month requests and builds the snapshots. `card_list_text` is the `innerText` of the
-/// card list page, empty when it could not be read.
-pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) -> Vec<ledger.Snapshot> needs { Transport, std.sys.Clock } fails { BankError } {
+/// card list page, empty when it could not be read. A month that cannot be read goes into
+/// `Scraped.failures`.
+pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) -> Scraped needs { Transport, std.sys.Clock } fails { BankError } {
     let buckets: Vec<Bucket> = []
+    let failures: Vec<BankError> = []
     let months: Vec<Month> = months_of(window.from_date, window.today, 1)
-    let missing: u64 = 0
     for month in months {
-        std.sys.Clock.sleep(std.time.millis(ISRACARD_DELAY_MS))
-        let listed: Vec<u8> = send_data(Request.get(isracard_cards_url(site, month.year, month.month)))?
-        let cards: Vec<IsracardCard> = match isracard_cards(listed.view_of())? {
-            .Some(found) => found,
-            .None => {
-                missing += 1
-                continue
+        let outcome: Result<Vec<Bucket>, BankError> = try isracard_read_month(site, month.year, month.month)
+        match move outcome {
+            Result.Ok(found) => {
+                for bucket in found {
+                    let at: u64 = bucket_at(mut buckets, bucket.id)?
+                    Vec.append_move(mut buckets[at].rows, bucket.rows.clone())
+                }
             },
-        }
-        std.sys.Clock.sleep(std.time.millis(ISRACARD_DELAY_MS))
-        let body: Vec<u8> = send_data(Request.get(isracard_month_url(site, month.year, month.month)))?
-        if !isracard_month(body.view_of(), cards.view_of(), mut buckets)? {
-            missing += 1
+            Result.Err(error) => keep_going(error, mut failures)?,
         }
     }
-    if missing == months.len() {
-        fail changed("month answers")
+    if failures.len() == months.len() {
+        fail failures[failures.len() - 1].clone()
     }
-    let balances: Vec<CardBalance> = isracard_balances(card_list_text, window.today.year)
+    let balances: Vec<CardBalance> = isracard_balances(card_list_text, window.today)
     let snapshots: Vec<ledger.Snapshot> = []
     for bucket in buckets {
         let balance: Option<ledger.Balance> = .None
@@ -144,9 +149,26 @@ pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) 
             }
         }
         let account: ledger.Account = account_of(site.institution, bucket.id, "ILS", move balance)?
-        snapshots.push(snapshot_of(move account, window, missing == 0, in_window(bucket.rows.clone(), window.from_date)))
+        snapshots.push(snapshot_of(move account, window, failures.len() == 0, in_window(bucket.rows.clone(), window.from_date)))
     }
-    snapshots
+    Scraped { snapshots: move snapshots, failures: move failures }
+}
+
+/// The rows of one month, by card.
+priv fn isracard_read_month(site: IsracardSite, year: u32, month: u32) -> Vec<Bucket> needs { Transport, std.sys.Clock } fails { BankError } {
+    std.sys.Clock.sleep(std.time.millis(ISRACARD_DELAY_MS))
+    let listed: Vec<u8> = send_data(Request.get(isracard_cards_url(site, year, month)))?
+    let cards: Vec<IsracardCard> = match isracard_cards(listed.view_of())? {
+        .Some(found) => found.clone(),
+        .None => fail changed("cards answer"),
+    }
+    std.sys.Clock.sleep(std.time.millis(ISRACARD_DELAY_MS))
+    let body: Vec<u8> = send_data(Request.get(isracard_month_url(site, year, month)))?
+    let buckets: Vec<Bucket> = []
+    if !isracard_month(body.view_of(), cards.view_of(), mut buckets)? {
+        fail changed("month answer")
+    }
+    buckets
 }
 
 /// The cards billed in one month. `.None` when the answer is not a success.
@@ -227,10 +249,20 @@ priv fn isracard_rows(group: std.json.Cursor, key: str, billing_date: ledger.Dat
     }
 }
 
+/// The member `abroad` or `local`, by the side of the row, or the other one when it is empty.
+priv fn either(row: std.json.Cursor, outbound: bool, abroad: str, local: str) -> str fails { BankError } {
+    let own: str = json_text(row, if outbound { abroad } else { local })?
+    if own.len() > 0 {
+        return own
+    }
+    json_text(row, if outbound { local } else { abroad })?
+}
+
 priv fn isracard_row(row: std.json.Cursor, billing_date: ledger.Date, mut rows: Vec<ledger.Transaction>) fails { BankError } {
     let abroad_sum: str = json_text(row, "dealSumOutbound")?
     let outbound: bool = abroad_sum.len() > 0 && abroad_sum != "0" && abroad_sum != "false"
-    let date_text: str = json_text(row, if outbound { "fullPurchaseDateOutbound" } else { "fullPurchaseDate" })?
+    // A row without the date or the name of its own side uses the other one.
+    let date_text: str = either(row, outbound, "fullPurchaseDateOutbound", "fullPurchaseDate")?
     let account_currency: str = currency_of(json_required_text(row, "currencyId")?)?
     let paid: ledger.Money = json_amount(row, if outbound { "paymentSumOutbound" } else { "paymentSum" }, account_currency)?
     if date_text.len() == 0 {
@@ -256,10 +288,14 @@ priv fn isracard_row(row: std.json.Cursor, billing_date: ledger.Date, mut rows: 
         installment_date(purchase, installment)?,
         negated(deal),
         negated(paid),
-        json_text(row, if outbound { "fullSupplierNameOutbound" } else { "fullSupplierNameHeb" })?,
+        either(row, outbound, "fullSupplierNameOutbound", "fullSupplierNameHeb")?,
     )
-    let billed: str = json_text(row, "fullPaymentDate")?
-    line.processed_date = if billed.len() > 0 { day_first_date(billed, "/", "fullPaymentDate")? } else { billing_date }
+    // A payment date that is absent or not a date is the billing date of the card.
+    let billed: Result<ledger.Date, BankError> = try day_first_date(json_text(row, "fullPaymentDate")?, "/", "fullPaymentDate")
+    line.processed_date = match billed {
+        Result.Ok(date) => date,
+        Result.Err(_) => billing_date,
+    }
     line.identifier = identifier_of(number_prefix(json_text(row, if outbound { "voucherNumberRatzOutbound" } else { "voucherNumberRatz" })?))?
     line.memo = clip(info, MAX_TEXT_BYTES)
     line.kind = if installment is .Some(_) { ledger.Kind.Installments } else { ledger.Kind.Normal }
@@ -276,16 +312,14 @@ pub struct CardBalance {
     pub date: Option<ledger.Date>,
 }
 
-/// The balances in the text of the card list page, as upstream `parseCardListBalances` reads them.
-/// American Express and Isracard word them differently. A card that does not match has no balance.
-pub fn isracard_balances(page_text: str, year: u32) -> Vec<CardBalance> {
+/// The balances in the text of the card list page, as upstream `parseCardListBalances` reads the
+/// Isracard wording. A card that does not match has no balance.
+pub fn isracard_balances(page_text: str, today: ledger.Date) -> Vec<CardBalance> {
     let balances: Vec<CardBalance> = []
     if page_text.len() > 262144 {
         return balances
     }
-    let text: str = clean(page_text)
-    amex_balances(text, mut balances)
-    isracard_frame_balances(text, year, mut balances)
+    isracard_frame_balances(clean(page_text), today, mut balances)
     balances
 }
 
@@ -296,7 +330,7 @@ priv fn after(text: str, from: u64, marker: str) -> Option<u64> {
     }
     let at: u64 = from
     while at + marker.len() <= text.len() {
-        if text[at..at + marker.len()] == marker {
+        if part(text, at, at + marker.len()) == marker {
             return .Some(at + marker.len())
         }
         at += 1
@@ -313,7 +347,7 @@ priv fn skip_space(text: str, from: u64) -> u64 {
 }
 
 priv fn skip_word(text: str, from: u64, word: str) -> u64 {
-    if from + word.len() <= text.len() && text[from..from + word.len()] == word {
+    if part(text, from, from + word.len()) == word {
         from + word.len()
     } else {
         from
@@ -367,41 +401,6 @@ priv fn set_balance(mut balances: Vec<CardBalance>, card: str, minor: i64, date:
     }
 }
 
-priv fn amex_balances(text: str, mut balances: Vec<CardBalance>) {
-    let sections: Vec<str> = text.split("עבור כרטיס שמסתיים ב")
-    for i in 1..sections.len() {
-        let section: str = clean(sections[i])
-        if section.len() < 4 || digits_of(section[0..4].clone()).len() != 4 {
-            continue
-        }
-        let card: str = section[0..4].clone()
-        let used_at: u64 = match after(section, 0, "ניצלת עד כה") {
-            .Some(at) => skip_space(section, at),
-            .None => continue,
-        }
-        let used: (i64, u64) = match page_number(section, used_at) {
-            .Some(found) => found,
-            .None => continue,
-        }
-        let next: u64 = skip_space(section, skip_word(section, skip_space(section, used.1), "₪"))
-        if skip_word(section, next, "מתוך מסגרת האשראי") == next {
-            continue
-        }
-        let date_at: u64 = match after(section, next, "נכון לתאריך") {
-            .Some(at) => skip_space(section, skip_word(section, skip_space(section, at), ":")),
-            .None => continue,
-        }
-        if date_at + 10 > section.len() {
-            continue
-        }
-        let written: str = section[date_at..date_at + 10].clone().replace(".", "/").replace("-", "/")
-        let date: Result<ledger.Date, BankError> = try day_first_date(written, "/", "balance date")
-        if date is Result.Ok(found) {
-            set_balance(mut balances, card, 0 - used.0, .Some(found))
-        }
-    }
-}
-
 priv struct FrameBlock {
     card: str,
     frame: i64,
@@ -413,10 +412,10 @@ priv struct FrameBlock {
 /// The `DD/MM` after `לחיוב ב-` at or after `from`, and the position after it.
 priv fn charge_day(text: str, from: u64) -> Option<(str, u64)> {
     let at: u64 = after(text, from, "לחיוב ב-")?
-    if at + 5 > text.len() {
+    if part(text, at, at + 5).len() == 0 {
         return .None
     }
-    let day: str = text[at..at + 5].clone().replace(".", "/").replace("-", "/")
+    let day: str = part(text, at, at + 5).replace(".", "/").replace("-", "/")
     if digits_of(day).len() != 4 {
         return .None
     }
@@ -436,7 +435,26 @@ priv fn frame_block(text: str, from: u64) -> Option<(FrameBlock, u64)> {
     .Some((FrameBlock { card: text[start..start + 4].clone(), frame: frame.0, remaining: left.0, day: move day }, left.1))
 }
 
-priv fn isracard_frame_balances(text: str, year: u32, mut balances: Vec<CardBalance>) {
+/// The page shows `DD/MM` without a year. This takes the year that puts the date closest to today,
+/// so that a January charge seen in December is in the next year (upstream pull request 1272).
+priv fn nearest_date(day: str, today: ledger.Date) -> Option<ledger.Date> {
+    let best: Option<ledger.Date> = .None
+    let best_distance: i64 = 0
+    for year in [today.year - 1, today.year, today.year + 1] {
+        let parsed: Result<ledger.Date, BankError> = try day_first_date("${day}/${year}", "/", "balance date")
+        if parsed is Result.Ok(date) {
+            let distance: i64 = days_between(today, date)
+            let size: i64 = if distance < 0 { 0 - distance } else { distance }
+            if best is .None || size < best_distance {
+                best = .Some(date)
+                best_distance = size
+            }
+        }
+    }
+    best
+}
+
+priv fn isracard_frame_balances(text: str, today: ledger.Date, mut balances: Vec<CardBalance>) {
     // Cards without a date of their own use the only date of the page.
     let shared: str = ""
     let several: bool = false
@@ -460,12 +478,9 @@ priv fn isracard_frame_balances(text: str, year: u32, mut balances: Vec<CardBala
         let day: str = if block.day.len() > 0 { block.day.clone() } else if block.frame > 0 { shared.clone() } else { "" }
         let date: Option<ledger.Date> = .None
         if day.len() > 0 {
-            let parsed: Result<ledger.Date, BankError> = try day_first_date("${day}/${year}", "/", "balance date")
-            match parsed {
-                Result.Ok(value) => {
-                    date = .Some(value)
-                },
-                Result.Err(_) => continue,
+            date = nearest_date(day, today)
+            if date is .None {
+                continue
             }
         }
         set_balance(mut balances, block.card, block.remaining - block.frame, date)

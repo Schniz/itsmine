@@ -1,0 +1,241 @@
+/// Dates, text, the request rules and the framework.
+namespace bank;
+
+test "an instant takes the date in Israel, in winter and in summer time" {
+    // 2023-12-31T22:00:00Z is midnight of 2024-01-01 in Israel.
+    assert ledger.Date.to_text(iso_date("2023-12-31T22:00:00.000Z", "t")?) == "2024-01-01"
+    assert ledger.Date.to_text(iso_date("2023-12-31T21:59:59Z", "t")?) == "2023-12-31"
+    assert ledger.Date.to_text(iso_date("2024-06-30T21:00:00Z", "t")?) == "2024-07-01"
+    assert ledger.Date.to_text(iso_date("2024-06-30T20:59:59Z", "t")?) == "2024-06-30"
+    assert ledger.Date.to_text(iso_date("2024-03-01T23:30:00+02:00", "t")?) == "2024-03-01"
+    assert ledger.Date.to_text(iso_date("2024-03-01T23:30:00-05:00", "t")?) == "2024-03-02"
+    // Without a zone the time is local, so the date stays.
+    assert ledger.Date.to_text(iso_date("2024-03-01T23:59:59", "t")?) == "2024-03-01"
+    assert ledger.Date.to_text(iso_date("2024-03-01", "t")?) == "2024-03-01"
+}
+
+test "summer time starts before the last Sunday of March and ends on the last Sunday of October" {
+    // Friday 2024-03-29: at 00:00Z the clock jumps to 03:00 local.
+    let before: i64 = day_number(2024, 3, 28) * 86400 + 21 * 3600 + 1800
+    let after: i64 = day_number(2024, 3, 29) * 86400 + 21 * 3600 + 1800
+    assert ledger.Date.to_text(israel_date_at(before)?) == "2024-03-28"
+    assert ledger.Date.to_text(israel_date_at(after)?) == "2024-03-30"
+    // Sunday 2024-10-27: 21:30Z is 23:30 local again, one hour later than in summer.
+    let autumn: i64 = day_number(2024, 10, 27) * 86400 + 21 * 3600 + 1800
+    assert ledger.Date.to_text(israel_date_at(autumn)?) == "2024-10-27"
+}
+
+test "dates that are not dates fail" {
+    for bad in ["", "2024-13-01", "2024-02-30", "2024/01/01", "2024-01-01T25:00:00", "2024-01-01Tnoon", "99999999999999999999999999999999999999999999"] {
+        assert failure_of(try iso_date(bad, "at")) == "BankError.ChangedPage { at: at }"
+    }
+    assert failure_of(try day_first_date("31/02/24", "/", "at")) == "BankError.ChangedPage { at: at }"
+    assert ledger.Date.to_text(day_first_date("5/1/24", "/", "at")?) == "2024-01-05"
+    assert ledger.Date.to_text(day_first_date("15.03.2024", ".", "at")?) == "2024-03-15"
+}
+
+test "printed amounts keep every thousands group and refuse other text" {
+    assert printed_amount("₪ 1,234,567.89", "ILS", "a")?.is_some()
+    let big: Option<ledger.Money> = printed_amount("₪ 1,234,567.89", "ILS", "a")?
+    if big is .Some(money) {
+        assert money.minor == 123456789
+    }
+    let trailing: Option<ledger.Money> = printed_amount("\u{200f}250.00-", "ILS", "a")?
+    if trailing is .Some(money) {
+        assert money.minor == -25000
+    }
+    assert printed_amount("  ", "ILS", "a")?.is_none()
+    assert failure_of(try printed_amount("abc", "ILS", "a")) == "BankError.ChangedPage { at: a }"
+    assert failure_of(try printed_amount("1.234", "ILS", "a")) == "BankError.ChangedPage { at: a }"
+}
+
+test "identifiers keep the format that upstream gives them" {
+    assert number_prefix("000123") == "123"
+    assert number_prefix("12/34") == "12"
+    assert number_prefix("0") == "0"
+    assert number_prefix("abc") == ""
+    assert number_prefix("") == ""
+}
+
+test "JSON from an institution is read strictly" {
+    for bad in ["", "{", "{\"a\":1} x", "<html>", "[1,]"] {
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        bytes.push_str(bad)
+        assert failure_of(try json_document(bytes.view_of())) == "BankError.ChangedPage { at: not JSON }"
+    }
+    let deep: str = ""
+    for _i in 0..5000u64 {
+        deep = "${deep}["
+    }
+    assert failure_of(try json_document(deep)) == "BankError.ChangedPage { at: not JSON }"
+}
+
+/// Answers `status` to every request and counts the requests.
+priv layer CountingBank(status: u16, calls: std.sync.Channel<u8>): Transport {
+    fn send(request: Request) -> Response fails { BankError } {
+        let _ = std.sync.Channel.send(calls, 1u8)
+        Response { status: status, body: [] }
+    }
+}
+
+test "a data request is sent again for a server fault, and not more than three times" {
+    let calls: std.sync.Channel<u8> = std.sync.Channel.new<u8>(8)
+    defer std.sync.Channel.release<u8>(move calls)
+    provide { CountingBank(503, calls), std.sys.Clock.Test } {
+        assert failure_of(try send_data(Request.get("https://bank.example/a"))) == "BankError.Http { status: 503 }"
+    }
+    assert std.sync.Channel.len(calls) == 3
+}
+
+test "a login request is sent one time, whatever happens" {
+    let calls: std.sync.Channel<u8> = std.sync.Channel.new<u8>(8)
+    defer std.sync.Channel.release<u8>(move calls)
+    provide { CountingBank(503, calls) } {
+        assert failure_of(try send_once(Request.post("https://bank.example/login", "application/json", "{}"))) == "BankError.Http { status: 503 }"
+    }
+    assert std.sync.Channel.len(calls) == 1
+}
+
+test "a redirect, a rate limit and a block page are failures" {
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank([route_status("/moved", 302), route_status("/limit", 429), route("/block", "Request refused: bot detection"), route_status("/empty", 204)]) } {
+            assert failure_of(try send_data(Request.get("https://x/moved"))) == "BankError.Http { status: 302 }"
+            assert failure_of(try send_data(Request.get("https://x/limit"))) == "BankError.Blocked"
+            assert failure_of(try send_data(Request.get("https://x/block"))) == "BankError.Blocked"
+            assert send_data(Request.get("https://x/empty"))?.len() == 0
+        }
+    }
+}
+
+test "only credential failures are final" {
+    for e in [BankError.InvalidPassword, BankError.ChangePassword, BankError.Blocked, BankError.LoginUnrecognized, BankError.Setup { field: "id" }] {
+        assert BankError.is_final(e)
+        assert !BankError.is_network_fault(e)
+    }
+    for e in [BankError.Timeout, BankError.Network, BankError.Http { status: 500 }, BankError.ChangedPage { at: "x" }, BankError.Storage] {
+        assert !BankError.is_final(e)
+    }
+}
+
+test "the four institutions are listed once, with their fields" {
+    let all: Vec<Company> = companies()
+    assert all.len() == 4
+    let ids: Vec<str> = []
+    for company in all {
+        assert !ids.contains(company.id)
+        ids.push(company.id.clone())
+        assert company.fields.len() > 1
+        assert company.max_lookback_days > 0
+    }
+    assert joined(ids.view_of(), ",") == "hapoalim,leumi,max,isracard"
+    assert company_named("nope") is .None
+}
+
+test "a missing or empty credential is a setup failure that names the field" {
+    let company: Company = listed("isracard")?
+    let given: Credentials = Credentials.with(Credentials.with(Credentials.empty(), "id", "000000000"), "password", "")
+    given = Credentials.with(move given, "card6_digits", "000000")
+    assert failure_of(try Company.check_credentials(company, given)) == "BankError.Setup { field: password }"
+}
+
+test "the first window goes back as far as permitted, a later one only the lookback" {
+    let schedule: Schedule = Schedule.default()
+    let state: RunState = RunState.new()
+    let company: Company = listed("max")?
+    let first: Window = RunState.window(state, company, schedule, test_now())?
+    assert days_between(first.from_date, first.today) == 1460
+    state.last_success_s = .Some(test_now() - 3600)
+    let next: Window = RunState.window(state, company, schedule, test_now())?
+    assert days_between(next.from_date, next.today) == 45
+    // A long stop widens the window, up to the limit of the institution.
+    state.last_success_s = .Some(test_now() - 100 * 86400)
+    let idle: Window = RunState.window(state, company, schedule, test_now())?
+    assert days_between(idle.from_date, idle.today) == 114
+    state.last_success_s = .Some(test_now() - 9000 * 86400)
+    let long: Window = RunState.window(state, company, schedule, test_now())?
+    assert days_between(long.from_date, long.today) == 1460
+}
+
+test "the schedule refuses an interval under an hour" {
+    assert failure_of(try Schedule.new(60, 45)) == "BankError.Setup { field: interval }"
+    assert failure_of(try Schedule.new(3600, 0)) == "BankError.Setup { field: lookback_days }"
+    assert failure_of(try Schedule.new(3600, 45)) == "ok"
+}
+
+priv layer FailingScraper(error: BankError, calls: std.sync.Channel<u8>): Scraper {
+    fn scrape(window: Window) -> Scraped fails { BankError } {
+        let _ = std.sync.Channel.send(calls, 1u8)
+        fail error.clone()
+    }
+}
+
+/// Reads nothing and reports one part that it could not read.
+priv layer PartialScraper: Scraper {
+    fn scrape(window: Window) -> Scraped fails { BankError } {
+        Scraped { snapshots: [], failures: [BankError.Network] }
+    }
+}
+
+priv layer EmptyLedger: ledger.LedgerSink {
+    fn record(snapshots: [ledger.Snapshot]) -> ledger.Recorded fails { ledger.SinkError } {
+        ledger.Recorded { added: snapshots.len, removed: 0 }
+    }
+}
+
+test "a bad password is tried one time until the process restarts" {
+    let calls: std.sync.Channel<u8> = std.sync.Channel.new<u8>(8)
+    defer std.sync.Channel.release<u8>(move calls)
+    let company: Company = listed("max")?
+    let state: RunState = RunState.new()
+    provide { std.sys.Clock.Fixed, EmptyLedger, FailingScraper(BankError.InvalidPassword, calls) } {
+        assert failure_of(try run_once(company, Schedule.default(), mut state)) == "BankError.InvalidPassword"
+        assert failure_of(try run_once(company, Schedule.default(), mut state)) == "BankError.InvalidPassword"
+    }
+    assert std.sync.Channel.len(calls) == 1
+}
+
+test "a network fault is tried again at the next run" {
+    let calls: std.sync.Channel<u8> = std.sync.Channel.new<u8>(8)
+    defer std.sync.Channel.release<u8>(move calls)
+    let company: Company = listed("max")?
+    let state: RunState = RunState.new()
+    provide { std.sys.Clock.Fixed, EmptyLedger, FailingScraper(BankError.Network, calls) } {
+        assert failure_of(try run_once(company, Schedule.default(), mut state)) == "BankError.Network"
+        assert failure_of(try run_once(company, Schedule.default(), mut state)) == "BankError.Network"
+    }
+    assert std.sync.Channel.len(calls) == 2
+    assert state.stopped is .None
+    assert state.last_success_s is .None
+}
+
+test "a scrape that missed a part does not shorten the next window" {
+    let company: Company = listed("max")?
+    let state: RunState = RunState.new()
+    provide { std.sys.Clock.Fixed, EmptyLedger, PartialScraper } {
+        let stored: Stored = run_once(company, Schedule.default(), mut state)?
+        assert stored.failures.len() == 1
+    }
+    assert state.last_success_s is .None
+}
+
+test "a login outcome that no sign matches is final" {
+    let form: LoginForm = listed_form("hapoalim")?
+    let home: PageState = PageState { url: "https://LOGIN.bankhapoalim.co.il/ng-portals/rb/he/homepage", elements: [] }
+    assert failure_of(try login_judge(form, home)) == "ok"
+    let odd: PageState = PageState { url: "https://login.bankhapoalim.co.il/something-new", elements: [] }
+    assert failure_of(try login_judge(form, odd)) == "BankError.LoginUnrecognized"
+}
+
+test "a form types the fields of its institution, and the others log in by request" {
+    for company in companies() {
+        let by_request: bool = company.id == "isracard" || company.id == "max"
+        let form: Option<LoginForm> = login_form(company.id)
+        assert form.is_none() == by_request
+        if form is .Some(found) {
+            assert found.inputs.len() == company.fields.len()
+            for i in 0..found.inputs.len() {
+                assert found.inputs[i].field == company.fields[i].name
+            }
+        }
+    }
+}

@@ -17,6 +17,14 @@ priv fn clip(text: str, max: u64) -> str {
     text[0..end].clone()
 }
 
+/// `text[from..to]`, or empty when the range is outside the text or cuts a character.
+priv fn part(text: str, from: u64, to: u64) -> str {
+    if from > to || to > text.len() || !text.is_char_boundary(from) || !text.is_char_boundary(to) {
+        return ""
+    }
+    text[from..to].clone()
+}
+
 /// The text of a page cell without the marks that control text direction, without non-breaking
 /// spaces and without the space at both ends.
 priv fn clean(text: str) -> str {
@@ -31,15 +39,17 @@ priv fn clean(text: str) -> str {
     out.trim_view().to_owned()
 }
 
-/// An amount as a page prints it, such as `₪ -1,234.50` or `1,234.50-`. `.None` when the cell is
-/// empty. Any other text fails.
+/// An amount as a page prints it, such as `₪ -1,234.50`, `1,234.50-` or `(1,234.50)`, which is
+/// negative. `.None` when the cell is empty. Any other text fails.
 priv fn printed_amount(text: str, currency: str, at: str) -> Option<ledger.Money> fails { BankError } {
-    let number: str = clean(text).replace(",", "").replace("₪", "").replace("$", "").replace("€", "").replace(" ", "")
+    let number: str = clean(text).replace(",", "").replace("₪", "").replace("$", "").replace("€", "").replace("£", "").replace(" ", "").replace("\u{2212}", "-")
     if number.len() == 0 {
         return .None
     }
     if number.len() > 1 && number.ends_with("-") {
         number = "-${number[0..number.len() - 1]}"
+    } else if number.len() > 2 && number.starts_with("(") && number.ends_with(")") {
+        number = "-${number[1..number.len() - 1]}"
     }
     let money: ledger.Money = try {
         ledger.Money.from_decimal(number, currency)?
@@ -55,24 +65,6 @@ priv fn zero(currency: str) -> ledger.Money {
 
 priv fn negated(m: ledger.Money) -> ledger.Money {
     ledger.Money { minor: 0 - m.minor, currency: m.currency.clone() }
-}
-
-/// `credit` minus `debit`, both from page cells. One of them must hold a number.
-priv fn credit_minus_debit(credit: str, debit: str) -> ledger.Money fails { BankError } {
-    let plus: Option<ledger.Money> = printed_amount(credit, "ILS", "credit cell")?
-    let minus: Option<ledger.Money> = printed_amount(debit, "ILS", "debit cell")?
-    if plus is .None && minus is .None {
-        fail changed("amount cells")
-    }
-    let added: i64 = match plus {
-        .Some(money) => money.minor,
-        .None => 0,
-    }
-    let taken: i64 = match minus {
-        .Some(money) => money.minor,
-        .None => 0,
-    }
-    ledger.Money { minor: added - taken, currency: "ILS" }
 }
 
 /// The ISO 4217 code for a code or a sign that an institution uses.

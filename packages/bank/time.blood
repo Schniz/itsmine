@@ -33,7 +33,7 @@ priv fn date_of_day(days: i64) -> ledger.Date fails { BankError } {
     let day: i64 = of_year - (153 * shifted + 2) / 5 + 1
     let month: i64 = if shifted < 10 { shifted + 3 } else { shifted - 9 }
     let year: i64 = year_of_era + era * 400 + if month <= 2 { 1i64 } else { 0i64 }
-    make_date(to_u32(year), to_u32(month), to_u32(day))?
+    make_date(to_u32(year), to_u32(month), to_u32(day), "date range")?
 }
 
 priv fn to_u32(value: i64) -> u32 {
@@ -50,11 +50,11 @@ priv fn to_u32(value: i64) -> u32 {
     out
 }
 
-priv fn make_date(year: u32, month: u32, day: u32) -> ledger.Date fails { BankError } {
+priv fn make_date(year: u32, month: u32, day: u32, at: str) -> ledger.Date fails { BankError } {
     let date: ledger.Date = try {
         ledger.Date.new(year, month, day)?
     } catch {
-        _ => fail changed("date"),
+        _ => fail changed(at),
     }
     date
 }
@@ -106,7 +106,7 @@ priv fn compact_date(text: str, at: str) -> ledger.Date fails { BankError } {
     if text.len() != 8 {
         fail changed(at)
     }
-    make_date(read_number(text, 0, 4, at)?, read_number(text, 4, 6, at)?, read_number(text, 6, 8, at)?)?
+    make_date(read_number(text, 0, 4, at)?, read_number(text, 4, 6, at)?, read_number(text, 6, 8, at)?, at)?
 }
 
 /// `D/M/Y` with `separator`, a year of two or four digits. A two-digit year is in this century.
@@ -124,6 +124,7 @@ priv fn day_first_date(text: str, separator: str, at: str) -> ledger.Date fails 
         if digits == 2 { 2000 + year } else { year },
         read_number(parts[1], 0, parts[1].len(), at)?,
         read_number(parts[0], 0, parts[0].len(), at)?,
+        at,
     )?
 }
 
@@ -133,7 +134,7 @@ priv fn iso_date(text: str, at: str) -> ledger.Date fails { BankError } {
     if text.len() < 10 || text.len() > 40 || text.byte(4) != '-' || text.byte(7) != '-' {
         fail changed(at)
     }
-    let date: ledger.Date = make_date(read_number(text, 0, 4, at)?, read_number(text, 5, 7, at)?, read_number(text, 8, 10, at)?)?
+    let date: ledger.Date = make_date(read_number(text, 0, 4, at)?, read_number(text, 5, 7, at)?, read_number(text, 8, 10, at)?, at)?
     if text.len() == 10 {
         return date
     }
