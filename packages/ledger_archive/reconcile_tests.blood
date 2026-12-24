@@ -138,7 +138,12 @@ test "an incomplete scrape neither rewrites nor duplicates a renamed row" {
         let store = empty_store()
         write(mut store, snapshot(true, [with_id(charge(2, -500, "transfer"), identifier.clone())]))
         let before = contents(store)
-        let renamed = snapshot(false, [with_id(charge(2, -500, "transfer to Dana"), identifier.clone())])
+        // It brings fields that the stored row lacks: a match that only an earlier name explains
+        // does not even fill them.
+        let other = with_id(charge(2, -500, "transfer to Dana"), identifier.clone())
+        other.memo = "rent"
+        other.category = "housing"
+        let renamed = snapshot(false, [other])
         assert write(mut store, renamed).added == 0
         assert contents(store) == before
     }
