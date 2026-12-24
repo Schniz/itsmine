@@ -24,7 +24,7 @@ blood build app -o build/itsmine
 
 Scan the QR code on your phone: **Linked devices → Link a device**.
 
-With Docker (see [docs/docker.md](docs/docker.md)):
+With Docker (see [docs/docker.md](docs/docker.md)). The published image is `ghcr.io/schniz/itsmine`: `docker pull ghcr.io/schniz/itsmine:latest`.
 
 ```sh
 docker compose up -d --build

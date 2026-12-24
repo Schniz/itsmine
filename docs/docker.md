@@ -1,6 +1,23 @@
 # Docker
 
-A Debian slim image, configured like the linuxserver.io images: `PUID`, `PGID`, `UMASK` and `TZ` are environment variables, and the state lives in three volumes.
+An Ubuntu image, configured like the linuxserver.io images: `PUID`, `PGID`, `UMASK` and `TZ` are environment variables, and the state lives in three volumes.
+
+## Published image
+
+`ghcr.io/schniz/itsmine` holds `linux/amd64` and `linux/arm64`. A git tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and `latest`. A prerelease tag, such as `vX.Y.Z-rc1`, publishes only `X.Y.Z-rc1`. A push to `main` publishes `main`, `edge` and `sha-<commit>`.
+
+To run the published image, set `image:` and drop `build:` in the compose file:
+
+```yaml
+services:
+  itsmine:
+    image: ghcr.io/schniz/itsmine:latest
+    # the rest as below
+```
+
+```sh
+docker pull ghcr.io/schniz/itsmine:latest
+```
 
 | Volume | Holds |
 |---|---|
@@ -103,13 +120,15 @@ docker run -d --name=itsmine \
 
 ### Build
 
-**Layers.** `toolchain` (Debian trixie, Clang, Blood `0.0.20`, installed by `tools/install/install.sh` after a SHA-256 check) and `deps` (`blood pkg fetch` on the manifests and `package.lock` only) change rarely. Source edits rebuild from `build` onward. The build fails if the committed `itsmine.schema.json` differs from what `itsmine schema` prints. `runtime` is Debian slim with `tzdata`, `ca-certificates`, the binary and the entrypoint. Base images and the installer checksum are pinned in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together.
+**Base.** `ubuntu:26.04`, pinned by the digest of its multi-arch index. The build and the runtime use this same image, so the glibc the binary links against is the glibc it runs on.
 
-**Platforms.** `linux/arm64` and `linux/amd64`, selected with `docker build --platform ...`. A multi-platform build with `docker buildx build --platform linux/amd64,linux/arm64 .` needs a registry to push to.
+**Stages.** `toolchain` (Ubuntu 26.04, Clang, lld, Blood `0.0.20`, installed by `tools/install/install.sh` after a SHA-256 check), `deps` (`blood pkg fetch` on the manifests and `package.lock` only) and `rootfs` change rarely. They run on the build host (`$BUILDPLATFORM`). Source edits rebuild from `build` onward. `build` cross-compiles the binary for `$TARGETARCH` on the build host, against the cross glibc of the same Ubuntu release. `runtime` is Ubuntu with the binary, the entrypoint and the files `rootfs` copies in (`tzdata`, the CA bundle and the service names). Only `COPY` runs for the target platform, so an image for the other architecture needs no emulator to build. `binary` is an export helper: `docker buildx build --target binary -o type=local,dest=out .` writes the bare binary to `out/`. CI does not use it. Pins are in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together, and the Ubuntu digest when you move to a new release.
 
-**CPU target.** The build sets `BLOOD_CPU=generic`. Blood's default is `x86-64-v3` (AVX2) on amd64 and `armv8.2-a` with dot product on arm64. Those fail on older CPUs and under emulators without AVX, such as Rosetta. `generic` gives SSE2 on amd64 and ARMv8.0 on arm64, which runs on every CPU of its architecture. Checked with `objdump`:
+**Platforms.** `linux/amd64` and `linux/arm64`, selected with `docker build --platform ...`. A multi-platform build with `docker buildx build --platform linux/amd64,linux/arm64 .` needs `--push` or an output such as `--output type=oci,dest=image.tar`.
 
-- amd64: no AVX, no ymm/zmm registers. The AES-NI, PCLMUL and SHA-NI code is reached only after `cpuid` says the CPU has it.
-- arm64: the LSE atomics are compiler-rt helpers that check `__aarch64_have_lse_atomics`. The crypto kernels run only when `getauxval` reports the matching HWCAP.
+The committed `itsmine.schema.json` is checked against `itsmine schema` by `docker/smoke.sh`, on each architecture in CI, not during the build. The build cannot run the binary for a foreign architecture.
 
-The amd64 image has not been built end to end.
+**CPU target.** The build sets `BLOOD_CPU=generic`. Blood's default is `x86-64-v3` (AVX2) on amd64 and `armv8.2-a` with dot product on arm64. Those fail on older CPUs and under emulators without AVX, such as Rosetta. `generic` gives SSE2 on amd64. Checked on the amd64 binary with `objdump`: no AVX, VEX or ymm/zmm instruction. The LSE atomic instructions in the arm64 binary are runtime-detected.
+
+**Verified.** On an arm64 Mac (OrbStack), both platforms build on Ubuntu 26.04. `file` reports `x86-64` and `ARM aarch64` ELF binaries. The highest glibc symbol either binary uses is `GLIBC_2.38`, and the runtime's glibc is 2.43. Each image passes `docker/smoke.sh`: the arm64 image natively, the amd64 image under OrbStack's x86 emulation. The compressed images are about 45 MiB, of which the Ubuntu base is about 40 MiB.
+
