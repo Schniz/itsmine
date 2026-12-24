@@ -1,0 +1,52 @@
+/// How code that drives pages is tested without a browser: a [[Browser]] layer of one `match`.
+namespace cdp;
+
+/// A sign-in as a scraper writes it.
+priv fn sign_in(page: Page, user: str, password: str) -> bool needs { Browser } fails { Error } {
+    let main: Frame = page.main_frame()
+    let _ = page.goto("https://bank.example/login")?
+    main.wait_for_selector("#user", .Visible)?
+    main.type_text("#user", user)?
+    main.type_text("#password", password)?
+    let since: Mark = mark()?
+    main.click("#enter")?
+    let _ = page.wait_for_navigation(since)?
+    main.url()?.ends_with("/home")
+}
+
+priv layer FakeBank(home: str): Browser {
+    fn perform(action: Action) -> Reply fails { Error } {
+        match action {
+            Action.Goto { .. } => Reply.Navigated(Option.None),
+            Action.CurrentMark => Reply.Marked(Mark { seq: 0 }),
+            Action.WaitForNavigation { .. } => Reply.Navigated(Option.None),
+            Action.Frames { page } => Reply.Frames([FrameInfo { frame: page.main_frame(), parent: "", name: "", url: home.clone() }]),
+            Action.WaitForSelector { .. } => Reply.Done,
+            Action.TypeText { .. } => Reply.Done,
+            Action.Click { selector, .. } => fail Error.NotFound { selector: selector.clone() },
+            _ => Reply.Done,
+        }
+    }
+}
+
+priv layer Kind: Browser {
+    fn perform(action: Action) -> Reply fails { Error } {
+        Reply.Done
+    }
+}
+
+test "a fake browser drives the code and can fail it" {
+    provide { FakeBank("https://bank.example/home") } {
+        let signed: Result<bool, Error> = try sign_in(Page { id: 1 }, "user", "password")
+        match signed {
+            Result.Err(.NotFound { selector }) => assert selector == "#enter",
+            _ => assert false,
+        }
+    }
+}
+
+test "a reply of the wrong kind is an error, not a trap" {
+    provide { Kind } {
+        assert (try new_page()) is .Err(.Protocol { method: _, code: _, message: _ })
+    }
+}

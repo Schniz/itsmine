@@ -1,0 +1,59 @@
+# Optional: a headless Chrome sidecar for bank connectors. Without this file there is no Chrome.
+#
+#   docker compose -f compose.yaml -f docker/compose.browser.yaml up -d
+#
+# WARNING: Chrome DevTools has NO authentication. Whoever can open port 9222 controls the browser, and
+# can read its cookies and what is typed into it. Never add `ports:` to `chrome` or `chrome-gate`.
+# See docs/docker.md, "Browser sidecar".
+---
+services:
+  itsmine:
+    networks:
+      - default
+      - browser-access
+
+  # Forwards the app to Chrome, so that the two share no network. On Docker Engine, Chrome then cannot
+  # open the app at its container address. OrbStack does not keep networks apart, so there it can.
+  # WARNING: this does not protect an MCP port that is published on a host address other than loopback.
+  # Chrome has a route out and can open it there, and MCP has no authentication.
+  # The keepalive closes the connection of an app that vanished, and Chrome then drops its pages.
+  chrome-gate:
+    image: chromedp/headless-shell:160.0.8195.45@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
+    entrypoint: ["socat"]
+    command: ["TCP4-LISTEN:9222,fork,reuseaddr,keepalive,keepidle=30,keepintvl=10,keepcnt=3", "TCP4:chrome:9222"]
+    user: "65534:65534"
+    networks:
+      - browser-access
+      - browser
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  # The image starts Chromium with --no-sandbox, so the container is the sandbox.
+  chrome:
+    image: chromedp/headless-shell:160.0.8195.45@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
+    user: "65534:65534"
+    environment:
+      - HOME=/tmp
+    init: true
+    shm_size: 1g
+    networks:
+      - browser
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  # The app and the gate only. No route out.
+  browser-access:
+    internal: true
+  # The gate and Chrome. Chrome needs a route out to reach the banks.
+  browser:

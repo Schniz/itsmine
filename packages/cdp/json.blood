@@ -1,0 +1,110 @@
+/// Short builders and readers for [[std.json.Value]], which carries the params and results of the protocol.
+/// A reader gives an empty value when the field is absent or has another type, so a strange message
+/// never traps.
+namespace cdp;
+
+priv fn js(text: str) -> std.json.Value {
+    std.json.Value.Str { value: text.clone() }
+}
+
+priv fn jn(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn jf(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+priv fn jb(on: bool) -> std.json.Value {
+    std.json.Value.Bool { value: on }
+}
+
+priv fn jnull() -> std.json.Value {
+    std.json.Value.Null
+}
+
+priv fn jlist(items: [std.json.Value]) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        std.buf.push(mut out, item.clone())
+    }
+    std.json.Value.List { items: out }
+}
+
+/// An object with the members of `fields`, in order.
+priv fn jobj(fields: [(str, std.json.Value)]) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for field in fields {
+        let (key, value): (str, std.json.Value) = field.clone()
+        std.buf.push(mut keys, key)
+        std.buf.push(mut values, value)
+    }
+    std.json.Value.Object { keys: keys, values: values }
+}
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) {
+        return found.to_owned()
+    }
+    std.json.Value.Null
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(found) {
+        return found.as_str() ?? ""
+    }
+    ""
+}
+
+priv fn ju64(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(found) {
+        return found.as_u64() ?? 0
+    }
+    0
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(found) {
+        return found.as_bool() ?? false
+    }
+    false
+}
+
+priv fn jitems(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+    }
+    out
+}
+
+/// The members of an object as headers. Values that are not text are dropped.
+priv fn jheaders(v: std.json.Value) -> Vec<Header> {
+    let out: Vec<Header> = []
+    if v is .Object { keys, values } {
+        for i in 0..std.buf.len(keys) {
+            if out.len() >= MAX_HEADERS {
+                break
+            }
+            let value: std.json.Value = std.buf.get(values, i)
+            if value.as_str() is .Some(text) {
+                out.push(Header { name: std.buf.get(keys, i).clone(), value: text })
+            }
+        }
+    }
+    out
+}
+
+/// Whether JavaScript would treat the value as true.
+pub fn truthy(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Null => false,
+        std.json.Value.Bool { value } => value,
+        std.json.Value.Number { value } => (try std.num.parse_f64(value.text)).ok() != Option.Some(0.0),
+        std.json.Value.Str { value } => value.len() > 0,
+        _ => true,
+    }
+}
