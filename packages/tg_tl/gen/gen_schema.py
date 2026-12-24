@@ -21,6 +21,7 @@ LAYER = 236
 # methods.blood is updated with it.
 METHODS = {
     "invokeWithLayer": "layer:int query:!X",
+    "invokeWithoutUpdates": "query:!X",
     "initConnection": "flags:# api_id:int device_model:string system_version:string app_version:string system_lang_code:string lang_pack:string lang_code:string proxy:flags.0?InputClientProxy params:flags.1?JSONValue query:!X",
     "help.getConfig": "",
     "auth.exportLoginToken": "api_id:int api_hash:string except_ids:Vector<long>",

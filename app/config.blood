@@ -1,7 +1,8 @@
 /// Configuration of itsmine: the MCP server and the connector instances. `parse` checks a TOML text
 /// against the tables, keys and rules in `spec.blood`, then against the rules that need more than one
 /// key: connector paths that must not clash. `load` reads the file first. Every error names the key
-/// at fault. No error and no `Show` output carries a secret: the config holds none.
+/// at fault. The file can hold secrets: no error quotes a value of one, and no type that holds one
+/// derives `Show`.
 namespace itsmine;
 
 /// Config file read when `--config` is absent.
@@ -35,17 +36,36 @@ pub struct WhatsAppConfig {
     pub media_workers: u64,
 }
 
+/// One Telegram connector instance. Paths are already resolved against the config directory.
+pub struct TelegramConfig {
+    /// Table position in the file, such as `telegram[0]`. Only used in messages.
+    pub section: str,
+    pub name: str,
+    pub database: str,
+    pub session: str,
+    pub media_dir: str,
+    pub api_id: i32,
+    /// A secret.
+    pub api_hash: str,
+    /// A secret. Empty when the file gives none.
+    pub password: str,
+    pub media_workers: u64,
+    pub max_media_mb: u64,
+    pub channel_media: bool,
+}
+
 /// One connector instance, by kind. A new kind is a new `[[table]]` in `spec.sections`, a new variant
-/// here, a new case in `parse_connectors`, a new arm in each `ConnectorConfig` accessor, and a new arm
-/// in the runner.
+/// here, a new arm in `parse_connector`, in each `ConnectorConfig` accessor, and in the runner. The
+/// uniqueness and path rules then apply to it too.
 pub enum ConnectorConfig {
     WhatsApp { config: WhatsAppConfig },
+    Telegram { config: TelegramConfig },
 }
 
 /// The whole configuration.
 pub struct Config {
     pub mcp: McpSettings,
-    /// At least one, in document order.
+    /// At least one, grouped by kind, each kind in document order.
     pub connectors: Vec<ConnectorConfig>,
 }
 
@@ -81,6 +101,7 @@ pub fn parse(text: str, dir: str) -> Config fails { ConfigError } {
 pub fn ConnectorConfig.name(c: ConnectorConfig) -> str {
     match c {
         .WhatsApp { config } => config.name.clone(),
+        .Telegram { config } => config.name.clone(),
     }
 }
 
@@ -88,6 +109,7 @@ pub fn ConnectorConfig.name(c: ConnectorConfig) -> str {
 pub fn ConnectorConfig.database(c: ConnectorConfig) -> str {
     match c {
         .WhatsApp { config } => config.database.clone(),
+        .Telegram { config } => config.database.clone(),
     }
 }
 
@@ -95,6 +117,7 @@ pub fn ConnectorConfig.database(c: ConnectorConfig) -> str {
 pub fn ConnectorConfig.session(c: ConnectorConfig) -> str {
     match c {
         .WhatsApp { config } => config.session.clone(),
+        .Telegram { config } => config.session.clone(),
     }
 }
 
@@ -102,6 +125,23 @@ pub fn ConnectorConfig.session(c: ConnectorConfig) -> str {
 pub fn ConnectorConfig.media_dir(c: ConnectorConfig) -> str {
     match c {
         .WhatsApp { config } => config.media_dir.clone(),
+        .Telegram { config } => config.media_dir.clone(),
+    }
+}
+
+/// Where the connector's table is in the file, such as `telegram[0]`.
+priv fn ConnectorConfig.section(c: ConnectorConfig) -> str {
+    match c {
+        .WhatsApp { config } => config.section.clone(),
+        .Telegram { config } => config.section.clone(),
+    }
+}
+
+/// Whether the connector's table holds a secret.
+pub fn ConnectorConfig.holds_secret(c: ConnectorConfig) -> bool {
+    match c {
+        .WhatsApp { .. } => false,
+        .Telegram { config } => !config.api_hash.is_empty() || !config.password.is_empty(),
     }
 }
 
@@ -135,31 +175,43 @@ priv fn check_root(root: Vec<toml.Entry>) -> () fails { ConfigError } {
     for section in sections() {
         check_section(root, section)?
     }
+    check_has_connector(root)?
+}
+
+/// The file must hold at least one connector table, of any kind.
+priv fn check_has_connector(root: Vec<toml.Entry>) -> () fails { ConfigError } {
+    let kinds: Vec<str> = []
+    for section in sections() {
+        if !section.connector {
+            continue
+        }
+        if !connector_tables(root, section.name)?.is_empty() {
+            return
+        }
+        kinds.push("[[${section.name}]]")
+    }
+    let last: str = kinds.pop() ?? ""
+    let first: str = std.text.join(kinds, ", ")
+    let named: str = if first.is_empty() { last } else { "${first} or ${last}" }
+    fail ConfigError { message: "at least one ${named} table is required" }
+}
+
+/// The items of the repeated table `name`, or none.
+priv fn connector_tables(root: Vec<toml.Entry>, name: str) -> Vec<toml.Value> fails { ConfigError } {
+    match find(root, name) {
+        .None => [],
+        .Some(value) => match value {
+            toml.Value.Array { items } => items,
+            _ => fail ConfigError { message: "${name} must be an array of tables, written [[${name}]]" },
+        },
+    }
 }
 
 /// One table of the document, or each `[[table]]` of a repeated one.
 priv fn check_section(root: Vec<toml.Entry>, section: Section) -> () fails { ConfigError } {
     let name: str = section.name.clone()
-    let value: toml.Value = match find(root, name) {
-        .Some(v) => v,
-        .None => {
-            if section.required {
-                if section.repeated {
-                    fail ConfigError { message: "at least one [[${name}]] table is required" }
-                }
-                fail ConfigError { message: "[${name}] section is required" }
-            }
-            return
-        },
-    }
     if section.repeated {
-        let items: Vec<toml.Value> = match value {
-            toml.Value.Array { items } => items,
-            _ => fail ConfigError { message: "${name} must be an array of tables, written [[${name}]]" },
-        }
-        if section.required && items.is_empty() {
-            fail ConfigError { message: "at least one [[${name}]] table is required" }
-        }
+        let items: Vec<toml.Value> = connector_tables(root, name)?
         for i in 0..items.len() {
             let label: str = "${name}[${i}]"
             let entries: Vec<toml.Entry> = match items[i].clone() {
@@ -169,6 +221,10 @@ priv fn check_section(root: Vec<toml.Entry>, section: Section) -> () fails { Con
             check_table(entries, label, section.keys)?
         }
     } else {
+        let value: toml.Value = match find(root, name) {
+            .Some(v) => v,
+            .None => return,
+        }
         let entries: Vec<toml.Entry> = match value {
             toml.Value.Table { entries } => entries,
             _ => fail ConfigError { message: "${name} must be a table, written [${name}]" },
@@ -239,6 +295,11 @@ priv fn check_value(entries: Vec<toml.Entry>, label: str, key: Key) -> () fails 
             }
             if n < min || n > max {
                 fail ConfigError { message: "${path} must be from ${min} to ${max}" }
+            }
+        },
+        .Bool => {
+            if !(value is toml.Value.Bool { .. }) {
+                fail ConfigError { message: "${path} must be true or false" }
             }
         },
     }
@@ -336,30 +397,46 @@ priv fn origins_value(entries: Vec<toml.Entry>) -> Vec<str> fails { ConfigError 
     out
 }
 
-/// Every `[[whatsapp]]` table, in document order. Each kind of repeated table gets its own loop here.
+/// Every connector table, kind by kind in the order of `spec.sections`.
 priv fn parse_connectors(root: Vec<toml.Entry>, dir: str) -> Vec<ConnectorConfig> fails { ConfigError } {
     let out: Vec<ConnectorConfig> = []
-    let items: Vec<toml.Value> = match find(root, "whatsapp") {
-        .None => [],
-        .Some(value) => match value {
-            toml.Value.Array { items } => items,
-            _ => fail ConfigError { message: "whatsapp must be an array of tables, written [[whatsapp]]" },
-        },
-    }
-    for i in 0..items.len() {
-        let section: str = "whatsapp[${i}]"
-        let table: Vec<toml.Entry> = match items[i].clone() {
-            toml.Value.Table { entries } => entries,
-            _ => fail ConfigError { message: "${section} must be a table, written [[whatsapp]]" },
+    for kind in sections() {
+        if !kind.connector {
+            continue
         }
-        out.push(ConnectorConfig.WhatsApp { config: parse_whatsapp(section, table, dir)? })
+        let items: Vec<toml.Value> = connector_tables(root, kind.name)?
+        for i in 0..items.len() {
+            let section: str = "${kind.name}[${i}]"
+            let table: Vec<toml.Entry> = match items[i].clone() {
+                toml.Value.Table { entries } => entries,
+                _ => fail ConfigError { message: "${section} must be a table, written [[${kind.name}]]" },
+            }
+            out.push(parse_connector(kind.name, section, table, dir)?)
+        }
     }
     out
 }
 
-/// A `[[whatsapp]]` table, checked. The generic pass has already refused a bad name or an empty path.
-/// `session` and `media_dir` are derived from the database path when they are absent.
-priv fn parse_whatsapp(section: str, entries: Vec<toml.Entry>, dir: str) -> WhatsAppConfig fails { ConfigError } {
+/// One table of the connector kind `kind`.
+priv fn parse_connector(kind: str, section: str, entries: Vec<toml.Entry>, dir: str) -> ConnectorConfig fails { ConfigError } {
+    match kind {
+        "whatsapp" => .WhatsApp { config: parse_whatsapp(section, entries, dir)? },
+        "telegram" => .Telegram { config: parse_telegram(section, entries, dir)? },
+        _ => fail ConfigError { message: "top level: unknown key '${kind}'" },
+    }
+}
+
+/// The keys every connector has, with the paths resolved.
+priv struct Storage {
+    name: str,
+    database: str,
+    session: str,
+    media_dir: str,
+}
+
+/// The generic pass has already refused a bad name or an empty path. `session` and `media_dir` are
+/// derived from the database path when they are absent.
+priv fn parse_storage(section: str, entries: Vec<toml.Entry>, dir: str) -> Storage fails { ConfigError } {
     let name: str = required_str(entries, section, "name")?
     let database: str = required_str(entries, section, "database")?
     let session: str = match str_value(entries, section, "session")? {
@@ -370,17 +447,54 @@ priv fn parse_whatsapp(section: str, entries: Vec<toml.Entry>, dir: str) -> What
         .Some(v) => v,
         .None => default_media(database),
     }
-    let media_workers: u64 = match int_value(entries, section, "media_workers")? {
+    Storage { name, database: resolve(dir, database), session: resolve(dir, session), media_dir: resolve(dir, media_dir) }
+}
+
+/// The integer under `key`, or `fallback`. [[check_value]] has checked its range.
+priv fn count_value(entries: Vec<toml.Entry>, section: str, key: str, fallback: u64) -> u64 fails { ConfigError } {
+    match int_value(entries, section, key)? {
         .Some(n) => n.to_u64(),
-        .None => whatsapp.MEDIA_WORKERS_DEFAULT,
+        .None => fallback,
     }
+}
+
+/// A `[[whatsapp]]` table, checked.
+priv fn parse_whatsapp(section: str, entries: Vec<toml.Entry>, dir: str) -> WhatsAppConfig fails { ConfigError } {
+    let storage: Storage = parse_storage(section, entries, dir)?
+    let media_workers: u64 = count_value(entries, section, "media_workers", whatsapp.MEDIA_WORKERS_DEFAULT)?
     WhatsAppConfig {
         section: section.clone(),
-        name,
-        database: resolve(dir, database),
-        session: resolve(dir, session),
-        media_dir: resolve(dir, media_dir),
+        name: storage.name.clone(),
+        database: storage.database.clone(),
+        session: storage.session.clone(),
+        media_dir: storage.media_dir.clone(),
         media_workers,
+    }
+}
+
+/// A `[[telegram]]` table, checked.
+priv fn parse_telegram(section: str, entries: Vec<toml.Entry>, dir: str) -> TelegramConfig fails { ConfigError } {
+    let storage: Storage = parse_storage(section, entries, dir)?
+    let api_id: i32 = match int_value(entries, section, "api_id")? {
+        .Some(n) => n.to_i32(),
+        .None => fail ConfigError { message: "${section}.api_id is required" },
+    }
+    let channel_media: bool = match find(entries, "channel_media") {
+        .Some(value) => value is toml.Value.Bool { v: true },
+        .None => false,
+    }
+    TelegramConfig {
+        section: section.clone(),
+        name: storage.name.clone(),
+        database: storage.database.clone(),
+        session: storage.session.clone(),
+        media_dir: storage.media_dir.clone(),
+        api_id,
+        api_hash: required_str(entries, section, "api_hash")?,
+        password: str_value(entries, section, "password")? ?? "",
+        media_workers: count_value(entries, section, "media_workers", telegram.MEDIA_WORKERS_DEFAULT)?,
+        max_media_mb: count_value(entries, section, "max_media_mb", telegram.MAX_MEDIA_MB_DEFAULT)?,
+        channel_media,
     }
 }
 
@@ -424,15 +538,12 @@ priv fn check_unique(connectors: Vec<ConnectorConfig>) -> () fails { ConfigError
     let paths: Vec<Claim> = []
     let media: Vec<Claim> = []
     for c in connectors {
-        match c {
-            .WhatsApp { config } => {
-                names.push(Claim { key: "${config.section}.name", value: config.name.clone() })
-                paths.push(Claim { key: "${config.section}.database", value: config.database.clone() })
-                paths.push(Claim { key: "${config.section}.session", value: config.session.clone() })
-                paths.push(Claim { key: "${config.section}.media_dir", value: config.media_dir.clone() })
-                media.push(Claim { key: "${config.section}.media_dir", value: config.media_dir.clone() })
-            },
-        }
+        let section: str = ConnectorConfig.section(c)
+        names.push(Claim { key: "${section}.name", value: ConnectorConfig.name(c) })
+        paths.push(Claim { key: "${section}.database", value: ConnectorConfig.database(c) })
+        paths.push(Claim { key: "${section}.session", value: ConnectorConfig.session(c) })
+        paths.push(Claim { key: "${section}.media_dir", value: ConnectorConfig.media_dir(c) })
+        media.push(Claim { key: "${section}.media_dir", value: ConnectorConfig.media_dir(c) })
     }
     check_claims(names, "name")?
     check_claims(paths, "path")?

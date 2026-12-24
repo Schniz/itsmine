@@ -1,0 +1,138 @@
+/// Downloads: another data centre, an expired reference, the size cap, broadcast channels.
+namespace telegram;
+
+priv const PART_AND_A_HALF: u64 = 700000
+
+/// Logs in and reads the whole history.
+priv fn synced(options: Options, cancel: std.tasks.CancelToken) needs { Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    login(options, cancel)?
+    let e = engine_start(options, number("self_id")?, number("home_dc")?.to_i32())?
+    let _ = drive(mut e, 500)?
+}
+
+/// Runs jobs until none is due.
+priv fn download_all(options: Options, cancel: std.tasks.CancelToken) needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    for _i in 0..50 {
+        if !media_step(options, cancel)? { return }
+    }
+}
+
+priv fn files_of(r: Rows) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in r.files.keys_view() {
+        out.push("$key ${r.files.lookup(key.clone()) ?? 0}")
+    }
+    out.sort()
+    out
+}
+
+test "a file comes from another data centre, also with an expired reference" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.file_size = PART_AND_A_HALF
+            live(mut w, ADA_CHAT.clone(), "a paper", 111, false)
+            live(mut w, NEWS_CHAT.clone(), "a poster", 222, false)
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    synced(options, cancel)?
+                    // The reference in the job is now too old.
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { w.reference = 2 })
+                    download_all(options, cancel)?
+                    assert std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { files_of(r) }) == ["2/9 700000"]
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.AUTH_IMPORT_AUTHORIZATION) }) == 1
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.MESSAGES_GET_MESSAGES) }) == 1
+                    // The history of a broadcast channel is recorded, not downloaded.
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.CHANNELS_GET_MESSAGES) }) == 0
+                }
+            }
+        }
+    }
+}
+
+test "a file over the cap waits until the cap allows it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.file_size = 3000000
+            live(mut w, ADA_CHAT.clone(), "a film", 111, false)
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    synced(options, cancel)?
+                    download_all(options, cancel)?
+                    assert std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { files_of(r) }).is_empty()
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPLOAD_GET_FILE) }) == 0
+                    let bigger = test_options(options.session_path.clone())
+                    bigger.max_media_mb = 4
+                    prepare(bigger)?
+                    download_all(bigger, cancel)?
+                    assert std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { files_of(r) }) == ["2/9 3000000"]
+                }
+            }
+        }
+    }
+}
+
+test "a flood wait stops every download until it is over" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            live(mut w, ADA_CHAT.clone(), "a note", 111, false)
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    synced(options, cancel)?
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        w.faults.push(Fault { method: tg_tl.method.UPLOAD_GET_FILE, code: 420, message: "FLOOD_WAIT_90" })
+                    })
+                    download_all(options, cancel)?
+                    assert std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { files_of(r) }).is_empty()
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPLOAD_GET_FILE) }) == 1
+                    std.sys.Clock.sleep(std.time.millis(89000))
+                    assert !media_step(options, cancel)?
+                    std.sys.Clock.sleep(std.time.millis(1000))
+                    download_all(options, cancel)?
+                    assert std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { files_of(r) }) == ["2/9 10"]
+                }
+            }
+        }
+    }
+}

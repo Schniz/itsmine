@@ -4,8 +4,27 @@
   "description": "Configuration of itsmine, which archives chats into SQLite and serves them over MCP. Relative paths resolve against the directory of this file.",
   "type": "object",
   "additionalProperties": false,
-  "required": [
-    "whatsapp"
+  "anyOf": [
+    {
+      "required": [
+        "whatsapp"
+      ],
+      "properties": {
+        "whatsapp": {
+          "minItems": 1
+        }
+      }
+    },
+    {
+      "required": [
+        "telegram"
+      ],
+      "properties": {
+        "telegram": {
+          "minItems": 1
+        }
+      }
+    }
   ],
   "properties": {
     "mcp": {
@@ -33,7 +52,7 @@
     },
     "whatsapp": {
       "type": "array",
-      "description": "One WhatsApp account. At least one table is required.",
+      "description": "One WhatsApp account.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -70,8 +89,77 @@
             "default": 4
           }
         }
-      },
-      "minItems": 1
+      }
+    },
+    "telegram": {
+      "type": "array",
+      "description": "One Telegram user account.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "database",
+          "api_id",
+          "api_hash"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]+$",
+            "description": "Source name the MCP tools take. Unique across all connectors."
+          },
+          "database": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Archive file (SQLite). Relative paths resolve against the directory of this file."
+          },
+          "session": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Login state file for this account. Must not equal any other database, session or media directory. Defaults to the database path with .session.db in place of .db."
+          },
+          "media_dir": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Directory for downloaded media. Must not equal, or sit inside, another connector's media directory. Defaults to the database path with .media in place of .db."
+          },
+          "api_id": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "The api_id of your own application, from https://my.telegram.org."
+          },
+          "api_hash": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The api_hash of your own application. A secret: keep this file readable by you only."
+          },
+          "password": {
+            "type": "string",
+            "description": "The two-step verification password of the account, if it has one. A secret."
+          },
+          "media_workers": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8,
+            "description": "Media downloads that run at once.",
+            "default": 2
+          },
+          "max_media_mb": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096,
+            "description": "Larger files are recorded and not downloaded. A file is held in memory while it downloads.",
+            "default": 64
+          },
+          "channel_media": {
+            "type": "boolean",
+            "description": "Also download the files in the history of broadcast channels. Their new posts are always downloaded.",
+            "default": false
+          }
+        }
+      }
     }
   }
 }

@@ -1,0 +1,264 @@
+/// The login paths, and what ends a login.
+namespace telegram;
+
+priv const PASSWORD: str = "correct-horse-test"
+
+test "the login follows the account to its data centre" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.migrate_to = 1
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    login(options, cancel)?
+                    assert number("authorized")? == 1
+                    assert number("home_dc")? == 1
+                }
+            }
+        }
+    }
+}
+
+test "the two-step password logs in and is never printed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.password = PASSWORD.clone()
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    let asking = test_options(options.session_path.clone())
+                    asking.password = PASSWORD.clone()
+                    login(asking, cancel)?
+                    assert number("authorized")? == 1
+                    let shown = std.sys.Stdio.Capture.stdout_text()?
+                    let logged = std.sys.Stdio.Capture.stderr_text()?
+                    assert !shown.contains(PASSWORD.clone()) && !logged.contains(PASSWORD.clone())
+                }
+            }
+        }
+    }
+}
+
+test "a missing two-step password says what to add, and waits" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.password = PASSWORD.clone()
+            w.listens_left = 20
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    login(options, cancel)?
+                    assert number("authorized")? == 0
+                    assert std.sys.Stdio.Capture.stderr_text()?.contains("Add `password = ")
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.AUTH_CHECK_PASSWORD) }) == 0
+                }
+            }
+        }
+    }
+}
+
+test "a wrong two-step password is tried once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.password = PASSWORD.clone()
+            w.listens_left = 50
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    let asking = test_options(options.session_path.clone())
+                    asking.password = "wrong-guess-test"
+                    login(asking, cancel)?
+                    assert number("authorized")? == 0
+                    assert std.sys.Stdio.Capture.stderr_text()?.contains("is wrong")
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.AUTH_CHECK_PASSWORD) }) == 1
+                }
+            }
+        }
+    }
+}
+
+test "a wrong api_id stops the login with one request" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.faults.push(Fault { method: tg_tl.method.AUTH_EXPORT_LOGIN_TOKEN, code: 400, message: "CONNECTION_API_ID_INVALID" })
+            w.listens_left = 20
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    login(options, cancel)?
+                    assert number("authorized")? == 0
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.AUTH_EXPORT_LOGIN_TOKEN) }) == 1
+                    assert std.sys.Stdio.Capture.stderr_text()?.contains("api_id or api_hash is wrong")
+                }
+            }
+        }
+    }
+}
+
+test "another account is refused and nothing of it is archived" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    tg_store.Store.pin(99)?
+                    let got: Result<(), Error> = try login(options, cancel)
+                    assert got is .Err(.AccountMismatch)
+                    assert number("authorized")? == 0
+                    assert std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.appends }) == 0
+                }
+            }
+        }
+    }
+}
+
+test "a revoked session shows a new code and keeps the archive" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.faults.push(Fault { method: tg_tl.method.MESSAGES_GET_HISTORY, code: 401, message: "SESSION_REVOKED" })
+            w.listens_left = 400
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    sync_loop(options, cancel)?
+                    assert number("authorized")? == 1
+                    let shown = std.sys.Stdio.Capture.stdout_text()?
+                    assert shown.split("scan this code").len() == 3
+                    let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { world_rows(w) })
+                    let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+                    assert got == want
+                }
+            }
+        }
+    }
+}
+
+test "a wrong api_id after the login is said once, and nothing is skipped" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    login(options, cancel)?
+                    let e = engine_start(options, number("self_id")?, number("home_dc")?.to_i32())?
+                    let _ = drive(mut e, 6)?
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        w.faults.push(Fault { method: tg_tl.method.MESSAGES_GET_HISTORY, code: 400, message: "CONNECTION_API_ID_INVALID" })
+                    })
+                    let _ = drive(mut e, 500)?
+                    let before = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { w.calls.len() })
+                    let _ = drive(mut e, 500)?
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { w.calls.len() }) == before
+                    let logged = std.sys.Stdio.Capture.stderr_text()?
+                    assert logged.split("api_id or api_hash is wrong").len() == 2
+                    // After a restart with the right value, the whole history is there.
+                    let again = engine_start(options, number("self_id")?, number("home_dc")?.to_i32())?
+                    let _ = drive(mut again, 500)?
+                }
+            }
+        }
+        let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { world_rows(w) })
+        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+        assert got == want
+    }
+}

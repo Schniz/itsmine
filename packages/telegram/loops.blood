@@ -1,0 +1,50 @@
+/// The two kinds of task. Each needs its own `Api`, so that a download never holds up an update.
+namespace telegram;
+
+/// The idle wait of a media worker, in ms.
+priv const IDLE_MS: i64 = 1000
+
+/// The sync task: the login, the history and the updates, until the run is cancelled. After a
+/// revoked login it forgets the keys, keeps the archive and shows a new code.
+priv fn sync_loop(options: Options, cancel: std.tasks.CancelToken) needs { Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    while !cancel.is_cancelled() {
+        if number("authorized")? != 1 {
+            login(options, cancel)?
+            continue
+        }
+        let home = number("home_dc")?.to_i32()
+        let e = engine_start(options, number("self_id")?, home)?
+        while !cancel.is_cancelled() {
+            on_pushes(mut e, Api.listen(home, 0))?
+            match step(mut e)? {
+                .Busy => {},
+                .Idle { ms } => {
+                    let slice = if ms > SLICE_MS { SLICE_MS } else { ms }
+                    on_pushes(mut e, Api.listen(home, slice.to_u64()))?
+                },
+                .LoggedOut => {
+                    let forgot: Result<(), tg_store.StoreError> = try tg_store.Store.forget_login()
+                    if forgot is .Err(err) { fail store_error(err) }
+                    Api.reset()
+                    break
+                },
+            }
+        }
+    }
+}
+
+/// One media worker, until the run is cancelled.
+priv fn media_loop(options: Options, cancel: std.tasks.CancelToken) needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    while !cancel.is_cancelled() {
+        if !media_step(options, cancel)? {
+            std.sys.Clock.sleep(std.time.millis(IDLE_MS))
+        }
+    }
+}
+
+/// Makes claimed media jobs due again, and queues the skipped ones that the options now allow.
+priv fn prepare(options: Options) needs { tg_store.Store } fails { Error } {
+    check_options(options)?
+    let done: Result<(), tg_store.StoreError> = try tg_store.Store.requeue_media(options.max_media_mb * 1048576, options.channel_media)
+    if done is .Err(e) { fail store_error(e) }
+}

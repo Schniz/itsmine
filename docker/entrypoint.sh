@@ -81,13 +81,14 @@ harden_state() {
 }
 
 # Writes the default config when there is none. Never overwrites an existing file: `set -C` makes
-# the redirection fail if the file exists.
+# the redirection fail if the file exists. The file is owner-only, whatever UMASK says: the user
+# adds secrets to it, such as a Telegram api_hash.
 seed_config() {
   if [ -e "$CONFIG" ]; then
     return 0
   fi
   log "no $CONFIG; writing the default"
-  as_target sh -c 'set -C; cat -- "$1" > "$2"' sh "$DEFAULT_CONFIG" "$CONFIG" \
+  as_target sh -c 'umask 077; set -C; cat -- "$1" > "$2"' sh "$DEFAULT_CONFIG" "$CONFIG" \
     || die "cannot write $CONFIG"
 }
 

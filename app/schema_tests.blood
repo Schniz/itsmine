@@ -18,7 +18,15 @@ test "the schema forbids unknown keys at every level and has no token" {
     let text: str = schema_text()?
     assert text.contains("\"additionalProperties\": false")
     assert !text.contains("token")
-    assert text.contains("\"required\": [\n    \"whatsapp\"\n  ]")
+    assert !text.contains("test_mode")
+}
+
+test "the schema asks for one connector of any kind" {
+    let text: str = schema_text()?
+    let compact: str = root_schema()
+    assert text.contains("\"anyOf\"")
+    assert compact.contains("{\"required\":[\"whatsapp\"],\"properties\":{\"whatsapp\":{\"minItems\":1}}}")
+    assert compact.contains("{\"required\":[\"telegram\"],\"properties\":{\"telegram\":{\"minItems\":1}}}")
 }
 
 test "the schema states the listen default and the connector name pattern" {

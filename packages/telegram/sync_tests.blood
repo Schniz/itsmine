@@ -1,0 +1,223 @@
+/// Login, history, updates and recovery against the fake server.
+namespace telegram;
+
+priv fn started(options: Options) -> Engine needs { tg_store.Store, std.sys.Clock } fails { Error } {
+    engine_start(options, number("self_id")?, number("home_dc")?.to_i32())?
+}
+
+priv fn history_chats(w: World) -> Vec<str> {
+    let order: Vec<str> = []
+    for c in w.calls {
+        if c.method == tg_tl.method.MESSAGES_GET_HISTORY && !order.contains(c.chat_id) { order.push(c.chat_id.clone()) }
+    }
+    order
+}
+
+priv fn count_calls(w: World, method: u32) -> u64 {
+    let n: u64 = 0
+    for c in w.calls {
+        if c.method == method { n += 1 }
+    }
+    n
+}
+
+test "a QR login, then the whole history, private chats first and channels last" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-sync")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeApi(server, cancel), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                login(options, cancel)?
+                assert number("authorized")? == 1
+                assert tg_store.Store.account()? == Option.Some(SELF_ID)
+                let e = started(options)?
+                let (_, revoked) = drive(mut e, 500)?
+                assert !revoked
+                assert number("text_done")? == 1
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("scan this code")
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert !err.contains("tg://") && !err.contains("secret-token")
+            }
+        }
+        let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { world_rows(w) })
+        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+        assert got == want
+        let order = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { history_chats(w) })
+        // Newest first within a kind: the supergroup has newer messages than the group.
+        assert order == [ADA_CHAT.clone(), BUILDERS_CHAT.clone(), GROUP_CHAT.clone(), NEWS_CHAT.clone()]
+    }
+}
+
+test "a restart at any step, and a crash after any append, end with the same archive" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-crash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Case `n` stops the engine after `n` steps; with `append`, the nth append is lost instead.
+        for case in 0u64..48 {
+            let n = case / 2
+            let append = case % 2 == 1
+            let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session-$case.db"))
+            let world = std.sync.Shared.new_mutex<World>(new_world())
+            defer std.sync.Shared.release_mutex(move world)
+            let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+            defer std.sync.Shared.release_mutex(move rows)
+            if append {
+                std.sync.Shared.with_mutex<Rows, ()>(rows, |mut r: Rows| { r.fail_at = n + 1 })
+            }
+            scope {
+                let cancel = std.tasks.scope_token()
+                let sink_rows = std.sync.Shared.share(rows)
+                defer std.sync.Shared.release_mutex(move sink_rows)
+                let server = std.sync.Shared.share(world)
+                defer std.sync.Shared.release_mutex(move server)
+                provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeApi(server, cancel), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                    login(options, cancel)?
+                    let first = started(options)?
+                    let _ = drive(mut first, if append { 500 } else { n })?
+                    // Messages that arrive while the client is down.
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        live(mut w, ADA_CHAT.clone(), "while away", 0, false)
+                        live(mut w, BUILDERS_CHAT.clone(), "built while away", 0, false)
+                    })
+                    let second = started(options)?
+                    let _ = drive(mut second, 500)?
+                }
+            }
+            let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { world_rows(w) })
+            let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+            assert got == want
+        }
+    }
+}
+
+test "live updates, deletions, gaps and a flood wait" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                provide { FakeApi(server, cancel) } {
+                    login(options, cancel)?
+                    let e = started(options)?
+                    let _ = drive(mut e, 500)?
+
+                    // An update in order costs no request.
+                    let before = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { w.calls.len() })
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        live(mut w, ADA_CHAT.clone(), "live", 0, true)
+                        live(mut w, NEWS_CHAT.clone(), "breaking", 0, true)
+                    })
+                    let _ = drive(mut e, 500)?
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { w.calls.len() }) == before
+
+                    // A missed update leaves a gap; the next one shows it.
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        live(mut w, ADA_CHAT.clone(), "missed", 0, false)
+                        live(mut w, ADA_CHAT.clone(), "after the gap", 0, true)
+                        live(mut w, NEWS_CHAT.clone(), "missed news", 0, false)
+                        live(mut w, NEWS_CHAT.clone(), "later news", 0, true)
+                    })
+                    let _ = drive(mut e, 500)?
+                    let (difference, channel) = std.sync.Shared.with_mutex<World, (u64, u64)>(world, |mut w: World| {
+                        (count_calls(w, tg_tl.method.UPDATES_GET_DIFFERENCE), count_calls(w, tg_tl.method.UPDATES_GET_CHANNEL_DIFFERENCE))
+                    })
+                    assert difference == 1 && channel == 1
+
+                    // A deletion does not name its chat; the client looks it up.
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { delete_common(mut w, 3) })
+                    let _ = drive(mut e, 500)?
+                    let deleted = std.sync.Shared.with_mutex<Rows, bool>(rows, |mut r: Rows| {
+                        r.messages.lookup("2/3:del") is .Some(_)
+                    })
+                    assert deleted
+
+                    // A flood wait is honoured to the second, also after a restart.
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        w.faults.push(Fault { method: tg_tl.method.UPDATES_GET_DIFFERENCE, code: 420, message: "FLOOD_WAIT_120" })
+                        live(mut w, ADA_CHAT.clone(), "gone", 0, false)
+                        live(mut w, ADA_CHAT.clone(), "shows the gap", 0, true)
+                    })
+                    let _ = drive(mut e, 1)?
+                    let again = started(options)?
+                    assert again.not_before_ms - now_ms() > 100000
+                    let _ = drive(mut again, 500)?
+                    let waited = std.sync.Shared.with_mutex<World, i64>(world, |mut w: World| {
+                        let times: Vec<i64> = []
+                        for c in w.calls {
+                            if c.method == tg_tl.method.UPDATES_GET_DIFFERENCE { times.push(c.at_ms) }
+                        }
+                        times[2] - times[1]
+                    })
+                    assert waited >= 120000
+                }
+            }
+        }
+        // Every message is there, the deleted one too: a deletion adds a row.
+        let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| {
+            let all = world_rows(w)
+            all.push("2/3 ada 3")
+            all.push("2/3:del ")
+            all.sort()
+            all
+        })
+        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+        assert got == want
+    }
+}
+
+test "too long a difference reads the chats again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-toolong")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                provide { FakeApi(server, cancel) } {
+                    login(options, cancel)?
+                    let e = started(options)?
+                    let _ = drive(mut e, 500)?
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        live(mut w, ADA_CHAT.clone(), "lost 1", 0, false)
+                        live(mut w, GROUP_CHAT.clone(), "lost 2", 0, false)
+                        w.too_long = true
+                    })
+                    let again = started(options)?
+                    let _ = drive(mut again, 500)?
+                }
+            }
+        }
+        let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { world_rows(w) })
+        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+        assert got == want
+    }
+}

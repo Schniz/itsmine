@@ -1,0 +1,225 @@
+/// The media workers. A worker takes one job, downloads the file with `upload.getFile`, and writes
+/// it to the sink. The job ends only after the sink took the file, so a crash only repeats it.
+namespace telegram;
+
+/// One part of a download. 4 KiB aligned and a divisor of 1 MiB, as `upload.getFile` wants.
+priv const CHUNK: u64 = 524288
+/// The pause between two parts, in ms.
+priv const CHUNK_GAP_MS: i64 = 100
+priv const MEDIA_ATTEMPTS: u64 = 8
+
+/// Waits out a flood wait that a worker was told about, and saves it for the other workers.
+priv fn hold_media(seconds: i64) -> i64 needs { tg_store.Store, std.sys.Clock } fails { Error } {
+    let until = now_ms() + seconds * MS_PER_S
+    save_number("flood_media", until)?
+    until
+}
+
+priv fn retry(job: tg_store.MediaJob, move error: str) -> tg_store.Settle needs { std.sys.Clock } {
+    let shift: u64 = if job.attempts > 7 { 7 } else { job.attempts }
+    let wait: i64 = BACKOFF_FIRST_MS
+    for _i in 0..shift { wait = wait * 2 }
+    tg_store.Settle.Retry { next_ms: now_ms() + wait, error: error, count: true }
+}
+
+priv fn location(media: tg_store.Media, move reference: Vec<u8>) -> tg_tl.FileLocation {
+    if media.photo {
+        tg_tl.FileLocation.Photo { id: media.file_id, access_hash: media.access_hash, file_reference: reference, thumb_size: media.thumb_size.clone() }
+    } else {
+        tg_tl.FileLocation.Document { id: media.file_id, access_hash: media.access_hash, file_reference: reference, thumb_size: "" }
+    }
+}
+
+/// How one download ended without a file.
+priv enum Stop {
+    Settle(tg_store.Settle)
+    /// The run was cancelled. The claim stays, and the next start makes the job due again.
+    Cancelled
+}
+
+/// Gives the key of data centre `dc` the login of the home one.
+priv fn import_login(home: i32, dc: i32) needs { Api } fails { ApiError } {
+    let exported = Api.call(home, tg_tl.auth_export_authorization(dc).view_of())?
+    let doc: Result<tg_tl.Doc, tg_tl.TlError> = try tg_tl.decode(exported.clone())
+    let .Ok(d) = doc else { fail ApiError.Offline }
+    let root = d.root()
+    if d.id(root) != tg_tl.ctor.AUTH_EXPORTED_AUTHORIZATION { fail ApiError.Offline }
+    let bytes = d.bytes(root, tg_tl.field.BYTES)
+    let _ = Api.call(dc, tg_tl.auth_import_authorization(d.long(root, tg_tl.field.ID), bytes.view_of()).view_of())?
+}
+
+/// The message of `media` again, for a file reference that still works. None when it is gone.
+priv fn refetch(home: i32, self_id: i64, media: tg_store.Media) -> Option<tg_events.MediaRef> needs { Api, tg_store.Store } fails { Error, ApiError } {
+    let query: Vec<u8> = if is_channel(media.chat_id) {
+        let .Some(channel) = input_channel(media.chat_id)? else { return .None }
+        tg_tl.channels_get_messages(channel, [media.msg_id])
+    } else {
+        tg_tl.messages_get_messages([media.msg_id])
+    }
+    let bytes = Api.call(home, query.view_of())?
+    let doc: Result<tg_tl.Doc, tg_tl.TlError> = try tg_tl.decode(bytes.clone())
+    let .Ok(d) = doc else { return .None }
+    let out = tg_events.collect(tg_events.Context { self_id: self_id }, d)
+    for m in out.media {
+        if m.msg_id == media.msg_id && m.file_id == media.file_id && m.chat_id == media.chat_id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+/// `refetch`, with the failure of the call as a value.
+priv enum Refetch {
+    Found(Option<tg_events.MediaRef>)
+    Failed(ApiError)
+}
+
+priv fn try_refetch(home: i32, self_id: i64, media: tg_store.Media) -> Refetch needs { Api, tg_store.Store } fails { Error } {
+    try {
+        .Found(refetch(home, self_id, media)?)
+    } catch {
+        ApiError.Rpc { code, message } => .Failed(ApiError.Rpc { code: code, message: message.clone() }),
+        ApiError.Offline => .Failed(ApiError.Offline),
+        _ => ?,
+    }
+}
+
+/// Saves the new place of the file, and returns its data centre and reference.
+priv fn relocate(job: tg_store.MediaJob, fresh: tg_events.MediaRef) -> Option<(i32, Vec<u8>)> needs { tg_store.Store } fails { Error } {
+    let (access_hash, reference) = match fresh.location {
+        tg_tl.FileLocation.Photo { access_hash, file_reference, .. } => (access_hash, file_reference.clone()),
+        tg_tl.FileLocation.Document { access_hash, file_reference, .. } => (access_hash, file_reference.clone()),
+        _ => return .None,
+    }
+    let saved: Result<(), tg_store.StoreError> = try tg_store.Store.relocate_media(job.id, fresh.dc_id, access_hash, reference)
+    if saved is .Err(e) { fail store_error(e) }
+    .Some((fresh.dc_id, reference))
+}
+
+/// Downloads the file of `job`, or says how the job ends.
+priv fn download(policy: Policy, home: i32, job: tg_store.MediaJob, cancel: std.tasks.CancelToken) -> Result<Vec<u8>, Stop> needs { Api, tg_store.Store, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let dc = job.media.dc_id
+    let reference: Vec<u8> = job.media.file_reference.clone()
+    let data: Vec<u8> = []
+    let imported = false
+    let refreshed = false
+    let moves: u32 = 0
+    loop {
+        if cancel.is_cancelled() { return .Err(Stop.Cancelled) }
+        let query = tg_tl.upload_get_file(location(job.media, reference.clone()), data.len().to_i64(), CHUNK.to_i32(), false)
+        let got: Result<Vec<u8>, ApiError> = try Api.call(dc, query.view_of())
+        match move got {
+            .Ok(bytes) => {
+                let doc: Result<tg_tl.Doc, tg_tl.TlError> = try tg_tl.decode(bytes.clone())
+                let .Ok(d) = doc else { return .Err(Stop.Settle(retry(job, "the answer does not decode"))) }
+                let root = d.root()
+                if d.id(root) != tg_tl.ctor.UPLOAD_FILE {
+                    return .Err(Stop.Settle(tg_store.Settle.Failed { error: "the server did not send the file" }))
+                }
+                let part = d.bytes(root, tg_tl.field.BYTES)
+                if data.len() + part.len() > policy.max_bytes {
+                    return .Err(Stop.Settle(tg_store.Settle.Skipped { reason: tg_store.SKIP_TOO_LARGE.clone() }))
+                }
+                for i in 0..part.len() { data.push(part[i]) }
+                if part.len() < CHUNK { return .Ok(data) }
+                std.sys.Clock.sleep(std.time.millis(CHUNK_GAP_MS))
+            },
+            .Err(ApiError.Offline) => return .Err(Stop.Settle(retry(job, "no connection"))),
+            .Err(ApiError.Rpc { code, message }) => {
+                if flood_seconds(message) is .Some(seconds) {
+                    let until = hold_media(seconds)?
+                    return .Err(Stop.Settle(tg_store.Settle.Retry { next_ms: until, error: "flood wait", count: false }))
+                }
+                if suffix_number(message, "FILE_MIGRATE_") is .Some(target) && moves < 3 {
+                    moves += 1
+                    dc = target.to_i32()
+                    data = []
+                } else if message == "AUTH_KEY_UNREGISTERED" && dc != home && !imported {
+                    imported = true
+                    let done: Result<(), ApiError> = try import_login(home, dc)
+                    if done is .Err(_) { return .Err(Stop.Settle(retry(job, "the login did not move to the file's data centre"))) }
+                } else if message.starts_with("FILE_REFERENCE_") && !refreshed {
+                    refreshed = true
+                    let fresh: Option<tg_events.MediaRef> = match try_refetch(home, policy.self_id, job.media)? {
+                        .Found(f) => f.clone(),
+                        .Failed(ApiError.Rpc { message: why, .. }) => {
+                            if flood_seconds(why) is .Some(seconds) {
+                                let until = hold_media(seconds)?
+                                return .Err(Stop.Settle(tg_store.Settle.Retry { next_ms: until, error: "flood wait", count: false }))
+                            }
+                            return .Err(Stop.Settle(retry(job, why.clone())))
+                        },
+                        .Failed(ApiError.Offline) => return .Err(Stop.Settle(retry(job, "no connection"))),
+                    }
+                    let gone = Stop.Settle(tg_store.Settle.Failed { error: "the message or its file is gone" })
+                    let .Some(file) = fresh else { return .Err(gone) }
+                    let .Some((new_dc, new_reference)) = relocate(job, file)? else { return .Err(gone) }
+                    dc = new_dc
+                    reference = new_reference.clone()
+                    data = []
+                } else if is_setup_error(message) {
+                    // Not the file's fault: the job waits and keeps its attempts.
+                    return .Err(Stop.Settle(tg_store.Settle.Retry { next_ms: now_ms() + BACKOFF_MAX_MS, error: message.clone(), count: false }))
+                } else if is_revoked(code, message) || code >= 500 || code < 0 {
+                    return .Err(Stop.Settle(retry(job, message.clone())))
+                } else {
+                    return .Err(Stop.Settle(tg_store.Settle.Failed { error: message.clone() }))
+                }
+            },
+        }
+    }
+}
+
+priv fn settle(job: tg_store.MediaJob, move outcome: tg_store.Settle) needs { tg_store.Store } fails { Error } {
+    let done: Result<(), tg_store.StoreError> = try tg_store.Store.settle_media(job.id, move outcome)
+    if done is .Err(e) { fail store_error(e) }
+}
+
+/// Runs one claimed job.
+priv fn run_job(name: str, policy: Policy, home: i32, job: tg_store.MediaJob, cancel: std.tasks.CancelToken) needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    if job.attempts >= MEDIA_ATTEMPTS {
+        settle(job, tg_store.Settle.Failed { error: "gave up after ${job.attempts} attempts" })?
+        return
+    }
+    let data: Vec<u8> = match download(policy, home, job, cancel)? {
+        .Ok(bytes) => bytes,
+        .Err(Stop.Cancelled) => return,
+        .Err(Stop.Settle(outcome)) => {
+            if outcome is .Failed { error } { say(name, "a file cannot be downloaded: ${error}") }
+            settle(job, move outcome)?
+            return
+        },
+    }
+    let media = connector.Media {
+        chat_id: job.media.chat_id.clone(),
+        message_id: job.media.message_id.clone(),
+        mime: job.media.mime.clone(),
+        file_name: job.media.file_name.clone(),
+        data: data,
+    }
+    let batch: Vec<connector.Event> = [connector.Event.Media(media)]
+    let sent: Result<u64, connector.SinkError> = try connector.Sink.append(batch.view_of())
+    match sent {
+        .Ok(_) => settle(job, tg_store.Settle.Done)?,
+        .Err(err) => {
+            say(name, "the archive did not take a file: ${err.message}")
+            settle(job, retry(job, "the archive did not take the file"))?
+        },
+    }
+}
+
+/// Claims the next media job and runs it. False when there is nothing to do now.
+priv fn media_step(options: Options, cancel: std.tasks.CancelToken) -> bool needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    if number("authorized")? != 1 || now_ms() < number("flood_media")? { return false }
+    let max_lane: u32 = if number("text_done")? == 1 { tg_store.LANE_CHANNELS } else { tg_store.LANE_LIVE }
+    let claimed: Result<Option<tg_store.MediaJob>, tg_store.StoreError> = try tg_store.Store.claim_media(now_ms(), max_lane)
+    match move claimed {
+        .Err(e) => fail store_error(e),
+        .Ok(found) => {
+            let .Some(job) = found else { return false }
+            let self_id = number("self_id")?
+            run_job(options.name, policy_of(options, self_id), number("home_dc")?.to_i32(), job, cancel)?
+            true
+        },
+    }
+}

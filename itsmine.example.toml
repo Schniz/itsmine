@@ -11,7 +11,7 @@ listen = "127.0.0.1:8765"
 # A request without an Origin header (a client, not a browser page) is always allowed.
 allowed_origins = []
 
-# One [[whatsapp]] table per account. At least one connector is required.
+# One table per account. At least one [[whatsapp]] or [[telegram]] table is required.
 [[whatsapp]]
 # Source name that MCP tools take. Only a-z, 0-9, _ and -. Unique across all connectors.
 name = "personal"
@@ -27,3 +27,27 @@ database = "data/personal.db"
 
 # How many media downloads run at once, from 2 to 16. Optional. Default: 4
 # media_workers = 4
+
+# A Telegram user account. This file then holds secrets: run `chmod 600` on it.
+# [[telegram]]
+# name = "telegram"
+# database = "data/telegram.db"
+
+# Your own application, from https://my.telegram.org under "API development tools". Required.
+# api_id = 0
+# api_hash = ""
+
+# The two-step verification password of the account. Only needed if the account has one.
+# password = ""
+
+# session = "data/telegram.session.db"
+# media_dir = "data/telegram.media"
+
+# How many media downloads run at once, from 1 to 8. Optional. Default: 2
+# media_workers = 2
+
+# Larger files are recorded and not downloaded, from 1 to 4096. Optional. Default: 64
+# max_media_mb = 64
+
+# Also download the files in the history of broadcast channels. Optional. Default: false
+# channel_media = false

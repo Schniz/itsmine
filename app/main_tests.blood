@@ -45,3 +45,49 @@ test "addresses print in dotted decimal" {
     assert format_addr(0) == "0.0.0.0"
     assert format_addr(4294967295) == "255.255.255.255"
 }
+
+/// Puts a new file at `path` with permission bits `mode`, which the usual umask (022) keeps.
+priv fn file_with_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file: std.sys.AtomicFile = std.sys.AtomicFile.create(path, mode)?
+    std.sys.AtomicFile.commit(move file)?
+}
+
+test "a config file that others can read is told from one they cannot" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("itsmine-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.toml")?
+        // 0o600, 0o640 and 0o644.
+        file_with_mode(path, 384)?
+        assert !others_can_read(path)
+        // A link is judged by its file.
+        let link: str = dir.join("link.toml")?
+        std.sys.Fs.symlink(path, link)?
+        assert !others_can_read(link)
+        file_with_mode(path, 416)?
+        assert others_can_read(path)
+        file_with_mode(path, 420)?
+        assert others_can_read(path) && others_can_read(link)
+        assert !others_can_read(dir.join("missing")?)
+    }
+}
+
+test "the warning is only for a config that holds a secret, and names the fix" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("itsmine-warn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.toml")?
+        file_with_mode(path, 420)?
+        let whatsapp_only: Config = parse("[[whatsapp]]\nname = 'wa'\ndatabase = 'w.db'\n", "/cfg")?
+        let secret: Config = parse("[[telegram]]\nname = 'tg'\ndatabase = 't.db'\napi_id = 1\napi_hash = 'hash-value-test'\n", "/cfg")?
+        provide { std.sys.Stdio.Capture } {
+            warn_open_config(path, whatsapp_only.connectors)
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            warn_open_config(path, secret.connectors)
+            let logged: str = std.sys.Stdio.Capture.stderr_text()?
+            assert logged.contains("chmod 600")
+            assert !logged.contains("hash-value-test")
+            assert logged.split("WARNING").len() == 2
+        }
+    }
+}

@@ -1,0 +1,79 @@
+/// The connector's entry point: the sync task, the media workers, and what they share.
+namespace telegram;
+
+/// Runs the connector until the scope it runs in is cancelled, then returns without an error. It
+/// fails only for the conditions in `Error`. A login that cannot go on (no password, a wrong one)
+/// does not end the run: it says what to change and waits.
+pub fn run(options: Options) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    run_with(options, LinkConfig { api_id: options.api_id, test_mode: options.test_mode, updates: true, address: .None, request_timeout_ms: REQUEST_TIMEOUT_MS })?
+}
+
+/// `run` over `link`. Tests give it another server.
+priv fn run_with(options: Options, link: LinkConfig) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    check_options(options)?
+    // One append at a time: the archive opens a connection for each.
+    let gate: std.sync.Shared<std.sync.Mutex<()>> = std.sync.Shared.new_mutex<()>(())
+    defer std.sync.Shared.release_mutex(move gate)
+    try {
+        provide { GatedSink(gate) } {
+            provide { tg_store.Store.Sqlite(options.session_path) } {
+                prepare(options)?
+                let result: Result<(), Error> = Result.Ok(())
+                scope {
+                    let cancel: std.tasks.CancelToken = std.tasks.scope_token()
+                    start_tasks(0, options, link, cancel, mut result)
+                }
+                result?
+            }
+        }
+    } catch {
+        tg_store.StoreError.AccountMismatch => fail Error.AccountMismatch,
+        tg_store.StoreError.Storage { step } => fail Error.Store { step: step },
+        _ => ?,
+    }
+}
+
+/// Forks the media workers, one per nested scope, and runs the sync task inside the innermost one.
+/// When it ends, the workers are cancelled and joined. A worker that fails cancels `cancel`, so the
+/// run ends with the worker's error and no task is left out.
+priv fn start_tasks(i: u64, options: Options, link: LinkConfig, cancel: std.tasks.CancelToken, mut result: Result<(), Error>) needs { connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    if i >= options.media_workers {
+        result = try sync_task(options, link, cancel)
+        return
+    }
+    scope {
+        let stop: std.tasks.CancelToken = std.tasks.scope_token()
+        let job: std.tasks.Task<Result<(), Error>, std.tasks.NoError> = fork { media_task(options, link, stop, cancel) }
+        start_tasks(i + 1, options, link, cancel, mut result)
+        std.tasks.CancelToken.cancel(stop)
+        let worked: Result<(), Error> = std.tasks.Task.join_ok(move job)
+        if worked is .Err(_) { result = worked }
+    }
+}
+
+priv fn sync_task(options: Options, link: LinkConfig, cancel: std.tasks.CancelToken) needs { connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    provide { SrpLive } {
+        provide { MtprotoApi(link, cancel) } {
+            sync_loop(options, cancel)?
+        }
+    }
+}
+
+priv fn media_task(options: Options, link: LinkConfig, stop: std.tasks.CancelToken, run: std.tasks.CancelToken) -> Result<(), Error> needs { connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let own = link
+    own.updates = false
+    provide { MtprotoApi(own, stop) } {
+        let done: Result<(), Error> = try media_loop(options, stop)
+        if done is .Err(_) { std.tasks.CancelToken.cancel(run) }
+        done
+    }
+}
+
+/// The sink the tasks share, one append at a time.
+priv layer GatedSink(gate: std.sync.Shared<std.sync.Mutex<()>>): connector.Sink needs { connector.Sink } {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        std.sync.Shared.with_mutex<(), Result<u64, connector.SinkError>>(gate, |mut _g: ()| {
+            try connector.Sink.append(events)
+        })?
+    }
+}

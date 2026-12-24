@@ -23,7 +23,7 @@ docker pull ghcr.io/schniz/itsmine:latest
 |---|---|
 | `/config` | `itsmine.toml`, written on first start and never overwritten. `itsmine.schema.json`, rewritten on every start so it matches the binary. |
 | `/data` | Archive databases and media. |
-| `/state` | WhatsApp session state. It holds keys, so it is owner-only. |
+| `/state` | WhatsApp and Telegram session state. It holds keys, so it is owner-only. |
 
 `compose.yaml` in this repository:
 
@@ -41,7 +41,7 @@ services:
     volumes:
       - ./config:/config     # itsmine.toml and the schema
       - ./data:/data         # archive databases and media
-      - ./state:/state       # WhatsApp login state (keys): owner-only
+      - ./state:/state       # login state (keys): owner-only
     ports:
       - 127.0.0.1:8765:8765
     restart: unless-stopped
@@ -63,7 +63,7 @@ services:
 
 ```sh
 docker compose up -d --build
-docker compose logs -f itsmine    # the pairing QR prints here on first start
+docker compose logs -f itsmine    # the QR codes print here on first start
 ```
 
 Without compose:
@@ -90,7 +90,7 @@ docker run -d --name=itsmine \
 | `-p 127.0.0.1:8765:8765` | The MCP endpoint. Keep it on loopback: it has no authentication. See [Security](../README.md#security). |
 | `-v /config` | `itsmine.toml` and `itsmine.schema.json`. |
 | `-v /data` | Archive databases and media. |
-| `-v /state` | WhatsApp session state (keys). |
+| `-v /state` | WhatsApp and Telegram session state (keys). |
 | `-e PUID=911` | The user id that owns the volumes and runs itsmine. Default `911`. |
 | `-e PGID=911` | The group id that owns the volumes and runs itsmine. Default `911`. |
 | `-e UMASK=022` | The umask for files itsmine creates. Session files are `0600` whatever the umask. |
@@ -102,9 +102,14 @@ docker run -d --name=itsmine \
 
 **Another user.** If the container starts as a non-root user (`user:` in compose, or `--user`), the entrypoint changes no ownership and ignores `PUID` and `PGID`. The volumes must already be writable by that user. The capabilities are then not needed, so `cap_drop: ALL` with no `cap_add` works.
 
-**Config.** Edit `config/itsmine.toml` on the host. Its paths are absolute and point into the volumes: `/data` for the archive and media, `/state` for the session. The first line, `#:schema ./itsmine.schema.json`, lets editors that support TOML schemas complete the keys.
+**Config.** The entrypoint creates `config/itsmine.toml` with mode `600`, because you add secrets to it. Set `PUID` and `PGID` to your own ids (`id -u`, `id -g`) to edit it on a Linux host without `sudo`. A config file that you made yourself needs `chmod 600` if it holds a secret. Edit `config/itsmine.toml` on the host. Its paths are absolute and point into the volumes: `/data` for the archive and media, `/state` for the session. The first line, `#:schema ./itsmine.schema.json`, lets editors that support TOML schemas complete the keys.
 
-**Pairing.** On first start, itsmine prints a QR code to stdout. It shows in `docker compose logs` and `docker logs`. Scan the last block in WhatsApp, under Linked devices. The code refreshes while it waits for a scan, so older blocks have expired.
+**Pairing.** An account without a session prints a QR code to stdout. It shows in `docker compose logs` and `docker logs`; `docker compose logs -f --no-log-prefix itsmine` shows it without the service name. The line above each code names the account. Scan the last block of that account:
+
+- WhatsApp: **Linked devices → Link a device**.
+- Telegram: **Settings → Devices → Link Desktop Device**. Add the `[[telegram]]` table first, see [config.md](config.md#telegram).
+
+The code refreshes while it waits for a scan, so older blocks have expired.
 
 **Stop.** `docker compose stop` sends SIGTERM. itsmine handles it and exits 0. No `init:` is needed.
 

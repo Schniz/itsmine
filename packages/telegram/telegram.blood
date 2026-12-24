@@ -1,0 +1,90 @@
+/// The receive-only Telegram client for a user account. It logs in with a QR code, fetches the
+/// history, follows the updates and downloads media. Messages go to the connector's sink, keys and
+/// progress to the session file.
+///
+/// It never sends a message, never marks one as read and never sets the account online.
+///
+/// What it fetches: all chats of the main list and the archive. Private chats come first, then
+/// groups, then broadcast channels. The text of every chat is fetched. Files of a broadcast
+/// channel's history are only recorded unless `channel_media` is on; its new posts are downloaded.
+namespace telegram;
+
+pub struct Options {
+    /// The connector's name, for the logs.
+    pub name: str,
+    /// The SQLite file that keeps the keys and the progress. It pins to the first account.
+    pub session_path: str,
+    /// From https://my.telegram.org. There is no default.
+    pub api_id: i32,
+    pub api_hash: str,
+    /// The two-step verification password of the account. Empty when it has none.
+    pub password: str,
+    /// Media downloads at once, from 1 to 8.
+    pub media_workers: u64,
+    /// Larger files are recorded and not downloaded. A file is held in memory while it downloads.
+    pub max_media_mb: u64,
+    /// Also download the files of broadcast channel history.
+    pub channel_media: bool,
+    /// Use Telegram's test servers. Their accounts are not the real ones.
+    pub test_mode: bool,
+}
+
+pub const MEDIA_WORKERS_DEFAULT: u64 = 2
+pub const MEDIA_WORKERS_MAX: u64 = 8
+pub const MAX_MEDIA_MB_DEFAULT: u64 = 64
+pub const MAX_MEDIA_MB_MAX: u64 = 4096
+
+/// Why a run ended on its own.
+@derive(Eq, Show)
+pub enum Error {
+    /// The session file belongs to another account. Nothing was archived.
+    AccountMismatch
+    /// The session file failed. `step` names the call.
+    Store { step: str }
+    /// The options are not usable. `what` says which.
+    Setup { what: str }
+}
+
+priv const MS_PER_S: i64 = 1000
+
+/// The wall clock in ms. Times that are saved use it.
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+priv fn store_error(e: tg_store.StoreError) -> Error {
+    match e {
+        tg_store.StoreError.AccountMismatch => Error.AccountMismatch,
+        tg_store.StoreError.Storage { step } => Error.Store { step: step.clone() },
+    }
+}
+
+priv fn number(name: str) -> i64 needs { tg_store.Store } fails { Error } {
+    let got: Result<Option<i64>, tg_store.StoreError> = try tg_store.Store.number(name)
+    match got {
+        .Ok(v) => v ?? 0,
+        .Err(e) => fail store_error(e),
+    }
+}
+
+priv fn save(move changes: tg_store.Commit) needs { tg_store.Store } fails { Error } {
+    let done: Result<(), tg_store.StoreError> = try tg_store.Store.commit(changes)
+    if done is .Err(e) { fail store_error(e) }
+}
+
+priv fn save_number(move name: str, value: i64) needs { tg_store.Store } fails { Error } {
+    save(tg_store.Commit { numbers: [(name, value)] })?
+}
+
+/// Refuses options that would not work.
+pub fn check_options(options: Options) fails { Error } {
+    if options.api_id <= 0 || options.api_hash == "" {
+        fail Error.Setup { what: "api_id and api_hash are required; get them from https://my.telegram.org" }
+    }
+    if options.media_workers < 1 || options.media_workers > MEDIA_WORKERS_MAX {
+        fail Error.Setup { what: "media_workers must be from 1 to ${MEDIA_WORKERS_MAX}" }
+    }
+    if options.max_media_mb < 1 || options.max_media_mb > MAX_MEDIA_MB_MAX {
+        fail Error.Setup { what: "max_media_mb must be from 1 to ${MAX_MEDIA_MB_MAX}" }
+    }
+}

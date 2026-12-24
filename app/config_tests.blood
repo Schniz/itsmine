@@ -88,7 +88,7 @@ test "listen refuses anything that is not IPv4 host:port with a port from 1 to 6
 
 test "unknown top-level key is refused, including a connector kind that does not exist" {
     assert error_of("[[whatsapp]]\nname = 'a'\ndatabase = 'a.db'\n[extra]\nx = 1\n") == "top level: unknown key 'extra'"
-    assert error_of("[[telegram]]\nname = 'a'\ndatabase = 'a.db'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\n") == "top level: unknown key 'telegram'"
+    assert error_of("[[signal]]\nname = 'a'\ndatabase = 'a.db'\n[[whatsapp]]\nname = 'b'\ndatabase = 'b.db'\n") == "top level: unknown key 'signal'"
 }
 
 test "unknown key in [mcp] is refused" {
@@ -137,8 +137,12 @@ test "allowed_origins must be an array of strings" {
     assert error_of(with_mcp("allowed_origins = [1]")) == "mcp.allowed_origins[0] must be a string"
 }
 
-test "at least one connector is required" {
-    assert error_of("[mcp]\nlisten = '127.0.0.1:8765'\n") == "at least one [[whatsapp]] table is required"
+test "at least one connector is required, of any kind" {
+    let message: str = "at least one [[whatsapp]] or [[telegram]] table is required"
+    assert error_of("[mcp]\nlisten = '127.0.0.1:8765'\n") == message
+    assert error_of("whatsapp = []\ntelegram = []\n") == message
+    assert error_of(with_telegram("")) == "ok"
+    assert error_of("whatsapp = []\n${with_telegram("")}") == "ok"
 }
 
 test "connectors must be an array of tables" {
@@ -240,6 +244,7 @@ test "media_dir may be set explicitly and is resolved against the config directo
 priv fn workers_of(c: ConnectorConfig) -> u64 {
     match c {
         .WhatsApp { config } => config.media_workers,
+        .Telegram { config } => config.media_workers,
     }
 }
 
@@ -365,4 +370,105 @@ test "load names the file it could not read" {
         }
         assert message.starts_with("cannot read config file: ")
     }
+}
+
+/// Values that no error message may quote.
+priv const HASH: str = "0123456789abcdef0123456789abcdef"
+priv const PASSWORD: str = "correct-horse-test"
+
+/// A complete `[[telegram]]` table, and `more` lines in it.
+priv fn with_telegram(more: str) -> str {
+    "[[telegram]]\nname = 'tg'\ndatabase = 'data/tg.db'\napi_id = 12345\napi_hash = '${HASH}'\n${more}\n"
+}
+
+priv fn telegram_of(text: str) -> Option<TelegramConfig> fails { ConfigError } {
+    let cfg: Config = parse(text, "/cfg")?
+    for c in cfg.connectors {
+        if c is .Telegram { config } { return .Some(config.clone()) }
+    }
+    .None
+}
+
+test "a telegram connector takes its defaults" {
+    let .Some(t) = telegram_of(with_telegram(""))? else {
+        assert false
+        return
+    }
+    assert t.name == "tg"
+    assert t.database == "/cfg/data/tg.db"
+    assert t.session == "/cfg/data/tg.session.db"
+    assert t.media_dir == "/cfg/data/tg.media"
+    assert t.api_id == 12345
+    assert t.api_hash == HASH
+    assert t.password == ""
+    assert t.media_workers == 2
+    assert t.max_media_mb == 64
+    assert !t.channel_media
+}
+
+test "a telegram connector takes every optional key" {
+    let .Some(t) = telegram_of(with_telegram("password = '${PASSWORD}'\nmedia_workers = 8\nmax_media_mb = 4096\nchannel_media = true\nsession = 's/tg.db'\nmedia_dir = 'm'"))? else {
+        assert false
+        return
+    }
+    assert t.password == PASSWORD
+    assert t.media_workers == 8
+    assert t.max_media_mb == 4096
+    assert t.channel_media
+    assert t.session == "/cfg/s/tg.db"
+    assert t.media_dir == "/cfg/m"
+}
+
+test "a telegram connector needs api_id and api_hash" {
+    let head: str = "[[telegram]]\nname = 'tg'\ndatabase = 'a.db'\n"
+    assert error_of("${head}api_hash = 'x'\n") == "telegram[0].api_id is required"
+    assert error_of("${head}api_id = 1\n") == "telegram[0].api_hash is required"
+    assert error_of("${head}api_id = 1\napi_hash = ''\n") == "telegram[0].api_hash must not be empty"
+    assert error_of("${head}api_id = 0\napi_hash = 'x'\n") == "telegram[0].api_id must be from 1 to 2147483647"
+    assert error_of("${head}api_id = '1'\napi_hash = 'x'\n") == "telegram[0].api_id must be an integer"
+}
+
+test "telegram numbers have ranges, channel_media is a truth value, and test servers have no key" {
+    assert error_of(with_telegram("media_workers = 9")) == "telegram[0].media_workers must be from 1 to 8"
+    assert error_of(with_telegram("max_media_mb = 0")) == "telegram[0].max_media_mb must be from 1 to 4096"
+    assert error_of(with_telegram("channel_media = 'yes'")) == "telegram[0].channel_media must be true or false"
+    assert error_of(with_telegram("test_mode = true")) == "telegram[0]: unknown key 'test_mode'"
+}
+
+test "no config error quotes a secret" {
+    let head: str = "[[telegram]]\nname = 'tg'\ndatabase = 'a.db'\napi_id = 1\n"
+    let bad: Vec<str> = [
+        "${head}api_hash = ${HASH}\n",
+        "${head}api_hash = \"${HASH}\n",
+        "${head}api_hash = '${HASH}' trailing\n",
+        "${head}api_hash = '${HASH}'\napi_hash = '${HASH}'\n",
+        "${head}api_hash = ['${HASH}']\n",
+        "${head}api_hash = '${HASH}'\npassword = ${PASSWORD}\n",
+        "${head}api_hash = '${HASH}'\npassword = ['${PASSWORD}']\n",
+        "${head}api_hash = '${HASH}'\nmedia_workers = '${PASSWORD}'\n",
+        "${head}api_hash = '${HASH}'\nchannel_media = '${PASSWORD}'\n",
+        "${head}api_hash = '${HASH}'\npasswrd = '${PASSWORD}'\n",
+    ]
+    for text in bad {
+        let message: str = error_of(text)
+        assert message != "ok"
+        assert !message.contains(HASH) && !message.contains(PASSWORD)
+    }
+}
+
+test "names and paths are unique across kinds" {
+    let wa: str = "[[whatsapp]]\nname = 'tg'\ndatabase = 'w.db'\n"
+    assert error_of("${wa}${with_telegram("")}") == "telegram[0].name: name 'tg' is already used by whatsapp[0].name"
+    let other: str = "[[whatsapp]]\nname = 'wa'\ndatabase = 'data/tg.db'\n"
+    assert error_of("${other}${with_telegram("")}") == "telegram[0].database: path '/cfg/data/tg.db' is already used by whatsapp[0].database"
+    let nested: str = "[[whatsapp]]\nname = 'wa'\ndatabase = 'w.db'\nmedia_dir = 'data'\n"
+    assert error_of("${nested}${with_telegram("media_dir = 'data/m'")}") == "telegram[0].media_dir: path '/cfg/data/m' is inside whatsapp[0].media_dir '/cfg/data'"
+}
+
+test "kinds are grouped, and only a telegram table holds a secret" {
+    let cfg: Config = parse("${with_telegram("")}[[whatsapp]]\nname = 'wa'\ndatabase = 'w.db'\n", "/cfg")?
+    assert ConnectorConfig.name(cfg.connectors[0].clone()) == "wa"
+    assert ConnectorConfig.name(cfg.connectors[1].clone()) == "tg"
+    assert !ConnectorConfig.holds_secret(cfg.connectors[0].clone())
+    assert ConnectorConfig.holds_secret(cfg.connectors[1].clone())
 }
