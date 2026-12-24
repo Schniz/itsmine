@@ -191,6 +191,64 @@ priv fn check_invalid_job_input_is_refused() needs { Store } fails { StoreError 
     assert bad_settle
 }
 
+priv fn check_refusals_are_counted_and_a_failed_job_keeps_its_payload() needs { Store } fails { StoreError } {
+    // A refusal is an attempt, counted apart. With a time it waits, and without one it fails the job.
+    Store.commit(Commit { jobs: [media_spec("refused", Lane.Live, 1i64)] })?
+    let first: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    assert Store.settle(first.id, first.claim, Settle.Refused { next_ms: Option.Some(2000i64), error: "refused" })?
+    assert is_none(Store.claim(media_claim(1999i64, 2u64))?)
+    let second: Job = job_or_fail(Store.claim(media_claim(2000i64, 2u64))?)?
+    assert second.attempts == 1u64
+    assert second.refusals == 1u64
+    assert Store.settle(second.id, second.claim, Settle.Refused { next_ms: Option.None, error: "refused again" })?
+    assert is_none(Store.claim(media_claim(10000000i64, 2u64))?)
+    // The payload is kept, so a requeue makes the job due again with its counts reset. A requeue of a job that
+    // has not failed changes nothing.
+    assert Store.requeue_failed("refused")?
+    assert !Store.requeue_failed("refused")?
+    let again: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    assert again.key == "refused"
+    assert again.attempts == 0u64
+    assert again.refusals == 0u64
+    assert again.payload.len() == 4u64
+    assert Store.settle(again.id, again.claim, Settle.Done)?
+    // A permanent failure keeps its payload too.
+    Store.commit(Commit { jobs: [media_spec("gone", Lane.Live, 2i64)] })?
+    let gone: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    assert Store.settle(gone.id, gone.claim, Settle.Failed { error: "expired" })?
+    assert Store.requeue_failed("gone")?
+    let back: Job = job_or_fail(Store.claim(media_claim(1000i64, 2u64))?)?
+    assert back.key == "gone"
+    assert back.payload.len() == 4u64
+    assert Store.settle(back.id, back.claim, Settle.Done)?
+    assert !Store.requeue_failed("never-recorded")?
+}
+
+priv fn check_a_payload_is_saved_with_its_progress_and_a_stale_claim_saves_none() needs { Store } fails { StoreError } {
+    Store.commit(Commit {
+        jobs: [JobSpec { kind: JobKind.History, lane: Lane.Backfill, key: "history:swap", sort_s: 0i64, payload: bytes_of(3u64, 9u8) }],
+    })?
+    let bundle: Job = job_or_fail(Store.claim(history_claim(1000i64))?)?
+    // One batch: its cursor and its new payload are one commit.
+    Store.commit(Commit {
+        progress: Option.Some(JobProgress { id: bundle.id, claim: bundle.claim, cursor: 1u64, lease_until_ms: 1500i64 }),
+        payloads: [JobPayload { id: bundle.id, claim: bundle.claim, payload: bytes_of(40u64, 6u8) }],
+    })?
+    // The lease runs out, so the bundle is claimed again and holds the new payload.
+    let resumed: Job = job_or_fail(Store.claim(history_claim(1600i64))?)?
+    assert resumed.cursor == 1u64
+    assert resumed.payload.len() == 40u64
+    // The first claim no longer holds the bundle. Its commit is refused as a whole, so the media job in it is never
+    // recorded.
+    let refused: Option<StoreError> = commit_error(Commit {
+        jobs: [media_spec("stale-media", Lane.Live, 1i64)],
+        payloads: [JobPayload { id: bundle.id, claim: bundle.claim, payload: bytes_of(2u64, 1u8) }],
+    })
+    assert refused is .Some(StoreError.Invalid { .. })
+    assert is_none(Store.claim(media_claim(1000i64, 2u64))?)
+    assert Store.settle(resumed.id, resumed.claim, Settle.Done)?
+}
+
 test "media is claimed live first, newest first, and backfill is capped" {
     provide { std.sys.Host } {
         provide { Store.Memory } {
@@ -313,6 +371,34 @@ test "malformed job input is refused before anything is written" {
         let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
         provide { Store.Sqlite(path) } {
             check_invalid_job_input_is_refused()?
+        }
+    }
+}
+
+test "a refusal is counted apart, the last one fails the job, and a failed job keeps its payload for a requeue" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_refusals_are_counted_and_a_failed_job_keeps_its_payload()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-refusal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_refusals_are_counted_and_a_failed_job_keeps_its_payload()?
+        }
+    }
+}
+
+test "a payload is saved with its progress, and a stale claim saves none of its commit" {
+    provide { std.sys.Host } {
+        provide { Store.Memory } {
+            check_a_payload_is_saved_with_its_progress_and_a_stale_claim_saves_none()?
+        }
+        let dir = std.r#test.TempDir.with_prefix("wa-store-jobs-payload")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "device.db")
+        provide { Store.Sqlite(path) } {
+            check_a_payload_is_saved_with_its_progress_and_a_stale_claim_saves_none()?
         }
     }
 }

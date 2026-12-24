@@ -160,6 +160,9 @@ pub struct Commit {
     pub jobs: Vec<JobSpec> = [],
     /// Progress of a claimed history job. It is saved in the same transaction as the rest.
     pub progress: Option<JobProgress> = .None,
+    /// New payloads for claimed jobs, saved in the same transaction as the rest. A claim that no longer holds its
+    /// job refuses the whole commit, as `progress` does.
+    pub payloads: Vec<JobPayload> = [],
 }
 
 /// Which work a job does. Each kind has its own worker.
@@ -201,6 +204,9 @@ pub struct Job {
     pub sort_s: i64,
     pub claim: u64,
     pub attempts: u64,
+    /// The refusals so far: the host turned the request away. Counted apart from `attempts`, and reset by
+    /// `Store.requeue_failed`.
+    pub refusals: u64,
     /// For a history job: the batches already imported. Zero for a new job.
     pub cursor: u64,
     pub payload: Vec<u8>,
@@ -223,9 +229,13 @@ pub struct ClaimRequest {
 pub enum Settle {
     /// The work is finished. The job stays recorded, so its key stays taken.
     Done,
-    /// Try again no earlier than `next_ms`. `error` says why, in words that hold no secret.
+    /// Try again no earlier than `next_ms`. `error` says why, in words that hold no secret. The attempt counts.
     Retry { next_ms: i64, error: str },
-    /// Never try again. `error` says why, in words that hold no secret.
+    /// The host refused the request, so its link may be stale. This counts as an attempt and as a refusal. Try
+    /// again no earlier than `next_ms`, or when `next_ms` is `.None`, never again: the job fails, as with `Failed`.
+    Refused { next_ms: Option<i64>, error: str },
+    /// Never try again. The payload is kept, so `Store.requeue_failed` can make the job due again. `error` says why,
+    /// in words that hold no secret.
     Failed { error: str },
 }
 
@@ -236,6 +246,13 @@ pub struct JobProgress {
     pub claim: u64,
     pub cursor: u64,
     pub lease_until_ms: i64,
+}
+
+/// A new payload for one claimed job, such as a history bundle that is now stored inline instead of by its link.
+pub struct JobPayload {
+    pub id: u64,
+    pub claim: u64,
+    pub payload: Vec<u8>,
 }
 
 /// Persistent state of one linked device. A call reads or changes one consistent state.
@@ -262,6 +279,9 @@ pub service Store {
     /// Makes every held job due again, without counting a failure. Call it before the first claim of a run: a
     /// claim still held when the process stopped has no worker now.
     fn requeue_claimed() fails { StoreError }
+    /// Makes the failed job with `key` due again, with its attempts and refusals reset. Its payload was kept when it
+    /// failed, so the job runs again as it was recorded. `false`, and nothing changes, when no job with `key` failed.
+    fn requeue_failed(key: str) -> bool fails { StoreError }
 }
 
 /// The account a JID belongs to: its user part, without the device (`:7`) and the server (`@...`).
@@ -427,6 +447,12 @@ priv fn check_commit(changes: Commit) -> () fails { StoreError } {
         Option.Some(p) => check_progress(p)?,
         Option.None => (),
     }
+    check_batch("job payloads", changes.payloads.len())?
+    for p in changes.payloads {
+        if p.payload.len() > MAX_PAYLOAD_BYTES {
+            fail StoreError.Invalid { what: "job payload" }
+        }
+    }
 }
 
 /// Fails `Invalid` when a job's key is out of bounds or its payload is too large.
@@ -458,6 +484,17 @@ priv fn check_settle(outcome: Settle) -> () fails { StoreError } {
         Settle.Retry { next_ms, error } => {
             if next_ms < 0 {
                 fail StoreError.Invalid { what: "retry time" }
+            }
+            check_optional_id("job error", error)?
+        },
+        Settle.Refused { next_ms, error } => {
+            match next_ms {
+                Option.Some(at) => {
+                    if at < 0 {
+                        fail StoreError.Invalid { what: "retry time" }
+                    }
+                },
+                Option.None => (),
             }
             check_optional_id("job error", error)?
         },
