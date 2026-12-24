@@ -104,7 +104,10 @@ The order is mandatory. A crash then causes redelivery, not loss.
 - The socket never downloads. One socket per device; downloads run in workers. ✅
 - History first. Then media: live before backfill, newest first. ✅
 - Jobs survive a restart. ✅
-- 404 and 410 are final. 401 and 403 get bounded retries. 🟡 (in progress)
+- 404 and 410 are final. 401 and 403 get three tries with fresh hosts. ✅ (not verified live)
+- A history bundle over 64 MiB needs its link again on resume. 🟡
+- Failed jobs can be requeued in code. No command yet. 🟡
+- A large media write delays the socket by up to about 100 ms. Accepted.
 
 ### 4.4 Data completeness
 
@@ -165,9 +168,8 @@ Media files are `media_dir/<2 hex>/<sha256>.<ext>`.
 ## 9. Remaining work
 
 **M1: first real use**
-1. Finish the 401/403 retry.
-2. Scan the QR code. Verify pairing, login, history, live messages, media.
-3. Fix what breaks.
+1. Scan the QR code. Verify pairing, login, history, live messages, media.
+2. Fix what breaks.
 
 **M2: complete data**
 1. App state sync (address book names, labels).
