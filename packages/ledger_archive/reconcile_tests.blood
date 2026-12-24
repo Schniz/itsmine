@@ -1,0 +1,229 @@
+/// The identity rule, case by case.
+namespace ledger_archive;
+
+test "two identical purchases on one day are both kept" {
+    let store = empty_store()
+    let shot = snapshot(true, [charge(2, -1500, "coffee"), charge(2, -1500, "coffee")])
+    assert write(mut store, shot).added == 2
+    assert store.rows.len() == 2
+}
+
+test "the same window scraped again adds and removes nothing" {
+    let store = empty_store()
+    let shot = snapshot(true, [charge(2, -1500, "coffee"), charge(2, -1500, "coffee"), pending(3, -900, "taxi")])
+    write(mut store, shot)
+    let before = contents(store)
+    let again = write(mut store, shot)
+    assert again.added == 0
+    assert again.removed == 0
+    assert contents(store) == before
+}
+
+test "a second identical purchase that appears later is added" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [charge(2, -1500, "coffee")]))
+    assert write(mut store, snapshot(true, [charge(2, -1500, "coffee"), charge(2, -1500, "coffee")])).added == 1
+    assert store.rows.len() == 2
+}
+
+test "a pending charge that completes leaves one row" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [pending(2, -1500, "coffee")]))
+    let done = write(mut store, snapshot(true, [charge(2, -1500, "coffee")]))
+    assert done.added == 1
+    assert done.removed == 1
+    assert contents(store) == lines_of([charge(2, -1500, "coffee")])
+}
+
+test "a pending charge that completes with another amount, date and name leaves no ghost" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [pending(2, -10000, "HOTEL HOLD")]))
+    write(mut store, snapshot(true, [charge(4, -8750, "Hotel Example")]))
+    assert contents(store) == lines_of([charge(4, -8750, "Hotel Example")])
+}
+
+test "a pending charge that disappears is removed, even one dated before the window" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [pending(2, -1500, "coffee")]))
+    let later = ledger.Snapshot { account: account("acc-1"), from_date: day(20), to_date: day(31), complete: true, transactions: [] }
+    assert write(mut store, later).removed == 1
+    assert store.rows.is_empty()
+}
+
+test "a completed row that a later scrape does not list is kept" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [charge(2, -1500, "coffee"), charge(3, -200, "parking")]))
+    let empty = write(mut store, snapshot(true, []))
+    assert empty.removed == 0
+    assert store.rows.len() == 2
+}
+
+test "an incomplete scrape deletes nothing and ignores pending rows" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [charge(2, -1500, "coffee"), pending(3, -900, "taxi")]))
+    let before = contents(store)
+    let partial = write(mut store, snapshot(false, [pending(3, -950, "taxi")]))
+    assert partial.added == 0
+    assert partial.removed == 0
+    assert contents(store) == before
+    assert write(mut store, snapshot(false, [charge(4, -700, "bakery")])).added == 1
+    assert store.rows.len() == 3
+}
+
+test "a complete scrape settles what incomplete ones left" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [pending(2, -1500, "coffee")]))
+    write(mut store, snapshot(false, [charge(2, -1500, "coffee")]))
+    assert store.rows.len() == 2
+    write(mut store, snapshot(true, [charge(2, -1500, "coffee")]))
+    assert contents(store) == lines_of([charge(2, -1500, "coffee")])
+}
+
+test "an identifier that the bank reuses does not merge different transactions" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [with_id(charge(2, -500, "standing order"), "99")]))
+    let shot = snapshot(true, [
+        with_id(charge(2, -500, "standing order"), "99"),
+        with_id(charge(2, -700, "standing order"), "99"),
+        with_id(charge(9, -500, "standing order"), "99"),
+        with_id(charge(2, -500, "card fee"), "99"),
+    ])
+    assert write(mut store, shot).added == 3
+    assert store.rows.len() == 4
+}
+
+priv fn payment(number: u32) -> ledger.Transaction {
+    let t = with_id(charge(2, -100, "sofa"), "voucher-7")
+    t.original = ils(-1200)
+    t.kind = ledger.Kind.Installments
+    t.installment = .Some(ledger.Installment { number, total: 12 })
+    t
+}
+
+test "installments that share an identifier are separate rows" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [payment(1)]))
+    assert write(mut store, snapshot(true, [payment(1), payment(2)])).added == 1
+    assert write(mut store, snapshot(true, [payment(2), payment(3)])).added == 1
+    assert store.rows.len() == 3
+}
+
+test "an identifier that appears or vanishes does not duplicate the row" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [charge(2, -500, "transfer")]))
+    assert write(mut store, snapshot(true, [with_id(charge(2, -500, "transfer"), "A1")])).added == 0
+    assert write(mut store, snapshot(true, [charge(2, -500, "transfer")])).added == 0
+    assert contents(store) == lines_of([with_id(charge(2, -500, "transfer"), "A1")])
+}
+
+test "two different identifiers are two transactions" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [with_id(charge(2, -500, "transfer"), "A1")]))
+    assert write(mut store, snapshot(true, [with_id(charge(2, -500, "transfer"), "A2")])).added == 1
+    assert store.rows.len() == 2
+}
+
+test "a renamed completed row is rewritten by a complete scrape" {
+    for identifier in ["", "A1"] {
+        let store = empty_store()
+        write(mut store, snapshot(true, [with_id(charge(2, -500, "transfer"), identifier.clone())]))
+        let renamed = snapshot(true, [with_id(charge(2, -500, "transfer to Dana"), identifier.clone())])
+        assert write(mut store, renamed).added == 0
+        assert contents(store) == lines_of([with_id(charge(2, -500, "transfer to Dana"), identifier.clone())])
+    }
+}
+
+test "an incomplete scrape neither rewrites nor duplicates a renamed row" {
+    for identifier in ["", "A1"] {
+        let store = empty_store()
+        write(mut store, snapshot(true, [with_id(charge(2, -500, "transfer"), identifier.clone())]))
+        let before = contents(store)
+        let renamed = snapshot(false, [with_id(charge(2, -500, "transfer to Dana"), identifier.clone())])
+        assert write(mut store, renamed).added == 0
+        assert contents(store) == before
+    }
+}
+
+test "a row outside the window is never rewritten" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [charge(2, -500, "transfer")]))
+    let narrow = ledger.Snapshot { account: account("acc-1"), from_date: day(10), to_date: day(31), complete: true, transactions: [charge(2, -500, "other")] }
+    assert write(mut store, narrow).added == 1
+    assert store.rows.len() == 2
+}
+
+priv fn abroad(charged: i64) -> ledger.Transaction {
+    let t = charge(2, charged, "bookshop abroad")
+    t.original = ledger.Money { minor: -2000, currency: "USD" }
+    t
+}
+
+test "a foreign charge that settles at another rate is updated in place" {
+    for identifier in ["", "V5"] {
+        let store = empty_store()
+        write(mut store, snapshot(true, [with_id(abroad(-7400), identifier.clone())]))
+        assert write(mut store, snapshot(true, [with_id(abroad(-7450), identifier.clone())])).added == 0
+        assert contents(store) == lines_of([with_id(abroad(-7450), identifier.clone())])
+    }
+}
+
+test "equal keys pair by processed date first" {
+    let store = empty_store()
+    let first = charge(2, -500, "gym")
+    first.processed_date = day(10)
+    let second = charge(2, -500, "gym")
+    second.processed_date = day(20)
+    write(mut store, snapshot(true, [first.clone(), second.clone()]))
+    let before = contents(store)
+    write(mut store, snapshot(true, [second.clone(), first.clone()]))
+    assert contents(store) == before
+}
+
+test "a completed charge that is listed as pending again is not duplicated" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [charge(2, -500, "kiosk")]))
+    let flapped = write(mut store, snapshot(true, [pending(2, -500, "kiosk")]))
+    assert flapped.added == 0
+    assert contents(store) == lines_of([charge(2, -500, "kiosk")])
+}
+
+test "a new pending charge like a listed completed one is kept" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [charge(2, -500, "kiosk")]))
+    assert write(mut store, snapshot(true, [charge(2, -500, "kiosk"), pending(2, -500, "kiosk")])).added == 1
+    assert store.rows.len() == 2
+}
+
+test "a pending row that stays pending keeps its key and takes new details" {
+    let store = empty_store()
+    write(mut store, snapshot(true, [pending(2, -500, "kiosk")]))
+    let key = store.rows[0].key
+    let detailed = pending(2, -500, "kiosk")
+    detailed.category = "food"
+    let again = write(mut store, snapshot(true, [move detailed]))
+    assert again.added == 0
+    assert again.removed == 0
+    assert store.rows[0].key == key
+    assert store.rows[0].transaction.category == "food"
+}
+
+test "an empty memo or category does not erase a known one" {
+    let store = empty_store()
+    let detailed = charge(2, -500, "kiosk")
+    detailed.memo = "table 4"
+    detailed.category = "food"
+    detailed.raw = "{\"a\":1}"
+    write(mut store, snapshot(true, [detailed.clone()]))
+    write(mut store, snapshot(true, [charge(2, -500, "kiosk")]))
+    assert contents(store) == lines_of([move detailed])
+}
+
+test "an unchanged scrape plans no write at all" {
+    let shot = snapshot(true, [charge(2, -500, "kiosk"), pending(3, -100, "bus")])
+    let store = empty_store()
+    write(mut store, shot)
+    let plan = reconcile(store.rows.view_of(), shot)
+    assert plan.inserts.is_empty()
+    assert plan.updates.is_empty()
+    assert plan.deletes.is_empty()
+}

@@ -1,0 +1,179 @@
+/// Fixtures shared by the tests. All data is made up.
+namespace ledger_archive;
+
+priv fn day(d: u32) -> ledger.Date {
+    ledger.Date { year: 2026, month: 3, day: d }
+}
+
+priv fn ils(minor: i64) -> ledger.Money {
+    ledger.Money { minor, currency: "ILS" }
+}
+
+/// A completed normal charge of `minor` agorot on March `d`.
+priv fn charge(d: u32, minor: i64, move description: str) -> ledger.Transaction {
+    ledger.Transaction {
+        date: day(d),
+        processed_date: day(d),
+        original: ils(minor),
+        charged: ils(minor),
+        description,
+        memo: "",
+        status: ledger.Status.Completed,
+        kind: ledger.Kind.Normal,
+        installment: .None,
+        identifier: "",
+        category: "",
+        raw: "",
+    }
+}
+
+priv fn pending(d: u32, minor: i64, move description: str) -> ledger.Transaction {
+    let t = charge(d, minor, description)
+    t.status = ledger.Status.Pending
+    t
+}
+
+priv fn with_id(move t: ledger.Transaction, move identifier: str) -> ledger.Transaction {
+    t.identifier = identifier
+    t
+}
+
+priv fn account(move id: str) -> ledger.Account {
+    ledger.Account { id, institution: "testbank", currency: "ILS", balance: .None }
+}
+
+/// A snapshot of all of March.
+priv fn snapshot(complete: bool, move transactions: Vec<ledger.Transaction>) -> ledger.Snapshot {
+    ledger.Snapshot { account: account("acc-1"), from_date: day(1), to_date: day(31), complete, transactions }
+}
+
+/// One account of an in-memory ledger, filled through [[reconcile]] as the writer does it.
+priv struct Store {
+    rows: Vec<Held>,
+    next_key: i64,
+}
+
+priv fn empty_store() -> Store {
+    Store { rows: [], next_key: 1 }
+}
+
+priv fn write(mut store: Store, snapshot: ledger.Snapshot) -> ledger.Recorded {
+    let low = snapshot.from_date
+    let high = snapshot.to_date
+    for t in snapshot.transactions {
+        if t.date < low {
+            low = t.date
+        }
+        if t.date > high {
+            high = t.date
+        }
+    }
+    let held: Vec<Held> = []
+    for row in store.rows {
+        if row.transaction.status == ledger.Status.Pending || (row.transaction.date >= low && row.transaction.date <= high) {
+            held.push(row.clone())
+        }
+    }
+    let plan = reconcile(held.view_of(), snapshot)
+    let next: Vec<Held> = []
+    for row in store.rows {
+        if plan.deletes.contains(row.key) {
+            continue
+        }
+        let out = row.clone()
+        for update in plan.updates {
+            if update.key == row.key {
+                out.transaction = update.transaction.clone()
+            }
+        }
+        next.push(move out)
+    }
+    for t in plan.inserts {
+        next.push(Held { key: store.next_key, transaction: t.clone() })
+        store.next_key += 1
+    }
+    store.rows = move next
+    ledger.Recorded { added: plan.inserts.len(), removed: plan.deletes.len() }
+}
+
+/// One line with every field, to compare rows as multisets.
+priv fn line(t: ledger.Transaction) -> str {
+    let status: str = if t.status == ledger.Status.Pending { "pending" } else { "completed" }
+    let kind: str = if t.kind == ledger.Kind.Installments { "installments" } else { "normal" }
+    let installment: str = match t.installment {
+        .Some(i) => "${i.number}/${i.total}",
+        .None => "-",
+    }
+    "${status} ${kind} ${installment} ${ledger.Date.to_text(t.date)} ${ledger.Date.to_text(t.processed_date)} ${t.original.minor} ${t.original.currency} ${t.charged.minor} ${t.charged.currency} [${t.description}] [${t.memo}] [${t.identifier}] [${t.category}] [${t.raw}]"
+}
+
+priv fn lines_of(transactions: [ledger.Transaction]) -> str {
+    let out: Vec<str> = []
+    for t in transactions {
+        out.push(line(t))
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+priv fn contents(store: Store) -> str {
+    let out: Vec<str> = []
+    for row in store.rows {
+        out.push(line(row.transaction))
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// A small deterministic generator for the property tests.
+@derive(Copy)
+priv struct Rng {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn next(mut rng: Rng) -> u64 {
+    rng.state = rng.state * 6364136223846793005 + 1442695040888963407
+    rng.state >> 33
+}
+
+priv fn below(mut rng: Rng, n: u64) -> u64 {
+    next(mut rng) % n
+}
+
+/// A transaction from a tiny alphabet, so that collisions are the normal case.
+priv fn random_charge(mut rng: Rng) -> ledger.Transaction {
+    let d: u32 = 1 + below(mut rng, 4).to_u32()
+    let minor: i64 = 0 - 100 * (1 + below(mut rng, 3).to_i64())
+    let name: str = if below(mut rng, 2) == 0 { "coffee" } else { "books" }
+    let t = charge(d, minor, name)
+    let pick = below(mut rng, 4)
+    if pick == 1 {
+        t.identifier = "ref-1"
+    } else if pick == 2 {
+        t.identifier = "ref-2"
+    }
+    if below(mut rng, 6) == 0 {
+        t.kind = ledger.Kind.Installments
+        t.installment = .Some(ledger.Installment { number: 1 + below(mut rng, 2).to_u32(), total: 3 })
+    }
+    t
+}
+
+/// The transactions of `truth` inside the window, in a random order.
+priv fn listing(truth: [ledger.Transaction], from: ledger.Date, to: ledger.Date, mut rng: Rng) -> Vec<ledger.Transaction> {
+    let out: Vec<ledger.Transaction> = []
+    for t in truth {
+        if t.date >= from && t.date <= to {
+            out.push(t.clone())
+            let other = below(mut rng, out.len())
+            let last = out.len() - 1
+            if other != last {
+                let a = out[other].clone()
+                out[other] = out[last].clone()
+                out[last] = move a
+            }
+        }
+    }
+    out
+}

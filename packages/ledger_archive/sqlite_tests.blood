@@ -1,0 +1,253 @@
+/// `Writer` and `Reader` over a real file: round trip, permissions, atomicity, balance history and
+/// queries.
+namespace ledger_archive;
+
+priv fn mode_bits(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    st.mode & 511u16
+}
+
+priv fn sources(move path: str) -> Vec<Source> {
+    [Source { name: "bank", path }]
+}
+
+priv fn everything() -> ledger.TransactionQuery {
+    ledger.TransactionQuery { account_id: "", contains: "", from_date: .None, to_date: .None, min_amount: .None, max_amount: .None, status: .None, limit: 500 }
+}
+
+priv fn descriptions(query: ledger.TransactionQuery) -> str needs { ledger.LedgerCatalog } fails { ledger.CatalogError } {
+    let out: Vec<str> = []
+    for row in ledger.LedgerCatalog.transactions("bank", query)? {
+        out.push(row.transaction.description.clone())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn full_row() -> ledger.Transaction {
+    ledger.Transaction {
+        date: day(5),
+        processed_date: day(20),
+        original: ledger.Money { minor: -3000, currency: "JPY" },
+        charged: ils(-7321),
+        description: "חנות לדוגמה",
+        memo: "תשלום 2 מתוך 3",
+        status: ledger.Status.Completed,
+        kind: ledger.Kind.Installments,
+        installment: .Some(ledger.Installment { number: 2, total: 3 }),
+        identifier: "0012",
+        category: "shopping",
+        raw: "{\"v\":\"0012\"}",
+    }
+}
+
+test "every field survives the database, and a second write adds nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "bank.db")
+        let shot = snapshot(true, [full_row(), pending(6, -100, "bus"), charge(2, -1500, "coffee"), charge(2, -1500, "coffee")])
+        provide { Writer(path) } {
+            assert ledger.LedgerSink.record([shot.clone()])?.added == 4
+            let again = ledger.LedgerSink.record([shot.clone()])?
+            assert again.added == 0
+            assert again.removed == 0
+        }
+        provide { Reader(sources(path.clone())) } {
+            let rows = ledger.LedgerCatalog.transactions("bank", everything())?
+            let stored: Vec<ledger.Transaction> = []
+            for row in rows {
+                assert row.account_id == "acc-1"
+                assert row.institution == "testbank"
+                stored.push(row.transaction.clone())
+            }
+            assert lines_of(stored.view_of()) == lines_of(shot.transactions.view_of())
+        }
+    }
+}
+
+test "a pending row is replaced through the database, and a rename updates in place" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-pending")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "bank.db")
+        provide { Writer(path), Reader(sources(path.clone())) } {
+            let _ = ledger.LedgerSink.record([snapshot(true, [pending(2, -10000, "hold"), charge(3, -500, "transfer")])])?
+            let done = ledger.LedgerSink.record([snapshot(true, [charge(4, -8750, "hotel"), charge(3, -500, "transfer to Dana")])])?
+            assert done.added == 1
+            assert done.removed == 1
+            assert descriptions(everything())? == "hotel,transfer to Dana"
+        }
+    }
+}
+
+test "the database, its WAL and its shared memory are owner-only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "bank.db")
+        provide { Writer(path), Reader(sources(path.clone())) } {
+            let _ = ledger.LedgerSink.record([snapshot(true, [charge(2, -1, "a")])])?
+            assert mode_bits(path)? == 384u16
+            assert descriptions(everything())? == "a"
+        }
+        // The side files of a plain connection show what SQLite kept after the writer and reader.
+        create_side_files(path)?
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("CREATE TABLE probe (x INTEGER)")?
+            assert mode_bits("${path}-wal")? == 384u16
+            assert mode_bits("${path}-shm")? == 384u16
+        }
+    }
+}
+
+test "an existing loose database is tightened when the writer opens it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-loose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "bank.db")
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+        std.sys.Fs.close_quiet(move fd)
+        assert mode_bits(path)? != 384u16
+        provide { Writer(path) } {
+            let _ = ledger.LedgerSink.record([])?
+        }
+        assert mode_bits(path)? == 384u16
+    }
+}
+
+test "one invalid snapshot writes nothing, and the error quotes no data" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-atomic")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "bank.db")
+        let good = snapshot(true, [charge(2, -1, "a")])
+        let bad = snapshot(true, [charge(2, -1, "secret text")])
+        bad.account.id = "secret-9999"
+        bad.transactions[0].charged.currency = "nis"
+        provide { Writer(path), Reader(sources(path.clone())) } {
+            let message: str = try {
+                let _ = ledger.LedgerSink.record([good.clone(), bad.clone()])?
+                "accepted"
+            } catch {
+                e => e.message.clone(),
+            }
+            assert message == "charged amount is out of range or has an unknown currency"
+            assert ledger.LedgerCatalog.accounts("bank")?.is_empty()
+            let twice: Result<ledger.Recorded, ledger.SinkError> = try ledger.LedgerSink.record([good.clone(), good.clone()])
+            assert twice is .Err(_)
+        }
+    }
+}
+
+priv fn with_balance(minor: i64, read_at_s: i64) -> ledger.Snapshot {
+    let shot = snapshot(true, [])
+    shot.account.balance = .Some(ledger.Balance { amount: ils(minor), read_at_s, stated_date: .None })
+    shot
+}
+
+test "balance history has one row for each change, and an older reading is ignored" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-balance")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "bank.db")
+        provide { Writer(path), Reader(sources(path.clone())) } {
+            for shot in [with_balance(100, 1000), with_balance(100, 2000), with_balance(-50, 3000), with_balance(777, 500), snapshot(true, []), with_balance(100, 4000)] {
+                let _ = ledger.LedgerSink.record([shot.clone()])?
+            }
+            let history: Vec<str> = []
+            for b in ledger.LedgerCatalog.balances("bank", "acc-1", 500)? {
+                history.push("${b.read_at_s}:${b.amount.minor}")
+            }
+            assert std.text.join(history, " ") == "4000:100 3000:-50 1000:100"
+            let accounts = ledger.LedgerCatalog.accounts("bank")?
+            assert accounts.len() == 1
+            assert accounts[0].currency == "ILS"
+            let latest: str = match accounts[0].balance {
+                .Some(b) => "${b.read_at_s}:${b.amount.minor}",
+                .None => "none",
+            }
+            assert latest == "4000:100"
+        }
+    }
+}
+
+test "queries filter by account, text, dates, amount and status, newest first" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-query")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "bank.db")
+        let yen = charge(4, -900, "ramen")
+        yen.original = ledger.Money { minor: -900, currency: "JPY" }
+        yen.charged = yen.original.clone()
+        let noted = charge(3, 2500, "refund")
+        noted.memo = "100% back"
+        let second = snapshot(true, [charge(9, -100, "other card")])
+        second.account.id = "acc-2"
+        provide { Writer(path), Reader(sources(path.clone())) } {
+            let _ = ledger.LedgerSink.record([snapshot(true, [charge(2, -90000, "Rent"), noted.clone(), yen.clone(), pending(5, -1000, "taxi")]), second.clone()])?
+            assert descriptions(everything())? == "other card,taxi,ramen,refund,Rent"
+
+            let q = everything()
+            q.account_id = "acc-2"
+            assert descriptions(q)? == "other card"
+
+            let q = everything()
+            q.contains = "RENT"
+            assert descriptions(q)? == "Rent"
+            q.contains = "0% b"
+            assert descriptions(q)? == "refund"
+            q.contains = "%"
+            assert descriptions(q)? == "refund"
+            q.contains = "_"
+            assert descriptions(q)? == ""
+
+            let q = everything()
+            q.from_date = .Some(day(3))
+            q.to_date = .Some(day(4))
+            assert descriptions(q)? == "ramen,refund"
+
+            // 900 yen is -900 units of the major currency unit, the same scale as 900 shekels.
+            let q = everything()
+            q.max_amount = .Some(ledger.amount_e4("-900")?)
+            assert descriptions(q)? == "ramen,Rent"
+            q.min_amount = .Some(ledger.amount_e4("-900")?)
+            assert descriptions(q)? == "ramen,Rent"
+            q.min_amount = .Some(ledger.amount_e4("-899.99")?)
+            assert descriptions(q)? == ""
+
+            let q = everything()
+            q.status = .Some(ledger.Status.Pending)
+            assert descriptions(q)? == "taxi"
+
+            let q = everything()
+            q.limit = 2
+            assert descriptions(q)? == "other card,taxi"
+            q.limit = 0
+            assert descriptions(q)? == "other card"
+        }
+    }
+}
+
+priv fn listing_error(source: str) -> str needs { ledger.LedgerCatalog } {
+    try {
+        let _ = ledger.LedgerCatalog.accounts(source)?
+        ""
+    } catch {
+        e => e.message.clone(),
+    }
+}
+
+test "an unknown source and a missing file are errors that create nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-missing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "absent.db")
+        provide { Reader(sources(path.clone())) } {
+            assert ledger.LedgerCatalog.sources()?.len() == 1
+            assert listing_error("bank") == "ledger file not found for source bank"
+            assert listing_error("nope") == "unknown source: nope"
+        }
+        assert !std.sys.Fs.exists(path)?
+        assert !std.sys.Fs.exists("${path}-wal")?
+    }
+}
