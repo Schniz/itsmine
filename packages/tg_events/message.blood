@@ -261,7 +261,8 @@ priv fn reactions(ctx: Context, d: tg_tl.Doc, list: tg_tl.Ref, chat: str, messag
             if mine && me != "" {
                 reaction_row(chat, message_id, me, true, 0, e, pack_raw(d.raw(r)), mut w)
             }
-            let others = d.int(r, tg_tl.field.COUNT) - (if mine { 1 } else { 0 })
+            // Wider than the `int` of the server: its lowest value minus one must not trap.
+            let others: i64 = d.int(r, tg_tl.field.COUNT).to_i64() - (if mine { 1 } else { 0 })
             if private_chat && recent.len() == 0 && others > 0 && chat != me {
                 reaction_row(chat, message_id, chat, false, 0, e, pack_raw(d.raw(r)), mut w)
             }
