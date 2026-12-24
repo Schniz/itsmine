@@ -22,6 +22,9 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 | `packages/wa_store` | Session state (keys, Signal sessions) in its own SQLite file |
 | `packages/wa_inbound` | `<message>` stanza to events, state changes and replies. Never writes. |
 | `packages/whatsapp` | The connector: socket loop, pairing, login, history |
+| `packages/tg_crypto` | MTProto 2.0 cryptography and the SRP proof. Sans-I/O. |
+| `packages/tg_mtproto` | MTProto key exchange, transport and encrypted session. Sans-I/O. |
+| `packages/tg_live` | Manual check of `tg_mtproto` against a Telegram test server |
 | `packages/tg_tl` | Telegram TL codec: schema tables, decoder, request encoders |
 | `packages/tg_events` | Telegram API values to `connector.Event`. Pure. |
 | `app` | TOML config, connector wiring, `main` |

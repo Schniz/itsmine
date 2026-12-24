@@ -1,0 +1,32 @@
+/// The cryptography of MTProto 2.0, the Telegram client protocol.
+///
+/// Sans-I/O: no function here reads a clock, a socket or a random source. Every random value is
+/// an input. The package is UNAUDITED.
+///
+/// Timing properties, by source review only (no timing test):
+///
+/// - AES is a bitsliced circuit on 64-bit words. It has no lookup table and no branch on a key or
+///   on data.
+/// - `modpow` and the arithmetic under it use a fixed window, scan the whole window table for each
+///   digit, and do not branch on a value. Only the lengths of the inputs change the work. The
+///   compiler can still turn a mask into a branch. Nothing here proves that it does not.
+/// - Prime tests and factorisation are variable time. Their inputs are public.
+/// - Secrets are not wiped from memory.
+namespace tg_crypto;
+
+/// Why a cryptographic step failed. No case carries a key, a password or a number.
+@derive(Eq, Show, Copy)
+pub enum CryptoError {
+    /// An input has a length that the function does not accept.
+    BadLength,
+    /// A modulus is even, has a leading zero byte, or has a size that is not supported.
+    BadModulus,
+    /// A number is outside its permitted range.
+    OutOfRange,
+    /// The generator is not 2 to 7, or it is not a quadratic residue of the prime.
+    BadGenerator,
+    /// The number is not a 2048-bit safe prime.
+    BadPrime,
+    /// `pq` is not the product of two different odd primes.
+    NotFactorable,
+}

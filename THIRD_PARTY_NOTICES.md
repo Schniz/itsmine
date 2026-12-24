@@ -134,7 +134,7 @@ DEALINGS IN THE SOFTWARE.
 
 https://github.com/mtcute/mtcute
 
-The Telegram test vectors in `fixtures/telegram/` were produced with its packages (`@mtcute/tl-utils`, `@mtcute/tl-runtime`). No code is ported from it.
+The Telegram test vectors in `fixtures/telegram/` were produced with its packages (`@mtcute/tl-utils`, `@mtcute/tl-runtime`). `packages/tg_crypto` and `packages/tg_mtproto` are ported from it, and test vectors there come from its test files. `authorization.ts` of mtcute says that it is heavily based on [Telethon](https://github.com/LonamiWebs/Telethon) (MIT), Copyright (c) 2016-Present LonamiWebs, under the same licence text.
 
 ```
 Copyright 2023 alina sireneva
@@ -150,7 +150,7 @@ THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR I
 
 https://github.com/anomalyco/blood
 
-The language and its packages. `.agents/skills/blood/` is a copy of its agent skill.
+The language and its packages. `.agents/skills/blood/` is a copy of its agent skill. The AES S-box circuit (Boyar and Peralta, IACR 2011/332) in `packages/tg_crypto/aes.blood` follows the form in its `std/crypto/aes.blood`.
 
 ```
 MIT License
