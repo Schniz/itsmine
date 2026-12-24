@@ -103,8 +103,8 @@ RUN blood pkg fetch
 # ---------------------------------------------------------------------------
 FROM --platform=$BUILDPLATFORM deps AS build
 ARG TARGETARCH
-# Portable CPU target: see docs/docker.md, "CPU target". Generic x86-64 is SSE2. The arm64 binary
-# still has LSE atomics, see docs/docker.md, "Not verified".
+# Portable CPU target: see docs/docker.md, "CPU target". Generic x86-64 is SSE2. The arm64 LSE
+# atomic instructions are runtime-detected.
 ENV BLOOD_CPU=generic
 COPY . .
 RUN set -eux; \

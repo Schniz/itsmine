@@ -4,7 +4,7 @@ An Ubuntu image, configured like the linuxserver.io images: `PUID`, `PGID`, `UMA
 
 ## Published image
 
-`ghcr.io/schniz/itsmine` holds `linux/amd64` and `linux/arm64`. A git tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and `latest`. A push to `main` publishes `main`, `edge` and `sha-<commit>`.
+`ghcr.io/schniz/itsmine` holds `linux/amd64` and `linux/arm64`. A git tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and `latest`. A prerelease tag, such as `vX.Y.Z-rc1`, publishes only `X.Y.Z-rc1`. A push to `main` publishes `main`, `edge` and `sha-<commit>`.
 
 To run the published image, set `image:` and drop `build:` in the compose file:
 
@@ -128,8 +128,7 @@ docker run -d --name=itsmine \
 
 The committed `itsmine.schema.json` is checked against `itsmine schema` by `docker/smoke.sh`, on each architecture in CI, not during the build. The build cannot run the binary for a foreign architecture.
 
-**CPU target.** The build sets `BLOOD_CPU=generic`. Blood's default is `x86-64-v3` (AVX2) on amd64 and `armv8.2-a` with dot product on arm64. Those fail on older CPUs and under emulators without AVX, such as Rosetta. `generic` gives SSE2 on amd64. Checked on the amd64 binary with `objdump`: no AVX, VEX or ymm/zmm instruction.
+**CPU target.** The build sets `BLOOD_CPU=generic`. Blood's default is `x86-64-v3` (AVX2) on amd64 and `armv8.2-a` with dot product on arm64. Those fail on older CPUs and under emulators without AVX, such as Rosetta. `generic` gives SSE2 on amd64. Checked on the amd64 binary with `objdump`: no AVX, VEX or ymm/zmm instruction. The LSE atomic instructions in the arm64 binary are runtime-detected.
 
 **Verified.** On an arm64 Mac (OrbStack), both platforms build on Ubuntu 26.04. `file` reports `x86-64` and `ARM aarch64` ELF binaries. The highest glibc symbol either binary uses is `GLIBC_2.38`, and the runtime's glibc is 2.43. Each image passes `docker/smoke.sh`: the arm64 image natively, the amd64 image under OrbStack's x86 emulation. The compressed images are about 45 MiB, of which the Ubuntu base is about 40 MiB.
 
-**Not verified.** The arm64 binary contains 15 LSE atomic instructions (`casa`, `casal`, `ldadd`), which need ARMv8.1. So `BLOOD_CPU=generic` does not give an image that runs on every arm64 CPU. The doc used to say it did. The source of those instructions is not known yet.
