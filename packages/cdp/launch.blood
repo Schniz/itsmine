@@ -175,7 +175,7 @@ priv fn await_port(mut child: std.sys.IoChild, profile: str, timeout_ms: u64) ->
             return url.clone()
         }
         if browser_exited(mut child, 20) {
-            fail Error.Launch { what: "the browser exited before it listened; is the profile in use?" }
+            fail Error.Launch { what: "the browser exited before it listened: is the profile in use, or is there no sandbox for it?" }
         }
         if now_ns() >= until {
             fail Error.Timeout { step: "start the browser" }
