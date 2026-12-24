@@ -1,0 +1,166 @@
+namespace ledger;
+
+priv fn value(parsed: Result<Money, MoneyError>) -> Option<i64> {
+    match parsed {
+        .Ok(m) => .Some(m.minor),
+        .Err(_) => .None,
+    }
+}
+
+priv fn minor_of(text: str, currency: str) -> i64 {
+    let parsed: Result<Money, MoneyError> = try Money.from_decimal(text, currency)
+    value(parsed) ?? std.i64.MIN
+}
+
+priv fn json_minor(text: str, currency: str) -> Option<i64> {
+    let parsed: Result<Money, MoneyError> = try Money.from_json_number(text, currency)
+    value(parsed)
+}
+
+priv fn float_minor(text: str, currency: str) -> Option<i64> {
+    let parsed: Result<Money, MoneyError> = try Money.from_json_float(text, currency)
+    value(parsed)
+}
+
+priv fn error_of(text: str, currency: str) -> Option<MoneyError> {
+    let parsed: Result<Money, MoneyError> = try Money.from_decimal(text, currency)
+    match parsed {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn decimal_of(minor: i64, currency: str) -> str {
+    let text: Result<str, MoneyError> = try Money.to_decimal(Money { minor, currency: currency.clone() })
+    match move text {
+        .Ok(t) => t,
+        .Err(_) => "error",
+    }
+}
+
+test "exponents follow ISO 4217" {
+    assert (try currency_exponent("ILS")).ok() == .Some(2)
+    assert (try currency_exponent("USD")).ok() == .Some(2)
+    assert (try currency_exponent("JPY")).ok() == .Some(0)
+    assert (try currency_exponent("KWD")).ok() == .Some(3)
+    assert (try currency_exponent("CLF")).ok() == .Some(4)
+}
+
+test "bad currency codes are refused" {
+    for code in ["", "IL", "ILSS", "ils", "₪", "XAU", "XXX", "N1S"] {
+        assert (try currency_exponent(code)).is_err()
+    }
+}
+
+test "decimal text becomes exact minor units" {
+    assert minor_of("0", "ILS") == 0
+    assert minor_of("-0", "ILS") == 0
+    assert minor_of("12", "ILS") == 1200
+    assert minor_of("12.3", "ILS") == 1230
+    assert minor_of("-12.34", "ILS") == -1234
+    assert minor_of("0.01", "ILS") == 1
+    assert minor_of("007.50", "ILS") == 750
+    assert minor_of("12.3400000", "ILS") == 1234
+    assert minor_of("500", "JPY") == 500
+    assert minor_of("500.00", "JPY") == 500
+    assert minor_of("1.234", "KWD") == 1234
+    assert minor_of("0.29", "ILS") == 29
+    assert minor_of("4503599627.37", "ILS") == 450359962737
+}
+
+test "decimal parsing is strict" {
+    for text in ["", "-", "+1", " 1", "1 ", "1.", ".5", "1,000", "1e3", "NaN", "Infinity", "--1", "1.2.3", "₪5", "0x10", "١"] {
+        assert error_of(text, "ILS") == .Some(MoneyError.Malformed)
+    }
+}
+
+test "a value with too many decimals is refused, never rounded" {
+    assert error_of("1.005", "ILS") == .Some(MoneyError.TooPrecise)
+    assert error_of("0.5", "JPY") == .Some(MoneyError.TooPrecise)
+    assert error_of("0.0001", "ILS") == .Some(MoneyError.TooPrecise)
+    assert error_of("12.299999999999999", "ILS") == .Some(MoneyError.TooPrecise)
+}
+
+test "amounts beyond the limit are refused without a trap" {
+    assert minor_of("1000000000000", "ILS") == 100000000000000
+    assert error_of("1000000000000.01", "ILS") == .Some(MoneyError.Overflow)
+    assert error_of("99999999999999999999999999999999999999999999999999999999999999", "ILS") == .Some(MoneyError.Overflow)
+    assert error_of("1111111111111111111111111111111111111111111111111111111111111111111", "ILS") == .Some(MoneyError.Malformed)
+    assert (try Money.new(std.i64.MIN, "ILS")).is_err()
+    assert (try Money.to_decimal(Money { minor: std.i64.MIN, currency: "ILS" })).is_err()
+    assert (try Money.negate(Money { minor: std.i64.MIN, currency: "ILS" })).is_err()
+}
+
+test "JSON number text allows an exponent and keeps the JSON grammar" {
+    assert json_minor("12.3", "ILS") == .Some(1230)
+    assert json_minor("-1.5e3", "ILS") == .Some(-150000)
+    assert json_minor("1E+2", "ILS") == .Some(10000)
+    assert json_minor("125e-2", "ILS") == .Some(125)
+    assert json_minor("1e-3", "ILS") == .None
+    assert json_minor("0e99999999999999999999", "ILS") == .Some(0)
+    assert json_minor("1e99999999999999999999", "ILS") == .None
+    assert json_minor("1e-99999999999999999999", "ILS") == .None
+    for text in ["012", "+1", "1.e3", "1e", "1e+", ".5", "\"5\"", "null"] {
+        assert json_minor(text, "ILS") == .None
+    }
+}
+
+test "from_json_float repairs serialization noise and nothing else" {
+    assert float_minor("12.299999999999999", "ILS") == .Some(1230)
+    assert float_minor("-12.299999999999999", "ILS") == .Some(-1230)
+    assert float_minor("0.30000000000000004", "ILS") == .Some(30)
+    assert float_minor("1e-17", "ILS") == .Some(0)
+    assert float_minor("12.30", "ILS") == .Some(1230)
+    assert float_minor("12.2999", "ILS") == .None
+    assert float_minor("12.305", "ILS") == .None
+    assert float_minor("12.3050000000001", "ILS") == .None
+    assert float_minor("0.00099999999", "ILS") == .None
+}
+
+test "to_decimal pads to the exponent" {
+    assert decimal_of(0, "ILS") == "0.00"
+    assert decimal_of(5, "ILS") == "0.05"
+    assert decimal_of(-5, "ILS") == "-0.05"
+    assert decimal_of(-1230, "ILS") == "-12.30"
+    assert decimal_of(500, "JPY") == "500"
+    assert decimal_of(1, "KWD") == "0.001"
+    assert decimal_of(100000000000000, "ILS") == "1000000000000.00"
+}
+
+test "property: to_decimal then from_decimal is the identity" {
+    for seed in 0..2000 {
+        let n: i64 = (seed * 7919 + seed * seed * 31).to_i64()
+        for minor in [n, 0 - n, MAX_MINOR - n, n - MAX_MINOR] {
+            for currency in ["ILS", "JPY", "KWD", "CLF"] {
+                let text = decimal_of(minor, currency)
+                assert minor_of(text, currency) == minor
+            }
+        }
+    }
+}
+
+priv fn sum(a: Money, b: Money) -> Option<i64> {
+    let total: Result<Money, MoneyError> = try Money.add(a, b)
+    value(total)
+}
+
+priv fn difference(a: Money, b: Money) -> Option<i64> {
+    let total: Result<Money, MoneyError> = try Money.subtract(a, b)
+    value(total)
+}
+
+test "arithmetic keeps the currency and the limit" {
+    let a = Money { minor: 500, currency: "ILS" }
+    let b = Money { minor: 700, currency: "ILS" }
+    assert difference(a, b) == .Some(-200)
+    assert sum(a, b) == .Some(1200)
+    assert sum(a, Money { minor: 1, currency: "USD" }) == .None
+    assert sum(Money { minor: MAX_MINOR, currency: "ILS" }, a) == .None
+}
+
+test "query bounds are ten-thousandths" {
+    assert (try amount_e4("12.5")).ok() == .Some(125000)
+    assert (try amount_e4("-0.0001")).ok() == .Some(-1)
+    assert (try amount_e4("0.00001")).is_err()
+    assert (try amount_e4("a")).is_err()
+}

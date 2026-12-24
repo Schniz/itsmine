@@ -1,0 +1,337 @@
+/// Creation of a permanent authorization key (https://core.telegram.org/mtproto/auth_key), with
+/// the checks of the security guidelines. Ported from mtcute
+/// `packages/core/src/network/authorization.ts` (MIT).
+///
+/// The messages are unencrypted MTProto messages: `auth_key_id = 0`, a message id, a length and
+/// the body. A `Transport` frames them.
+namespace tg_mtproto;
+
+/// Added to the data centre id in the key exchange with a test server.
+priv const TEST_DC_SHIFT: i64 = 10000
+/// `dh_gen_retry` answers to accept before giving up.
+priv const MAX_DH_RETRIES: u64 = 5
+/// Draws of a secret, or of a temporary RSA key, before giving up. One draw fails with a
+/// probability below one half.
+priv const MAX_DRAWS: u64 = 64
+
+/// The data centre the key is for.
+@derive(Copy)
+pub struct HandshakeOptions {
+    /// 1 to 5 today.
+    pub dc_id: u32,
+    pub test_mode: bool,
+    /// A media-only data centre. Not a CDN.
+    pub media: bool,
+}
+
+/// What the caller must do next.
+pub enum HandshakeStep {
+    /// Send this message, then give the answer to `receive`.
+    Send(Vec<u8>),
+    /// The key exists. Save it.
+    Done(AuthState),
+}
+
+@derive(Copy)
+priv enum HandshakeStage {
+    AwaitResPq,
+    AwaitDhParams,
+    AwaitDhGen,
+    Over,
+}
+
+/// One run of the key exchange. It works once: after `Done` or a failure, start a new one.
+pub struct Handshake {
+    priv options: HandshakeOptions,
+    priv stage: HandshakeStage,
+    priv last_msg_id: u64,
+    priv nonce: Vec<u8>,
+    priv server_nonce: Vec<u8>,
+    priv new_nonce: Vec<u8>,
+    priv g: u32,
+    priv prime: Vec<u8>,
+    priv g_a: Vec<u8>,
+    priv auth_key: Vec<u8>,
+    priv time_offset: i64,
+    priv retries: u64,
+}
+
+/// An unencrypted message with `body`.
+priv fn plain_message(mut h: Handshake, body: [u8]) -> Vec<u8> needs { std.sys.Clock } {
+    let id = next_msg_id(mut h.last_msg_id, h.time_offset)
+    let out = std.bytes.Bytes.with_capacity(20 + body.len)
+    out.push_u64_le(0)
+    out.push_u64_le(id)
+    out.push_u32_le(body.len.to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// A new handshake, and the first message to send (`req_pq_multi`).
+pub fn Handshake.start(options: HandshakeOptions) -> (Handshake, Vec<u8>) needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    let h = Handshake {
+        options: options,
+        stage: HandshakeStage.AwaitResPq,
+        last_msg_id: 0,
+        nonce: random_bytes(16)?,
+        server_nonce: [],
+        new_nonce: [],
+        g: 0,
+        prime: [],
+        g_a: [],
+        auth_key: [],
+        time_offset: 0,
+        retries: 0,
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(ID_REQ_PQ_MULTI)
+    body.push_bytes(h.nonce.view_of())
+    let message = plain_message(mut h, body.view_of())
+    (h, message)
+}
+
+/// Takes the next message of the server. A failure ends the handshake.
+pub fn Handshake.receive(mut h: Handshake, message: [u8]) -> HandshakeStep needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    let stage = std.mem.replace(mut h.stage, HandshakeStage.Over)
+    let r = std.bytes.Reader.new(message)
+    if read_u64(mut r)? != 0 {
+        fail MtError.Rejected
+    }
+    let msg_id = read_u64(mut r)?
+    if msg_id & 1 != 1 {
+        fail MtError.Rejected
+    }
+    if read_u32(mut r)?.to_u64() != r.remaining() {
+        fail MtError.Rejected
+    }
+    match stage {
+        HandshakeStage.AwaitResPq => on_res_pq(mut h, mut r)?,
+        HandshakeStage.AwaitDhParams => on_dh_params(mut h, mut r)?,
+        HandshakeStage.AwaitDhGen => on_dh_gen(mut h, mut r)?,
+        HandshakeStage.Over => fail MtError.Rejected,
+    }
+}
+
+/// Reads `nonce` and `server_nonce` and compares them with the known ones.
+priv fn check_nonces(h: Handshake, mut r: std.bytes.Reader) fails { MtError } {
+    let nonce = read_fixed(mut r, 16)?
+    let server_nonce = read_fixed(mut r, 16)?
+    if !same(nonce.view_of(), h.nonce.view_of()) || !same(server_nonce.view_of(), h.server_nonce.view_of()) {
+        fail MtError.Rejected
+    }
+}
+
+priv fn expect_end(r: std.bytes.Reader) fails { MtError } {
+    if r.remaining() != 0 {
+        fail MtError.Rejected
+    }
+}
+
+/// `RSA_PAD` with fresh padding and temporary keys.
+priv fn encrypt_inner(data: [u8], key: tg_crypto.RsaKey) -> Vec<u8> needs { std.sys.Random } fails { MtError } {
+    if data.len > tg_crypto.RSA_PAD_MAX_DATA {
+        fail MtError.Rejected
+    }
+    let padding = random_bytes(tg_crypto.RSA_PAD_LEN - data.len)?
+    for _i in 0..MAX_DRAWS {
+        let temp = random_bytes(tg_crypto.RSA_PAD_TEMP_KEY_LEN)?
+        let block: Option<Vec<u8>> = try {
+            tg_crypto.rsa_pad(data, padding.view_of(), temp.view_of(), key)?
+        } catch { _ => fail MtError.HandshakeFailed }
+        if block is .Some(done) {
+            return done.clone()
+        }
+    }
+    fail MtError.NoRandom
+}
+
+/// `p_q_inner_data_dc`.
+priv fn pq_inner_data(h: Handshake, pq: [u8], p: [u8], q: [u8]) -> Vec<u8> {
+    let dc: i64 = h.options.dc_id.to_i64() + (if h.options.test_mode { TEST_DC_SHIFT } else { 0 })
+    let signed: i64 = if h.options.media { 0 - dc } else { dc }
+    let inner = std.bytes.Bytes.new()
+    inner.push_u32_le(ID_P_Q_INNER_DATA_DC)
+    write_bytes(mut inner, pq)
+    write_bytes(mut inner, p)
+    write_bytes(mut inner, q)
+    inner.push_bytes(h.nonce.view_of())
+    inner.push_bytes(h.server_nonce.view_of())
+    inner.push_bytes(h.new_nonce.view_of())
+    inner.push_u32_le(((signed + 0x100000000) % 0x100000000).to_u32())
+    inner.into_vec()
+}
+
+/// `resPQ`: factorise, and send `req_DH_params`.
+priv fn on_res_pq(mut h: Handshake, mut r: std.bytes.Reader) -> HandshakeStep needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    read_id(mut r, ID_RES_PQ)?
+    let nonce = read_fixed(mut r, 16)?
+    if !same(nonce.view_of(), h.nonce.view_of()) {
+        fail MtError.Rejected
+    }
+    h.server_nonce = read_fixed(mut r, 16)?
+    let pq = read_bytes(mut r)?
+    let fingerprints = read_long_vector(mut r, 64)?
+    expect_end(r)?
+
+    let key = tg_crypto.server_key(h.options.test_mode)
+    if !fingerprints.contains(key.fingerprint) {
+        fail MtError.UnknownServerKey
+    }
+    let factors: tg_crypto.PqFactors = try { tg_crypto.factorize_pq(pq.view_of())? } catch { _ => fail MtError.Rejected }
+    h.new_nonce = random_bytes(32)?
+
+    let inner = pq_inner_data(h, pq.view_of(), factors.p.view_of(), factors.q.view_of())
+    let encrypted = encrypt_inner(inner.view_of(), key)?
+
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(ID_REQ_DH_PARAMS)
+    body.push_bytes(h.nonce.view_of())
+    body.push_bytes(h.server_nonce.view_of())
+    write_bytes(mut body, factors.p.view_of())
+    write_bytes(mut body, factors.q.view_of())
+    body.push_u64_le(key.fingerprint)
+    write_bytes(mut body, encrypted.view_of())
+    h.stage = HandshakeStage.AwaitDhParams
+    HandshakeStep.Send(plain_message(mut h, body.view_of()))
+}
+
+/// `server_DH_params_ok`: check the Diffie-Hellman values, and send `set_client_DH_params`.
+priv fn on_dh_params(mut h: Handshake, mut r: std.bytes.Reader) -> HandshakeStep needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    read_id(mut r, ID_SERVER_DH_PARAMS_OK)?
+    check_nonces(h, mut r)?
+    let encrypted = read_bytes(mut r)?
+    expect_end(r)?
+    // SHA-1, then at least the fixed fields of `server_DH_inner_data`.
+    if encrypted.len() % 16 != 0 || encrypted.len() < 64 || encrypted.len() > 4096 {
+        fail MtError.Rejected
+    }
+
+    let kv = tg_crypto.nonce_key_iv(h.server_nonce.view_of(), h.new_nonce.view_of())
+    let answer: Vec<u8> = try {
+        tg_crypto.ige_decrypt(kv.key, kv.iv, encrypted.view_of())?
+    } catch { _ => fail MtError.Rejected }
+
+    // SHA1(answer) | answer | 0 to 15 bytes of padding.
+    let inner = std.bytes.Reader.new(answer[20..answer.len()])
+    read_id(mut inner, ID_SERVER_DH_INNER_DATA)?
+    check_nonces(h, mut inner)?
+    h.g = read_u32(mut inner)?
+    h.prime = read_bytes(mut inner)?
+    h.g_a = read_bytes(mut inner)?
+    let server_time = read_u32(mut inner)?
+    if inner.remaining() > 15 {
+        fail MtError.Rejected
+    }
+    let digest: [u8; 20] = std.crypto.sha1(answer[20..(20 + inner.pos())])
+    if !same(digest, answer[0..20]) {
+        fail MtError.Rejected
+    }
+
+    let witnesses: Vec<u8> = if tg_crypto.is_known_dh_prime(h.prime.view_of()) { [] } else { random_bytes(tg_crypto.DH_WITNESS_LEN)? }
+    try {
+        tg_crypto.check_dh_prime(h.prime.view_of(), h.g, witnesses.view_of())?
+        tg_crypto.check_dh_value(h.g_a.view_of(), h.prime.view_of())?
+    } catch { _ => fail MtError.Rejected }
+
+    h.time_offset = server_time.to_i64() - local_seconds()
+    // Message ids restart from the server's clock.
+    h.last_msg_id = 0
+    send_client_dh(mut h, 0)?
+}
+
+/// Picks `b`, computes `g_b` and the key, and builds `set_client_DH_params`.
+priv fn send_client_dh(mut h: Handshake, retry_id: u64) -> HandshakeStep needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    let base: Vec<u8> = [(h.g & 0xff).to_u8()]
+    let g_b: Vec<u8> = []
+    // Draw `b` until `g_b` is in range.
+    for attempt in 0..MAX_DRAWS {
+        if attempt + 1 == MAX_DRAWS {
+            fail MtError.NoRandom
+        }
+        let b = random_bytes(tg_crypto.DH_PRIME_LEN)?
+        g_b = try { tg_crypto.modpow(base.view_of(), b.view_of(), h.prime.view_of())? } catch { _ => fail MtError.Rejected }
+        if (try tg_crypto.check_dh_value(g_b.view_of(), h.prime.view_of())).is_ok() {
+            h.auth_key = try {
+                tg_crypto.modpow(h.g_a.view_of(), b.view_of(), h.prime.view_of())?
+            } catch { _ => fail MtError.Rejected }
+            break
+        }
+    }
+
+    let inner = std.bytes.Bytes.new()
+    inner.push_u32_le(ID_CLIENT_DH_INNER_DATA)
+    inner.push_bytes(h.nonce.view_of())
+    inner.push_bytes(h.server_nonce.view_of())
+    inner.push_u64_le(retry_id)
+    write_bytes(mut inner, g_b.view_of())
+
+    let digest: [u8; 20] = std.crypto.sha1(inner.view_of())
+    let padded = std.bytes.Bytes.new()
+    padded.push_bytes(digest)
+    padded.push_bytes(inner.view_of())
+    let padding = random_bytes((16 - padded.len() % 16) % 16)?
+    padded.push_bytes(padding.view_of())
+
+    let kv = tg_crypto.nonce_key_iv(h.server_nonce.view_of(), h.new_nonce.view_of())
+    let encrypted: Vec<u8> = try {
+        tg_crypto.ige_encrypt(kv.key, kv.iv, padded.view_of())?
+    } catch { _ => fail MtError.HandshakeFailed }
+
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(ID_SET_CLIENT_DH_PARAMS)
+    body.push_bytes(h.nonce.view_of())
+    body.push_bytes(h.server_nonce.view_of())
+    write_bytes(mut body, encrypted.view_of())
+    h.stage = HandshakeStage.AwaitDhGen
+    HandshakeStep.Send(plain_message(mut h, body.view_of()))
+}
+
+/// The 128 low bits of `SHA1(new_nonce + number + auth_key_aux_hash)`.
+priv fn new_nonce_hash(h: Handshake, number: u8, aux: [u8]) -> Vec<u8> {
+    let sha = std.crypto.Sha1.new()
+    sha.update(h.new_nonce.view_of())
+    let one: [u8; 1] = [number]
+    sha.update(one)
+    sha.update(aux)
+    let digest: [u8; 20] = sha.finish()
+    copy_bytes(digest[4..20])
+}
+
+/// `dh_gen_ok`, `dh_gen_retry` or `dh_gen_fail`.
+priv fn on_dh_gen(mut h: Handshake, mut r: std.bytes.Reader) -> HandshakeStep needs { std.sys.Clock, std.sys.Random } fails { MtError } {
+    let id = read_u32(mut r)?
+    check_nonces(h, mut r)?
+    let hash = read_fixed(mut r, 16)?
+    expect_end(r)?
+
+    // `auth_key_aux_hash` is the first 8 bytes of SHA1(auth_key).
+    let key_hash: [u8; 20] = std.crypto.sha1(h.auth_key.view_of())
+    let aux: Vec<u8> = copy_bytes(key_hash[0..8])
+    let number: u8 = if id == ID_DH_GEN_OK {
+        1
+    } else if id == ID_DH_GEN_RETRY {
+        2
+    } else if id == ID_DH_GEN_FAIL {
+        3
+    } else {
+        fail MtError.Rejected
+    }
+    let expected = new_nonce_hash(h, number, aux.view_of())
+    if !same(hash.view_of(), expected.view_of()) {
+        fail MtError.Rejected
+    }
+    if number == 3 {
+        fail MtError.HandshakeFailed
+    }
+    if number == 2 {
+        h.retries += 1
+        if h.retries > MAX_DH_RETRIES {
+            fail MtError.HandshakeFailed
+        }
+        send_client_dh(mut h, std.bytes.load_u64_le(aux.view_of(), 0))?
+    } else {
+        let salt = std.bytes.load_u64_le(h.new_nonce.view_of(), 0) ^ std.bytes.load_u64_le(h.server_nonce.view_of(), 0)
+        let auth_key = std.mem.replace(mut h.auth_key, [])
+        HandshakeStep.Done(AuthState { auth_key: auth_key, server_salt: salt, time_offset: h.time_offset })
+    }
+}

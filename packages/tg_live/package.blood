@@ -1,0 +1,5 @@
+Package {
+    name: "tg_live"
+    entry: "tg_live.main"
+    deps: [Dep { name: "tg_mtproto", caps: [.Clock, .Random] }]
+}

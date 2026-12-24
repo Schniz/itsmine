@@ -1,0 +1,45 @@
+namespace ledger;
+
+priv fn shown(date: Result<Date, DateError>) -> str {
+    match date {
+        .Ok(d) => Date.to_text(d),
+        .Err(_) => "error",
+    }
+}
+
+priv fn text_of(text: str) -> str {
+    let date: Result<Date, DateError> = try Date.parse(text)
+    shown(date)
+}
+
+priv fn parsed_later(text: str, months: u32) -> Date fails { DateError } {
+    let date = Date.parse(text)?
+    Date.add_months(date, months)?
+}
+
+priv fn later(text: str, months: u32) -> str {
+    let date: Result<Date, DateError> = try parsed_later(text, months)
+    shown(date)
+}
+
+test "parse accepts only real dates as YYYY-MM-DD" {
+    assert text_of("2026-01-31") == "2026-01-31"
+    assert text_of("2024-02-29") == "2024-02-29"
+    for bad in ["2026-02-29", "2100-02-29", "2026-13-01", "2026-00-10", "2026-04-31", "2026-1-01", "2026/01/01", "26-01-01", "2026-01-01T00", "1899-12-31", "", "abcd-ef-gh"] {
+        assert text_of(bad) == "error"
+    }
+}
+
+test "dates order by year, month, day" {
+    let a = Date { year: 2025, month: 12, day: 31 }
+    let b = Date { year: 2026, month: 1, day: 1 }
+    assert a < b
+    assert Date.is_valid(a) && Date.is_valid(b)
+}
+
+test "add_months clamps to the end of a shorter month" {
+    assert later("2026-01-31", 1) == "2026-02-28"
+    assert later("2026-11-15", 3) == "2027-02-15"
+    assert later("2026-12-31", 0) == "2026-12-31"
+    assert later("2200-12-31", 1) == "error"
+}

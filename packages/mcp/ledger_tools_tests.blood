@@ -1,0 +1,171 @@
+/// The ledger tools through `tools/call`, beside chat sources.
+namespace mcp;
+
+/// Echoes the query into the first row's description.
+priv layer FakeLedger: ledger.LedgerCatalog {
+    fn sources() -> Vec<str> fails { ledger.CatalogError } {
+        ["bank"]
+    }
+
+    fn accounts(source: str) -> Vec<ledger.Account> fails { ledger.CatalogError } {
+        if source != "bank" {
+            fail ledger.CatalogError { message: "unknown source: ${source}" }
+        }
+        [
+            ledger.Account {
+                id: "12-345",
+                institution: "testbank",
+                currency: "ILS",
+                balance: .Some(ledger.Balance { amount: ledger.Money { minor: -5, currency: "ILS" }, read_at_s: 1700000000, stated_date: .Some(ledger.Date { year: 2026, month: 4, day: 2 }) }),
+            },
+            ledger.Account { id: "yen", institution: "testbank", currency: "JPY", balance: .None },
+        ]
+    }
+
+    fn transactions(source: str, query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> fails { ledger.CatalogError } {
+        if source != "bank" {
+            fail ledger.CatalogError { message: "unknown source: ${source}" }
+        }
+        let from: str = date_text(query.from_date) ?? "-"
+        let to: str = date_text(query.to_date) ?? "-"
+        let status: str = match query.status {
+            .Some(s) => if s == ledger.Status.Pending { "pending" } else { "completed" },
+            .None => "-",
+        }
+        let note: str = "account=${query.account_id} contains=${query.contains} from=${from} to=${to} min=${query.min_amount ?? 0} max=${query.max_amount ?? 0} status=${status} limit=${query.limit}"
+        [
+            ledger.StoredTransaction {
+                account_id: "12-345",
+                institution: "testbank",
+                transaction: ledger.Transaction {
+                    date: ledger.Date { year: 2026, month: 3, day: 7 },
+                    processed_date: ledger.Date { year: 2026, month: 4, day: 2 },
+                    original: ledger.Money { minor: -3000, currency: "JPY" },
+                    charged: ledger.Money { minor: -7321, currency: "ILS" },
+                    description: note,
+                    memo: "say \"pay me\"",
+                    status: ledger.Status.Pending,
+                    kind: ledger.Kind.Installments,
+                    installment: .Some(ledger.Installment { number: 2, total: 3 }),
+                    identifier: "77",
+                    category: "food",
+                    raw: "RAW-SOURCE",
+                },
+            },
+        ]
+    }
+
+    fn balances(_source: str, _account_id: str, _limit: u64) -> Vec<ledger.Balance> fails { ledger.CatalogError } {
+        []
+    }
+}
+
+priv fn call(name: str, arguments: str) -> str needs { connector.Catalog, ledger.LedgerCatalog, Auth } {
+    body_of(send(call_tool_body(name, arguments)))
+}
+
+test "list_sources gives the kind of each source and keeps the list of names" {
+    provide { FakeCatalog, FakeLedger, Auth.Open } {
+        let text = call("list_sources", "{}")
+        assert text.contains("\"structuredContent\":{\"sources\":[\"wa-main\",\"wa-work\",\"bank\"],\"details\":[{\"name\":\"wa-main\",\"kind\":\"chat\"},{\"name\":\"wa-work\",\"kind\":\"chat\"},{\"name\":\"bank\",\"kind\":\"ledger\"}]}")
+    }
+}
+
+test "list_accounts returns balances as decimal strings" {
+    provide { FakeCatalog, FakeLedger, Auth.Open } {
+        let text = call("list_accounts", r#"{"source":"bank"}"#)
+        assert text.contains("\"structuredContent\":{\"accounts\":[{\"id\":\"12-345\",\"institution\":\"testbank\",\"currency\":\"ILS\",\"balance\":{\"amount\":\"-0.05\",\"currency\":\"ILS\",\"read_at_s\":1700000000,\"stated_date\":\"2026-04-02\"}},")
+        assert text.contains("\"id\":\"yen\"")
+        assert text.contains("\"isError\":false")
+    }
+}
+
+test "search_transactions passes every filter to the catalog" {
+    provide { FakeCatalog, FakeLedger, Auth.Open } {
+        let args = r#"{"source":"bank","account":"12-345","contains":"caf","from_date":"2026-01-01","to_date":"2026-02-28","min_amount":"-250.5","max_amount":"-1","status":"completed","limit":7}"#
+        let text = call("search_transactions", args)
+        assert text.contains("account=12-345 contains=caf from=2026-01-01 to=2026-02-28 min=-2505000 max=-10000 status=completed limit=7")
+    }
+}
+
+test "search_transactions defaults to no filter and clamps the limit" {
+    provide { FakeCatalog, FakeLedger, Auth.Open } {
+        assert call("search_transactions", r#"{"source":"bank"}"#).contains("account= contains= from=- to=- min=0 max=0 status=- limit=50")
+        assert call("search_transactions", r#"{"source":"bank","limit":9999}"#).contains("limit=500")
+        assert call("search_transactions", r#"{"source":"bank","limit":0}"#).contains("limit=1\"")
+    }
+}
+
+test "search_transactions returns exact strings, escaped text and no raw source" {
+    provide { FakeCatalog, FakeLedger, Auth.Open } {
+        let text = call("search_transactions", r#"{"source":"bank"}"#)
+        assert text.contains("\"original_amount\":\"-3000\",\"original_currency\":\"JPY\",\"charged_amount\":\"-73.21\",\"charged_currency\":\"ILS\"")
+        assert text.contains("\"date\":\"2026-03-07\",\"processed_date\":\"2026-04-02\"")
+        assert text.contains("\"status\":\"pending\",\"kind\":\"installments\",\"installment_number\":2,\"installment_total\":3")
+        assert text.contains("\"memo\":\"say \\\"pay me\\\"\"")
+        assert !text.contains("RAW-SOURCE")
+    }
+}
+
+priv fn refused(arguments: str) -> bool needs { connector.Catalog, ledger.LedgerCatalog, Auth } {
+    call("search_transactions", arguments).contains("\"code\":-32602")
+}
+
+test "search_transactions refuses bad arguments" {
+    provide { FakeCatalog, FakeLedger, Auth.Open } {
+        assert refused("{}")
+        assert refused(r#"{"source":"bank","from_date":"2026-02-30"}"#)
+        assert refused(r#"{"source":"bank","from_date":"2026-03-02","to_date":"2026-03-01"}"#)
+        assert refused(r#"{"source":"bank","min_amount":5}"#)
+        assert refused(r#"{"source":"bank","min_amount":"1,000"}"#)
+        assert refused(r#"{"source":"bank","min_amount":"1e9"}"#)
+        assert refused(r#"{"source":"bank","max_amount":"99999999999999999999"}"#)
+        assert refused(r#"{"source":"bank","min_amount":"2","max_amount":"1"}"#)
+        assert refused(r#"{"source":"bank","status":"done"}"#)
+        assert refused(r#"{"source":"bank","chat_id":"x"}"#)
+    }
+}
+
+test "a ledger tool on a chat source says which tools to use" {
+    provide { FakeCatalog, FakeLedger, Auth.Open } {
+        for name in ["list_accounts", "search_transactions"] {
+            let text = call(name, r#"{"source":"wa-main"}"#)
+            assert text.contains("wa-main is a chat source: use list_chats")
+            assert text.contains("\"isError\":true")
+        }
+    }
+}
+
+test "a chat tool on a ledger source says which tools to use" {
+    provide { FakeCatalog, FakeLedger, Auth.Open } {
+        for name in ["list_chats", "list_contacts", "search_messages"] {
+            let text = call(name, r#"{"source":"bank"}"#)
+            assert text.contains("bank is a ledger source: use list_accounts")
+            assert text.contains("\"isError\":true")
+        }
+    }
+}
+
+test "an unknown source is still reported as unknown" {
+    provide { FakeCatalog, FakeLedger, Auth.Open } {
+        assert call("list_accounts", r#"{"source":"nope"}"#).contains("unknown source: nope")
+        assert call("list_chats", r#"{"source":"nope"}"#).contains("unknown source: nope")
+    }
+}
+
+test "tools/list names the ledger tools" {
+    provide { FakeCatalog, FakeLedger, Auth.Open } {
+        let text = body_of(send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
+        assert text.contains("\"name\":\"list_accounts\"")
+        assert text.contains("\"name\":\"search_transactions\"")
+    }
+}
+
+test "a ledger tool is behind the same gates" {
+    provide { FakeCatalog, FakeLedger, DenyAll } {
+        let body = call_tool_body("search_transactions", r#"{"source":"bank"}"#)
+        let res = reply(test_config(), request(.None, local_host(), .None), body)
+        assert res.status == 401
+        assert body_of(res) == ""
+    }
+}

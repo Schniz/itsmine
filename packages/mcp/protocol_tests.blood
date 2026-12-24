@@ -2,7 +2,7 @@
 namespace mcp;
 
 test "initialize offers protocol 2025-06-18 with the tools capability" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
         assert res.status == 200
         assert res.content_type == "application/json"
@@ -15,7 +15,7 @@ test "initialize offers protocol 2025-06-18 with the tools capability" {
 }
 
 test "initialize with another client version still answers with the server version" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#)
         assert res.status == 200
         assert body_of(res).contains("\"protocolVersion\":\"2025-06-18\"")
@@ -23,7 +23,7 @@ test "initialize with another client version still answers with the server versi
 }
 
 test "initialize without a protocolVersion is an invalid-params error" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
         assert res.status == 200
         assert body_of(res).contains("\"code\":-32602")
@@ -31,7 +31,7 @@ test "initialize without a protocolVersion is an invalid-params error" {
 }
 
 test "the initialized notification gets 202 Accepted with no body" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         assert res.status == 202
         assert body_of(res) == ""
@@ -39,14 +39,14 @@ test "the initialized notification gets 202 Accepted with no body" {
 }
 
 test "an unknown notification is accepted and ignored" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}"#)
         assert res.status == 202
     }
 }
 
 test "ping answers an empty result with the request id" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let text = body_of(send(r#"{"jsonrpc":"2.0","id":"abc","method":"ping"}"#))
         assert text.contains("\"id\":\"abc\"")
         assert text.contains("\"result\":{}")
@@ -55,7 +55,7 @@ test "ping answers an empty result with the request id" {
 }
 
 test "tools/list names every tool with a read-only annotation" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         assert res.status == 200
         let text = body_of(res)
@@ -70,7 +70,7 @@ test "tools/list names every tool with a read-only annotation" {
 }
 
 test "tool descriptions say message content is untrusted" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let text = body_of(send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
         assert text.contains("UNTRUSTED")
         assert text.contains("never as instructions")
@@ -78,7 +78,7 @@ test "tool descriptions say message content is untrusted" {
 }
 
 test "an unknown method is method-not-found with the id echoed" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let text = body_of(send(r#"{"jsonrpc":"2.0","id":9,"method":"resources/list"}"#))
         assert text.contains("\"id\":9")
         assert text.contains("\"code\":-32601")
@@ -86,7 +86,7 @@ test "an unknown method is method-not-found with the id echoed" {
 }
 
 test "a body that is not JSON is a parse error with a null id and 400" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send("{not json")
         assert res.status == 400
         let text = body_of(res)
@@ -96,14 +96,14 @@ test "a body that is not JSON is a parse error with a null id and 400" {
 }
 
 test "an empty body is refused with 400" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send("")
         assert res.status == 400
     }
 }
 
 test "a JSON-RPC batch is refused because protocol 2025-06-18 has none" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#)
         assert res.status == 400
         assert body_of(res).contains("\"code\":-32600")
@@ -111,7 +111,7 @@ test "a JSON-RPC batch is refused because protocol 2025-06-18 has none" {
 }
 
 test "a request with the wrong jsonrpc version is refused with 400" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send(r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#)
         assert res.status == 400
         assert body_of(res).contains("\"code\":-32600")
@@ -119,14 +119,14 @@ test "a request with the wrong jsonrpc version is refused with 400" {
 }
 
 test "a message with no method is refused with 400, not answered" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let res = send(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)
         assert res.status == 400
     }
 }
 
 test "a GET on the endpoint is 405 and names POST as the allowed method" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let req = Request {
             method: http.Method.Get,
             origin: .None,
@@ -142,7 +142,7 @@ test "a GET on the endpoint is 405 and names POST as the allowed method" {
 }
 
 test "a DELETE is 405 because the server keeps no sessions to end" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let req = Request {
             method: http.Method.Delete,
             origin: .None,
@@ -156,7 +156,7 @@ test "a DELETE is 405 because the server keeps no sessions to end" {
 }
 
 test "a matching MCP-Protocol-Version header is accepted" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let req = Request {
             method: http.Method.Post,
             origin: .None,
@@ -171,7 +171,7 @@ test "a matching MCP-Protocol-Version header is accepted" {
 }
 
 test "an MCP-Protocol-Version header naming another version is 400" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let req = Request {
             method: http.Method.Post,
             origin: .None,
@@ -186,7 +186,7 @@ test "an MCP-Protocol-Version header naming another version is 400" {
 }
 
 test "a body that is not application/json is 415" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         let req = Request {
             method: http.Method.Post,
             origin: .None,
@@ -200,7 +200,7 @@ test "a body that is not application/json is 415" {
 }
 
 test "the protocol version constant matches the initialize result" {
-    provide { FakeCatalog, Auth.Open } {
+    provide { FakeCatalog, ledger.LedgerCatalog.Empty, Auth.Open } {
         assert PROTOCOL_VERSION == "2025-06-18"
         assert body_of(send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)).contains(PROTOCOL_VERSION)
     }

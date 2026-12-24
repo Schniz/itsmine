@@ -1,0 +1,54 @@
+/// The accessors, on a `message` that mtcute serialized with every optional field.
+namespace tg_tl;
+
+priv fn full(name: str) -> Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, TlError } {
+    let found: str = ""
+    for line in fixture_lines("constructors.tsv")? {
+        let parts = line.split("\t")
+        // The second line of a constructor has every optional field.
+        if parts[0] == name { found = parts[1].clone() }
+    }
+    decode(unhex(found)?)?
+}
+
+test "fields, flags and vectors are found by name" {
+    provide { std.sys.Host } {
+        let d = full("message")?
+        let m = d.root()
+        assert d.id(m) == ctor.MESSAGE
+        assert d.name(m) == "message"
+        // A `true` flag has no value of its own.
+        assert d.has(m, field.OUT)
+        assert d.get(m, field.OUT).is_none()
+        assert d.has(m, field.OFFLINE)
+        assert d.has(m, field.MESSAGE)
+        assert !d.has(m, field.TITLE)
+        assert d.get(m, field.TITLE).is_none()
+        assert d.int(m, field.TITLE) == 0
+        assert d.str(m, field.TITLE) == ""
+        assert d.long(m, field.ID) == d.int(m, field.ID).to_i64()
+        let .Some(peer) = d.get(m, field.PEER_ID) else { assert false
+            return }
+        // The raw bytes of a nested object decode on their own.
+        let raw: Vec<u8> = []
+        for b in d.raw(peer) { raw.push(b) }
+        let again = decode(move raw)?
+        assert again.id(again.root()) == d.id(peer)
+        assert d.items(m, field.ENTITIES).len() == d.elements(d.get(m, field.ENTITIES) ?? d.root()).len()
+        assert d.items(m, field.ENTITIES).len() > 0
+    }
+}
+
+test "a flag that is not set reads false" {
+    provide { std.sys.Host } {
+        let found: str = ""
+        for line in fixture_lines("constructors.tsv")? {
+            let parts = line.split("\t")
+            if parts[0] == "message" && found == "" { found = parts[1].clone() }
+        }
+        let d = decode(unhex(found)?)?
+        assert !d.has(d.root(), field.OUT)
+        assert d.has(d.root(), field.ID)
+        assert d.get(d.root(), field.FROM_ID).is_none()
+    }
+}

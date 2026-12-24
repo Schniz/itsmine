@@ -1,0 +1,172 @@
+/// Reader: serves several ledger files through `ledger.LedgerCatalog`.
+namespace ledger_archive;
+
+/// Serves the ledgers in `entries` by source name. Each call opens its file read-only, runs one
+/// query and closes it again.
+pub layer Reader(move entries: Vec<Source>): ledger.LedgerCatalog needs { std.sys.Fs, std.sys.Clock } {
+    fn sources() -> Vec<str> {
+        let names: Vec<str> = []
+        for entry in entries {
+            names.push(entry.name.clone())
+        }
+        names
+    }
+
+    fn accounts(source: str) -> Vec<ledger.Account> fails { ledger.CatalogError } {
+        let path = readable_path(entries.view_of(), source)?
+        accounts_at(path)?
+    }
+
+    fn transactions(source: str, query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> fails { ledger.CatalogError } {
+        let path = readable_path(entries.view_of(), source)?
+        transactions_at(path, query)?
+    }
+
+    fn balances(source: str, account_id: str, limit: u64) -> Vec<ledger.Balance> fails { ledger.CatalogError } {
+        let path = readable_path(entries.view_of(), source)?
+        balances_at(path, account_id, limit)?
+    }
+}
+
+/// A missing file is an error: opening it would create an empty ledger and hide a wrong path.
+priv fn readable_path(entries: [Source], name: str) -> str needs { std.sys.Fs } fails { ledger.CatalogError } {
+    let path = source_path(entries, name)?
+    let present: bool = try { std.sys.Fs.exists(path)? } catch { _ => fail ledger.CatalogError { message: "cannot check the ledger file of ${name}" } }
+    if !present {
+        fail ledger.CatalogError { message: "ledger file not found for source ${name}" }
+    }
+    try { create_side_files(path)? } catch { _ => fail ledger.CatalogError { message: "cannot open the ledger of ${name}" } }
+    path
+}
+
+priv fn read_error() -> ledger.CatalogError {
+    ledger.CatalogError { message: "cannot read the ledger" }
+}
+
+priv fn page(limit: u64) -> u64 {
+    if limit < 1 { 1 } else if limit > 500 { 500 } else { limit }
+}
+
+@derive(sql.Row)
+priv struct AccountRow {
+    account_id: str,
+    institution: str,
+    currency: str,
+    balance_minor: Option<i64>,
+    balance_currency: Option<str>,
+    balance_read_at_s: Option<i64>,
+    balance_date: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct BalanceRow {
+    minor: i64,
+    currency: str,
+    read_at_s: i64,
+    stated_date: Option<str>,
+}
+
+priv fn stated(text: Option<str>) -> Option<ledger.Date> fails { ledger.DateError } {
+    match text {
+        .Some(t) => .Some(ledger.Date.parse(t)?),
+        .None => .None,
+    }
+}
+
+priv fn account_of(row: AccountRow) -> ledger.Account fails { ledger.DateError } {
+    let balance: Option<ledger.Balance> = .None
+    if row.balance_minor is .Some(minor) {
+        if row.balance_currency is .Some(currency) {
+            if row.balance_read_at_s is .Some(read_at_s) {
+                balance = .Some(ledger.Balance {
+                    amount: ledger.Money { minor, currency: currency.clone() },
+                    read_at_s,
+                    stated_date: stated(row.balance_date)?,
+                })
+            }
+        }
+    }
+    ledger.Account { id: row.account_id.clone(), institution: row.institution.clone(), currency: row.currency.clone(), balance: move balance }
+}
+
+priv fn accounts_at(path: str) -> Vec<ledger.Account> needs { std.sys.Fs, std.sys.Clock } fails { ledger.CatalogError } {
+    try {
+        provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+            let rows = sql"SELECT account_id, institution, currency, balance_minor, balance_currency, balance_read_at_s, balance_date FROM accounts ORDER BY institution, account_id".query_as<AccountRow>()?
+            let out: Vec<ledger.Account> = []
+            for row in rows {
+                out.push(account_of(row)?)
+            }
+            out
+        }
+    } catch {
+        _ => fail read_error(),
+    }
+}
+
+priv fn balances_at(path: str, account_id: str, limit: u64) -> Vec<ledger.Balance> needs { std.sys.Fs, std.sys.Clock } fails { ledger.CatalogError } {
+    try {
+        provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+            let rows = sql"SELECT h.minor AS minor, h.currency AS currency, h.read_at_s AS read_at_s, h.stated_date AS stated_date FROM balance_history AS h JOIN accounts AS a ON a.pk = h.account_pk WHERE a.account_id = ${account_id} ORDER BY h.read_at_s DESC LIMIT ${page(limit)}".query_as<BalanceRow>()?
+            let out: Vec<ledger.Balance> = []
+            for row in rows {
+                out.push(ledger.Balance {
+                    amount: ledger.Money { minor: row.minor, currency: row.currency.clone() },
+                    read_at_s: row.read_at_s,
+                    stated_date: stated(row.stated_date)?,
+                })
+            }
+            out
+        }
+    } catch {
+        _ => fail read_error(),
+    }
+}
+
+priv fn transactions_at(path: str, query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> needs { std.sys.Fs, std.sys.Clock } fails { ledger.CatalogError } {
+    try {
+        provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+            let rows = sql"${select_transactions()} ${sql.where_all(filters(query))} ORDER BY t.date DESC, t.pk DESC LIMIT ${page(query.limit)}".query_as<TransactionRow>()?
+            let out: Vec<ledger.StoredTransaction> = []
+            for row in rows {
+                out.push(ledger.StoredTransaction {
+                    account_id: row.account_id.clone(),
+                    institution: row.institution.clone(),
+                    transaction: transaction_of(row)?,
+                })
+            }
+            out
+        }
+    } catch {
+        _ => fail read_error(),
+    }
+}
+
+priv fn filters(query: ledger.TransactionQuery) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = []
+    if !query.account_id.is_empty() {
+        out.push(sql"a.account_id = ${query.account_id}")
+    }
+    if !query.contains.is_empty() {
+        let pattern = contains_pattern(query.contains)
+        let escape = sql.frag(r"ESCAPE '\'")
+        let escape_memo = sql.frag(r"ESCAPE '\'")
+        out.push(sql"(t.description LIKE ${pattern} ${escape} OR t.memo LIKE ${pattern} ${escape_memo})")
+    }
+    if query.from_date is .Some(date) {
+        out.push(sql"t.date >= ${ledger.Date.to_text(date)}")
+    }
+    if query.to_date is .Some(date) {
+        out.push(sql"t.date <= ${ledger.Date.to_text(date)}")
+    }
+    if query.min_amount is .Some(bound) {
+        out.push(sql"t.charged_e4 >= ${bound}")
+    }
+    if query.max_amount is .Some(bound) {
+        out.push(sql"t.charged_e4 <= ${bound}")
+    }
+    if query.status is .Some(status) {
+        out.push(sql"t.pending = ${status == ledger.Status.Pending}")
+    }
+    out
+}

@@ -1,0 +1,106 @@
+/// A live check of `tg_mtproto` against the Telegram test data centre 2, by hand:
+///
+///     blood run tg_live.main
+///
+/// It creates an authorization key, waits for the pong of the first ping, and calls
+/// `help.getNearestDc`, which needs no account. It prints no key material. It is not part of
+/// `blood test`. Do not run it often.
+namespace tg_live;
+
+/// 149.154.167.40, the test data centre 2 (https://core.telegram.org/api/datacenter).
+priv const TEST_DC2: u32 = 0x959aa728
+priv const PORT: u16 = 443
+priv const HELP_GET_NEAREST_DC: u32 = 0x1fb33026
+priv const TOKEN: u64 = 1
+/// Reads from the socket before giving up.
+priv const MAX_READS: u64 = 32
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+@derive(Copy)
+priv enum LiveError {
+    Closed,
+    Transport(u64),
+    Silent,
+}
+
+priv fn send(fd: std.os.Fd, mut t: tg_mtproto.Transport, message: [u8]) needs { std.sys.Net } fails { tg_mtproto.MtError, std.sys.IoError } {
+    let wire = t.encode(message)?
+    std.sys.Net.send(fd, wire.view_of())?
+}
+
+/// The packets in the next bytes of the socket.
+priv fn read_packets(fd: std.os.Fd, mut t: tg_mtproto.Transport) -> Vec<Vec<u8>> needs { std.sys.Net } fails { tg_mtproto.MtError, std.sys.IoError, LiveError } {
+    let chunk = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(fd, mut chunk, 65536)? == 0 {
+        fail LiveError.Closed
+    }
+    let out: Vec<Vec<u8>> = []
+    for frame in t.receive(chunk.view_of())? {
+        match frame {
+            tg_mtproto.Frame.Packet(p) => out.push(p.clone()),
+            tg_mtproto.Frame.Error(code) => fail LiveError.Transport(code),
+        }
+    }
+    out
+}
+
+priv fn create_key(fd: std.os.Fd, mut t: tg_mtproto.Transport) -> tg_mtproto.AuthState needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { tg_mtproto.MtError, std.sys.IoError, LiveError } {
+    let started = tg_mtproto.Handshake.start(tg_mtproto.HandshakeOptions { dc_id: 2, test_mode: true, media: false })?
+    let handshake = started.0
+    send(fd, mut t, started.1.view_of())?
+    for _i in 0..MAX_READS {
+        for packet in read_packets(fd, mut t)? {
+            match handshake.receive(packet.view_of())? {
+                tg_mtproto.HandshakeStep.Send(message) => {
+                    say("handshake: got ${packet.len()} bytes, send ${message.len()} bytes")
+                    send(fd, mut t, message.view_of())?
+                },
+                tg_mtproto.HandshakeStep.Done(state) => return state.clone(),
+            }
+        }
+    }
+    fail LiveError.Silent
+}
+
+priv fn talk(fd: std.os.Fd, mut t: tg_mtproto.Transport, move state: tg_mtproto.AuthState) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { tg_mtproto.MtError, std.sys.IoError, LiveError } {
+    let session = tg_mtproto.Session.new(state)?
+    let request = std.bytes.Bytes.new()
+    request.push_u32_le(HELP_GET_NEAREST_DC)
+    session.send(TOKEN, request.view_of())?
+    for _i in 0..MAX_READS {
+        for packet in session.flush()? {
+            send(fd, mut t, packet.view_of())?
+        }
+        if !session.awaiting_pong() && session.pending() == 0 {
+            say("done: pong and answer received")
+            return
+        }
+        for packet in read_packets(fd, mut t)? {
+            for event in session.receive(packet.view_of())? {
+                match event {
+                    tg_mtproto.Event.Result { token, body } => say("result for token ${token}: ${std.enc.hex_str(body.view_of())}"),
+                    tg_mtproto.Event.Failed { token, code, message } => say("rpc_error for token ${token}: ${code} ${message}"),
+                    tg_mtproto.Event.Update { body } => say("update: ${body.len()} bytes"),
+                    tg_mtproto.Event.UpdatesLost => say("updates lost: a new server session"),
+                }
+            }
+        }
+        say("read: awaiting pong ${session.awaiting_pong()}, pending ${session.pending()}")
+    }
+    fail LiveError.Silent
+}
+
+/// A failure ends the program and is printed.
+fn main() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { tg_mtproto.MtError, std.sys.IoError, LiveError } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(TEST_DC2), PORT)
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    say("connected")
+    let t = tg_mtproto.Transport.new()?
+    let state = create_key(fd, mut t)?
+    say("auth key created: ${state.auth_key.len()} bytes, time offset ${state.time_offset} s")
+    talk(fd, mut t, state)?
+}

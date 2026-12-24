@@ -1,0 +1,151 @@
+/// The identity rule over generated histories. Each seed is one history.
+namespace ledger_archive;
+
+test "property: overlapping windows over a growing statement store exactly the statement" {
+    for seed in 0..300 {
+        let rng = Rng { state: seed }
+        let truth: Vec<ledger.Transaction> = []
+        let store = empty_store()
+        for _step in 0..8 {
+            for _i in 0..below(mut rng, 4) {
+                truth.push(random_charge(mut rng))
+            }
+            let a: u32 = 1 + below(mut rng, 4).to_u32()
+            let b: u32 = 1 + below(mut rng, 4).to_u32()
+            let from = day(if a < b { a } else { b })
+            let to = day(if a < b { b } else { a })
+            let shot = ledger.Snapshot { account: account("acc-1"), from_date: from, to_date: to, complete: below(mut rng, 3) != 0, transactions: listing(truth.view_of(), from, to, mut rng) }
+            write(mut store, shot)
+            assert write(mut store, shot).added == 0
+        }
+        write(mut store, snapshot(true, listing(truth.view_of(), day(1), day(31), mut rng)))
+        assert contents(store) == lines_of(truth.view_of())
+    }
+}
+
+/// Some pending items of `truth` complete, with a new amount or date for some, and some vanish.
+priv fn advance(move truth: Vec<ledger.Transaction>, mut rng: Rng) -> Vec<ledger.Transaction> {
+    let out: Vec<ledger.Transaction> = []
+    for t in truth {
+        if t.status == ledger.Status.Completed {
+            out.push(t.clone())
+            continue
+        }
+        let fate = below(mut rng, 5)
+        if fate == 0 {
+            continue
+        }
+        let item = t.clone()
+        if fate >= 3 {
+            item.status = ledger.Status.Completed
+            if fate == 4 {
+                item.charged = ils(item.charged.minor - 7)
+                item.original = item.charged.clone()
+                item.date = day(item.date.day + 1)
+                item.processed_date = item.date
+            }
+        }
+        out.push(move item)
+    }
+    for _i in 0..below(mut rng, 4) {
+        let item = random_charge(mut rng)
+        if below(mut rng, 2) == 0 {
+            item.status = ledger.Status.Pending
+        }
+        out.push(move item)
+    }
+    out
+}
+
+test "property: pending charges that change or vanish leave no duplicate and no ghost" {
+    for seed in 0..300 {
+        let rng = Rng { state: seed + 1000 }
+        let truth: Vec<ledger.Transaction> = []
+        let store = empty_store()
+        for _step in 0..8 {
+            truth = advance(move truth, mut rng)
+            let shot = snapshot(below(mut rng, 3) != 0, listing(truth.view_of(), day(1), day(31), mut rng))
+            write(mut store, shot)
+            let again = write(mut store, shot)
+            assert again.added == 0
+            assert again.removed == 0
+        }
+        write(mut store, snapshot(true, listing(truth.view_of(), day(1), day(31), mut rng)))
+        assert contents(store) == lines_of(truth.view_of())
+    }
+}
+
+priv fn completed_count(store: Store) -> u64 {
+    let n: u64 = 0
+    for row in store.rows {
+        if row.transaction.status == ledger.Status.Completed {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Whether every row of `before` is still there, with only empty fields filled.
+priv fn only_filled(before: [Held], after: [Held]) -> bool {
+    for old in before {
+        let found = false
+        for new in after {
+            if new.key == old.key {
+                let a = old.transaction
+                let b = new.transaction
+                found = a.date == b.date && a.processed_date == b.processed_date && a.charged.minor == b.charged.minor && a.description == b.description && a.status == b.status && (a.identifier.is_empty() || a.identifier == b.identifier)
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Unrelated random scrapes: no statement behind them at all.
+priv fn chaos(mut rng: Rng) -> ledger.Snapshot {
+    let items: Vec<ledger.Transaction> = []
+    for _i in 0..below(mut rng, 7) {
+        let item = random_charge(mut rng)
+        if below(mut rng, 3) == 0 {
+            item.status = ledger.Status.Pending
+        }
+        if below(mut rng, 4) == 0 {
+            item.processed_date = day(20)
+        }
+        if below(mut rng, 4) == 0 {
+            item.charged = ils(item.charged.minor - 1)
+        }
+        if below(mut rng, 5) == 0 {
+            item.description = "renamed"
+        }
+        items.push(move item)
+    }
+    let from = day(1 + below(mut rng, 2).to_u32())
+    ledger.Snapshot { account: account("acc-1"), from_date: from, to_date: day(31), complete: below(mut rng, 2) == 0, transactions: items }
+}
+
+test "property: any scrape order keeps completed rows and repeats harmlessly" {
+    for seed in 0..600 {
+        let rng = Rng { state: seed + 5000 }
+        let store = empty_store()
+        for _step in 0..6 {
+            let shot = chaos(mut rng)
+            let count = completed_count(store)
+            let before = store.rows.clone()
+            let first = write(mut store, shot)
+            assert completed_count(store) >= count
+            if !shot.complete {
+                assert first.removed == 0
+                assert only_filled(before.view_of(), store.rows.view_of())
+            }
+            let again = write(mut store, shot)
+            assert again.added == 0
+            assert again.removed == 0
+            let settled = contents(store)
+            write(mut store, shot)
+            assert contents(store) == settled
+        }
+    }
+}
