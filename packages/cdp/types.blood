@@ -10,7 +10,7 @@ pub enum Error {
     ConnectionLost { what: str },
     /// `step` did not finish in time.
     Timeout { step: str },
-    /// The browser could not load `url`. The URL has no query and no fragment.
+    /// The browser could not load a URL. `url` is its scheme and host only.
     Navigation { url: str, reason: str },
     /// A script threw. `message` is the first line of the exception, cut short. The page controls it and
     /// it can repeat page data, so do not log it. Showing the error gives only the kind of the exception.
@@ -210,7 +210,8 @@ pub struct Viewport {
 @derive(Copy)
 pub struct PageOptions {
     /// A fresh browser context: no cookies and no storage from other pages. Set it to false to use the
-    /// cookies of a persistent profile.
+    /// cookies of a persistent profile. Such a page stays open in a browser that runs on after this
+    /// program is killed.
     pub isolated: bool = true,
     pub viewport: Viewport = Viewport {},
     /// The limit of a wait that names no timeout of its own, in ms.
@@ -233,7 +234,8 @@ pub struct LaunchOptions {
 
 /// Where the browser comes from.
 pub enum Source {
-    /// A browser that runs already. `endpoint` is `http://host:port` or a `ws://` or `wss://` URL.
+    /// A browser that runs already. `endpoint` is `http://host:port` or a `ws://` or `wss://` URL. A
+    /// browser that does not answer yet is tried again until [[Config]]'s `timeout_ms` is over.
     /// DevTools has no authentication, so reach it only over a private network.
     Connect { endpoint: str },
     /// A local browser that lives as long as the [[Browser]] layer.
@@ -246,30 +248,37 @@ pub struct Config {
     pub timeout_ms: u64 = 30000,
 }
 
-/// A URL without its query, fragment and user info, safe to put in an error.
+/// Whether `c` can be part of a URL scheme.
+priv fn scheme_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+}
+
+/// The scheme and host of a URL, the only parts that are safe to put in an error: a path or a query can
+/// hold an account id or a token. A URL with no `//` gives its scheme only, such as `data:`.
 pub fn redact_url(url: str) -> str {
-    if url.starts_with("data:") {
-        return "data:"
+    let text: str = url.trim().clone()
+    let colon: u64 = 0
+    while colon < text.len() && scheme_byte(text.byte(colon)) {
+        colon += 1
     }
-    let end: u64 = url.len()
-    for i in 0..url.len() {
-        let c: u8 = url.byte(i)
-        if c == '?' || c == '#' {
-            end = i
-            break
-        }
+    if colon == 0 || colon >= text.len() || text.byte(colon) != ':' {
+        return "a URL with no scheme"
     }
-    let cut: view str = url[0..end]
-    let found: Option<u64> = try cut.find("://")
-    let scheme: u64 = (found ?? return cut.to_owned()) + 3
-    for i in scheme..cut.len() {
-        let c: u8 = cut.byte(i)
-        if c == '/' {
+    if !(colon + 2 < text.len() && text.byte(colon + 1) == '/' && text.byte(colon + 2) == '/') {
+        return "${text[0..colon]}:"
+    }
+    let host: u64 = colon + 3
+    let end: u64 = host
+    // A browser reads `\\` as `/`.
+    while end < text.len() {
+        let c: u8 = text.byte(end)
+        if c == '/' || c == '\\' || c == '?' || c == '#' {
             break
         }
         if c == '@' {
-            return "${cut[0..scheme]}${cut[i + 1..]}"
+            host = end + 1
         }
+        end += 1
     }
-    cut.to_owned()
+    "${text[0..colon]}://${text[host..end]}"
 }

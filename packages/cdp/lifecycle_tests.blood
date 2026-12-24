@@ -122,7 +122,7 @@ test "a given profile keeps its cookies and stays on disk" {
         defer stop.close()
         let token: std.tasks.CancelToken = stop.token()
         scope {
-            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, "localhost", token) }
             let first: Result<u64, Error> = try keep_cookie(root, profile, base, true)
             let second: Result<u64, Error> = try keep_cookie(root, profile, base, false)
             token.cancel()
@@ -179,7 +179,7 @@ test "a browser that runs already is used by its socket, its address and its nam
         defer stop.close()
         let token: std.tasks.CancelToken = stop.token()
         scope {
-            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, "localhost", token) }
             let ran: Result<(), Error> = try each_endpoint(root, base)
             token.cancel()
             std.tasks.Task.join_ok(move server)
@@ -190,5 +190,23 @@ test "a browser that runs already is used by its socket, its address and its nam
         }
         assert_nothing_left(root)?
         remove_profile(root)
+    }
+}
+
+priv fn connect_nowhere(endpoint: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+    provide { Browser.Live(Config { source: Source.Connect { endpoint: endpoint.clone() }, timeout_ms: 700 }) } {
+        idle(1)?
+    }
+}
+
+test "a browser that is not there is tried until the time is over" {
+    provide { std.sys.Host } {
+        // Port 1 has no server.
+        let began: u64 = std.sys.Clock.now()
+        assert (try connect_nowhere("http://127.0.0.1:1")) is .Err(.Launch { what: _ })
+        assert std.sys.Clock.now() - began >= 700000000
+        let again: u64 = std.sys.Clock.now()
+        assert (try connect_nowhere("ftp://127.0.0.1:1")) is .Err(.Launch { what: _ })
+        assert std.sys.Clock.now() - again < 500000000
     }
 }

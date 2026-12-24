@@ -62,11 +62,36 @@ struct Engine {
 priv fn engine_open(config: Config) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
     match config.source {
         Source.Connect { endpoint } => {
-            let url: str = browser_socket_url(endpoint, config.timeout_ms)?
-            let conn: Conn = Conn.open(url, config.timeout_ms)?
+            let conn: Conn = connect(endpoint, config.timeout_ms)?
             Engine { conn: conn, launched: Vec.new_linear<Launched>() }
         },
         Source.Launch { options } => engine_launch(options, config.timeout_ms)?,
+    }
+}
+
+priv fn connect_once(endpoint: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let url: str = browser_socket_url(endpoint, timeout_ms)?
+    Conn.open(url, timeout_ms)?
+}
+
+/// Connects to a browser that runs already. A browser that does not answer yet, such as a container that
+/// starts or restarts, is tried again until `timeout_ms` is over.
+priv fn connect(endpoint: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    // A badly written endpoint does not get better with time.
+    let _ = parse_endpoint(endpoint)?
+    let until: u64 = deadline_ns(timeout_ms)
+    loop {
+        let attempt: Result<Conn, Error> = try connect_once(endpoint, left_ms(until))
+        match move attempt {
+            Result.Ok(conn) => return conn,
+            Result.Err(e) => {
+                check_cancel()?
+                if !(e is .Launch { .. }) || now_ns() >= until {
+                    fail e
+                }
+                std.sys.Clock.sleep(std.time.millis(250))
+            },
+        }
     }
 }
 
