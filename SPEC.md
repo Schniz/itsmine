@@ -152,7 +152,7 @@ Built and tested offline. No connector uses it yet, and it has not seen real ban
 
 **Contract** (`ledger`)
 
-- Money is integer minor units, an ISO 4217 code and the ISO exponent. Never a float. Parsers refuse to round. ✅
+- Money is integer minor units, an ISO 4217 code and the ISO exponent. Never a float. Parsers refuse to round, except that one repairs binary float noise such as `12.299999999999999`. ✅
 - A charge is negative. Dates are calendar dates in Israel. ✅
 - A connector writes a `Snapshot`: all that one account lists from a date to now, and whether that list is complete. ✅
 
