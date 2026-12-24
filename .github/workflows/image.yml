@@ -146,10 +146,12 @@ jobs:
       - name: Install skopeo
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
 
+      # `docker login`, not `skopeo login`: the attest step reads only ~/.docker/config.json, and
+      # skopeo falls back to that file.
       - name: Log in to ghcr.io
         env:
           GH_TOKEN: ${{ github.token }}
-        run: printf '%s' "$GH_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
       # The same archive that passed the smoke tests, both platforms, under every tag.
       - name: Push
