@@ -1,0 +1,269 @@
+/// The QR login (https://core.telegram.org/api/qr-login), with the two-step password. The client
+/// shows a code, the phone scans it and accepts, and the server then knows this key.
+namespace telegram;
+
+/// The data centre a new login starts at.
+priv const FIRST_DC: i32 = 2
+/// A code is replaced this long before it expires, and is shown at least this long, in ms.
+priv const CODE_MARGIN_MS: i64 = 3000
+priv const CODE_MIN_MS: i64 = 5000
+/// The longest a wait sleeps before it looks for a cancel, in ms.
+priv const SLICE_MS: i64 = 1000
+
+/// The answer to a login request.
+priv enum LoginReply {
+    Value(tg_tl.Doc)
+    Refused { code: i32, message: str }
+    Cancelled
+}
+
+/// Waits `ms`, or less when cancelled or when `until_accepted` and the phone accepted the code.
+priv fn pause(dc: i32, ms: i64, until_accepted: bool, cancel: std.tasks.CancelToken) needs { Api, std.sys.Clock, std.tasks.Tasks } {
+    let until = now_ms() + ms
+    loop {
+        let left = until - now_ms()
+        if left <= 0 || cancel.is_cancelled() { return }
+        let slice = if left > SLICE_MS { SLICE_MS } else { left }
+        let pushes = Api.listen(dc, slice.to_u64())
+        if until_accepted && any_accepted(pushes) { return }
+    }
+}
+
+priv fn any_accepted(pushes: Vec<Push>) -> bool {
+    for p in pushes {
+        if p is .Update(bytes) {
+            let doc: Result<tg_tl.Doc, tg_tl.TlError> = try tg_tl.decode(bytes.clone())
+            if doc is .Ok(d) {
+                let root = d.root()
+                if d.id(root) == tg_tl.ctor.UPDATE_SHORT {
+                    if d.get(root, tg_tl.field.UPDATE) is .Some(u) {
+                        if d.id(u) == tg_tl.ctor.UPDATE_LOGIN_TOKEN { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Sends one request of the login. It waits out a lost connection and a flood wait.
+priv fn ask(name: str, dc: i32, query: Vec<u8>, cancel: std.tasks.CancelToken) -> LoginReply needs { Api, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let backoff: i64 = BACKOFF_FIRST_MS
+    loop {
+        let flood = number("flood_login")? - now_ms()
+        if flood > 0 { pause(dc, flood, false, cancel) }
+        if cancel.is_cancelled() { return LoginReply.Cancelled }
+        let got: Result<Vec<u8>, ApiError> = try Api.call(dc, query.view_of())
+        match move got {
+            .Ok(bytes) => {
+                let doc: Result<tg_tl.Doc, tg_tl.TlError> = try tg_tl.decode(bytes.clone())
+                match move doc {
+                    .Ok(d) => return LoginReply.Value(d),
+                    .Err(err) => say(name, "an answer of the login does not decode: ${err}"),
+                }
+            },
+            .Err(ApiError.Offline) => {},
+            .Err(ApiError.Rpc { code, message }) => {
+                if flood_seconds(message) is .Some(seconds) {
+                    say(name, "the server asks to wait ${seconds} s before the login goes on")
+                    save_number("flood_login", now_ms() + seconds * MS_PER_S)?
+                    continue
+                }
+                if code < 500 && code >= 0 {
+                    return LoginReply.Refused { code: code, message: message.clone() }
+                }
+            },
+        }
+        pause(dc, backoff, false, cancel)
+        backoff = if backoff * 2 > BACKOFF_MAX_MS { BACKOFF_MAX_MS } else { backoff * 2 }
+    }
+}
+
+/// Draws the code on stdout. The link in it is a secret while it is valid, so it is never written
+/// as text.
+priv fn show_code(name: str, token: [u8]) needs { std.sys.Stdio } {
+    let text: str = "tg://login?token=${std.enc.base64_str(token, std.enc.Base64.UrlNoPad)}"
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let matrix: Result<qr.Matrix, qr.TooLong> = try qr.encode(bytes.view_of(), qr.Level.M)
+    match move matrix {
+        .Ok(m) => {
+            let art: str = qr.render_half_blocks_with(m, qr.RenderOptions { colors: qr.Colors.Explicit })
+            let shown = std.bytes.of_str("telegram ${name}: scan this code in Telegram, under Settings > Devices > Link Desktop Device\n${art}\n")
+            try { std.sys.Stdio.write_out(shown.view_of())? } catch { _ => say(name, "the code could not be written to stdout") }
+        },
+        .Err(_) => say(name, "the code is too long to draw"),
+    }
+}
+
+/// Stops the login until a restart: no retry can change the outcome.
+priv fn give_up(name: str, dc: i32, why: str, cancel: std.tasks.CancelToken) needs { Api, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    say(name, why)
+    while !cancel.is_cancelled() {
+        let _ = Api.listen(dc, SLICE_MS.to_u64())
+    }
+}
+
+/// Pins the session file to the account that logged in and remembers that the login is done.
+priv fn finish(options: Options, dc: i32, d: tg_tl.Doc, user: tg_tl.Ref) needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let id = d.long(user, tg_tl.field.ID)
+    let pinned: Result<(), tg_store.StoreError> = try tg_store.Store.pin(id)
+    if pinned is .Err(err) {
+        if err is .AccountMismatch {
+            say(options.name, "another account scanned the code; nothing of it was archived. Remove the new session on that phone, under Settings > Devices")
+            let _ = try tg_store.Store.forget_login()
+            Api.reset()
+        }
+        fail store_error(err)
+    }
+    let out = tg_events.collect(tg_events.Context { self_id: id }, d)
+    let changes = tg_store.Commit { numbers: [("self_id", id), ("home_dc", dc.to_i64()), ("authorized", 1)] }
+    let applied: Option<str> = apply(policy_of(options, id), Source.Backfill, out, mut changes)?
+    if applied is .Some(why) { say(options.name, "the archive did not take the account: ${why}") }
+    save(move changes)?
+    say(options.name, "logged in")
+}
+
+/// The user of `users.getUsers` or of an `auth.authorization`.
+priv fn user_in(d: tg_tl.Doc, r: tg_tl.Ref) -> Option<tg_tl.Ref> {
+    if d.id(r) == tg_tl.ctor.USER { return .Some(r) }
+    for e in d.elements(r) {
+        if d.id(e) == tg_tl.ctor.USER { return .Some(e) }
+    }
+    .None
+}
+
+/// Asks for the account itself. It succeeds when the key is already logged in.
+priv fn finish_if_in(options: Options, dc: i32, cancel: std.tasks.CancelToken) -> bool needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    match ask(options.name, dc, tg_tl.users_get_users([tg_tl.InputUser.Myself]), cancel)? {
+        .Value(d) => {
+            let .Some(user) = user_in(d, d.root()) else { return false }
+            finish(options, dc, d, user)?
+            true
+        },
+        _ => false,
+    }
+}
+
+/// The two-step password. Returns when logged in or cancelled; otherwise waits for the end of the run.
+priv fn password_login(options: Options, dc: i32, cancel: std.tasks.CancelToken) needs { Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let name = options.name.clone()
+    if options.password == "" {
+        give_up(name, dc, "this account has two-step verification. Add `password = \"...\"` to the telegram connector `${name}` in the config, then restart", cancel)
+        return
+    }
+    let stale: u32 = 0
+    loop {
+        let account: tg_tl.Doc = match ask(name, dc, tg_tl.account_get_password(), cancel)? {
+            .Value(d) => d,
+            .Refused { message, .. } => {
+                give_up(name, dc, "the password settings cannot be read: ${message}", cancel)
+                return
+            },
+            .Cancelled => return,
+        }
+        let proved: Result<PasswordProof, SrpError> = try Srp.prove(options.password, account.input())
+        let proof: PasswordProof = match move proved {
+            .Ok(p) => p,
+            .Err(err) => {
+                give_up(name, dc, "the password cannot be proved: ${err.what}", cancel)
+                return
+            },
+        }
+        let query = tg_tl.auth_check_password(proof.srp_id, proof.a.view_of(), proof.m1.view_of())
+        match ask(name, dc, query, cancel)? {
+            .Value(d) => {
+                let authorization = d.root()
+                if d.get(authorization, tg_tl.field.USER) is .Some(user) {
+                    finish(options, dc, d, user)?
+                } else {
+                    give_up(name, dc, "the login answer has no user", cancel)
+                }
+                return
+            },
+            .Refused { message, .. } => {
+                // The settings changed between the two requests.
+                if message == "SRP_ID_INVALID" && stale < 2 {
+                    stale += 1
+                    continue
+                }
+                if message == "PASSWORD_HASH_INVALID" {
+                    give_up(name, dc, "the two-step password in the config is wrong. Correct it and restart", cancel)
+                } else {
+                    give_up(name, dc, "the password was refused: ${message}", cancel)
+                }
+                return
+            },
+            .Cancelled => return,
+        }
+    }
+}
+
+/// Logs in. Returns when the account is logged in, or when the run is cancelled.
+priv fn login(options: Options, cancel: std.tasks.CancelToken) needs { Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let name = options.name.clone()
+    let home = number("home_dc")?.to_i32()
+    let dc = if home > 0 { home } else { FIRST_DC }
+    // A crash after the scan leaves a key that is already logged in.
+    if finish_if_in(options, dc, cancel)? { return }
+    while !cancel.is_cancelled() {
+        let reply = ask(name, dc, tg_tl.auth_export_login_token(options.api_id, options.api_hash, []), cancel)?
+        let d: tg_tl.Doc = match move reply {
+            .Value(d) => d,
+            .Cancelled => return,
+            .Refused { code, message } => {
+                if message == "SESSION_PASSWORD_NEEDED" {
+                    password_login(options, dc, cancel)?
+                    return
+                }
+                if is_revoked(code, message) {
+                    let _ = try tg_store.Store.remove_dc_key(dc)
+                    Api.reset()
+                } else if message == "API_ID_INVALID" {
+                    give_up(name, dc, "api_id or api_hash is wrong. Get them from https://my.telegram.org and restart", cancel)
+                    return
+                } else {
+                    say(name, "no login code: ${code} ${message}")
+                }
+                pause(dc, BACKOFF_FIRST_MS, false, cancel)
+                continue
+            },
+        }
+        let root = d.root()
+        if d.id(root) == tg_tl.ctor.AUTH_LOGIN_TOKEN {
+            let token = d.bytes(root, tg_tl.field.TOKEN)
+            show_code(name, token.view_of())
+            let left = d.int(root, tg_tl.field.EXPIRES).to_i64() * MS_PER_S - now_ms() - CODE_MARGIN_MS
+            pause(dc, if left < CODE_MIN_MS { CODE_MIN_MS } else { left }, true, cancel)
+        } else if d.id(root) == tg_tl.ctor.AUTH_LOGIN_TOKEN_MIGRATE_TO {
+            let target = d.int(root, tg_tl.field.DC_ID)
+            let token = d.bytes(root, tg_tl.field.TOKEN)
+            dc = target
+            save_number("home_dc", dc.to_i64())?
+            match ask(name, dc, tg_tl.auth_import_login_token(token.view_of()), cancel)? {
+                .Value(moved) => {
+                    if accept_success(options, dc, moved)? { return }
+                },
+                .Refused { message, .. } => {
+                    if message == "SESSION_PASSWORD_NEEDED" {
+                        password_login(options, dc, cancel)?
+                        return
+                    }
+                    say(name, "the login did not move to the new data centre: ${message}")
+                },
+                .Cancelled => return,
+            }
+        } else if accept_success(options, dc, d)? {
+            return
+        }
+    }
+}
+
+/// Handles `auth.loginTokenSuccess`. False for any other value.
+priv fn accept_success(options: Options, dc: i32, d: tg_tl.Doc) -> bool needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let root = d.root()
+    if d.id(root) != tg_tl.ctor.AUTH_LOGIN_TOKEN_SUCCESS { return false }
+    let .Some(authorization) = d.get(root, tg_tl.field.AUTHORIZATION) else { return false }
+    let .Some(user) = d.get(authorization, tg_tl.field.USER) else { return false }
+    finish(options, dc, d, user)?
+    true
+}

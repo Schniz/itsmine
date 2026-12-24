@@ -67,7 +67,8 @@ pub struct Progress {
     pub done: bool,
 }
 
-/// The update position of a channel, and whether it has a gap.
+/// The update position of a channel, and whether it has a gap. A `pts` of 0 keeps the saved one,
+/// and a negative one clears it.
 pub struct ChannelPosition {
     pub chat_id: str,
     pub pts: i32,
@@ -156,6 +157,8 @@ pub struct Commit {
     pub cursors: Vec<DialogCursor> = [],
     /// Chats to fetch again, from the newest message down to what is known.
     pub resync: Vec<str> = [],
+    /// Fetch every chat without an update position of its own again.
+    pub resync_common: bool = false,
 }
 
 pub service Store {

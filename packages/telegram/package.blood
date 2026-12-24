@@ -1,0 +1,10 @@
+Package {
+    name: "telegram"
+    deps: [
+        Dep { name: "connector" }
+        Dep { name: "qr" }
+        Dep { name: "tg_tl" }
+        Dep { name: "tg_events" }
+        Dep { name: "tg_store", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

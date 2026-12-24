@@ -1,0 +1,751 @@
+/// A scripted Telegram for the tests: an `Api` that answers from a small world with invented data,
+/// and a sink that records rows. Time is `std.sys.Clock.Test`, so waits cost nothing.
+namespace telegram;
+
+priv const SELF_ID: i64 = 1
+priv const ADA: i64 = 2
+priv const GROUP: i64 = 10
+priv const NEWS: i64 = 20
+priv const BUILDERS: i64 = 30
+priv const ADA_CHAT: str = "2"
+priv const GROUP_CHAT: str = "-10"
+priv const NEWS_CHAT: str = "-1000000000020"
+priv const BUILDERS_CHAT: str = "-1000000000030"
+priv const BASE_DATE: i32 = 1000000
+priv const FILE_DC: i32 = 4
+
+priv struct Msg {
+    chat_id: str,
+    id: i32,
+    date: i32,
+    text: str,
+    /// The document of the message. 0 for none.
+    file: i64,
+    /// The update position of the message.
+    pts: i32,
+    deleted: bool,
+}
+
+/// An error the server gives the next time it sees a method.
+priv struct Fault {
+    method: u32,
+    code: i32,
+    message: str,
+}
+
+priv struct Call {
+    dc: i32,
+    method: u32,
+    at_ms: i64,
+    /// The chat of a history request.
+    chat_id: str,
+}
+
+priv struct World {
+    msgs: Vec<Msg>,
+    pts: i32,
+    news_pts: i32,
+    builders_pts: i32,
+    next_common_id: i32,
+    pushes: Vec<Vec<u8>>,
+    faults: Vec<Fault>,
+    calls: Vec<Call>,
+    /// Data centres whose key is logged in.
+    logged_in: Vec<i32>,
+    /// The phone accepts the code at this listen after the code is shown.
+    accept: bool,
+    code_shown: bool,
+    accepted: bool,
+    migrate_to: i32,
+    password: str,
+    password_ok: bool,
+    too_long: bool,
+    file_size: u64,
+    reference: u8,
+    /// Listens after which the run is cancelled. 0 for never.
+    listens_left: u64,
+    self_id: i64,
+}
+
+priv fn add_message(mut w: World, move chat_id: str, id: i32, move text: str, file: i64) -> i32 {
+    let pts: i32 = 0
+    if chat_id == NEWS_CHAT {
+        w.news_pts += 1
+        pts = w.news_pts
+    } else if chat_id == BUILDERS_CHAT {
+        w.builders_pts += 1
+        pts = w.builders_pts
+    } else {
+        w.pts += 1
+        pts = w.pts
+    }
+    let date = BASE_DATE + w.msgs.len().to_i32()
+    w.msgs.push(Msg { chat_id: chat_id, id: id, date: date, text: text, file: file, pts: pts, deleted: false })
+    pts
+}
+
+/// The private chat has messages 1 to 5, the group 6 to 8, the channel and the supergroup their own.
+priv fn new_world() -> World {
+    let w = World {
+        msgs: [], pts: 100, news_pts: 50, builders_pts: 70, next_common_id: 9, pushes: [], faults: [], calls: [],
+        logged_in: [], accept: true, code_shown: false, accepted: false, migrate_to: 0, password: "",
+        password_ok: false, too_long: false, file_size: 10, reference: 1, listens_left: 0, self_id: SELF_ID,
+    }
+    for i in 1i32..6 { let _ = add_message(mut w, ADA_CHAT.clone(), i, "ada $i", 0) }
+    for i in 6i32..9 { let _ = add_message(mut w, GROUP_CHAT.clone(), i, "hike $i", 0) }
+    for i in 1i32..5 { let _ = add_message(mut w, NEWS_CHAT.clone(), i, "news $i", 0) }
+    for i in 1i32..3 { let _ = add_message(mut w, BUILDERS_CHAT.clone(), i, "build $i", 0) }
+    w
+}
+
+/// Every message of the world as a row "chat/id text".
+priv fn world_rows(w: World) -> Vec<str> {
+    let rows: Vec<str> = []
+    for m in w.msgs {
+        if !m.deleted { rows.push("${m.chat_id}/${m.id} ${m.text}") }
+    }
+    rows.sort()
+    rows
+}
+
+// ---------------------------------------------------------------------------------------------
+// TL
+// ---------------------------------------------------------------------------------------------
+
+priv fn w_u32(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
+priv fn w_int(mut b: std.bytes.Bytes, v: i32) { b.push_u32_le(v.cast_unsigned()) }
+priv fn w_long(mut b: std.bytes.Bytes, v: i64) { b.push_u64_le(v.cast_unsigned()) }
+
+priv fn w_bytes(mut b: std.bytes.Bytes, v: [u8]) {
+    let n = v.len
+    let head: u64 = if n < 254 { 1 } else { 4 }
+    if n < 254 {
+        b.push_byte(n.to_u8())
+    } else {
+        b.push_u32_le(254 | (n.to_u32() << 8))
+    }
+    b.push_bytes(v)
+    let rest = (head + n) % 4
+    if rest != 0 {
+        for _i in rest..4 { b.push_byte(0) }
+    }
+}
+
+priv fn w_str(mut b: std.bytes.Bytes, v: str) {
+    let data: Vec<u8> = std.bytes.of_str(v)
+    w_bytes(mut b, data.view_of())
+}
+
+priv fn w_vector(mut b: std.bytes.Bytes, n: u64) {
+    w_u32(mut b, 0x1cb5c415)
+    w_u32(mut b, n.to_u32())
+}
+
+priv fn tl() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+priv fn w_user(mut b: std.bytes.Bytes, id: i64, name: str, is_self: bool, contact: bool) {
+    w_u32(mut b, 0xb1b8cc83)
+    let flags: u32 = 1 | 2
+    if is_self { flags = flags | (1 << 10) }
+    if contact { flags = flags | (1 << 11) }
+    w_u32(mut b, flags)
+    w_u32(mut b, 0)
+    w_long(mut b, id)
+    w_long(mut b, id * 1000)
+    w_str(mut b, name)
+}
+
+priv fn w_users(mut b: std.bytes.Bytes, self_id: i64) {
+    w_vector(mut b, 2)
+    w_user(mut b, self_id, "Me", true, false)
+    w_user(mut b, ADA, "Ada", false, true)
+}
+
+priv fn w_channel(mut b: std.bytes.Bytes, id: i64, title: str, broadcast: bool) {
+    w_u32(mut b, 0x7ad15240)
+    let kind: u32 = if broadcast { 1 << 5 } else { 1 << 8 }
+    w_u32(mut b, kind | (1 << 13))
+    w_u32(mut b, 0)
+    w_long(mut b, id)
+    w_long(mut b, id * 1000)
+    w_str(mut b, title)
+    w_u32(mut b, 0x37c1011c)
+    w_int(mut b, BASE_DATE)
+}
+
+priv fn w_chats(mut b: std.bytes.Bytes) {
+    w_vector(mut b, 3)
+    w_u32(mut b, 0x41cbf256)
+    w_u32(mut b, 0)
+    w_long(mut b, GROUP)
+    w_str(mut b, "Hiking")
+    w_u32(mut b, 0x37c1011c)
+    w_int(mut b, 3)
+    w_int(mut b, BASE_DATE)
+    w_int(mut b, 1)
+    w_channel(mut b, NEWS, "News", true)
+    w_channel(mut b, BUILDERS, "Builders", false)
+}
+
+priv fn w_peer(mut b: std.bytes.Bytes, chat_id: str) {
+    if chat_id == ADA_CHAT {
+        w_u32(mut b, 0x59511722)
+        w_long(mut b, ADA)
+    } else if chat_id == GROUP_CHAT {
+        w_u32(mut b, 0x36c6019a)
+        w_long(mut b, GROUP)
+    } else {
+        w_u32(mut b, 0xa2a5371e)
+        w_long(mut b, if chat_id == NEWS_CHAT { NEWS } else { BUILDERS })
+    }
+}
+
+priv fn w_message(mut b: std.bytes.Bytes, m: Msg, reference: u8, file_size: u64) {
+    w_u32(mut b, 0x7600b9d3)
+    w_u32(mut b, if m.file != 0 { 1 << 9 } else { 0 })
+    w_u32(mut b, 0)
+    w_int(mut b, m.id)
+    w_peer(mut b, m.chat_id)
+    w_int(mut b, m.date)
+    w_str(mut b, m.text)
+    if m.file != 0 {
+        w_u32(mut b, 0x52d8ccd9)
+        w_u32(mut b, 1)
+        w_u32(mut b, 0x8fd4c4d8)
+        w_u32(mut b, 0)
+        w_long(mut b, m.file)
+        w_long(mut b, m.file * 7)
+        let key: [u8; 2] = [reference, 9]
+        w_bytes(mut b, key)
+        w_int(mut b, m.date)
+        w_str(mut b, "application/pdf")
+        w_long(mut b, file_size.to_i64())
+        w_int(mut b, FILE_DC)
+        w_vector(mut b, 0)
+    }
+}
+
+priv fn w_messages(mut b: std.bytes.Bytes, w: World, ids: Vec<u64>) {
+    w_vector(mut b, ids.len())
+    for i in ids { w_message(mut b, w.msgs[i], w.reference, w.file_size) }
+}
+
+/// The messages of a chat, newest first.
+priv fn chat_messages(w: World, chat_id: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for k in 0..w.msgs.len() {
+        let i = w.msgs.len() - 1 - k
+        if w.msgs[i].chat_id == chat_id && !w.msgs[i].deleted { found.push(i) }
+    }
+    found
+}
+
+priv fn channel_pts_of(w: World, chat_id: str) -> i32 {
+    if chat_id == NEWS_CHAT { w.news_pts } else if chat_id == BUILDERS_CHAT { w.builders_pts } else { 0 }
+}
+
+priv fn w_dialog(mut b: std.bytes.Bytes, w: World, chat_id: str, top: i32) {
+    let pts = channel_pts_of(w, chat_id)
+    w_u32(mut b, 0xfc89f7f3)
+    w_u32(mut b, if pts != 0 { 1 } else { 0 })
+    w_peer(mut b, chat_id)
+    w_int(mut b, top)
+    for _i in 0..6 { w_int(mut b, 0) }
+    w_u32(mut b, 0x99622c0c)
+    w_u32(mut b, 0)
+    if pts != 0 { w_int(mut b, pts) }
+}
+
+priv fn w_state(mut b: std.bytes.Bytes, pts: i32) {
+    w_u32(mut b, 0xa56c2a3e)
+    w_int(mut b, pts)
+    w_int(mut b, 0)
+    w_int(mut b, BASE_DATE)
+    w_int(mut b, 0)
+    w_int(mut b, 0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Updates
+// ---------------------------------------------------------------------------------------------
+
+priv fn update_new_message(w: World, at: u64) -> Vec<u8> {
+    let m = w.msgs[at]
+    let channel = m.chat_id == NEWS_CHAT || m.chat_id == BUILDERS_CHAT
+    let b = tl()
+    w_u32(mut b, 0x74ae4240)
+    w_vector(mut b, 1)
+    w_u32(mut b, if channel { tg_tl.ctor.UPDATE_NEW_CHANNEL_MESSAGE } else { 0x1f2b0afd })
+    w_message(mut b, m, w.reference, w.file_size)
+    w_int(mut b, m.pts)
+    w_int(mut b, 1)
+    w_users(mut b, w.self_id)
+    w_chats(mut b)
+    w_int(mut b, m.date)
+    w_int(mut b, 0)
+    b.into_vec()
+}
+
+/// A new message that arrives as an update. `pushed` false is a message the client misses.
+priv fn live(mut w: World, move chat_id: str, move text: str, file: i64, pushed: bool) {
+    let id: i32 = 0
+    if chat_id == NEWS_CHAT || chat_id == BUILDERS_CHAT {
+        for m in w.msgs {
+            if m.chat_id == chat_id && m.id >= id { id = m.id + 1 }
+        }
+    } else {
+        id = w.next_common_id
+        w.next_common_id += 1
+    }
+    let _ = add_message(mut w, chat_id, id, text, file)
+    if pushed { w.pushes.push(update_new_message(w, w.msgs.len() - 1)) }
+}
+
+/// Deletes a message of a private chat or group, which does not name the chat.
+priv fn delete_common(mut w: World, id: i32) {
+    for i in 0..w.msgs.len() {
+        if w.msgs[i].id == id && w.msgs[i].chat_id != NEWS_CHAT && w.msgs[i].chat_id != BUILDERS_CHAT {
+            w.msgs[i].deleted = true
+        }
+    }
+    w.pts += 1
+    let b = tl()
+    w_u32(mut b, 0x78d4dec1)
+    w_u32(mut b, 0xa20db0e5)
+    w_vector(mut b, 1)
+    w_int(mut b, id)
+    w_int(mut b, w.pts)
+    w_int(mut b, 1)
+    w_int(mut b, BASE_DATE)
+    w.pushes.push(b.into_vec())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
+priv fn int_at(q: [u8], at: u64) -> i32 { std.bytes.load_u32_le(q, at).cast_signed() }
+priv fn long_at(q: [u8], at: u64) -> i64 { std.bytes.load_u64_le(q, at).cast_signed() }
+
+/// The chat of the `InputPeer` at `at`, and the bytes it takes.
+priv fn peer_at(q: [u8], at: u64) -> (str, u64) {
+    let ctor = std.bytes.load_u32_le(q, at)
+    if ctor == 0x35a95cb9 {
+        let id = long_at(q, at + 4)
+        ("-$id", 12)
+    } else if ctor == 0xdde8a54c {
+        let id = long_at(q, at + 4)
+        ("$id", 20)
+    } else if ctor == 0x27bcbbfc {
+        let id = 1000000000000 + long_at(q, at + 4)
+        ("-$id", 20)
+    } else {
+        ("", 4)
+    }
+}
+
+priv enum Answer {
+    Bytes(Vec<u8>)
+    Error { code: i32, message: str }
+}
+
+priv fn refuse(code: i32, move message: str) -> Answer {
+    Answer.Error { code: code, message: message }
+}
+
+priv fn done(move b: std.bytes.Bytes) -> Answer {
+    Answer.Bytes(b.into_vec())
+}
+
+priv fn authorization(w: World) -> std.bytes.Bytes {
+    let b = tl()
+    w_u32(mut b, 0x2ea2c0d4)
+    w_u32(mut b, 0)
+    w_user(mut b, w.self_id, "Me", true, false)
+    b
+}
+
+/// The answer to a scanned code, on data centre `dc`.
+priv fn accepted_login(mut w: World, dc: i32) -> Answer {
+    if w.password != "" && !w.password_ok { return refuse(401, "SESSION_PASSWORD_NEEDED") }
+    w.logged_in.push(dc)
+    let b = tl()
+    w_u32(mut b, 0x390d5c5e)
+    let auth = authorization(w)
+    b.push_bytes(auth.view_of())
+    done(b)
+}
+
+priv fn history(w: World, q: [u8]) -> Answer {
+    let (chat_id, used) = peer_at(q, 4)
+    let offset = int_at(q, 4 + used)
+    let min_id = int_at(q, 4 + used + 20)
+    let page: Vec<u64> = []
+    for i in chat_messages(w, chat_id) {
+        let id = w.msgs[i].id
+        if (offset == 0 || id < offset) && id > min_id && page.len() < 2 { page.push(i) }
+    }
+    let b = tl()
+    w_u32(mut b, 0x5f206716)
+    w_u32(mut b, 0)
+    w_int(mut b, 100)
+    w_messages(mut b, w, page)
+    w_vector(mut b, 0)
+    w_chats(mut b)
+    w_users(mut b, w.self_id)
+    done(b)
+}
+
+/// Chats by their newest message, two to a page.
+priv fn dialogs(w: World, q: [u8]) -> Answer {
+    let flags = std.bytes.load_u32_le(q, 4)
+    let folder = if (flags & 2) != 0 { int_at(q, 8) } else { 0 }
+    let offset_date = int_at(q, if (flags & 2) != 0 { 12 } else { 8 })
+    let chats: Vec<u64> = []
+    let seen: Set<str> = Set.new()
+    let total: u64 = 0
+    for k in 0..w.msgs.len() {
+        let i = w.msgs.len() - 1 - k
+        if folder != 0 || w.msgs[i].deleted { continue }
+        if !seen.insert(w.msgs[i].chat_id.clone()) { continue }
+        if offset_date != 0 && w.msgs[i].date >= offset_date { continue }
+        total += 1
+        if chats.len() < 2 { chats.push(i) }
+    }
+    let b = tl()
+    let more = total > chats.len()
+    w_u32(mut b, if more { 0xd1747044 } else { 0x2dfdd993 })
+    w_u32(mut b, 0)
+    if more { w_int(mut b, 4) }
+    w_vector(mut b, chats.len())
+    for i in chats { w_dialog(mut b, w, w.msgs[i].chat_id, w.msgs[i].id) }
+    w_messages(mut b, w, chats)
+    w_chats(mut b)
+    w_users(mut b, w.self_id)
+    done(b)
+}
+
+priv fn difference_of(mut w: World, q: [u8]) -> Answer {
+    let pts = int_at(q, 8)
+    let b = tl()
+    if w.too_long {
+        w.too_long = false
+        w_u32(mut b, 0x4afe8f6d)
+        w_int(mut b, w.pts)
+        return done(b)
+    }
+    let missed: Vec<u64> = []
+    for i in 0..w.msgs.len() {
+        let m = w.msgs[i]
+        if m.chat_id != NEWS_CHAT && m.chat_id != BUILDERS_CHAT && m.pts > pts && !m.deleted { missed.push(i) }
+    }
+    if missed.is_empty() && pts >= w.pts {
+        w_u32(mut b, 0x5d75a138)
+        w_int(mut b, BASE_DATE)
+        w_int(mut b, 0)
+        return done(b)
+    }
+    w_u32(mut b, 0xb78fca40)
+    w_u32(mut b, 0)
+    w_messages(mut b, w, missed)
+    w_vector(mut b, 0)
+    w_vector(mut b, 0)
+    w_chats(mut b)
+    w_users(mut b, w.self_id)
+    w_state(mut b, w.pts)
+    done(b)
+}
+
+priv fn channel_difference_of(w: World, q: [u8]) -> Answer {
+    let id = 1000000000000 + long_at(q, 12)
+    let chat_id: str = "-$id"
+    let pts = int_at(q, 32)
+    let missed: Vec<u64> = []
+    for i in 0..w.msgs.len() {
+        if w.msgs[i].chat_id == chat_id && w.msgs[i].pts > pts { missed.push(i) }
+    }
+    let b = tl()
+    let now = channel_pts_of(w, chat_id)
+    if missed.is_empty() {
+        w_u32(mut b, 0x3e11affb)
+        w_u32(mut b, 1)
+        w_int(mut b, now)
+        return done(b)
+    }
+    w_u32(mut b, 0xd29de13d)
+    w_u32(mut b, 1)
+    w_int(mut b, now)
+    w_messages(mut b, w, missed)
+    w_vector(mut b, 0)
+    w_chats(mut b)
+    w_users(mut b, w.self_id)
+    done(b)
+}
+
+priv fn file_part(w: World, dc: i32, q: [u8]) -> Answer {
+    // flags, inputDocumentFileLocation: id, access_hash, file_reference, thumb_size; offset, limit.
+    let reference = q[29]
+    if !w.logged_in.contains(dc) { return refuse(401, "AUTH_KEY_UNREGISTERED") }
+    if dc != FILE_DC { return refuse(303, "FILE_MIGRATE_$FILE_DC") }
+    if reference != w.reference { return refuse(400, "FILE_REFERENCE_EXPIRED") }
+    let offset = long_at(q, q.len - 12).cast_unsigned()
+    let limit = int_at(q, q.len - 4).cast_unsigned().to_u64()
+    let end = if w.file_size - offset > limit { offset + limit } else { w.file_size }
+    let part: Vec<u8> = []
+    for i in offset..end { part.push((i % 251).to_u8()) }
+    let b = tl()
+    w_u32(mut b, 0x096a18d5)
+    w_u32(mut b, 0xaa963b05)
+    w_int(mut b, BASE_DATE)
+    w_bytes(mut b, part.view_of())
+    done(b)
+}
+
+priv fn by_id(w: World, q: [u8], channel: bool) -> Answer {
+    let id = int_at(q, q.len - 4)
+    let found: Vec<u64> = []
+    for i in 0..w.msgs.len() {
+        let in_channel = w.msgs[i].chat_id == NEWS_CHAT || w.msgs[i].chat_id == BUILDERS_CHAT
+        if w.msgs[i].id == id && in_channel == channel && found.is_empty() { found.push(i) }
+    }
+    let b = tl()
+    w_u32(mut b, 0x1d73e7ea)
+    w_messages(mut b, w, found)
+    w_vector(mut b, 0)
+    w_chats(mut b)
+    w_users(mut b, w.self_id)
+    done(b)
+}
+
+priv fn answer(mut w: World, dc: i32, q: [u8], at_ms: i64) -> Answer {
+    let method = std.bytes.load_u32_le(q, 0)
+    let chat_id: str = if method == tg_tl.method.MESSAGES_GET_HISTORY { peer_at(q, 4).0 } else { "" }
+    w.calls.push(Call { dc: dc, method: method, at_ms: at_ms, chat_id: chat_id })
+    for i in 0..w.faults.len() {
+        if w.faults[i].method == method {
+            let fault = refuse(w.faults[i].code, w.faults[i].message.clone())
+            let .Ok(_) = try w.faults.remove(i) else { return fault }
+            return fault
+        }
+    }
+    let home = if w.migrate_to != 0 { w.migrate_to } else { 2 }
+    let b = tl()
+    match method {
+        tg_tl.method.AUTH_EXPORT_LOGIN_TOKEN => {
+            if w.migrate_to != 0 && dc != w.migrate_to {
+                w_u32(mut b, 0x068e9916)
+                w_int(mut b, w.migrate_to)
+                w_str(mut b, "moved-token")
+                return done(b)
+            }
+            if w.accepted { return accepted_login(mut w, dc) }
+            w.code_shown = true
+            w_u32(mut b, 0x629f1980)
+            w_int(mut b, (at_ms / 1000).to_i32() + 30)
+            w_str(mut b, "secret-token")
+            done(b)
+        },
+        tg_tl.method.AUTH_IMPORT_LOGIN_TOKEN => accepted_login(mut w, dc),
+        tg_tl.method.USERS_GET_USERS => {
+            if w.accepted && w.password != "" && !w.password_ok { return refuse(401, "SESSION_PASSWORD_NEEDED") }
+            if !w.logged_in.contains(dc) { return refuse(401, "AUTH_KEY_UNREGISTERED") }
+            w_vector(mut b, 1)
+            w_user(mut b, w.self_id, "Me", true, false)
+            done(b)
+        },
+        tg_tl.method.ACCOUNT_GET_PASSWORD => {
+            w_u32(mut b, 0x957b50fb)
+            w_u32(mut b, 1 << 2)
+            w_u32(mut b, 0xd45ab096)
+            w_str(mut b, "B")
+            w_long(mut b, 5)
+            w_u32(mut b, 0xd45ab096)
+            w_u32(mut b, 0x004a8537)
+            w_str(mut b, "")
+            done(b)
+        },
+        tg_tl.method.AUTH_CHECK_PASSWORD => {
+            // inputCheckPasswordSRP, srp_id, A, M1: the fake proof puts the password in M1.
+            let right: Vec<u8> = std.bytes.of_str(w.password)
+            let m1_at: u64 = 4 + 4 + 8 + 4
+            let n = q[m1_at].to_u64()
+            if n != right.len() || q[(m1_at + 1)..(m1_at + 1 + n)] != right.view_of() {
+                return refuse(400, "PASSWORD_HASH_INVALID")
+            }
+            w.password_ok = true
+            w.logged_in.push(dc)
+            done(authorization(w))
+        },
+        _ => {
+            if method == tg_tl.method.UPLOAD_GET_FILE { return file_part(w, dc, q) }
+            if method == tg_tl.method.AUTH_IMPORT_AUTHORIZATION {
+                w.logged_in.push(dc)
+                return done(authorization(w))
+            }
+            if !w.logged_in.contains(dc) || dc != home { return refuse(401, "AUTH_KEY_UNREGISTERED") }
+            match method {
+                tg_tl.method.AUTH_EXPORT_AUTHORIZATION => {
+                    w_u32(mut b, 0xb434e2b8)
+                    w_long(mut b, 1)
+                    w_str(mut b, "exported")
+                    done(b)
+                },
+                tg_tl.method.UPDATES_GET_STATE => {
+                    w_state(mut b, w.pts)
+                    done(b)
+                },
+                tg_tl.method.UPDATES_GET_DIFFERENCE => difference_of(mut w, q),
+                tg_tl.method.UPDATES_GET_CHANNEL_DIFFERENCE => channel_difference_of(w, q),
+                tg_tl.method.MESSAGES_GET_DIALOGS => dialogs(w, q),
+                tg_tl.method.MESSAGES_GET_HISTORY => history(w, q),
+                tg_tl.method.MESSAGES_GET_MESSAGES => by_id(w, q, false),
+                tg_tl.method.CHANNELS_GET_MESSAGES => by_id(w, q, true),
+                tg_tl.method.CONTACTS_GET_CONTACTS => {
+                    w_u32(mut b, 0xeae87e42)
+                    w_vector(mut b, 0)
+                    w_int(mut b, 0)
+                    w_vector(mut b, 1)
+                    w_user(mut b, ADA, "Ada", false, true)
+                    done(b)
+                },
+                _ => refuse(400, "METHOD_UNKNOWN_TO_THE_TEST"),
+            }
+        },
+    }
+}
+
+priv fn accept_code(mut w: World) {
+    if w.code_shown && w.accept && !w.accepted {
+        w.accepted = true
+        let b = tl()
+        w_u32(mut b, 0x78d4dec1)
+        w_u32(mut b, 0x564fe691)
+        w_int(mut b, BASE_DATE)
+        w.pushes.push(b.into_vec())
+    }
+}
+
+priv fn take_pushes(mut w: World) -> Vec<Vec<u8>> {
+    std.mem.replace(mut w.pushes, [])
+}
+
+priv layer FakeApi(world: std.sync.Shared<std.sync.Mutex<World>>, cancel: std.tasks.CancelToken): Api needs { std.sys.Clock, std.tasks.Tasks } {
+    fn call(dc: i32, query: [u8]) -> Vec<u8> fails { ApiError } {
+        let at = now_ms()
+        let got: Answer = std.sync.Shared.with_mutex<World, Answer>(world, |mut w: World| {
+            answer(mut w, dc, query, at)
+        })
+        match move got {
+            .Bytes(b) => b,
+            .Error { code, message } => fail ApiError.Rpc { code: code, message: message.clone() },
+        }
+    }
+
+    fn listen(dc: i32, timeout_ms: u64) -> Vec<Push> {
+        let stop: bool = std.sync.Shared.with_mutex<World, bool>(world, |mut w: World| {
+            accept_code(mut w)
+            if w.listens_left == 0 { return false }
+            w.listens_left -= 1
+            w.listens_left == 0
+        })
+        if stop { std.tasks.CancelToken.cancel(cancel) }
+        let pushed: Vec<Vec<u8>> = std.sync.Shared.with_mutex<World, Vec<Vec<u8>>>(world, |mut w: World| {
+            take_pushes(mut w)
+        })
+        if pushed.is_empty() { std.sys.Clock.sleep(std.time.millis(timeout_ms.to_i64())) }
+        let out: Vec<Push> = []
+        for bytes in pushed { out.push(Push.Update(bytes.clone())) }
+        out
+    }
+
+    fn reset() {}
+}
+
+priv layer FakeSrp: Srp {
+    fn prove(password: str, _account_password: [u8]) -> PasswordProof fails { SrpError } {
+        PasswordProof { srp_id: 5, a: [1u8], m1: std.bytes.of_str(password) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sink
+// ---------------------------------------------------------------------------------------------
+
+/// What the archive would hold: one row per chat and id.
+priv struct Rows {
+    messages: Map<str, str>,
+    files: Map<str, u64>,
+    appends: u64,
+    /// This append is taken and then reported as failed, like a crash right after it. 0 for none.
+    fail_at: u64,
+}
+
+priv fn new_rows() -> Rows {
+    Rows { messages: Map.new(), files: Map.new(), appends: 0, fail_at: 0 }
+}
+
+priv fn take_events(mut r: Rows, events: [connector.Event]) -> bool {
+    r.appends += 1
+    for e in events {
+        match e {
+            .Message(m) => {
+                let key: str = "${m.chat_id}/${m.id}"
+                if r.messages.lookup(key.clone()) is .None { r.messages.insert(key, m.text.clone()) }
+            },
+            .Media(m) => r.files.insert("${m.chat_id}/${m.message_id}", m.data.len()),
+            _ => {},
+        }
+    }
+    r.appends != r.fail_at
+}
+
+priv layer RecordingSink(rows: std.sync.Shared<std.sync.Mutex<Rows>>): connector.Sink {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        let ok: bool = std.sync.Shared.with_mutex<Rows, bool>(rows, |mut r: Rows| {
+            take_events(mut r, events)
+        })
+        if !ok { fail connector.SinkError { message: "crashed" } }
+        events.len
+    }
+}
+
+priv fn rows_of(r: Rows) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in r.messages.keys_view() {
+        out.push("$key ${r.messages.lookup(key.clone()) ?? ""}")
+    }
+    out.sort()
+    out
+}
+
+priv fn test_options(move session_path: str) -> Options {
+    Options {
+        name: "test",
+        session_path: session_path,
+        api_id: 7,
+        api_hash: "not-a-real-hash",
+        password: "",
+        media_workers: 1,
+        max_media_mb: 1,
+        channel_media: false,
+    }
+}
+
+/// Steps the engine until only the periodic refresh is left, or `limit` steps were taken. Returns
+/// the steps and whether the server revoked the login.
+priv fn drive(mut e: Engine, limit: u64) -> (u64, bool) needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let steps: u64 = 0
+    for _i in 0..500 {
+        if steps >= limit { break }
+        on_pushes(mut e, Api.listen(e.home, 0))?
+        match step(mut e)? {
+            .Busy => steps += 1,
+            .Idle { ms } => {
+                if ms > BACKOFF_MAX_MS { return (steps, false) }
+                on_pushes(mut e, Api.listen(e.home, ms.to_u64()))?
+            },
+            .LoggedOut => return (steps, true),
+        }
+    }
+    (steps, false)
+}

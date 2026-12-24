@@ -171,6 +171,9 @@ priv fn write_commit(tx: sql.Tx, changes: Commit) needs { sql.Db } fails { sql.E
         let _ = tx.exec(sql"INSERT INTO numbers (name, value) VALUES (${n.0}, ${n.1}) ON CONFLICT (name) DO UPDATE SET value = excluded.value")?
     }
     for p in changes.peers { write_peer(tx, p)? }
+    if changes.resync_common {
+        let _ = tx.exec(sql"UPDATE chats SET next_id = 0, stop_id = CASE WHEN done = 1 THEN newest_id ELSE 0 END, done = 0 WHERE pts = 0")?
+    }
     for chat_id in changes.resync {
         let _ = tx.exec(sql"UPDATE chats SET next_id = 0, stop_id = CASE WHEN done = 1 THEN newest_id ELSE 0 END, done = 0 WHERE chat_id = ${chat_id}")?
     }
@@ -181,7 +184,7 @@ priv fn write_commit(tx: sql.Tx, changes: Commit) needs { sql.Db } fails { sql.E
         let _ = tx.exec(sql"UPDATE chats SET next_id = ${p.next_id}, done = ${flag(p.done)} WHERE chat_id = ${p.chat_id}")?
     }
     for c in changes.channels {
-        let _ = tx.exec(sql"UPDATE chats SET pts = CASE WHEN ${c.pts} > 0 THEN ${c.pts} ELSE pts END, gap = ${flag(c.gap)} WHERE chat_id = ${c.chat_id}")?
+        let _ = tx.exec(sql"UPDATE chats SET pts = CASE WHEN ${c.pts} > 0 THEN ${c.pts} WHEN ${c.pts} < 0 THEN 0 ELSE pts END, gap = ${flag(c.gap)} WHERE chat_id = ${c.chat_id}")?
     }
     for m in changes.message_chats {
         let _ = tx.exec(sql"INSERT OR REPLACE INTO message_chats (message_id, chat_id) VALUES (${m.message_id}, ${m.chat_id})")?

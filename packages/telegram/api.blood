@@ -1,0 +1,70 @@
+/// What the client logic needs from Telegram. The real layer runs MTProto; tests script it.
+namespace telegram;
+
+/// Why a call failed. `message` is the server's error name, like `FLOOD_WAIT_30`.
+@derive(Eq, Show)
+pub enum ApiError {
+    Rpc { code: i32, message: str }
+    /// No connection, or no answer in time. The request may have run.
+    Offline
+}
+
+/// Something that arrived without being asked for.
+pub enum Push {
+    /// An `Updates` value.
+    Update(Vec<u8>)
+    /// Updates can be lost, for example after a new connection.
+    Missed
+}
+
+pub service Api {
+    /// Sends one method to data centre `dc` and waits for the result. The layer makes the
+    /// connection and its authorization key when there is none.
+    fn call(dc: i32, query: [u8]) -> Vec<u8> fails { ApiError }
+    /// Waits up to `timeout_ms` for updates on the home data centre `dc`, and returns them. It
+    /// returns early when something arrives.
+    fn listen(dc: i32, timeout_ms: u64) -> Vec<Push>
+    /// Closes every connection. The next call starts from the saved keys, or makes new ones.
+    fn reset()
+}
+
+/// The values of `inputCheckPasswordSRP`.
+pub struct PasswordProof {
+    pub srp_id: i64,
+    pub a: Vec<u8>,
+    pub m1: Vec<u8>,
+}
+
+/// The server asks for something this client cannot prove.
+pub struct SrpError {
+    /// Why, in words that hold no secret.
+    pub what: str,
+}
+
+pub service Srp {
+    /// The proof for one `account.password` value.
+    fn prove(password: str, account_password: [u8]) -> PasswordProof fails { SrpError }
+}
+
+/// The number at the end of an error name that starts with `prefix`.
+priv fn suffix_number(message: str, prefix: str) -> Option<i64> {
+    if !message.starts_with(prefix) { return .None }
+    let digits: str = message[prefix.len()..message.len()]
+    let parsed: Option<i64> = try std.num.parse_i64(digits)
+    let .Some(n) = parsed else { return .None }
+    if n >= 0 && n <= 1000000000 { .Some(n) } else { .None }
+}
+
+/// The seconds of a `FLOOD_WAIT_X` or `FLOOD_PREMIUM_WAIT_X` error.
+priv fn flood_seconds(message: str) -> Option<i64> {
+    match suffix_number(message, "FLOOD_WAIT_") {
+        .Some(n) => .Some(n),
+        .None => suffix_number(message, "FLOOD_PREMIUM_WAIT_"),
+    }
+}
+
+/// The login is over: the key was revoked, or the account can no longer use it.
+priv fn is_revoked(code: i32, message: str) -> bool {
+    if code == 406 { return message == "AUTH_KEY_DUPLICATED" }
+    code == 401 && message != "SESSION_PASSWORD_NEEDED"
+}
