@@ -1,0 +1,187 @@
+/// A test web site on loopback, and what the browser tests share. The tests that need Chrome do nothing
+/// when no Chrome is installed, and print a line that says so.
+namespace cdp;
+
+priv const HTML: str = "text/html; charset=utf-8"
+
+priv const INDEX_HTML: str = """
+<!doctype html><meta charset="utf-8"><title>Fixture</title>
+<h1 id="title">Fixture page</h1>
+<input id="name" value="old">
+<button id="greet" onclick="document.querySelector('#out').textContent = 'hello ' + document.querySelector('#name').value + (event.isTrusted ? ' (trusted)' : '')">greet</button>
+<p id="out"></p>
+<select id="pick"><option value="">-</option><option value="a">Alpha</option><option value="b">Beta</option></select>
+<p id="picked"></p>
+<ul><li class="item">one</li><li class="item">two</li><li class="item">three</li></ul>
+<div id="hidden" style="display:none">secret</div>
+<a id="next" href="/second">next</a>
+<button id="alert" onclick="alert('boo'); document.title = 'after alert'">alert</button>
+<script>
+  window.keys = [];
+  document.querySelector('#name').addEventListener('keydown', (e) => window.keys.push(e.key));
+  document.querySelector('#name').addEventListener('keydown', (e) => { if (e.key === 'Enter') document.title = 'entered'; });
+  document.querySelector('#pick').addEventListener('change', (e) => { document.querySelector('#picked').textContent = e.target.value; });
+  setTimeout(() => { const d = document.createElement('div'); d.id = 'late'; d.textContent = 'late'; document.body.appendChild(d); document.querySelector('#hidden').style.display = 'block'; }, 300);
+  localStorage.setItem('token', 'fictitious-token');
+  sessionStorage.setItem('module', '{"a":1}');
+</script>
+"""
+
+priv const SECOND_HTML: str = "<!doctype html><title>Second</title><p id=\"second\">second page</p>"
+
+priv const LOGIN_HTML: str = """
+<!doctype html><title>Login</title>
+<input id="user"><input id="pass" type="password">
+<button id="go">log in</button>
+<p id="error" style="display:none">wrong</p>
+<script>
+  document.querySelector('#go').addEventListener('click', async () => {
+    const response = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fixture': 'abc' },
+      body: JSON.stringify({ user: document.querySelector('#user').value, pass: document.querySelector('#pass').value }),
+    });
+    const answer = await response.json();
+    if (answer.ok) setTimeout(() => { location.href = '/second#done'; }, 1000);
+    else document.querySelector('#error').style.display = 'block';
+  });
+</script>
+"""
+
+priv const CHILD_HTML: str = """
+<!doctype html><title>Child</title>
+<div style="height:20px"></div>
+<input id="inner">
+<button id="press" onclick="document.querySelector('#result').textContent = location.hostname + ':' + document.querySelector('#inner').value + (event.isTrusted ? ':trusted' : '')">press</button>
+<p id="result"></p>
+"""
+
+priv const BLOCK_HTML: str = "<!doctype html><title>Block</title><script src=\"/detector-dom.min.js\"></script><script src=\"/other.js\"></script><p>done</p>"
+
+/// The parent of a frame of the same origin and one of another origin. `localhost` and `127.0.0.1` are
+/// different sites, so the second frame gets its own process.
+priv fn frames_html(host: str) -> str {
+    let other: str = host.replace("127.0.0.1", "localhost")
+    "<!doctype html><title>Frames</title><h1>parent</h1><iframe name=\"same\" src=\"/child\" style=\"width:400px;height:150px\"></iframe><div style=\"height:900px\"></div><iframe id=\"cross\" src=\"http://${other}/child\" style=\"width:400px;height:150px;margin-left:50px\"></iframe>"
+}
+
+priv fn page_response(move body: str, content_type: str) -> http.Response {
+    http.Response.text(200, move body).with_content_type(content_type)
+}
+
+priv layer Site: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 0
+        for path in ["/", "/second", "/login", "/child", "/frames", "/block", "/detector-dom.min.js", "/other.js", "/broken", "/moved", "/cookie"] {
+            b.add(.Get, path, id)?
+            id += 1
+        }
+        b.add(.Post, "/api/login", id)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        let path: str = try { std.text.from_utf8_slice(req.path())? } catch { _ => "" }
+        if path == "/" {
+            page_response(INDEX_HTML.clone(), HTML)
+        } else if path == "/second" {
+            page_response(SECOND_HTML.clone(), HTML)
+        } else if path == "/login" {
+            page_response(LOGIN_HTML.clone(), HTML)
+        } else if path == "/child" {
+            page_response(CHILD_HTML.clone(), HTML)
+        } else if path == "/frames" {
+            let host: str = req.header("host") ?? ""
+            page_response(frames_html(host), HTML)
+        } else if path == "/block" {
+            page_response(BLOCK_HTML.clone(), HTML)
+        } else if path == "/detector-dom.min.js" {
+            page_response("window.detector = true;", "text/javascript")
+        } else if path == "/other.js" {
+            page_response("window.other = true;", "text/javascript")
+        } else if path == "/broken" {
+            http.Response.text(500, "broken").with_content_type(HTML)
+        } else if path == "/moved" {
+            http.Response.text(302, "").with_header("Location", "/second")
+        } else if path == "/cookie" {
+            page_response("<!doctype html><p>cookie</p>", HTML).with_added_header("Set-Cookie", "XSRF-TOKEN=fictitious; Path=/")
+        } else if path == "/api/login" {
+            let body: str = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
+            let ok: bool = body == r#"{"user":"ada","pass":"correct horse"}"#
+            page_response(if ok { r#"{"ok":true}"# } else { r#"{"ok":false}"# }, "application/json")
+        } else {
+            http.Response.empty(404)
+        }
+    }
+}
+
+priv fn serve_site(listener: std.os.Fd, stop: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let options: http.ServeOptions = http.ServeOptions { max_conns: 64, tick_ms: .Some(20) }
+    try {
+        provide { Site } {
+            http.serve_on(listener, options, { _ => if stop.is_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue } })?
+        }
+    } catch {
+        _ => assert false,
+    }
+}
+
+/// The installed Chrome, or a line that says the test did nothing.
+priv fn chrome_here() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if find_chrome() is .None {
+        std.sys.Stdio.eprintln("no Chrome or Chromium: this browser test did nothing")
+        return false
+    }
+    true
+}
+
+/// A listener on a free loopback port, and the URL of the site on it.
+priv fn site_listen() -> (std.os.Fd, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    (listener, "http://127.0.0.1:${port}")
+}
+
+/// The processes whose command line holds `marker`, without this search.
+priv fn processes_with(marker: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command: std.sys.Command = std.sys.command("/bin/ps")
+    std.sys.arg(mut command, "-axww")
+    std.sys.arg(mut command, "-o")
+    std.sys.arg(mut command, "pid=,command=")
+    let output: std.sys.Output = std.sys.Process.run(command)?
+    let found: Vec<str> = []
+    for line in output.stdout.split("\n") {
+        if line.contains(marker) {
+            found.push(line.clone())
+        }
+    }
+    found
+}
+
+/// Waits until no process and no profile of `root` is left. Fails the test when one stays.
+priv fn assert_nothing_left(root: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError, std.sys.Nonzero } {
+    let name: str = std.path.normalize(root)
+    let left: Vec<str> = processes_with(name)?
+    for _ in 0..100 {
+        if left.len() == 0 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        left = processes_with(name)?
+    }
+    for line in left {
+        std.sys.Stdio.eprintln("left over: ${line}")
+    }
+    assert left.len() == 0
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root)?
+    assert entries.len() == 0
+}
+
+/// A browser whose private profile goes into `root`.
+priv fn test_config(root: str) -> Config {
+    let options: LaunchOptions = LaunchOptions { temp_root: Option.Some(root.clone()), args: ["--window-size=1280,900"] }
+    Config { source: Source.Launch { options: options } }
+}

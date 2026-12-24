@@ -1,0 +1,358 @@
+/// The library against the installed Chrome, headless, on pages of the test site.
+namespace cdp;
+
+priv fn no_response() -> Error {
+    Error.Protocol { method: "test", code: 0, message: "no response" }
+}
+
+priv fn text_of(frame: Frame, selector: str) -> str needs { Browser } fails { Error } {
+    let v: std.json.Value = frame.eval_on(selector, "function (element) { return element.textContent; }")?
+    v.as_str() ?? ""
+}
+
+priv fn scenario_drive(base: str) needs { Browser, std.test.Asserts } fails { Error } {
+    let page: Page = new_page()?
+    let main: Frame = page.main_frame()
+    let first: Option<Response> = page.goto("${base}/")?
+    let response: Response = first ?? fail no_response()
+    assert response.status == 200
+    assert response.ok()
+    assert main.url()? == "${base}/"
+    assert !main.exists("#late")?
+    main.wait_for_selector("#late")?
+    main.wait_for_selector("#hidden", .Visible)?
+    main.wait_for_selector("#nothing", .Hidden)?
+    assert main.count(".item")? == 3
+    assert main.count("xpath//li[contains(., \"two\")]")? == 1
+
+    main.set_value("#name", "")?
+    main.type_text("#name", "Ada שלום")?
+    main.click("#greet")?
+    assert text_of(main, "#out")? == "hello Ada שלום (trusted)"
+    let keys: std.json.Value = main.evaluate("function () { return window.keys.slice(0, 3); }")?
+    assert keys.encode() == r#"["A","d","a"]"#
+    main.focus("#name")?
+    page.press(.Enter)?
+    let title: std.json.Value = main.wait_for_function("function (want) { return document.title === want && document.title; }", [arg("entered")])?
+    assert title.as_str() == Option.Some("entered")
+
+    let chosen: Vec<str> = main.select("#pick", ["b"])?
+    assert chosen.len() == 1 && chosen[0] == "b"
+    assert text_of(main, "#picked")? == "b"
+
+    let all: std.json.Value = main.eval_all(".item", "function (items, suffix) { return items.map((i) => i.textContent + suffix); }", [arg("!")])?
+    assert all.encode() == r#"["one!","two!","three!"]"#
+
+    // A click on a dialog button must not hang: the client closes the dialog.
+    main.click("#alert")?
+    let after: std.json.Value = main.wait_for_function("function () { return document.title === 'after alert'; }")?
+    assert truthy(after)
+
+    assert main.storage_item(.Local, "token")? == Option.Some("fictitious-token")
+    assert main.storage_item(.Session, "module")? == Option.Some(r#"{"a":1}"#)
+    assert main.storage_item(.Local, "absent")? is .None
+
+    let since: Mark = mark()?
+    main.click("#next")?
+    let moved: Option<Response> = page.wait_for_navigation(since)?
+    assert moved is .Some(_)
+    assert main.url()? == "${base}/second"
+    page.close()?
+}
+
+priv fn run_drive(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+    provide { Browser.Live(test_config(root)) } {
+        scenario_drive(base)?
+    }
+}
+
+test "navigate, wait, type, click and select" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let root: str = private_dir(Option.None)?
+        let (listener, base): (std.os.Fd, str) = site_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let ran: Result<(), Error> = try run_drive(base, root)
+            token.cancel()
+            std.tasks.Task.join_ok(move server)
+            if ran is .Err(e) {
+                std.sys.Stdio.eprintln("${e}")
+            }
+            assert ran is .Ok(_)
+        }
+        assert_nothing_left(root)?
+        remove_profile(root)
+    }
+}
+
+priv fn scenario_failures(base: str) needs { Browser, std.test.Asserts } fails { Error } {
+    let page: Page = new_page()?
+    let main: Frame = page.main_frame()
+    let _ = page.goto("${base}/", .NetworkIdle0)?
+    let hostile: str = "'\"); throw new Error('spliced'); //\n${"$"}{x}\\"
+    let echoed: std.json.Value = main.evaluate("async function (a, b) { return [a, b + 1]; }", [arg(hostile), std.json.Value.from_u64(41)])?
+    assert jitems(echoed)[0].as_str() == Option.Some(hostile.clone())
+    let nothing: std.json.Value = main.evaluate("function () {}")?
+    assert nothing.is_null()
+
+    let thrown = try main.evaluate("function () { throw new Error('boom'); }")
+    assert thrown is .Err(.Script { message: _ })
+    let missing = try main.eval_on("#absent", "function (e) { return 1; }")
+    assert missing is .Err(.NotFound { selector: _ })
+    let late = try main.wait_for_selector("#absent", .Present, 300)
+    assert late is .Err(.Timeout { step: _ })
+    let stuck = try main.wait_for_url(UrlMatch.Contains("/never"), 300)
+    assert stuck is .Err(.Timeout { step: _ })
+
+    let broken: Option<Response> = page.goto("${base}/broken")?
+    let b: Response = broken ?? fail no_response()
+    assert b.status == 500 && !b.ok()
+    let redirected: Option<Response> = page.goto("${base}/moved", .DomContentLoaded)?
+    let r: Response = redirected ?? fail no_response()
+    assert r.status == 200 && r.url == "${base}/second"
+    let hash: Option<Response> = page.goto("${base}/second#part")?
+    assert hash is .None
+
+    // Port 1 has no server.
+    let refused: Result<Option<Response>, Error> = try page.goto("http://127.0.0.1:1/x?token=secret")
+    match refused {
+        Result.Err(.Navigation { url, reason }) => {
+            assert url == "http://127.0.0.1:1/x"
+            assert reason.contains("ERR_")
+        },
+        _ => assert false,
+    }
+}
+
+priv fn run_failures(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+    provide { Browser.Live(test_config(root)) } {
+        scenario_failures(base)?
+    }
+}
+
+test "script arguments are data, and failures are typed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let root: str = private_dir(Option.None)?
+        let (listener, base): (std.os.Fd, str) = site_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let ran: Result<(), Error> = try run_failures(base, root)
+            token.cancel()
+            std.tasks.Task.join_ok(move server)
+            if ran is .Err(e) {
+                std.sys.Stdio.eprintln("${e}")
+            }
+            assert ran is .Ok(_)
+        }
+        assert_nothing_left(root)?
+        remove_profile(root)
+    }
+}
+
+priv fn scenario_frames(base: str) needs { Browser, std.test.Asserts } fails { Error } {
+    let page: Page = new_page()?
+    let main: Frame = page.main_frame()
+    let _ = page.goto("${base}/frames")?
+    let same: Frame = page.wait_for_frame({ f => f.name == "same" })?
+    let cross: Frame = page.wait_for_frame({ f => f.url.contains("//localhost") })?
+    for frame in [same.clone(), cross.clone()] {
+        frame.wait_for_selector("#inner", .Visible)?
+        frame.type_text("#inner", "typed")?
+        frame.click("#press")?
+        let result: std.json.Value = frame.wait_for_function("function () { return document.querySelector('#result').textContent; }")?
+        let host: str = if frame.id == same.id { "127.0.0.1" } else { "localhost" }
+        assert result.as_str() == Option.Some("${host}:typed:trusted")
+    }
+    assert page.frames()?.len() == 3
+    // The settings of the page reach the process of the other origin.
+    page.set_user_agent("fixture-agent")?
+    let agent: std.json.Value = cross.evaluate("function () { return navigator.userAgent; }")?
+    assert agent.as_str() == Option.Some("fixture-agent")
+    let _ = page.goto("${base}/second")?
+    assert page.frames()?.len() == 1
+    let gone = try cross.evaluate("function () { return 1; }")
+    assert gone is .Err(.NotFound { selector: _ })
+    // A top navigation to another site moves the page to another process.
+    let other: str = base.replace("127.0.0.1", "localhost")
+    let _ = page.goto("${other}/child")?
+    let host: std.json.Value = main.evaluate("function () { return location.hostname; }")?
+    assert host.as_str() == Option.Some("localhost")
+    // A popup is not followed, and it must not stop the page that opened it.
+    let opened: std.json.Value = main.evaluate("function (url) { return !!window.open(url); }", [arg("${other}/second")])?
+    assert truthy(opened)
+    let still: std.json.Value = main.evaluate("function () { return 2; }")?
+    assert still.encode() == "2"
+}
+
+priv fn run_frames(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+    provide { Browser.Live(test_config(root)) } {
+        scenario_frames(base)?
+    }
+}
+
+test "frames of the same and of another origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let root: str = private_dir(Option.None)?
+        let (listener, base): (std.os.Fd, str) = site_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let ran: Result<(), Error> = try run_frames(base, root)
+            token.cancel()
+            std.tasks.Task.join_ok(move server)
+            if ran is .Err(e) {
+                std.sys.Stdio.eprintln("${e}")
+            }
+            assert ran is .Ok(_)
+        }
+        assert_nothing_left(root)?
+        remove_profile(root)
+    }
+}
+
+priv fn scenario_network(base: str) needs { Browser, std.test.Asserts } fails { Error } {
+    let page: Page = new_page()?
+    let main: Frame = page.main_frame()
+    let _ = page.goto("${base}/login")?
+    main.type_text("#user", "ada")?
+    main.type_text("#pass", "correct horse")?
+    let since: Mark = mark()?
+    main.click("#go")?
+    let request: Request = page.wait_for_request(since, UrlMatch.Suffix("/api/login"))?
+    assert request.method == "POST"
+    assert header(request.headers.view_of(), "x-fixture") == Option.Some("abc")
+    assert request.post_data == Option.Some(r#"{"user":"ada","pass":"correct horse"}"#)
+    let response: Response = page.wait_for_response(since, UrlMatch.Exact("${base}/api/login"), "POST")?
+    assert response.status == 200
+    let body: Vec<u8> = page.response_body(response)?
+    assert std.bytes.eq(body.view_of(), std.bytes.of_str(r#"{"ok":true}"#).view_of())
+    main.wait_for_url(UrlMatch.Suffix("/second#done"))?
+
+    page.block_requests([UrlMatch.Contains("detector-dom.min.js")])?
+    let _ = page.goto("${base}/block")?
+    let flags: std.json.Value = main.evaluate("function () { return [!!window.detector, !!window.other]; }")?
+    assert flags.encode() == "[false,true]"
+    page.block_requests([])?
+    let _ = page.goto("${base}/block")?
+    let after: std.json.Value = main.evaluate("function () { return !!window.detector; }")?
+    assert truthy(after)
+}
+
+priv fn run_network(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+    provide { Browser.Live(test_config(root)) } {
+        scenario_network(base)?
+    }
+}
+
+test "requests, responses, bodies and blocking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let root: str = private_dir(Option.None)?
+        let (listener, base): (std.os.Fd, str) = site_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let ran: Result<(), Error> = try run_network(base, root)
+            token.cancel()
+            std.tasks.Task.join_ok(move server)
+            if ran is .Err(e) {
+                std.sys.Stdio.eprintln("${e}")
+            }
+            assert ran is .Ok(_)
+        }
+        assert_nothing_left(root)?
+        remove_profile(root)
+    }
+}
+
+priv fn scenario_settings(base: str) needs { Browser, std.test.Asserts } fails { Error } {
+    let page: Page = new_page(PageOptions { viewport: Viewport { width: 800, height: 600 } })?
+    let main: Frame = page.main_frame()
+    let _ = page.goto("${base}/cookie")?
+    let cookies: Vec<Cookie> = page.cookies()?
+    assert cookies.len() == 1 && cookies[0].name == "XSRF-TOKEN" && cookies[0].value == "fictitious"
+    page.set_cookies([Cookie { name: "extra", value: "1", domain: "127.0.0.1" }])?
+    assert page.cookies()?.len() == 2
+
+    let size: std.json.Value = main.evaluate("function () { return [window.innerWidth, window.innerHeight]; }")?
+    assert size.encode() == "[800,600]"
+    page.mask_headless_user_agent()?
+    let agent: std.json.Value = main.evaluate("function () { return navigator.userAgent; }")?
+    assert !(agent.as_str() ?? "Headless").contains("Headless")
+    page.set_extra_headers([Header { name: "X-Extra", value: "yes" }])?
+    let since: Mark = mark()?
+    let _ = page.goto("${base}/second")?
+    let sent: Request = page.wait_for_request(since, UrlMatch.Suffix("/second"))?
+    assert header(sent.headers.view_of(), "x-extra") == Option.Some("yes")
+
+    let png: Vec<u8> = page.screenshot()?
+    assert png.len() > 100 && png[1] == 'P' && png[2] == 'N'
+    let full: Vec<u8> = page.screenshot(true)?
+    assert full.len() > 100 && full[1] == 'P'
+
+    // Another page has its own context, so it has none of these cookies.
+    let other: Page = new_page()?
+    let _ = other.goto("${base}/second")?
+    assert other.cookies()?.len() == 0
+    other.close()?
+    let closed = try other.cookies()
+    assert closed is .Err(.Protocol { method: _, code: _, message: _ })
+}
+
+priv fn run_settings(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+    provide { Browser.Live(test_config(root)) } {
+        scenario_settings(base)?
+    }
+}
+
+test "cookies, headers, viewport, screenshot and isolation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let root: str = private_dir(Option.None)?
+        let (listener, base): (std.os.Fd, str) = site_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_site(listener, token) }
+            let ran: Result<(), Error> = try run_settings(base, root)
+            token.cancel()
+            std.tasks.Task.join_ok(move server)
+            if ran is .Err(e) {
+                std.sys.Stdio.eprintln("${e}")
+            }
+            assert ran is .Ok(_)
+        }
+        assert_nothing_left(root)?
+        remove_profile(root)
+    }
+}
+
