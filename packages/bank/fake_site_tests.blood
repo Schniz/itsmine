@@ -114,6 +114,7 @@ priv enum HugePage {
     LeumiForexTable,
     LeumiMissingHistory,
     IsracardCardList,
+    RefusedLong,
 }
 
 priv fn repeated(text: str, count: u64) -> str {
@@ -183,6 +184,11 @@ priv layer FakeSite(log: std.sync.Channel<str>, bad_login: bool, huge: HugePage)
             }
             if huge == HugePage.IsracardCardList && path == "/personalarea/cardlist/" {
                 return page(200, "<!doctype html><meta charset=\"utf-8\"><p>${big}7777\n₪1,200.00 לחיוב ב-02.04\nמסגרת: ₪15,000\nנותר לניצול: ₪13,800.00</p>", HTML)
+            }
+            if huge == HugePage.RefusedLong && path == "/authenticate/logon" {
+                let words: str = "אחד או יותר מפרטי ההזדהות שהוקלדו שגויים"
+                let refused: str = LEUMI_LOGIN_PAGE.replace("document.querySelector('#error').textContent = '${words}';", "document.querySelector('#error').textContent = '${words}${big}';")
+                return page(200, refused, HTML)
             }
         }
 
@@ -588,19 +594,42 @@ priv fn check_browser_uncertain(institution: str, crash: bool) -> () needs { std
     check_browser_restart(path, company, credentials, events(log))?
 }
 
-test "the four sites report submitted only after a credential can leave" {
+priv fn check_report_submitted(institution: str) -> () needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (early, _, before): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, GOOD_PASSWORD, true)?
+    assert summary(early) == "BankError.Http { status: 500 }"
+    assert !before.was_submitted()
+    assert !before.was_confirmed()
+    let (late, _, after): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, "uncertain", false)?
+    assert summary(late).starts_with("BankError.")
+    assert after.was_submitted()
+    assert !after.was_confirmed()
+}
+
+test "hapoalim reports submitted only after a credential can leave" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         if !chrome_here() { return }
-        for institution in ["hapoalim", "leumi", "max", "isracard"] {
-            let (early, _, before): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, GOOD_PASSWORD, true)?
-            assert summary(early) == "BankError.Http { status: 500 }"
-            assert !before.was_submitted()
-            assert !before.was_confirmed()
-            let (late, _, after): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, "uncertain", false)?
-            assert summary(late).starts_with("BankError.")
-            assert after.was_submitted()
-            assert !after.was_confirmed()
-        }
+        check_report_submitted("hapoalim")?
+    }
+}
+
+test "leumi reports submitted only after a credential can leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_report_submitted("leumi")?
+    }
+}
+
+test "max reports submitted only after a credential can leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_report_submitted("max")?
+    }
+}
+
+test "isracard reports submitted only after a credential can leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_report_submitted("isracard")?
     }
 }
 
@@ -646,15 +675,36 @@ test "the max and isracard page scripts refuse text over 256 KiB before it cross
     }
 }
 
-test "the leumi page scripts refuse text over 256 KiB before it crosses CDP" {
+test "the leumi account list page scripts refuse text over 256 KiB before it crosses CDP" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         if !chrome_here() { return }
         let (accounts_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiAccounts)?
         assert summary(accounts_out) == "BankError.ChangedPage { at: leumi: account list }"
+    }
+}
+
+test "the leumi foreign currency accounts page scripts refuse text over 256 KiB before it crosses CDP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
         let (forex_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiForexAccounts)?
         assert summary(forex_out).contains("BankError.ChangedPage { at: leumi: foreign currency accounts }")
+    }
+}
+
+test "the leumi foreign currency table page scripts refuse text over 256 KiB before it crosses CDP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
         let (table_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiForexTable)?
         assert summary(table_out).contains("BankError.ChangedPage { at: leumi: foreign currency search }")
+    }
+}
+
+test "a refused password page with more than 100000 characters after the words gives InvalidPassword" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        let (refused, seen, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", "wrong", false, HugePage.RefusedLong)?
+        assert summary(refused) == "BankError.InvalidPassword"
+        assert seen == "password"
     }
 }
 

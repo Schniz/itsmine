@@ -88,7 +88,7 @@ test "max: a month that fails makes the snapshots incomplete, and the rest is re
     }
 }
 
-test "max: a missing current month is incomplete, an empty future month is not" {
+test "max: a null or missing current month is incomplete, an empty future month is not" {
     let missing_current: Vec<Route> = [
         route("/api/contents/getCategories", "{\"result\":[]}"),
         route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\"}]}}}"),
@@ -101,7 +101,7 @@ test "max: a missing current month is incomplete, an empty future month is not" 
         route("/api/contents/getCategories", "{\"result\":[]}"),
         route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\"}]}}}"),
         route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
-        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":null}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
         route("date%22%3A%222024-3-01", "{\"result\":{\"transactions\":[]}}"),
         route("date%22%3A%222024-4-01", "{}"),
     ]
@@ -116,7 +116,7 @@ test "max: a missing current month is incomplete, an empty future month is not" 
     provide { std.sys.Clock.Test } {
         provide { FakeBank(missing_current) } {
             let scraped: Scraped = max_scrape(test_window()?)?
-            assert scraped.failures.len() == 1
+            assert scraped.failures.len() == 2
             assert !scraped.snapshots[0].complete
         }
         provide { FakeBank(empty) } {
@@ -133,7 +133,7 @@ test "max: a missing current month is incomplete, an empty future month is not" 
     }
 }
 
-test "max: a missing home page card list is a failure and makes snapshots incomplete" {
+test "max: a missing home page card list is a failure but snapshots stay complete" {
     let routes: Vec<Route> = [
         route("/api/contents/getCategories", "{\"result\":[]}"),
         route("/api/registered/getHomePageData", "{}"),
@@ -148,13 +148,14 @@ test "max: a missing home page card list is a failure and makes snapshots incomp
             assert scraped.failures.len() == 1
             assert "${scraped.failures[0]}" == "BankError.ChangedPage { at: cards }"
             assert scraped.snapshots.len() == 1
-            assert !scraped.snapshots[0].complete
+            assert scraped.snapshots[0].complete
         }
     }
 }
 
 test "max: numeric codes compare by value" {
     assert failure_of(try max_login_result("{\"ReturnCode\":0.0,\"Result\":{\"LoginStatus\":0.0}}")) == "ok"
+    assert max_version("{\"ReturnCode\":0.0,\"Result\":{\"IsAuthenticated\":false,\"Version\":\"V1\"}}")? == "V1"
     assert max_kind("new plan", "2.0") == ledger.Kind.Installments
     let body: str = "{\"result\":{\"transactions\":[{\"shortCardNumber\":\"1\",\"planName\":\"new plan\",\"planTypeId\":2.0,\"purchaseDate\":\"2024-03-14T00:00:00\",\"originalAmount\":10,\"originalCurrency\":\"USD\",\"actualPaymentAmount\":\"37.55\",\"paymentCurrency\":840.0,\"merchantName\":\"Test\"}]}}"
     let month: Option<MaxMonth> = max_month(body, [])?
@@ -162,6 +163,13 @@ test "max: numeric codes compare by value" {
     if month is .Some(found) {
         assert found.rows[0].transaction.kind == ledger.Kind.Installments
         assert found.rows[0].transaction.charged.currency == "USD"
+    }
+    let fallback: str = "{\"result\":{\"transactions\":[{\"shortCardNumber\":\"1\",\"planName\":\"new plan\",\"planTypeId\":5,\"purchaseDate\":\"2024-03-14T00:00:00\",\"originalAmount\":25,\"originalCurrency\":\"USD\",\"actualPaymentAmount\":\"25.00\",\"paymentCurrency\":null,\"merchantName\":\"Test\"}]}}"
+    let month2: Option<MaxMonth> = max_month(fallback, [])?
+    if month2 is .Some(found) {
+        assert found.rows[0].transaction.charged.currency == "USD"
+    } else {
+        assert false
     }
 }
 

@@ -78,7 +78,7 @@ pub fn isracard_validation(body: [u8]) -> str fails { BankError } {
 priv fn isracard_validation_read(body: [u8]) -> str fails { BankError } {
     let root: std.json.Cursor = json_document(body)?
     let header: std.json.Cursor = json_need(root, "Header")?
-    if json_text(header, "Status")? != "1" {
+    if !code_is(json_code(header, "Status")?, "1") {
         fail BankError.LoginUnrecognized
     }
     let bean: std.json.Cursor = json_need(root, "ValidateIdDataBean")?
@@ -143,13 +143,15 @@ pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) 
     let failures: Vec<BankError> = []
     let incomplete: Vec<str> = []
     let with_list: Vec<str> = []
-    let had_cards: bool = false
+    let absent_cards: bool = false
     let months: Vec<Month> = months_of(window.from_date, window.today, 1)
     for month in months {
         let outcome: Result<IsracardMonth, BankError> = try isracard_read_month(site, month.year, month.month)
         match move outcome {
             Result.Ok(found) => {
-                had_cards = had_cards || found.had_cards
+                if !found.had_cards {
+                    absent_cards = true
+                }
                 for card in found.with_list {
                     if !with_list.contains(card.clone()) {
                         with_list.push(card.clone())
@@ -171,13 +173,16 @@ pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) 
     if failures.len() == months.len() {
         fail failures[failures.len() - 1].clone()
     }
-    if !had_cards {
-        fail changed("cardsCharges")
+    let months_ok: bool = failures.len() == 0
+    if absent_cards {
+        failures.push(changed("cardsCharges"))
+    }
+    if incomplete.len() > 0 {
+        failures.push(changed("card transactions"))
     }
     if buckets.len() > 0 && with_list.len() == 0 {
-        fail changed("month answer")
+        failures.push(changed("month answer"))
     }
-    let months_ok: bool = failures.len() == 0
     let balances: Vec<CardBalance> = isracard_balances(card_list_text, window.today)
     let snapshots: Vec<ledger.Snapshot> = []
     for bucket in buckets {
@@ -188,10 +193,7 @@ pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) 
             }
         }
         let listed: bool = with_list.contains(bucket.id.clone())
-        let complete: bool = months_ok && listed && !incomplete.contains(bucket.id.clone())
-        if !listed {
-            keep_going(changed("card transactions"), mut failures)?
-        }
+        let complete: bool = months_ok && !absent_cards && listed && !incomplete.contains(bucket.id.clone())
         let account: ledger.Account = account_of(site.institution, bucket.id, "ILS", move balance)?
         snapshots.push(snapshot_of(move account, window, complete, in_window(bucket.rows.clone(), window.from_date)))
     }
@@ -266,7 +268,7 @@ priv fn isracard_cards_read(body: [u8]) -> Option<(Vec<IsracardCard>, bool)> fai
 
 priv fn isracard_ok(root: std.json.Cursor) -> bool fails { BankError } {
     match json_get(root, "Header")? {
-        .Some(header) => json_text(header, "Status")? == "1",
+        .Some(header) => code_is(json_code(header, "Status")?, "1"),
         .None => false,
     }
 }
@@ -314,7 +316,7 @@ priv fn isracard_rows(group: std.json.Cursor, key: str, billing_date: ledger.Dat
     let count: u64 = 0
     while json_next(mut list, mut count)? is .Some(item) {
         // Upstream drops summary rows by these three marks.
-        if json_text(item, "dealSumType")? == "1" || json_text(item, "voucherNumberRatz")? == "000000000" || json_text(item, "voucherNumberRatzOutbound")? == "000000000" {
+        if code_is(json_code(item, "dealSumType")?, "1") || json_text(item, "voucherNumberRatz")? == "000000000" || json_text(item, "voucherNumberRatzOutbound")? == "000000000" {
             continue
         }
         isracard_row(item, billing_date, mut rows)?

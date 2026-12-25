@@ -332,6 +332,9 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - In every case, one hour or more between two logins, also across restarts. ✅
 - The connector does not stop with a failure after a refusal. It waits, and logs once why and until when. ✅
 - The last success is kept across restarts. A ledger that holds no account gets the full history again. ✅
+- A stored scrape with no failure is complete. It moves the last success and clears the partial marks. ✅
+- A stored scrape whose failures are all `ChangedPage` is partial. It does not move the last success. It keeps the partial time, and the long-read time when it used the long window. Other failures keep the window as before. ✅
+- After a partial scrape, the next scrape uses the short window from the partial time. This holds until 7 days after the last long read. Then one scrape uses the long window from the last success. The long window runs at most one time in 7 days. A long-read time in the future counts as old. An empty ledger uses the long window. Older state files stay valid. ✅
 
 **Known gaps**
 
@@ -339,7 +342,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - The state belongs to the database path. A new path, or a removed state file, forgets a refusal.
 - A clock that jumps forward shortens a wait.
 - The config check refuses two bank logins with the same company and credentials.
-- A part that fails on every scrape keeps the window at the full history.
+- A partial scrape can miss data until the next long read, at most 7 days later.
 - A code page is found only by `input[autocomplete="one-time-code"]`. Another code page reads as an unknown answer.
 - Isracard keeps the page cache on. Upstream turns it off, and an open upstream pull request reports 403 with it off.
 - Hapoalim: a full single day, or more than 16 transaction requests for one account, marks the account incomplete and reports a failure. Full pages are split into date ranges.

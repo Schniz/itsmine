@@ -334,7 +334,7 @@ priv fn hapoalim_row(row: std.json.Cursor) -> ledger.Transaction fails { BankErr
     if value_date.len() > 0 {
         line.processed_date = compact_date(value_date, "valueDate")?
     }
-    if json_text(row, "serialNumber")? == "0" {
+    if code_is(json_code(row, "serialNumber")?, "0") {
         line.status = ledger.Status.Pending
     }
     line.identifier = identifier_of(json_text(row, "referenceNumber")?)?

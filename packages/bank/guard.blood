@@ -118,10 +118,14 @@ priv struct LoginState {
     unfinished: u32,
     /// The wait after the last attempt. Missing in older files means the normal wait.
     wait: Option<WaitKind>,
+    /// The last stored scrape whose failures were all `ChangedPage`. Missing in older files.
+    last_partial_s: Option<i64>,
+    /// The last partial scrape that used the long window. Missing in older files.
+    last_long_s: Option<i64>,
 }
 
 priv fn empty_state() -> LoginState {
-    LoginState { version: STATE_VERSION, salt: "", digest: "", last_attempt_s: .None, last_success_s: .None, hold: .None, unfinished: 0, wait: .None }
+    LoginState { version: STATE_VERSION, salt: "", digest: "", last_attempt_s: .None, last_success_s: .None, hold: .None, unfinished: 0, wait: .None, last_partial_s: .None, last_long_s: .None }
 }
 
 /// Whether a login is permitted. `same` says whether the credentials are those of the last login.
@@ -291,10 +295,22 @@ pub fn LoginGuard.pause(mut guard: LoginGuard, now_s: i64, interval_s: i64 = 216
     }
 }
 
+/// The window marks of an attempt start.
+@derive(Copy)
+pub struct LoginStart {
+    pub last_success_s: Option<i64>,
+    pub last_partial_s: Option<i64>,
+    pub last_long_s: Option<i64>,
+}
+
 /// Records an attempt at `now_s`, when one is permitted. Returns the last success. Log in only
 /// after it returns. A ledger that holds nothing forgets the last success, so that the history is
 /// read again. `interval_s` is the configured time between scrapes.
 fn LoginGuard.begin(mut guard: LoginGuard, now_s: i64, ledger_is_empty: bool, interval_s: i64 = 21600) -> Option<i64> needs { std.sys.Fs, std.sys.Random } fails { Pause } {
+    LoginGuard.begin_window(mut guard, now_s, ledger_is_empty, interval_s)?.last_success_s
+}
+
+fn LoginGuard.begin_window(mut guard: LoginGuard, now_s: i64, ledger_is_empty: bool, interval_s: i64 = 21600) -> LoginStart needs { std.sys.Fs, std.sys.Random } fails { Pause } {
     let lock: std.os.Fd = lock_state(guard.path)?
     defer std.sys.Fs.close_quiet(move lock)
     let looked: Looked = LoginGuard.look(mut guard, now_s)?
@@ -327,7 +343,7 @@ fn LoginGuard.begin(mut guard: LoginGuard, now_s: i64, ledger_is_empty: bool, in
         fail pause.clone()
     }
     guard.attempt = .Some(state.clone())
-    state.last_success_s
+    LoginStart { last_success_s: state.last_success_s, last_partial_s: state.last_partial_s, last_long_s: state.last_long_s }
 }
 
 /// Whether a hold must survive a failure that sent no credential.
@@ -338,6 +354,10 @@ priv fn LoginHold.survives_early_failure(hold: LoginHold) -> bool {
 /// Records the result of the attempt. When the file cannot take it, memory keeps it and the file
 /// keeps the unfinished attempt.
 fn LoginGuard.finish(mut guard: LoginGuard, failure: Option<BankError>, complete_at_s: Option<i64>, mark: LoginMark) -> () needs { std.sys.Fs } {
+    LoginGuard.finish_result(mut guard, failure, complete_at_s, mark, .None, false)
+}
+
+fn LoginGuard.finish_result(mut guard: LoginGuard, failure: Option<BankError>, complete_at_s: Option<i64>, mark: LoginMark, partial_at_s: Option<i64>, used_long_window: bool) -> () needs { std.sys.Fs } {
     let state: LoginState = match guard.attempt {
         .Some(found) => found.clone(),
         .None => return,
@@ -376,8 +396,17 @@ fn LoginGuard.finish(mut guard: LoginGuard, failure: Option<BankError>, complete
             }
         },
     }
-    if complete_at_s is .Some(at) {
-        state.last_success_s = .Some(at)
+    if failure is .None {
+        if complete_at_s is .Some(at) {
+            state.last_success_s = .Some(at)
+            state.last_partial_s = .None
+            state.last_long_s = .None
+        } else if partial_at_s is .Some(at) {
+            state.last_partial_s = .Some(at)
+            if used_long_window {
+                state.last_long_s = .Some(at)
+            }
+        }
     }
     let outcome: Result<(), Pause> = try {
         let lock: std.os.Fd = lock_state(guard.path)?

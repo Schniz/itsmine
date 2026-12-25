@@ -133,7 +133,12 @@ priv fn page_text_within(web: Site, page: cdp.Page, function: str, args: [str], 
     }
     let result: std.json.Value = on(web, step, try page.main_frame().wait_for_function(function, values, timeout_ms))?
     match result.as_str() {
-        .Some(text) => text.clone(),
+        .Some(text) => {
+            if text.len() == 0 {
+                fail BankError.ChangedPage { at: site_step(web, step) }
+            }
+            text.clone()
+        },
         .None => fail BankError.ChangedPage { at: site_step(web, step) },
     }
 }
@@ -252,7 +257,7 @@ priv fn page_state(web: Site, page: cdp.Page, form: LoginForm, deadline_ns: u64)
             let found: str = page_text_within(
                 web,
                 page,
-                "function (selector) { const e = document.querySelector(selector); if (!e) return 'n'; const text = e.innerText || ''; if (text.length > 100000) throw new Error('text too large'); return 'y' + text; }",
+                "function (selector) { const e = document.querySelector(selector); return e ? 'y' + (e.innerText || '').slice(0, 100000) : 'n'; }",
                 [sign.value.clone()],
                 "read the outcome",
                 left,

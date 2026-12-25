@@ -375,6 +375,9 @@ test "hapoalim: numeric codes compare by value" {
     let body: str = "{\"transactions\":[{\"valueDate\":20240310,\"eventAmount\":1,\"eventActivityTypeCode\":2.0,\"serialNumber\":1}]}"
     let snapshot: ledger.Snapshot = hapoalim_snapshot("1-2-3", .None, body, test_window()?)?
     assert snapshot.transactions[0].original.minor == -100
+    let serial: str = "{\"transactions\":[{\"eventDate\":20240310,\"eventAmount\":1,\"eventActivityTypeCode\":2,\"serialNumber\":0.0}]}"
+    let pending: ledger.Snapshot = hapoalim_snapshot("1-2-3", .None, std.bytes.of_str(serial).view_of(), test_window()?)?
+    assert pending.transactions[0].status == ledger.Status.Pending
 }
 
 test "hapoalim: a row with one of the two dates uses it for both" {

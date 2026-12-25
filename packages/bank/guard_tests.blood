@@ -11,6 +11,9 @@ priv const OTHER_PASSWORD: str = "battery staple"
 priv enum Says {
     Reads,
     Partly,
+    Partial,
+    Http,
+    Recovered,
     /// Fails after the login page can have received a credential.
     After(BankError),
     /// Fails before any credential can leave the process.
@@ -32,6 +35,21 @@ priv layer ScriptedScraper(says: Says, log: std.sync.Channel<i64>): Scraper {
                 mark.confirmed()
                 Scraped { snapshots: [], failures: [BankError.Network] }
             },
+            .Partial => {
+                mark.confirmed()
+                Scraped { snapshots: [], failures: [changed("transactions")] }
+            },
+            .Http => {
+                mark.confirmed()
+                Scraped { snapshots: [], failures: [BankError.Http { status: 400 }] }
+            },
+            .Recovered => {
+                mark.confirmed()
+                let old: ledger.Date = date_before(window.today, 100)?
+                let body: Vec<u8> = std.bytes.of_str("{\"transactions\":[{\"eventDate\":${hapoalim_date(old)},\"eventAmount\":1,\"eventActivityTypeCode\":2,\"serialNumber\":1}]}")
+                let snapshot: ledger.Snapshot = hapoalim_snapshot("1-2-3", .None, body.view_of(), window)?
+                Scraped { snapshots: [snapshot], failures: [] }
+            },
             .After(error) => {
                 mark.submitted()
                 fail error.clone()
@@ -48,6 +66,18 @@ priv layer ScriptedScraper(says: Says, log: std.sync.Channel<i64>): Scraper {
 
 priv layer EmptyLedger: ledger.LedgerSink {
     fn record(snapshots: [ledger.Snapshot]) -> ledger.Recorded fails { ledger.SinkError } {
+        ledger.Recorded { added: snapshots.len, removed: 0 }
+    }
+}
+
+/// A ledger that reports how many transaction rows it stored.
+priv layer CountingRows(rows: std.sync.Channel<i64>): ledger.LedgerSink {
+    fn record(snapshots: [ledger.Snapshot]) -> ledger.Recorded fails { ledger.SinkError } {
+        let count: i64 = 0
+        for snapshot in snapshots {
+            count += snapshot.transactions.len().to_i64()
+        }
+        let _ = std.sync.Channel.send(rows, count)
         ledger.Recorded { added: snapshots.len, removed: 0 }
     }
 }
@@ -101,6 +131,24 @@ priv fn restart(path: str, password: str, says: Says, holds_account: bool) -> st
     let log: std.sync.Channel<i64> = std.sync.Channel.new<i64>(4)
     defer std.sync.Channel.release<i64>(move log)
     provide { ScriptedScraper(says, log), EmptyLedger, FakeCatalog(holds_account) } {
+        let outcome: Result<Turn, BankError> = try run_once("max", company, Schedule.default(), mut guard)
+        let tried: str = if std.sync.Channel.len(log) == 0 {
+            ""
+        } else {
+            let days: i64 = try { std.sync.Channel.recv(log)? } catch { std.sync.ChannelClosed { .. } => 0 - 1 }
+            "tried ${days}"
+        }
+        described(outcome, tried)
+    }
+}
+
+/// A process start and one turn, with a ledger that counts stored rows.
+priv fn restart_rows(path: str, password: str, says: Says, rows: std.sync.Channel<i64>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BankError } {
+    let company: Company = listed("max")?
+    let guard: LoginGuard = LoginGuard.new(company, max_credentials(password), path)?
+    let log: std.sync.Channel<i64> = std.sync.Channel.new<i64>(4)
+    defer std.sync.Channel.release<i64>(move log)
+    provide { ScriptedScraper(says, log), CountingRows(rows), FakeCatalog(true) } {
         let outcome: Result<Turn, BankError> = try run_once("max", company, Schedule.default(), mut guard)
         let tried: str = if std.sync.Channel.len(log) == 0 {
             ""
@@ -275,6 +323,124 @@ test "a split Hapoalim scrape through run_once advances last_success and shorten
             assert days_between(next.from_date, next.today) == 45
             let first: i64 = try { std.sync.Channel.recv(windows)? } catch { std.sync.ChannelClosed { .. } => 0 }
             assert first == 364
+        }
+    }
+}
+
+test "a partial scrape is short until seven days after the long read, then a success is normal" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-partial-schedule")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 1460"
+            let s0: LoginState = read_state(path)?
+            assert s0.last_success_s is .None
+            assert s0.last_partial_s == .Some(now_s())
+            assert s0.last_long_s == .Some(now_s())
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 45"
+            let s1: LoginState = read_state(path)?
+            assert s1.last_partial_s == .Some(now_s())
+            assert s1.last_long_s == .Some(test_now())
+            pass_s(7 * DAY_S)
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 1460"
+            let s2: LoginState = read_state(path)?
+            assert s2.last_long_s == .Some(now_s())
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
+            let s3: LoginState = read_state(path)?
+            assert s3.last_success_s is .Some(_)
+            assert s3.last_partial_s is .None
+            assert s3.last_long_s is .None
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
+        }
+    }
+}
+
+test "an Http failure in a stored scrape does not count as partial" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-http-not-partial")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 1460"
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Http, true)? == "tried 45"
+            let state: LoginState = read_state(path)?
+            assert state.last_success_s is .None
+            assert state.last_partial_s == .Some(test_now())
+            assert state.last_long_s == .Some(test_now())
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 45"
+            let after: LoginState = read_state(path)?
+            assert after.last_success_s is .None
+            assert after.last_partial_s == .Some(now_s())
+            assert after.last_long_s == .Some(test_now())
+        }
+    }
+}
+
+test "an older state file without the partial fields stays valid" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-old-partial-state")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            std.sys.write_text(path, "{\"version\":1,\"salt\":\"\",\"digest\":\"\",\"last_attempt_s\":null,\"last_success_s\":null,\"hold\":null,\"unfinished\":0}")?
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 1460"
+            let state: LoginState = read_state(path)?
+            assert state.last_partial_s == .Some(now_s())
+            assert state.last_long_s == .Some(now_s())
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
+            assert read_state(path)?.last_success_s is .Some(_)
+        }
+    }
+}
+
+test "a clock that went back does not block the long window forever" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-clock-partial")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 1460"
+            set_clock(test_now() - 100 * DAY_S)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DEFAULT_INTERVAL_S.to_i64()}"
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 1460"
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 45"
+        }
+    }
+}
+
+test "rows return with the next long read after 30 days of partial scrapes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-partial-recover")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let rows: std.sync.Channel<i64> = std.sync.Channel.new<i64>(4)
+            defer std.sync.Channel.release<i64>(move rows)
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 1460"
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 45"
+            pass_s(30 * DAY_S)
+            assert restart_rows(path, PASSWORD, Says.Recovered, rows)? == "tried 1460"
+            let stored: i64 = try { std.sync.Channel.recv(rows)? } catch { std.sync.ChannelClosed { .. } => 0 }
+            assert stored == 1
+            let state: LoginState = read_state(path)?
+            assert state.last_success_s is .Some(_)
+            assert state.last_partial_s is .None
+            assert state.last_long_s is .None
         }
     }
 }

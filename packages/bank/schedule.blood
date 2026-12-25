@@ -46,6 +46,36 @@ pub service Scraper {
 /// Longest sleep before the state file and the clock are looked at again.
 priv const RECHECK_S: i64 = 3600
 
+/// The long window runs at most one time in this many seconds.
+priv const LONG_GAP_S: i64 = 7 * DAY_S
+
+/// The window of the next scrape and whether it is the long window.
+priv fn window_for(company: Company, schedule: Schedule, ledger_empty: bool, last_success_s: Option<i64>, last_partial_s: Option<i64>, last_long_s: Option<i64>, now_s: i64) -> (Window, bool) fails { BankError } {
+    if !ledger_empty {
+        if last_partial_s is .Some(partial) {
+            if last_long_s is .Some(long_at) {
+                if long_at <= now_s && now_s - long_at < LONG_GAP_S {
+                    return (Window.after(company, schedule, .Some(partial), now_s)?, false)
+                }
+            }
+        }
+    }
+    (Window.after(company, schedule, last_success_s, now_s)?, true)
+}
+
+/// Whether every failure is a changed page.
+priv fn all_changed_page(failures: Vec<BankError>) -> bool {
+    if failures.len() == 0 {
+        return false
+    }
+    for failure in failures {
+        if !(failure is BankError.ChangedPage { .. }) {
+            return false
+        }
+    }
+    true
+}
+
 /// The window of a scrape at `now_s`.
 pub fn Window.after(company: Company, schedule: Schedule, last_success_s: Option<i64>, now_s: i64) -> Window fails { BankError } {
     let days: i64 = match last_success_s {
@@ -63,8 +93,10 @@ pub fn Window.after(company: Company, schedule: Schedule, last_success_s: Option
 /// One stored scrape.
 pub struct Stored {
     pub recorded: ledger.Recorded,
-    /// `Scraped.failures`. When there is one, the next window is as long as this one.
+    /// `Scraped.failures` stored with this scrape.
     pub failures: Vec<BankError>,
+    /// When the next long read is due after a partial scrape.
+    pub next_long_s: Option<i64>,
 }
 
 /// What one turn did.
@@ -90,14 +122,19 @@ pub fn run_once(source: str, company: Company, schedule: Schedule, mut guard: Lo
     let now_s: i64 = wall_s()
     let empty: bool = ledger_is_empty(source)
     let interval_s: i64 = schedule.interval_s.to_i64()
-    let permitted: Result<Option<i64>, Pause> = try LoginGuard.begin(mut guard, now_s, empty, interval_s)
-    let last_success_s: Option<i64> = match permitted {
-        .Ok(last) => last,
+    let permitted: Result<LoginStart, Pause> = try LoginGuard.begin_window(mut guard, now_s, empty, interval_s)
+    let start: LoginStart = match permitted {
+        .Ok(found) => found,
         .Err(pause) => return Turn.Waiting(pause.clone()),
+    }
+    let planned: Result<(Window, bool), BankError> = try window_for(company, schedule, empty, start.last_success_s, start.last_partial_s, start.last_long_s, now_s)
+    let (window, long_window): (Window, bool) = match move planned {
+        Result.Ok(found) => found,
+        Result.Err(error) => fail error,
     }
     let mark: LoginMark = LoginMark.none()
     let outcome: Result<Scraped, BankError> = try {
-        Scraper.scrape(Window.after(company, schedule, last_success_s, now_s)?, mut mark)?
+        Scraper.scrape(window, mut mark)?
     }
     let scraped: Scraped = match move outcome {
         Result.Ok(found) => found,
@@ -108,11 +145,22 @@ pub fn run_once(source: str, company: Company, schedule: Schedule, mut guard: Lo
     }
     let written: Result<ledger.Recorded, ledger.SinkError> = try ledger.LedgerSink.record(scraped.snapshots.view_of())
     let complete_at_s: Option<i64> = if written.is_ok() && scraped.failures.len() == 0 { .Some(now_s) } else { .None }
+    let partial_at_s: Option<i64> = if written.is_ok() && all_changed_page(scraped.failures.clone()) { .Some(now_s) } else { .None }
     // A result that was not stored must not permit an early retry.
     let failure: Option<BankError> = if written.is_ok() { .None } else { .Some(BankError.Storage) }
-    LoginGuard.finish(mut guard, failure, complete_at_s, mark)
+    LoginGuard.finish_result(mut guard, failure, complete_at_s, mark, partial_at_s, long_window)
+    let next_long_s: Option<i64> = match partial_at_s {
+        .Some(at) => {
+            if long_window {
+                .Some(at + LONG_GAP_S)
+            } else {
+                .Some((start.last_long_s ?? at) + LONG_GAP_S)
+            }
+        },
+        .None => .None,
+    }
     match written {
-        .Ok(recorded) => Turn.Done(Stored { recorded: recorded, failures: scraped.failures.clone() }),
+        .Ok(recorded) => Turn.Done(Stored { recorded: recorded, failures: scraped.failures.clone(), next_long_s }),
         .Err(_) => fail BankError.Storage,
     }
 }
@@ -130,6 +178,7 @@ pub fn run(name: str, company: Company, credentials: Credentials, schedule: Sche
     let guard: LoginGuard = LoginGuard.new(company, credentials, state_path)?
     let due_s: i64 = 0
     let said: str = ""
+    let said_long_s: i64 = 0
     while !cancel.is_cancelled() {
         let now_s: i64 = wall_s()
         // A time much further away than any wait means that the clock went back.
@@ -142,8 +191,22 @@ pub fn run(name: str, company: Company, credentials: Credentials, schedule: Sche
                 Result.Ok(Turn.Waiting(found)) => .Some(found.clone()),
                 Result.Ok(Turn.Done(stored)) => {
                     std.sys.Stdio.eprintln("bank ${name}: stored ${stored.recorded.added} new and removed ${stored.recorded.removed} pending transactions")
+                    let named: Vec<str> = []
                     for failure in stored.failures {
-                        std.sys.Stdio.eprintln("bank ${name}: a part was not read: ${failure}")
+                        let text: str = "${failure}"
+                        if !named.contains(text.clone()) {
+                            named.push(text.clone())
+                            std.sys.Stdio.eprintln("bank ${name}: a part was not read: ${failure}")
+                        }
+                    }
+                    match stored.next_long_s {
+                        .Some(at) => {
+                            if at != said_long_s {
+                                std.sys.Stdio.eprintln("bank ${name}: the next long read is due at ${std.time.format_rfc3339(std.time.Timestamp { ns: at * 1000000000i64 })}")
+                                said_long_s = at
+                            }
+                        },
+                        .None => said_long_s = 0,
                     }
                     said = ""
                     due_s = now_s + schedule.interval_s.to_i64()

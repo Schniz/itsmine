@@ -104,14 +104,10 @@ pub fn max_scrape(window: Window) -> Scraped needs { Transport, std.sys.Clock } 
         Result.Err(error) => keep_going(error, mut failures)?,
     }
     let cards: Vec<MaxCard> = []
-    let home_ok: bool = true
     let home: Result<Vec<MaxCard>, BankError> = try max_read_cards()
     match move home {
         Result.Ok(found) => Vec.append_move(mut cards, found.clone()),
-        Result.Err(error) => {
-            keep_going(error, mut failures)?
-            home_ok = false
-        },
+        Result.Err(error) => keep_going(error, mut failures)?,
     }
     let rows: Vec<MaxRow> = []
     let missing: u64 = 0
@@ -144,7 +140,7 @@ pub fn max_scrape(window: Window) -> Scraped needs { Transport, std.sys.Clock } 
     if !listed {
         fail changed("transactions")
     }
-    Scraped { snapshots: max_snapshots(move cards, move rows, missing == 0 && home_ok, window)?, failures: move failures }
+    Scraped { snapshots: max_snapshots(move cards, move rows, missing == 0, window)?, failures: move failures }
 }
 
 priv fn max_read_categories() -> Vec<MaxCategory> needs { Transport, std.sys.Clock } fails { BankError } {
@@ -255,15 +251,12 @@ priv fn max_month_at(body: [u8], categories: [MaxCategory], future: bool) -> Opt
             return .None
         },
     }
-    let listed: bool = json_has(result, "transactions")?
-    if !listed {
+    let transactions: Option<std.json.Cursor> = json_get(result, "transactions")?
+    if transactions is .None {
         if future {
             return .Some(MaxMonth { rows: move rows, listed: false, missing: false })
         }
         return .Some(MaxMonth { rows: move rows, listed: false, missing: true })
-    }
-    if json_get(result, "transactions")? is .None {
-        return .Some(MaxMonth { rows: move rows, listed: true, missing: false })
     }
     let list: std.json.Cursor = json_array(result, "transactions")?
     let count: u64 = 0
@@ -340,7 +333,9 @@ priv fn max_row(row: std.json.Cursor, categories: [MaxCategory]) -> ledger.Trans
     let charged_currency: str = max_currency(json_code(row, "paymentCurrency")?)
     if charged_currency.len() == 0 {
         // A pending row names no currency. The same figure as the original is the original currency.
-        charged_currency = if json_text(row, "actualPaymentAmount")? == json_text(row, "originalAmount")? {
+        let paid_code: str = json_code(row, "actualPaymentAmount")?
+        let original_code: str = json_code(row, "originalAmount")?
+        charged_currency = if paid_code.len() > 0 && paid_code == original_code {
             original_currency.clone()
         } else {
             "ILS"
@@ -431,7 +426,7 @@ pub fn max_snapshots(move cards: Vec<MaxCard>, move rows: Vec<MaxRow>, complete:
 /// block page.
 priv fn max_version(body: str) -> str fails { BankError } {
     let root: std.json.Cursor = json_document(body)?
-    if json_text(root, "ReturnCode")? != "0" {
+    if !code_is(json_code(root, "ReturnCode")?, "0") {
         fail changed("max: login bootstrap")
     }
     let result: std.json.Cursor = json_need(root, "Result")?
