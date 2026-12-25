@@ -282,6 +282,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - A refused or expired password: no login until the configured credentials change. ✅
 - A blocked account, a refused browser (403 or 429), or a code request: one login in 24 hours, unless the credentials change. ✅
 - An unknown answer, timeout, network error, HTTP error, storage error, or unfinished attempt: one login in 24 hours, even if the credentials change. ✅
+- A successful login also waits 24 hours after a restart: the saved state remains conservative if a directory sync fails after replacement. The same process can use the configured interval. ✅
 - In every case, one hour or more between two logins, also across restarts. ✅
 - The connector does not stop with a failure after a refusal. It waits, and logs once why and until when. ✅
 - The last success is kept across restarts. A ledger that holds no account gets the full history again. ✅

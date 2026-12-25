@@ -6,6 +6,8 @@
 /// - A refused or expired password: no login until the configured credentials change.
 /// - A blocked account, a refused client or a one-time code: one login in 24 hours unless the
 ///   credentials change. An uncertain answer or unfinished attempt always waits 24 hours.
+/// - After a successful login, a restart also waits 24 hours. This avoids treating a published
+///   result as durable when the directory sync failed after the file was replaced.
 /// - In every case, at least `MIN_INTERVAL_S` between two logins.
 ///
 /// The file has mode 0600. It holds times, the reason of the last refusal and a salted argon2id
@@ -137,7 +139,7 @@ pub struct LoginGuard {
     priv path: str,
     /// The credentials in one text, for the digest.
     priv secret: str,
-    /// A state that the file could not take. It is newer than the file.
+    /// A state held in memory, either not saved or with a confirmed result for this process.
     priv unsaved: Option<LoginState>,
     /// The state that records the attempt in progress.
     priv attempt: Option<LoginState>,
@@ -179,9 +181,19 @@ priv struct Looked {
 /// Reads the state and compares the credentials. A time in the future means that the clock went
 /// back: the last login then counts as one of this moment, which never shortens a wait.
 priv fn LoginGuard.look(mut guard: LoginGuard, now_s: i64) -> Looked needs { std.sys.Fs } fails { Pause } {
+    let disk: LoginState = read_state(guard.path)?
     let state: LoginState = match guard.unsaved {
-        .Some(found) => found.clone(),
-        .None => read_state(guard.path)?,
+        .Some(found) => {
+            let disk_time: i64 = disk.last_attempt_s ?? 0
+            let held_time: i64 = found.last_attempt_s ?? 0
+            if disk_time > held_time && !(found.hold is .Some(LoginHold.InvalidPassword)) && !(found.hold is .Some(LoginHold.ChangePassword)) {
+                guard.unsaved = .None
+                disk.clone()
+            } else {
+                found.clone()
+            }
+        },
+        .None => disk.clone(),
     }
     let corrected: bool = false
     if state.last_attempt_s is .Some(at) {
@@ -224,11 +236,15 @@ priv fn LoginGuard.digest(mut guard: LoginGuard, salt: str) -> str fails { Pause
 
 /// Writes the state, or keeps it in memory when the file cannot take it.
 priv fn LoginGuard.save(mut guard: LoginGuard, state: LoginState) -> () needs { std.sys.Fs } fails { Pause } {
-    let outcome: Result<(), std.sys.IoError> = try write_state(guard.path, state)
+    let recorded: LoginState = state.clone()
+    if recorded.last_attempt_s.is_some() && recorded.hold.is_none() {
+        recorded.unfinished = 1
+    }
+    let outcome: Result<(), std.sys.IoError> = try write_state(guard.path, recorded)
     match outcome {
         .Ok(_) => guard.unsaved = .None,
         .Err(_) => {
-            guard.unsaved = .Some(state.clone())
+            guard.unsaved = .Some(recorded.clone())
             fail blocked("${UNWRITABLE}: ${guard.path}")
         },
     }
@@ -296,7 +312,9 @@ fn LoginGuard.finish(mut guard: LoginGuard, failure: Option<BankError>, complete
         .Some(found) => found.clone(),
         .None => return,
     }
-    state.unfinished = 0
+    // A failed directory sync can leave the replacement visible after restart. Keep the
+    // attempt unfinished on disk even when the result is a success.
+    state.unfinished = if failure.is_none() { 1 } else { 0 }
     match failure {
         .None => state.hold = .None,
         .Some(error) => {
@@ -318,6 +336,10 @@ fn LoginGuard.finish(mut guard: LoginGuard, failure: Option<BankError>, complete
     // The next look reports a file that cannot be used.
     if outcome is .Err(_) {
         state.unfinished = 1
+        guard.unsaved = .Some(state.clone())
+    } else if failure.is_none() {
+        // Only this process knows that the success was committed without an error.
+        state.unfinished = 0
         guard.unsaved = .Some(state.clone())
     }
 }

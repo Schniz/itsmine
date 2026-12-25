@@ -88,6 +88,7 @@ The login state and lock are `<database>.login` and `<database>.login.lock`. The
 - A refused or expired password waits until credentials change.
 - A blocked account, refused client (403/429), or one-time-code request waits 24 hours unless credentials change. No code can be entered by this connector.
 - An unknown, failed or unfinished attempt waits 24 hours even if credentials change. All attempts are at least one hour apart.
+- After a successful login, a restart also waits 24 hours from that login. While the same process keeps running, the configured interval applies. This prevents a failed disk sync after a file replacement from looking like a confirmed result.
 - An unreadable or unwritable state file stops logins; the connector checks again hourly. Fix its permissions or storage.
 - Changing `headless` or the network does **not** end a ClientRefused wait. Wait for the stated time or change the credentials.
 - A refusal that could not be saved remains in memory. After restart, the unfinished attempt waits 24 hours, but an indefinite password hold is not guaranteed.

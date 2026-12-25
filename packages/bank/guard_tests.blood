@@ -191,7 +191,7 @@ test "a code request and an unknown answer permit one login a day" {
     }
 }
 
-test "every login is at least an hour after the one before, and the last success is kept" {
+test "a successful login waits a day after restart, and the last success is kept" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
             for says in [Says.Reads, Says.Partly] {
@@ -201,12 +201,12 @@ test "every login is at least an hour after the one before, and the last success
                 set_clock(test_now())
                 assert restart(path, PASSWORD, says, true)? == "tried 1460"
                 pass_s(HOUR - 60)
-                assert restart(path, PASSWORD, says, true)? == "waits 60"
-                pass_s(60)
+                assert restart(path, PASSWORD, says, true)? == "waits ${23 * HOUR + 60}"
+                pass_s(23 * HOUR + 60)
                 // Only a scrape that read everything shortens the next window.
                 let days: str = if says is .Reads { "tried 45" } else { "tried 1460" }
                 assert restart(path, PASSWORD, Says.Reads, true)? == days
-                pass_s(HOUR)
+                pass_s(DAY_S)
                 assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
             }
         }
@@ -221,14 +221,14 @@ test "a new or missing ledger gets the full history, until one scrape read every
             let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
             set_clock(test_now())
             assert restart(path, PASSWORD, Says.Reads, false)? == "tried 1460"
-            pass_s(HOUR)
+            pass_s(DAY_S)
             assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
             // The ledger was removed. A scrape that misses a part writes some accounts.
-            pass_s(HOUR)
+            pass_s(DAY_S)
             assert restart(path, PASSWORD, Says.Partly, false)? == "tried 1460"
-            pass_s(HOUR)
+            pass_s(DAY_S)
             assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
-            pass_s(HOUR)
+            pass_s(DAY_S)
             assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
         }
     }
@@ -250,6 +250,67 @@ test "an unfinished attempt waits a day across restart" {
             assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
             pass_s(23 * HOUR)
             assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+        }
+    }
+}
+
+test "a saved success permits the next hour in process but is conservative after restart" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-success-restart")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let company: Company = listed("max")?
+            set_clock(test_now())
+            let guard: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            assert (try LoginGuard.begin(mut guard, now_s(), false)) is .Ok(_)
+            LoginGuard.finish(mut guard, .None, .Some(now_s()))
+            // This is also the file visible when directory sync fails after rename.
+            assert read_state(path)?.unfinished == 1
+            pass_s(HOUR)
+            assert LoginGuard.pause(mut guard, now_s()).is_none()
+            let restarted: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            let pause: Option<Pause> = LoginGuard.pause(mut restarted, now_s())
+            assert pause is .Some(_)
+            if pause is .Some(found) { assert found.until_s == .Some(now_s() + 23 * HOUR) }
+        }
+    }
+}
+
+test "a newer attempt from another process overrides a cached success" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-concurrent-restart")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let company: Company = listed("max")?
+            set_clock(test_now())
+            let first: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            assert (try LoginGuard.begin(mut first, now_s(), false)) is .Ok(_)
+            LoginGuard.finish(mut first, .None, .Some(now_s()))
+            pass_s(DAY_S)
+            let second: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            assert (try LoginGuard.begin(mut second, now_s(), false)) is .Ok(_)
+            let pause: Option<Pause> = LoginGuard.pause(mut first, now_s() + HOUR)
+            assert pause is .Some(_)
+            if pause is .Some(found) { assert found.until_s == .Some(now_s() + DAY_S) }
+        }
+    }
+}
+
+test "clock correction never writes a finished success to disk" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-success-clock")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let company: Company = listed("max")?
+            set_clock(test_now())
+            let guard: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            assert (try LoginGuard.begin(mut guard, now_s(), false)) is .Ok(_)
+            LoginGuard.finish(mut guard, .None, .Some(now_s()))
+            let _ = LoginGuard.pause(mut guard, now_s() - HOUR)
+            assert read_state(path)?.unfinished == 1
         }
     }
 }
@@ -328,7 +389,7 @@ test "a state file that cannot be read or written stops the login" {
             std.sys.Fs.remove(path)?
             assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
 
-            pass_s(HOUR)
+            pass_s(DAY_S)
             set_mode(path, 0o400)?
             assert restart(path, PASSWORD, Says.Reads, true)?.starts_with("held: the login state file cannot be written")
             set_mode(path, 0o600)?
