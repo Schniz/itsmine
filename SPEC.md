@@ -187,7 +187,7 @@ The order is mandatory. A crash then causes redelivery, not loss.
 | Files of a broadcast channel's history | recorded only, unless `channel_media`. New posts are downloaded |
 | Link over MTProto: key, saved key, `rpc_error`, unknown key (404) | ✅ 🟢 test DC 2 only |
 | Test data centres (`test_mode`, not a config key) | ✅ |
-| A wrong `api_id` or `api_hash`: said once, no further requests until a restart | ✅ |
+| A wrong `api_id` or `api_hash`: said once, no further requests until a restart, also from the media workers | ✅ |
 | A media worker that fails ends the run, and the app starts the connector again with backoff | ✅ |
 | Reconnect, request time limit, silent server, 404, salt change, bad frames, cancellation | ✅ against a fake server on loopback |
 
@@ -206,8 +206,8 @@ fails like an unreadable one. A page that cannot advance ends that
 chat instead of looping for ever.
 
 A failed common difference does not advance the saved position and retries with the normal
-backoff. After 5 consecutive failures, or at once when the server refuses the position (`PERSISTENT_TIMESTAMP_INVALID`), it takes the
-server state (`updates.getState`) and starts over: it resynchronizes the chats and starts a new
+backoff. After 5 consecutive failures, or when the server refuses the position (`PERSISTENT_TIMESTAMP_INVALID`), it takes the
+server state (`updates.getState`) on the next request slot and starts over: it resynchronizes the chats and starts a new
 listing. `updates.differenceTooLong` is a normal protocol answer: it starts over at once with the
 position the server gives. In both start-over cases, edits and deletions made during the gap can
 be missing, because reading message history cannot reconstruct them. If `updates.getState` also

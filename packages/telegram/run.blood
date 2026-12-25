@@ -16,6 +16,7 @@ priv fn run_with(options: Options, link: LinkConfig) needs { ArchiveIdentity, co
     defer std.sync.Shared.release_mutex(move gate)
     try {
         provide { tg_store.Store.Sqlite(options.session_path) } {
+            save_number(MEDIA_SETUP_KEY.clone(), 0)?
             provide { Gate(gate, options) } {
                 let result: Result<bool, Error> = Result.Ok(false)
                 scope {

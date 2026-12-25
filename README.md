@@ -39,7 +39,7 @@ See [docs/config.md](docs/config.md#telegram). Telegram has **not been verified 
 
 Add a `[[bank]]` table as shown in [docs/config.md](docs/config.md#banks). A browser is required. Credentials are plain text: restrict the config file to your user.
 
-With Docker (see [docs/docker.md](docs/docker.md)). The published image is `ghcr.io/schniz/itsmine`: `docker pull ghcr.io/schniz/itsmine:latest`.
+With Docker (see [docs/docker.md](docs/docker.md)). The published image is `ghcr.io/schniz/itsmine`: `docker pull ghcr.io/schniz/itsmine:main`. The `main` tag follows the `main` branch; version tags come with releases.
 
 ```sh
 docker compose up -d --build

@@ -232,6 +232,10 @@ priv fn w_peer(mut b: std.bytes.Bytes, chat_id: str) {
     }
 }
 
+priv fn file_hash(file_id: i64, reference: u8) -> i64 {
+    file_id * 7 + (reference.to_i64() - 1) * 1000
+}
+
 priv fn w_message(mut b: std.bytes.Bytes, m: Msg, reference: u8, file_size: u64) {
     w_u32(mut b, 0x7600b9d3)
     w_u32(mut b, if m.file != 0 { 1 << 9 } else { 0 })
@@ -246,7 +250,7 @@ priv fn w_message(mut b: std.bytes.Bytes, m: Msg, reference: u8, file_size: u64)
         w_u32(mut b, 0x8fd4c4d8)
         w_u32(mut b, 0)
         w_long(mut b, m.file)
-        w_long(mut b, m.file * 7)
+        w_long(mut b, file_hash(m.file, reference))
         let key: [u8; 2] = [reference, 9]
         w_bytes(mut b, key)
         w_int(mut b, m.date)
@@ -565,10 +569,13 @@ priv fn channel_difference_of(w: World, q: [u8]) -> Answer {
 
 priv fn file_part(w: World, dc: i32, q: [u8]) -> Answer {
     // flags, inputDocumentFileLocation: id, access_hash, file_reference, thumb_size; offset, limit.
+    let file_id = long_at(q, 12)
+    let access_hash = long_at(q, 20)
     let reference = q[29]
     if !w.logged_in.contains(dc) { return refuse(401, "AUTH_KEY_UNREGISTERED") }
     if dc != FILE_DC { return refuse(303, "FILE_MIGRATE_$FILE_DC") }
     if reference != w.reference { return refuse(400, "FILE_REFERENCE_EXPIRED") }
+    if access_hash != file_hash(file_id, w.reference) { return refuse(400, "FILE_REFERENCE_INVALID") }
     let offset = long_at(q, q.len - 12).cast_unsigned()
     let limit = int_at(q, q.len - 4).cast_unsigned().to_u64()
     let end = if w.file_size - offset > limit { offset + limit } else { w.file_size }

@@ -30,6 +30,8 @@ priv struct Engine {
     seq: i32,
     has_state: bool,
     need_difference: bool,
+    /// Take the server state before the next difference.
+    state_due: bool,
     contacts_due: bool,
     text_done: bool,
     /// No request before this time.
@@ -84,6 +86,7 @@ priv fn engine_start(options: Options, self_id: i64, home: i32) -> Engine needs 
         has_state: pts is .Some(_),
         // Updates sent while this client was not running.
         need_difference: pts is .Some(_),
+        state_due: false,
         contacts_due: true,
         text_done: number("text_done")? == 1,
         not_before_ms: number("flood_sync")?,
@@ -420,11 +423,12 @@ priv fn backoff_after(failures: u32) -> i64 {
 }
 
 /// One failed common difference: count it and back off, or start over after five.
-priv fn difference_retry(mut e: Engine) -> Step needs { Api, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+priv fn difference_retry(mut e: Engine) -> Step needs { std.sys.Clock, std.sys.Stdio } {
     if e.diff_failures < 1000000 { e.diff_failures += 1 }
     if e.diff_failures >= 5 {
         say(e.name, "the common difference failed ${e.diff_failures} times in a row; taking the server state")
-        return start_from_state(mut e, true)?
+        e.state_due = true
+        return Step.Busy
     }
     say(e.name, "the common difference failed ${e.diff_failures} of 5 times; retrying without advancing")
     e.not_before_ms = now_ms() + backoff_after(e.diff_failures)
@@ -454,7 +458,7 @@ priv fn difference(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.
                 (id == tg_tl.ctor.UPDATES_DIFFERENCE || id == tg_tl.ctor.UPDATES_DIFFERENCE_SLICE) && out.state.is_some()
             }
             if !complete {
-                return difference_retry(mut e)?
+                return difference_retry(mut e)
             }
             if !out.faults.is_empty() {
                 say(e.name, "the difference has faults: ${out.faults.len()}; archiving the readable updates")
@@ -483,13 +487,14 @@ priv fn difference(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.
             save(move changes)?
         },
         .LoggedOut => return Step.LoggedOut,
-        .Unreadable => return difference_retry(mut e)?,
+        .Unreadable => return difference_retry(mut e),
         .Refused { message } => {
             if message.starts_with("PERSISTENT_TIMESTAMP_") {
                 say(e.name, "the saved update position is old; taking the server state")
-                return start_from_state(mut e, true)?
+                e.state_due = true
+                return Step.Busy
             }
-            return difference_retry(mut e)?
+            return difference_retry(mut e)
         },
         .Later => {},
     }
@@ -740,6 +745,10 @@ priv fn step(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.Store,
     let now = now_ms()
     if now < e.not_before_ms {
         return Step.Idle { ms: e.not_before_ms - now }
+    }
+    if e.state_due {
+        e.state_due = false
+        return start_from_state(mut e, true)?
     }
     if !e.has_state { return get_state(mut e)? }
     if e.need_difference { return difference(mut e)? }
