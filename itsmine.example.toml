@@ -4,14 +4,14 @@
 
 [mcp]
 # IPv4 address and port the MCP endpoint listens on. Optional. Default: 127.0.0.1:8765
-# The endpoint has no authentication. Keep it on loopback: any client that can reach it reads every message.
+# The endpoint has no authentication. Any client that can reach it reads messages and bank data.
 listen = "127.0.0.1:8765"
 
 # Browser origins allowed to call the endpoint. Optional. Default: []
 # A request without an Origin header (a client, not a browser page) is always allowed.
 allowed_origins = []
 
-# One table per account. At least one [[whatsapp]] or [[telegram]] table is required.
+# One table per account. At least one [[whatsapp]], [[telegram]] or [[bank]] table is required.
 [[whatsapp]]
 # Source name that MCP tools take. Only a-z, 0-9, _ and -. Unique across all connectors.
 name = "personal"
@@ -51,3 +51,17 @@ database = "data/personal.db"
 
 # Also download the files in the history of broadcast channels. Optional. Default: false
 # channel_media = false
+
+# Banks are experimental and have not been verified with a real account.
+# Credentials are plain text; chmod 600 this file.
+# [[bank]]
+# name = "card"
+# company = "max"
+# database = "data/card.db"
+# interval_minutes = 360
+# lookback_days = 45
+# browser_endpoint = "http://127.0.0.1:9222"
+# headless = true
+# [bank.credentials]
+# username = "your-user"
+# password = "your-password"

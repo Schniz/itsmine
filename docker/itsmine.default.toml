@@ -26,3 +26,14 @@ media_dir = "/data/personal.media"
 # media_dir = "/data/telegram.media"
 # api_id = 0
 # api_hash = ""
+
+# Optional bank login. Not verified with a real bank. Credentials are plain text.
+# Start the browser sidecar as described in docs/docker.md first.
+# [[bank]]
+# name = "card"
+# company = "max"
+# database = "/data/card.db"
+# browser_endpoint = "http://chrome-gate:9222"
+# [bank.credentials]
+# username = "your-user"
+# password = "your-password"

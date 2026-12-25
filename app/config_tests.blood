@@ -43,7 +43,7 @@ test "minimal config takes the default listen address, no origins, and a default
     let c: ConnectorConfig = cfg.connectors[0].clone()
     assert ConnectorConfig.name(c) == "personal"
     assert ConnectorConfig.database(c) == "/cfg/data/personal.db"
-    assert ConnectorConfig.session(c) == "/cfg/data/personal.session.db"
+    assert ConnectorConfig.session(c) == .Some("/cfg/data/personal.session.db")
 }
 
 test "the listen default in the spec is a valid listen address" {
@@ -138,11 +138,54 @@ test "allowed_origins must be an array of strings" {
 }
 
 test "at least one connector is required, of any kind" {
-    let message: str = "at least one [[whatsapp]] or [[telegram]] table is required"
+    let message: str = "at least one [[whatsapp]], [[telegram]] or [[bank]] table is required"
     assert error_of("[mcp]\nlisten = '127.0.0.1:8765'\n") == message
     assert error_of("whatsapp = []\ntelegram = []\n") == message
     assert error_of(with_telegram("")) == "ok"
     assert error_of("whatsapp = []\n${with_telegram("")}") == "ok"
+}
+
+priv fn with_bank(company: str, credentials: str) -> str {
+    "[[bank]]\nname = 'bank1'\ndatabase = 'data/bank.db'\ncompany = '${company}'\n[bank.credentials]\n${credentials}\n"
+}
+
+test "bank credentials are strings specific to the institution" {
+    assert error_of(with_bank("hapoalim", "user_code = 'u'\npassword = 'p'")) == "ok"
+    assert error_of(with_bank("leumi", "username = 'u'\npassword = 'p'")) == "ok"
+    assert error_of(with_bank("max", "username = 'u'\npassword = 'p'")) == "ok"
+    assert error_of(with_bank("isracard", "id = '012345'\ncard6_digits = '000123'\npassword = 'p'")) == "ok"
+    assert error_of(with_bank("max", "username = 'u'")).contains("bank[0].credentials.password is required")
+    assert error_of(with_bank("max", "username = 'u'\npassword = ''")).contains("bank[0].credentials.password must not be empty")
+    assert error_of(with_bank("max", "username = 'u'\npassword = 'p'\nextra = 'p'")).contains("unknown key 'extra'")
+    assert error_of(with_bank("isracard", "id = 12345\ncard6_digits = '000123'\npassword = 'p'")).contains("id must be a string")
+    assert error_of(with_bank("isracard", "id = 012345\ncard6_digits = '000123'\npassword = 'p'")).contains("id must be a string")
+    assert error_of(with_bank("isracard", "\"id\" = 012345\ncard6_digits = '000123'\npassword = 'p'")).contains("id must be a string")
+}
+
+test "bank errors never print credentials" {
+    for body in ["username = 'private-value'", "username = 'private-value'\npassword = ''", "username = 123\npassword = 'private-value'", "username = 'u'\npassword = 'private-value'\nextra = 'private-value'"] {
+        assert !error_of(with_bank("max", body)).contains("private-value")
+    }
+}
+
+test "duplicate bank credentials and login paths are refused" {
+    let first: str = with_bank("max", "username = 'private-user'\npassword = 'private-password'")
+    let second: str = first.replace("bank1", "bank2").replace("bank.db", "bank2.db")
+    let message: str = error_of("${first}\n${second}")
+    assert message.contains("bank[1]") && message.contains("bank[0]")
+    assert !message.contains("private-user") && !message.contains("private-password")
+    let chat: str = "[[whatsapp]]\nname = 'wa'\ndatabase = 'data/bank.db.login'\n"
+    assert error_of("${first}\n${chat}").contains("path")
+    let lock: str = "[[whatsapp]]\nname = 'wa'\ndatabase = 'data/bank.db.login.lock'\n"
+    assert error_of("${first}\n${lock}").contains("path")
+}
+
+test "bank config holds a secret and has no chat paths" {
+    let cfg: Config = parse(with_bank("max", "username = 'u'\npassword = 'p'"), "/cfg")?
+    let c: ConnectorConfig = cfg.connectors[0].clone()
+    assert ConnectorConfig.holds_secret(c)
+    assert ConnectorConfig.session(c).is_none()
+    assert ConnectorConfig.media_dir(c).is_none()
 }
 
 test "connectors must be an array of tables" {
@@ -173,14 +216,14 @@ test "connector database is required and must not be empty" {
 
 test "session defaults to the database path with .session.db in place of .db" {
     let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/personal.db'"), "/cfg")?
-    assert ConnectorConfig.session(cfg.connectors[0].clone()) == "/cfg/data/personal.session.db"
+    assert ConnectorConfig.session(cfg.connectors[0].clone()) == .Some("/cfg/data/personal.session.db")
     let plain: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/archive'"), "/cfg")?
-    assert ConnectorConfig.session(plain.connectors[0].clone()) == "/cfg/data/archive.session.db"
+    assert ConnectorConfig.session(plain.connectors[0].clone()) == .Some("/cfg/data/archive.session.db")
 }
 
 test "session may be set explicitly" {
     let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nsession = 'state/p-login.db'"), "/cfg")?
-    assert ConnectorConfig.session(cfg.connectors[0].clone()) == "/cfg/state/p-login.db"
+    assert ConnectorConfig.session(cfg.connectors[0].clone()) == .Some("/cfg/state/p-login.db")
 }
 
 test "session equal to its own database is refused" {
@@ -230,14 +273,14 @@ test "the default session path" {
 
 test "media_dir defaults to the database path with .media in place of .db" {
     let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/personal.db'"), "/cfg")?
-    assert ConnectorConfig.media_dir(cfg.connectors[0].clone()) == "/cfg/data/personal.media"
+    assert ConnectorConfig.media_dir(cfg.connectors[0].clone()) == .Some("/cfg/data/personal.media")
     let plain: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/archive'"), "/cfg")?
-    assert ConnectorConfig.media_dir(plain.connectors[0].clone()) == "/cfg/data/archive.media"
+    assert ConnectorConfig.media_dir(plain.connectors[0].clone()) == .Some("/cfg/data/archive.media")
 }
 
 test "media_dir may be set explicitly and is resolved against the config directory" {
     let cfg: Config = parse(with_whatsapp("name = 'p'\ndatabase = 'data/p.db'\nmedia_dir = 'files/p'"), "/cfg")?
-    assert ConnectorConfig.media_dir(cfg.connectors[0].clone()) == "/cfg/files/p"
+    assert ConnectorConfig.media_dir(cfg.connectors[0].clone()) == .Some("/cfg/files/p")
 }
 
 /// The `media_workers` of a connector.
@@ -245,6 +288,7 @@ priv fn workers_of(c: ConnectorConfig) -> u64 {
     match c {
         .WhatsApp { config } => config.media_workers,
         .Telegram { config } => config.media_workers,
+        .Bank { .. } => 0,
     }
 }
 

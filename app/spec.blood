@@ -26,6 +26,8 @@ pub enum Kind {
     Integer { min: i64, max: i64 },
     /// `true` or `false`.
     Bool,
+    /// Company-specific credentials table.
+    Credentials,
 }
 
 /// What a key holds when the file leaves it out.
@@ -89,7 +91,33 @@ pub fn sections() -> Vec<Section> {
         Section { name: "mcp", repeated: false, connector: false, doc: "The MCP endpoint that serves the archives to AI clients.", keys: mcp_keys() },
         Section { name: "whatsapp", repeated: true, connector: true, doc: "One WhatsApp account.", keys: whatsapp_keys() },
         Section { name: "telegram", repeated: true, connector: true, doc: "One Telegram user account.", keys: telegram_keys() },
+        Section { name: "bank", repeated: true, connector: true, doc: "One bank or card login.", keys: bank_keys() },
     ]
+}
+
+/// Bank keys come from the connector's configuration contract.
+pub fn bank_keys() -> Vec<Key> {
+    let keys: Vec<Key> = []
+    for source in bank.bank_config_keys() {
+        let kind: Kind = match source.kind {
+            .Text => .Text,
+            .Integer { min, max } => .Integer { min, max },
+            .Flag => .Bool,
+            .Credentials => .Credentials,
+        }
+        let rule: Rule = if source.name == "name" { .ConnectorName } else if source.required && source.kind is .Text { .NonEmpty } else { .Any }
+        let fallback: Fallback = if source.required {
+            .Required
+        } else if source.kind is .Integer { .. } {
+            .Int { value: std.num.parse_i64(source.default) ?? 0 }
+        } else if source.kind is .Flag {
+            .Flag { value: source.default == "true" }
+        } else {
+            .Absent
+        }
+        keys.push(Key { name: source.name.clone(), kind, rule, fallback, doc: source.doc.clone() })
+    }
+    keys
 }
 
 /// The section called `name`, or `.None`.

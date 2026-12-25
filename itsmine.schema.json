@@ -24,6 +24,16 @@
           "minItems": 1
         }
       }
+    },
+    {
+      "required": [
+        "bank"
+      ],
+      "properties": {
+        "bank": {
+          "minItems": 1
+        }
+      }
     }
   ],
   "properties": {
@@ -159,6 +169,184 @@
             "default": false
           }
         }
+      }
+    },
+    "bank": {
+      "type": "array",
+      "description": "One bank or card login.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "company",
+          "database",
+          "credentials"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]+$",
+            "description": "The name of this login: a-z, 0-9, _ and -."
+          },
+          "company": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The institution: hapoalim, leumi, max or isracard."
+          },
+          "database": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The ledger file of this login. Each login has its own file."
+          },
+          "credentials": {
+            "type": "object",
+            "description": "The login values. They are secrets."
+          },
+          "interval_minutes": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 43200,
+            "description": "Time between scrapes.",
+            "default": 360
+          },
+          "lookback_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3650,
+            "description": "How far back a later scrape reads. The first one reads as far as the institution permits.",
+            "default": 45
+          },
+          "browser_endpoint": {
+            "type": "string",
+            "description": "A browser that runs already, as http://host:port or a ws:// URL. It has no authentication: use a private network."
+          },
+          "browser_executable": {
+            "type": "string",
+            "description": "The Chrome or Chromium to start. Without this and browser_endpoint, the usual places are searched."
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "Set to false to see the window of a started browser, when a site refuses a headless one.",
+            "default": true
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "company": {
+                "const": "hapoalim"
+              },
+              "credentials": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "user_code",
+                  "password"
+                ],
+                "properties": {
+                  "user_code": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$"
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "properties": {
+              "company": {
+                "const": "leumi"
+              },
+              "credentials": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$"
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "properties": {
+              "company": {
+                "const": "max"
+              },
+              "credentials": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$"
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "properties": {
+              "company": {
+                "const": "isracard"
+              },
+              "credentials": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "card6_digits",
+                  "password"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$"
+                  },
+                  "card6_digits": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$"
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$"
+                  }
+                }
+              }
+            }
+          }
+        ]
       }
     }
   }

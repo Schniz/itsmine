@@ -7,7 +7,7 @@ Remote MCP server over Streamable HTTP (protocol revision `2025-06-18`). It serv
 `package.blood` depends on `connector`, `ledger`, `jsonrpc` and `http`.
 
 - `app` depends on `mcp`. It builds `mcp.Config`, provides `mcp.Auth.Open`, and calls `mcp.serve`.
-- The server reads `connector.Catalog` and `ledger.LedgerCatalog`. `app` provides `archive.Reader` and `ledger.LedgerCatalog.Empty` with `Auth.Open`.
+- The server reads `connector.Catalog` and `ledger.LedgerCatalog`. `app` provides `archive.Reader`, `ledger_archive.Reader` and `Auth.Open`.
 - It does not depend on `archive` or `ledger_archive`.
 
 ## Main API
@@ -18,7 +18,7 @@ Remote MCP server over Streamable HTTP (protocol revision `2025-06-18`). It serv
 let config: mcp.Config = mcp.Config.new()
 config.port = 8765
 config.allowed_origins = []
-provide { archive.Reader(move sources), ledger.LedgerCatalog.Empty, mcp.Auth.Open } {
+provide { archive.Reader(move sources), ledger_archive.Reader(move ledgers), mcp.Auth.Open } {
     mcp.serve(move config, shutdown)?
 }
 ```

@@ -1,0 +1,810 @@
+/// Made-up bank sites on loopback, with the selectors and the endpoints that upstream uses. Nothing
+/// here was seen on a real site: these tests show that the browser steps do what the upstream code
+/// does, not that a bank still works that way. Chrome can reach loopback only.
+namespace bank;
+
+priv const HTML: str = "text/html; charset=utf-8"
+priv const JSON: str = "application/json; charset=utf-8"
+
+/// The password that the fake sites accept.
+priv const GOOD_PASSWORD: str = "correct horse"
+
+priv const HAPOALIM_LOGIN_PAGE: str = """
+<!doctype html><meta charset="utf-8">
+<input id="userCode"><input id="password" type="password"><button class="login-btn">enter</button>
+<script>
+  document.querySelector('.login-btn').addEventListener('click', async () => {
+    const answer = await fetch('/fake/login', { method: 'POST', body: document.querySelector('#userCode').value + '|' + document.querySelector('#password').value });
+    location.href = await answer.text();
+  });
+</script>
+"""
+
+priv const HAPOALIM_HOME_PAGE: str = """
+<!doctype html><meta charset="utf-8"><p>home</p>
+<script>
+  window.bnhpApp = {};
+  setTimeout(() => { window.bnhpApp.restContext = '/rest'; }, 400);
+</script>
+"""
+
+priv const CODE_PAGE: str = "<!doctype html><p>code</p><input autocomplete=\"one-time-code\">"
+
+priv const HAPOALIM_TXN_ANSWER: str = "{\"transactions\":[{\"eventDate\":20240310,\"valueDate\":20240311,\"eventAmount\":12.5,\"eventActivityTypeCode\":2,\"serialNumber\":3,\"referenceNumber\":555,\"activityDescription\":\"Test Grocer\"}]}"
+
+priv const LEUMI_LOGIN_PAGE: str = """
+<!doctype html><meta charset="utf-8">
+<input placeholder="שם משתמש"><input placeholder="סיסמה" type="password"><button type="submit">enter</button><div id="error"></div>
+<script>
+  const inputs = document.querySelectorAll('input');
+  document.querySelector('button').addEventListener('click', async () => {
+    const answer = await fetch('/fake/login', { method: 'POST', body: inputs[0].value + '|' + inputs[1].value });
+    const to = await answer.text();
+    if (to === 'refused') document.querySelector('#error').textContent = 'אחד או יותר מפרטי ההזדהות שהוקלדו שגויים';
+    else location.href = to;
+  });
+</script>
+"""
+
+/// The application misses the change of its route: it shows the transactions only when it is loaded
+/// on that route.
+priv const LEUMI_APP_PAGE: str = """
+<!doctype html><meta charset="utf-8"><div id="app">home</div>
+<script>
+  const labels = ['111-11111/11', '222-22222/22'];
+  let current = labels[0];
+  const app = document.querySelector('#app');
+  if (location.hash.startsWith('#/ts/BusinessAccountTrx')) {
+    app.innerHTML = '<div class="number combo-inner">accounts</div><app-masked-number-combo>'
+      + labels.map((label) => '<span class="display-number-li">' + label + '</span> ').join('')
+      + '</app-masked-number-combo><button title="חיפוש מתקדם" id="open">search</button><div id="panel"></div>';
+    const panel = document.querySelector('#panel');
+    for (const span of app.querySelectorAll('span.display-number-li')) {
+      span.addEventListener('click', () => { current = span.textContent; panel.innerHTML = ''; });
+    }
+    document.querySelector('#open').addEventListener('click', () => {
+      panel.innerHTML = '<bll-radio-button checked style="display:inline-block">a</bll-radio-button> <bll-radio-button style="display:inline-block">b</bll-radio-button>'
+        + '<input formcontrolname="txtInputFrom"><button aria-label="סנן">filter</button>';
+      panel.querySelector('button').addEventListener('click', () => {
+        fetch('/ChannelWCF/Broker.svc/ProcessRequest?moduleName=UC_SO_27_GetBusinessAccountTrx', { method: 'POST', body: current + '|' + panel.querySelector('input').value });
+      });
+    });
+  }
+</script>
+"""
+
+priv const LEUMI_FOREX_PAGE: str = """
+<!doctype html><meta charset="utf-8">
+<select id="ddlAccounts_m_ddl"><option value="">-</option><option value="v1">300-555/1</option><option value="v2">300-555/2</option></select>
+<select id="ddlTransactionPeriod"><option value="1">month</option><option value="3">dates</option></select>
+<input id="dtFromDate_textBox"><button id="btnDisplayDates">show</button>
+<p id="lblCurrencyVal"></p><p id="lblOpeningBalanceVal"></p><div id="results"></div>
+<script>
+  const get = (id) => document.querySelector('#' + id);
+  get('btnDisplayDates').addEventListener('click', () => setTimeout(() => {
+    if (get('ddlTransactionPeriod').value !== '3' || get('dtFromDate_textBox').value !== '15.01.24') return;
+    const first = get('ddlAccounts_m_ddl').value === 'v1';
+    get('lblCurrencyVal').textContent = first ? 'דולר ארהב' : 'אירו';
+    get('lblOpeningBalanceVal').textContent = first ? '100.00' : '25.00';
+    get('results').innerHTML = first
+      ? '<table id="ctlActivityTable"><tr class="header"><td>h</td></tr><tr><td>10/03/24</td><td>Test Wire</td><td>77</td><td></td><td>50.00</td><td>150.00</td></tr></table>'
+      : '<div id="NOINFORMATIONREGIONSERVERSIDEERROR">לא קיימות תנועות מתאימות על פי הסינון שהוגדר</div>';
+  }, 300));
+</script>
+"""
+
+priv const ISRACARD_LOGIN_PAGE: str = "<!doctype html><meta charset=\"utf-8\"><script src=\"/detector-dom.min.js\"></script><p>login</p>"
+
+priv const ISRACARD_CARD_PAGE: str = "<!doctype html><meta charset=\"utf-8\"><pre>7777\n₪1,200.00 לחיוב ב-02.04\nמסגרת: ₪15,000\nנותר לניצול: ₪13,800.00</pre>"
+
+priv fn page(status: u16, move body: str, content_type: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type(content_type)
+}
+
+priv fn ascii(bytes: [u8]) -> str {
+    utf8_or_empty(bytes)
+}
+
+@derive(Copy, std.Eq)
+priv enum HugePage {
+    None,
+    MaxBootstrap,
+    LeumiAccounts,
+    LeumiForexAccounts,
+    LeumiForexTable,
+    LeumiMissingHistory,
+    IsracardCardList,
+    RefusedLong,
+}
+
+priv fn repeated(text: str, count: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0..count {
+        out.push_str(text)
+    }
+    utf8_or_empty(out.view_of())
+}
+
+/// The sites of the four institutions on one origin. `log` gets one word for each event that a test
+/// counts. `bad_login` answers every login page with HTTP 500. `huge` makes one page larger than
+/// the script limit.
+priv layer FakeSite(log: std.sync.Channel<str>, bad_login: bool, huge: HugePage): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 0
+        for path in [
+            "/cgi-bin/poalwwwc", "/ng-portals/rb/he/homepage", "/AUTHENTICATE/LOGON", "/code", "/unknown",
+            "/ServerServices/general/accounts", "/rest/current-account/composite/balanceAndCreditLimit",
+            "/authenticate/logon", "/eBanking/SO/SPA.aspx", "/uiapiproxy/v1/digital-retails/mobile/accounts/1/Deposits",
+            "/eBanking/ForeignCurrency/DisplayForeignAccountsActivity.aspx",
+            "/api/registered/clientcontext", "/api/contents/getCategories", "/api/registered/getHomePageData",
+            "/api/registered/transactionDetails/getTransactionsAndGraphs",
+            "/personalarea/Login", "/personalarea/cardlist/", "/detector-dom.min.js",
+        ] {
+            b.add(.Get, path, id)?
+            id += 1
+        }
+        for path in ["/fake/login", "/rest/current-account/transactions", "/ChannelWCF/Broker.svc/ProcessRequest", "/api/login/login", "/api/login/logoff", "/services/ProxyRequestHandler.ashx"] {
+            b.add(.Post, path, id)?
+            id += 1
+        }
+        b.add(.Get, "/services/ProxyRequestHandler.ashx", id)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        let path: str = ascii(req.path())
+        let query: str = ascii(req.query())
+        let body: str = ascii(req.body_bytes())
+        let cookie: str = req.header("cookie") ?? ""
+        let signed_in: bool = cookie.contains("session=ok")
+
+        if bad_login {
+            if path == "/cgi-bin/poalwwwc" || path == "/authenticate/logon" || path == "/api/registered/clientcontext" || path == "/personalarea/Login" {
+                return page(500, "<!doctype html><p>site error</p>", HTML)
+            }
+        }
+        if huge != HugePage.None {
+            let thousand: str = repeated("a", 1000)
+            let big: str = repeated(thousand, 300)
+            if huge == HugePage.MaxBootstrap && path == "/api/registered/clientcontext" {
+                return page(200, "{\"ReturnCode\":0,\"Result\":{\"IsAuthenticated\":false,\"Version\":\"${big}\"}}", JSON)
+            }
+            if huge == HugePage.LeumiAccounts && path == "/eBanking/SO/SPA.aspx" {
+                let label: str = "${big}111-11111/11"
+                return page(200, LEUMI_APP_PAGE.replace("const labels = ['111-11111/11', '222-22222/22'];", "const labels = ['${label}', '222-22222/22'];"), HTML)
+            }
+            if huge == HugePage.LeumiForexAccounts && path == "/eBanking/ForeignCurrency/DisplayForeignAccountsActivity.aspx" {
+                let label: str = "${big}300-555/1"
+                return page(200, LEUMI_FOREX_PAGE.replace("<option value=\"v1\">300-555/1</option>", "<option value=\"v1\">${label}</option>"), HTML)
+            }
+            if huge == HugePage.LeumiForexTable && path == "/eBanking/ForeignCurrency/DisplayForeignAccountsActivity.aspx" {
+                return page(200, LEUMI_FOREX_PAGE.replace("<td>Test Wire</td>", "<td>${big}</td>"), HTML)
+            }
+            if huge == HugePage.IsracardCardList && path == "/personalarea/cardlist/" {
+                return page(200, "<!doctype html><meta charset=\"utf-8\"><p>${big}7777\n₪1,200.00 לחיוב ב-02.04\nמסגרת: ₪15,000\nנותר לניצול: ₪13,800.00</p>", HTML)
+            }
+            if huge == HugePage.RefusedLong && path == "/authenticate/logon" {
+                let words: str = "אחד או יותר מפרטי ההזדהות שהוקלדו שגויים"
+                let refused: str = LEUMI_LOGIN_PAGE.replace("document.querySelector('#error').textContent = '${words}';", "document.querySelector('#error').textContent = '${words}${big}';")
+                return page(200, refused, HTML)
+            }
+        }
+
+        // Hapoalim.
+        if path == "/cgi-bin/poalwwwc" {
+            return page(200, HAPOALIM_LOGIN_PAGE.clone(), HTML)
+        }
+        if path == "/fake/login" {
+            let _ = std.sync.Channel.send(log, "password")
+            if body.ends_with("|uncertain") {
+                return page(503, "/unknown", "text/plain")
+            }
+            let to: str = if body.ends_with("|${GOOD_PASSWORD}") {
+                if body.starts_with("leumi") { "/eBanking/SO/SPA.aspx#/hpsummary" } else { "/ng-portals/rb/he/homepage" }
+            } else if body.ends_with("|code") {
+                "/code"
+            } else if body.ends_with("|odd") {
+                "/unknown"
+            } else if body.starts_with("leumi") {
+                "refused"
+            } else {
+                "/AUTHENTICATE/LOGON?flow=AUTHENTICATE&state=LOGON&errorcode=1.6&callme=false"
+            }
+            let answer: http.Response = page(200, to.clone(), "text/plain")
+            return if body.ends_with("|${GOOD_PASSWORD}") { answer.with_added_header("Set-Cookie", "session=ok; Path=/") } else { answer }
+        }
+        if path == "/AUTHENTICATE/LOGON" || path == "/unknown" {
+            return page(200, "<!doctype html><p>no</p>", HTML)
+        }
+        if path == "/code" {
+            return page(200, CODE_PAGE.clone(), HTML)
+        }
+        if path == "/ng-portals/rb/he/homepage" {
+            return page(200, HAPOALIM_HOME_PAGE.clone(), HTML).with_added_header("Set-Cookie", "XSRF-TOKEN=fictitious; Path=/")
+        }
+        if path == "/authenticate/logon" {
+            return page(200, LEUMI_LOGIN_PAGE.clone(), HTML)
+        }
+        if path == "/eBanking/SO/SPA.aspx" {
+            return page(200, LEUMI_APP_PAGE.clone(), HTML)
+        }
+        if path == "/eBanking/ForeignCurrency/DisplayForeignAccountsActivity.aspx" {
+            return page(200, LEUMI_FOREX_PAGE.clone(), HTML)
+        }
+        // Max.
+        if path == "/api/registered/clientcontext" {
+            return page(200, "{\"ReturnCode\":0,\"Result\":{\"IsAuthenticated\":false,\"Version\":\"V1\"}}", JSON)
+        }
+        if path == "/api/login/logoff" {
+            let _ = std.sync.Channel.send(log, if signed_in { "logoff" } else { "logoff-before" })
+            return http.Response.empty(204)
+        }
+        if path == "/api/login/login" {
+            let _ = std.sync.Channel.send(log, "password")
+            if body.contains("\"password\":\"uncertain\"") {
+                return http.Response.empty(503)
+            }
+            if (req.header("cav") ?? "") != "V1" {
+                return page(400, "{}", JSON)
+            }
+            if body == "{\"username\":\"max-user\",\"password\":\"${GOOD_PASSWORD}\",\"id\":null}" {
+                return page(200, "{\"ReturnCode\":0,\"Result\":{\"LoginStatus\":0}}", JSON).with_added_header("Set-Cookie", "session=ok; Path=/")
+            }
+            return page(200, "{\"ReturnCode\":0,\"Result\":{\"LoginStatus\":4,\"LoginCode\":11}}", JSON)
+        }
+        // Isracard.
+        if path == "/personalarea/Login" {
+            if (req.header("user-agent") ?? "").contains("Headless") {
+                let _ = std.sync.Channel.send(log, "headless")
+            }
+            return page(200, ISRACARD_LOGIN_PAGE.clone(), HTML)
+        }
+        if path == "/detector-dom.min.js" {
+            let _ = std.sync.Channel.send(log, "detector")
+            return page(200, "", "text/javascript")
+        }
+        if path == "/services/ProxyRequestHandler.ashx" {
+            if query.contains("reqName=ValidateIdData") {
+                return page(200, "{\"Header\":{\"Status\":\"1\"},\"ValidateIdDataBean\":{\"returnCode\":\"1\",\"userName\":\"u\"}}", JSON)
+            }
+            if query.contains("reqName=performLogonI") {
+                let _ = std.sync.Channel.send(log, "password")
+                if body.contains("\"Sisma\":\"uncertain\"") {
+                    return http.Response.empty(503)
+                }
+                if body.contains("\"Sisma\":\"${GOOD_PASSWORD}\"") {
+                    return page(200, "{\"status\":\"1\"}", JSON).with_added_header("Set-Cookie", "session=ok; Path=/")
+                }
+                return page(200, "{\"status\":\"0\"}", JSON)
+            }
+        }
+
+        // Everything below needs the session cookie.
+        if !signed_in {
+            return http.Response.empty(403)
+        }
+        if path == "/ServerServices/general/accounts" {
+            return page(200, "[{\"bankNumber\":12,\"branchNumber\":345,\"accountNumber\":111111,\"accountClosingReasonCode\":0}]", JSON)
+        }
+        if path == "/rest/current-account/composite/balanceAndCreditLimit" {
+            return page(200, "{\"currentBalance\":-40.25}", JSON)
+        }
+        if path == "/rest/current-account/transactions" {
+            if (req.header("x-xsrf-token") ?? "") != "fictitious" {
+                return http.Response.empty(403)
+            }
+            return page(200, HAPOALIM_TXN_ANSWER.clone(), JSON)
+        }
+        if path == "/ChannelWCF/Broker.svc/ProcessRequest" {
+            let first: bool = body == "111-11111/11|15.01.24"
+            if !first && body != "222-22222/22|15.01.24" {
+                return http.Response.empty(400)
+            }
+            let inner: str = if huge == HugePage.LeumiMissingHistory {
+                "{\"BalanceDisplay\":\"${if first { "1,000.50" } else { "2,000.00" }}\",\"TodayTransactionsItems\":[]}"
+            } else {
+                "{\"BalanceDisplay\":\"${if first { "1,000.50" } else { "2,000.00" }}\",\"TodayTransactionsItems\":[],\"HistoryTransactionsItems\":[{\"DateUTC\":\"2024-03-01T00:00:00\",\"Amount\":-9.9,\"Description\":\"Test Power\",\"ReferenceNumberLong\":${if first { "1" } else { "2" }}}]}"
+            }
+            return page(200, "{\"jsonResp\":${json_quoted(inner)}}", JSON)
+        }
+        if path == "/uiapiproxy/v1/digital-retails/mobile/accounts/1/Deposits" {
+            return page(200, "{\"depositsAndSavingsItems\":[{\"depositId\":\"d1\",\"currentBalance\":5000.5}]}", JSON)
+        }
+        if path == "/api/contents/getCategories" {
+            return page(200, "{\"result\":[{\"id\":7,\"name\":\"Test Category\"}]}", JSON)
+        }
+        if path == "/api/registered/getHomePageData" {
+            return page(200, "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\",\"CreditLimit\":10000,\"OpenToBuy\":9000}]}}}", JSON)
+        }
+        if path == "/api/registered/transactionDetails/getTransactionsAndGraphs" {
+            if query.contains("2024-3-01") {
+                return page(200, "{\"result\":{\"transactions\":[{\"shortCardNumber\":\"1111\",\"planName\":\"רגילה\",\"planTypeId\":5,\"purchaseDate\":\"2024-03-02T00:00:00\",\"paymentDate\":\"2024-04-02T00:00:00\",\"originalAmount\":10,\"originalCurrency\":\"ILS\",\"actualPaymentAmount\":10,\"paymentCurrency\":376,\"merchantName\":\"Test Books\",\"categoryId\":7}]}}", JSON)
+            }
+            return page(200, "{\"result\":{\"transactions\":[]}}", JSON)
+        }
+        if path == "/personalarea/cardlist/" {
+            return page(200, ISRACARD_CARD_PAGE.clone(), HTML)
+        }
+        if path == "/services/ProxyRequestHandler.ashx" {
+            if query.contains("reqName=DashboardMonth") {
+                return page(200, "{\"Header\":{\"Status\":\"1\"},\"DashboardMonthBean\":{\"cardsCharges\":[{\"cardIndex\":\"0\",\"cardNumber\":\"7777\",\"billingDate\":\"02/04/2024\"}]}}", JSON)
+            }
+            if query.contains("month=03") {
+                return page(200, "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{\"Index0\":{\"CurrentCardTransactions\":[{\"txnIsrael\":[{\"dealSumType\":\"0\",\"voucherNumberRatz\":\"000012\",\"dealSum\":60,\"paymentSum\":60,\"currencyId\":\"NIS\",\"fullPurchaseDate\":\"10/03/2024\",\"fullSupplierNameHeb\":\"Test Fridge\"}]}]}}}", JSON)
+            }
+            return page(200, "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{\"Index0\":{\"CurrentCardTransactions\":[]}}}", JSON)
+        }
+        http.Response.empty(404)
+    }
+}
+
+priv fn serve_fake(listener: std.os.Fd, log: std.sync.Channel<str>, stop: std.tasks.CancelToken, bad_login: bool, huge: HugePage) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let options: http.ServeOptions = http.ServeOptions { max_conns: 64, tick_ms: .Some(20) }
+    try {
+        provide { FakeSite(log, bad_login, huge) } {
+            http.serve_on(listener, options, { _ => if stop.is_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue } })?
+        }
+    } catch {
+        _ => assert false,
+    }
+}
+
+priv fn chrome_here() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if cdp.find_chrome() is .None {
+        std.sys.Stdio.eprintln("no Chrome or Chromium: this browser test did nothing")
+        return false
+    }
+    true
+}
+
+priv fn fake_credentials(institution: str, password: str) -> Credentials fails { BankError } {
+    let company: Company = listed(institution)?
+    let given: Credentials = Credentials.empty()
+    let user: str = "${institution}-user"
+    for field in company.fields {
+        given = Credentials.with(move given, field.name, if field.name == "password" { password } else { user })
+    }
+    given
+}
+
+/// One scrape of `institution` in a real Chrome against the fake site.
+priv fn scrape_at_marked(origin: str, profiles: str, institution: str, password: str, mut mark: LoginMark) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { cdp.Error, BankError } {
+    let home: str = if institution == "hapoalim" {
+        HAPOALIM_URL.clone()
+    } else if institution == "leumi" {
+        LEUMI_URL.clone()
+    } else if institution == "max" {
+        MAX_URL.clone()
+    } else {
+        isracard_site().url
+    }
+    let site: Site = Site { institution: institution.clone(), home: move home, origin: origin.clone(), settle_ms: 200, login_wait_ms: 3000, route_wait_ms: 1000, pause_ms: 100 }
+    let credentials: Credentials = fake_credentials(institution, password)?
+    let options: cdp.LaunchOptions = cdp.LaunchOptions { temp_root: .Some(profiles.clone()), args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"] }
+    let config: cdp.Config = cdp.Config { source: cdp.Source.Launch { options: move options } }
+    provide { cdp.Browser.Live(config) } {
+        let outcome: Result<Scraped, BankError> = try bank_scrape_at(site, credentials, test_window()?, mut mark)
+        outcome
+    }
+}
+
+priv fn scrape_at(origin: str, profiles: str, institution: str, password: str) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { cdp.Error, BankError } {
+    let mark: LoginMark = LoginMark.none()
+    scrape_at_marked(origin, profiles, institution, password, mut mark)?
+}
+
+/// What the server saw, in order.
+priv fn events(log: std.sync.Channel<str>) -> str {
+    let seen: Vec<str> = []
+    while std.sync.Channel.len(log) > 0 {
+        let word: str = try { std.sync.Channel.recv(log)? } catch { std.sync.ChannelClosed { .. } => "closed" }
+        seen.push(move word)
+    }
+    joined(seen.view_of(), ",")
+}
+
+/// Serves the fake site, scrapes once and returns the result, what the server saw and the login mark.
+priv fn run_fake_marked(institution: str, password: str, bad_login: bool) -> (Result<Scraped, BankError>, str, LoginMark) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    run_fake_at(institution, password, bad_login, HugePage.None)?
+}
+
+priv fn run_fake_at(institution: str, password: str, bad_login: bool, huge: HugePage) -> (Result<Scraped, BankError>, str, LoginMark) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("bank-chrome")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let origin: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let log: std.sync.Channel<str> = std.sync.Channel.new<str>(64)
+    defer std.sync.Channel.release<str>(move log)
+    let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer stop.close()
+    let token: std.tasks.CancelToken = stop.token()
+    let mark: LoginMark = LoginMark.none()
+    scope {
+        let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, log, token, bad_login, huge) }
+        let outcome: Result<Scraped, BankError> = try {
+            let ran: Result<Scraped, BankError> = scrape_at_marked(origin, std.r#test.TempDir.path(dir), institution, password, mut mark)?
+            ran
+        } catch {
+            cdp.Error.Launch { what } => Result.Err(BankError.BrowserUnavailable { at: what.clone() }),
+            _ => Result.Err(BankError.BrowserUnavailable { at: "the test browser" }),
+        }
+        token.cancel()
+        std.tasks.Task.join_ok(move server)
+        (move outcome, events(log), mark)
+    }
+}
+
+priv fn run_fake(institution: str, password: str) -> (Result<Scraped, BankError>, str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (outcome, seen, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, password, false)?
+    (move outcome, move seen)
+}
+
+/// The accounts of a scrape as lines, or the failure.
+priv fn summary(outcome: Result<Scraped, BankError>) -> str {
+    match outcome {
+        Result.Err(error) => "${error}",
+        Result.Ok(scraped) => {
+            let lines: Vec<str> = []
+            for s in scraped.snapshots {
+                let status: str = if s.complete { "complete" } else { "partial" }
+                lines.push("${s.account.id} ${balance_text(s)} ${s.transactions.len()} ${status}")
+            }
+            for failure in scraped.failures {
+                lines.push("${failure}")
+            }
+            joined(lines.view_of(), "; ")
+        },
+    }
+}
+
+test "hapoalim in Chrome: log in, wait for the application and read the accounts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let (outcome, seen): (Result<Scraped, BankError>, str) = run_fake("hapoalim", GOOD_PASSWORD)?
+        assert summary(outcome) == "12-345-111111 -4025ILS 1 complete"
+        assert seen == "password"
+    }
+}
+
+test "hapoalim in Chrome: a refused password, a code page and an unknown page stop the login" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let (refused, first): (Result<Scraped, BankError>, str) = run_fake("hapoalim", "wrong")?
+        assert summary(refused) == "BankError.InvalidPassword"
+        assert first == "password"
+        let (code, _): (Result<Scraped, BankError>, str) = run_fake("hapoalim", "code")?
+        assert summary(code) == "BankError.CodeRequired"
+        let (odd, third): (Result<Scraped, BankError>, str) = run_fake("hapoalim", "odd")?
+        assert summary(odd) == "BankError.LoginUnrecognized"
+        assert third == "password"
+    }
+}
+
+test "leumi in Chrome: two accounts, savings and foreign currency, after a missed route" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let (outcome, _): (Result<Scraped, BankError>, str) = run_fake("leumi", GOOD_PASSWORD)?
+        assert summary(outcome) == "111-11111_11 100050ILS 1 complete; 222-22222_22 200000ILS 1 complete; 111-11111_11-d1 500050ILS 0 complete; 300-555/1-USD 15000USD 1 complete; 300-555/2-EUR 2500EUR 0 complete"
+        let (refused, seen): (Result<Scraped, BankError>, str) = run_fake("leumi", "wrong")?
+        assert summary(refused) == "BankError.InvalidPassword"
+        assert seen == "password"
+    }
+}
+
+test "max in Chrome: post the login, read the months and log off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let (outcome, seen): (Result<Scraped, BankError>, str) = run_fake("max", GOOD_PASSWORD)?
+        assert summary(outcome) == "1111 -100000ILS 1 complete"
+        assert seen == "logoff-before,password,logoff"
+        let (refused, again): (Result<Scraped, BankError>, str) = run_fake("max", "wrong")?
+        assert summary(refused) == "BankError.InvalidPassword"
+        assert again == "logoff-before,password"
+    }
+}
+
+test "isracard in Chrome: the detector script is blocked, and the card list gives the balance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() {
+            return
+        }
+        let (outcome, seen): (Result<Scraped, BankError>, str) = run_fake("isracard", GOOD_PASSWORD)?
+        assert summary(outcome) == "7777 -120000ILS 1 complete"
+        assert seen == "password"
+        let (refused, again): (Result<Scraped, BankError>, str) = run_fake("isracard", "wrong")?
+        assert summary(refused) == "BankError.InvalidPassword"
+        assert again == "password"
+    }
+}
+
+priv layer FakeBrowserScraper(origin: str, profiles: str, institution: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } {
+    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+        let result: Result<Scraped, BankError> = try {
+            scrape_at_marked(origin, profiles, institution, "uncertain", mut mark)?
+        } catch {
+            cdp.Error.Launch { what } => fail BankError.BrowserUnavailable { at: what.clone() },
+            _ => fail BankError.BrowserUnavailable { at: "test browser" },
+        }
+        match move result {
+            .Ok(scraped) => scraped,
+            .Err(error) => fail error,
+        }
+    }
+}
+
+priv fn check_browser_turn(institution: str, company: Company, mut guard: LoginGuard, window: Window, crash: bool) -> () needs { Scraper, ledger.LedgerSink, ledger.LedgerCatalog, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if crash {
+        assert (try LoginGuard.begin(mut guard, now_s(), false, Schedule.default().interval_s.to_i64())) is .Ok(_)
+        let mark: LoginMark = LoginMark.none()
+        assert (try Scraper.scrape(window, mut mark)) is .Err(_)
+    } else {
+        assert (try run_once(institution, company, Schedule.default(), mut guard)) is .Err(_)
+    }
+}
+
+priv fn check_browser_restart(path: str, company: Company, credentials: Credentials, seen: str) -> () needs { std.sys.Clock, std.sys.Fs } fails { BankError } {
+    assert seen.split("password").len() == 2
+    let restarted: LoginGuard = LoginGuard.new(company, credentials, path)?
+    let pause: Option<Pause> = LoginGuard.pause(mut restarted, now_s() + HOUR, Schedule.default().interval_s.to_i64())
+    assert pause is .Some(_)
+    if pause is .Some(found) {
+        assert found.until_s is .Some(_)
+        if found.until_s is .Some(until) {
+            assert until > now_s() + 22 * HOUR
+        }
+    }
+}
+
+/// Runs a real browser login against loopback, then constructs a fresh guard.
+priv fn check_browser_uncertain(institution: str, crash: bool) -> () needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, BankError } {
+    let dir = std.r#test.TempDir.with_prefix("bank-uncertain-browser")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let origin: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let log: std.sync.Channel<str> = std.sync.Channel.new<str>(64)
+    defer std.sync.Channel.release<str>(move log)
+    let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer stop.close()
+    let token: std.tasks.CancelToken = stop.token()
+    let path: str = std.path.join(std.r#test.TempDir.path(dir), "login")
+    let company: Company = listed(institution)?
+    let credentials: Credentials = fake_credentials(institution, "uncertain")?
+    let guard: LoginGuard = LoginGuard.new(company, credentials, path)?
+    let window: Window = test_window()?
+    scope {
+        let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, log, token, false, HugePage.None) }
+        provide { FakeBrowserScraper(origin, std.r#test.TempDir.path(dir), institution), EmptyLedger, FakeCatalog(true) } {
+            check_browser_turn(institution, company, mut guard, window, crash)
+        }
+        token.cancel()
+        std.tasks.Task.join_ok(move server)
+    }
+    check_browser_restart(path, company, credentials, events(log))?
+}
+
+priv fn check_report_submitted(institution: str) -> () needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (early, _, before): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, GOOD_PASSWORD, true)?
+    assert summary(early) == "BankError.Http { status: 500 }"
+    assert !before.was_submitted()
+    assert !before.was_confirmed()
+    let (late, _, after): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, "uncertain", false)?
+    assert summary(late).starts_with("BankError.")
+    assert after.was_submitted()
+    assert !after.was_confirmed()
+}
+
+test "hapoalim reports submitted only after a credential can leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_report_submitted("hapoalim")?
+    }
+}
+
+test "leumi reports submitted only after a credential can leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_report_submitted("leumi")?
+    }
+}
+
+test "max reports submitted only after a credential can leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_report_submitted("max")?
+    }
+}
+
+test "isracard reports submitted only after a credential can leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_report_submitted("isracard")?
+    }
+}
+
+test "hapoalim browser uncertain result and crash hold across restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_browser_uncertain("hapoalim", false)?
+        check_browser_uncertain("hapoalim", true)?
+    }
+}
+
+test "leumi browser uncertain result and crash hold across restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_browser_uncertain("leumi", false)?
+        check_browser_uncertain("leumi", true)?
+    }
+}
+
+test "max browser uncertain result and crash hold across restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_browser_uncertain("max", false)?
+        check_browser_uncertain("max", true)?
+    }
+}
+
+test "isracard browser uncertain result and crash hold across restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        check_browser_uncertain("isracard", false)?
+        check_browser_uncertain("isracard", true)?
+    }
+}
+
+test "the max and isracard page scripts refuse text over 256 KiB before it crosses CDP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        let (max_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("max", GOOD_PASSWORD, false, HugePage.MaxBootstrap)?
+        assert summary(max_out) == "BankError.ChangedPage { at: max: login bootstrap }"
+        let (card_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("isracard", GOOD_PASSWORD, false, HugePage.IsracardCardList)?
+        assert summary(card_out) == "BankError.ChangedPage { at: isracard: card list size }"
+    }
+}
+
+test "the leumi account list page scripts refuse text over 256 KiB before it crosses CDP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        let (accounts_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiAccounts)?
+        assert summary(accounts_out) == "BankError.ChangedPage { at: leumi: account list }"
+    }
+}
+
+test "the leumi foreign currency accounts page scripts refuse text over 256 KiB before it crosses CDP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        let (forex_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiForexAccounts)?
+        assert summary(forex_out).contains("BankError.ChangedPage { at: leumi: foreign currency accounts }")
+    }
+}
+
+test "the leumi foreign currency table page scripts refuse text over 256 KiB before it crosses CDP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        let (table_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiForexTable)?
+        assert summary(table_out).contains("BankError.ChangedPage { at: leumi: foreign currency search }")
+    }
+}
+
+test "a refused password page with more than 100000 characters after the words gives InvalidPassword" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        let (refused, seen, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", "wrong", false, HugePage.RefusedLong)?
+        assert summary(refused) == "BankError.InvalidPassword"
+        assert seen == "password"
+    }
+}
+
+priv layer LeumiMissingScraper(origin: str, profiles: str, log: std.sync.Channel<i64>): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } {
+    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+        let _ = std.sync.Channel.send(log, days_between(window.from_date, window.today))
+        let result: Result<Scraped, BankError> = try {
+            let ran: Result<Scraped, BankError> = scrape_at_marked(origin, profiles, "leumi", GOOD_PASSWORD, mut mark)?
+            ran
+        } catch {
+            cdp.Error.Launch { what } => fail BankError.BrowserUnavailable { at: what.clone() },
+            _ => fail BankError.BrowserUnavailable { at: "the test browser" },
+        }
+        match move result {
+            .Ok(scraped) => scraped,
+            .Err(error) => fail error,
+        }
+    }
+}
+
+test "leumi missing history through run_once does not advance last_success" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        let dir = std.r#test.TempDir.with_prefix("bank-leumi-partial")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let server_log: std.sync.Channel<str> = std.sync.Channel.new<str>(64)
+        defer std.sync.Channel.release<str>(move server_log)
+        let windows: std.sync.Channel<i64> = std.sync.Channel.new<i64>(8)
+        defer std.sync.Channel.release<i64>(move windows)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        let company: Company = listed("leumi")?
+        let credentials: Credentials = fake_credentials("leumi", GOOD_PASSWORD)?
+        let path: str = std.path.join(base, "login")
+        let guard: LoginGuard = LoginGuard.new(company, credentials, path)?
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, server_log, token, false, HugePage.LeumiMissingHistory) }
+            provide { LeumiMissingScraper(origin, base.clone(), windows), EmptyLedger, FakeCatalog(true) } {
+                let outcome: Result<Turn, BankError> = try run_once("leumi", company, Schedule.default(), mut guard)
+                match outcome {
+                    Result.Ok(Turn.Done(stored)) => {
+                        assert stored.recorded.added > 0
+                        assert stored.failures.len() >= 1
+                        assert "${stored.failures[0]}" == "BankError.ChangedPage { at: HistoryTransactionsItems }"
+                    },
+                    _ => assert false,
+                }
+            }
+            token.cancel()
+            std.tasks.Task.join_ok(move server)
+        }
+        let state: LoginState = read_state(path)?
+        assert state.last_success_s is .None
+        let next: Window = Window.after(company, Schedule.default(), state.last_success_s, now_s())?
+        assert days_between(next.from_date, next.today) == 1095
+        assert std.sync.Channel.len(windows) == 1
+    }
+}
+
+/// The scope cancellation used by shutdown interrupts an active browser login.
+priv fn check_cancelled_browser(origin: str, profiles: str, log: std.sync.Channel<str>) -> () needs { std.sys.Host, std.tasks.Tasks } {
+    let began: u64 = std.sys.Clock.now()
+    let seen: str = scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        let job: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let _: Option<Result<Scraped, BankError>> = try scrape_at(origin, profiles, "hapoalim", "uncertain")
+        }
+        let word: str = try { std.sync.Channel.recv(log)? } catch { std.sync.ChannelClosed { .. } => "channel closed" }
+        token.cancel()
+        std.tasks.Task.join_ok(move job)
+        word
+    }
+    assert seen == "password"
+    assert std.sys.Clock.now() - began < 10000000000
+}
+
+test "cancelling a browser login closes it within the Docker stop timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        let dir = std.r#test.TempDir.with_prefix("bank-stop-browser")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let log: std.sync.Channel<str> = std.sync.Channel.new<str>(64)
+        defer std.sync.Channel.release<str>(move log)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, log, token, false, HugePage.None) }
+            check_cancelled_browser(origin, dir.path(), log)
+            token.cancel()
+            std.tasks.Task.join_ok(move server)
+        }
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}

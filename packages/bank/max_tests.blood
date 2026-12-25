@@ -1,0 +1,182 @@
+/// Max. Fixtures are made up from the shapes in the upstream code. See `support_tests.blood`.
+namespace bank;
+
+priv const MAX_MARCH: str = """
+{"result":{"transactions":[
+ {"shortCardNumber":"1111","planName":"רגילה","planTypeId":5,"purchaseDate":"2024-03-02T00:00:00","paymentDate":"2024-04-02T00:00:00","originalAmount":10,"originalCurrency":"USD","actualPaymentAmount":"37.55","paymentCurrency":376,"merchantName":" Test Books ","categoryId":7,"comments":"","dealData":{"arn":"arn-1"}},
+ {"shortCardNumber":"1111","planName":"תשלומים","planTypeId":2,"purchaseDate":"2024-01-20T00:00:00","paymentDate":"2024-03-10T00:00:00","originalAmount":1200,"originalCurrency":"ILS","actualPaymentAmount":"100.00","paymentCurrency":376,"merchantName":"Test Sofa","categoryId":0,"comments":"תשלום 3 מתוך 12","dealData":{"arn":"arn-2"}},
+ {"shortCardNumber":"1111","planName":"רגילה","planTypeId":5,"purchaseDate":"2024-03-14T00:00:00","paymentDate":null,"originalAmount":25,"originalCurrency":"ILS","actualPaymentAmount":"25","paymentCurrency":null,"merchantName":"Test Parking","comments":"","promotionClub":"Club","promotionAmount":-1.5},
+ {"shortCardNumber":"1111","planName":"","merchantName":"summary"}
+]}}
+"""
+
+test "max: installments move to their month, a null payment date is pending, idle cards are listed" {
+    let routes: Vec<Route> = [
+        route("/api/contents/getCategories", "{\"result\":[{\"id\":7,\"name\":\"Test Category\"}]}"),
+        route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\",\"CreditLimit\":10000,\"OpenToBuy\":8765.43,\"CycleSummary\":[{\"Date\":\"2024-04-02T00:00:00\",\"CurrencySymbol\":\"₪\"}]},{\"Last4Digits\":\"2222\",\"CreditLimit\":null,\"OpenToBuy\":null}]}}}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-3-01", MAX_MARCH),
+        route("date%22%3A%222024-4-01", "{\"result\":{\"transactions\":[]}}"),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(routes) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 0
+            let found: Vec<ledger.Snapshot> = scraped.snapshots.clone()
+            check_snapshots(found.view_of())
+            assert found.len() == 2
+            assert found[0].complete
+            assert balance_text(found[0]) == "-123457ILS"
+            assert found[0].transactions.len() == 3
+            assert line_of(found[0].transactions[0]) == "2024-03-02 2024-04-02 -1000USD -3755ILS done - [arn-1] Test Books"
+            assert found[0].transactions[0].category == "Test Category"
+            assert line_of(found[0].transactions[1]) == "2024-03-20 2024-03-10 -120000ILS -10000ILS done 3/12 [arn-2_3] Test Sofa"
+            assert line_of(found[0].transactions[2]) == "2024-03-14 2024-03-14 -2500ILS -2500ILS pending - [] Test Parking"
+            assert found[0].transactions[2].memo == "Club: -1.5"
+            assert found[1].account.id == "2222"
+            assert balance_text(found[1]) == "none"
+            assert found[1].transactions.len() == 0
+        }
+    }
+}
+
+test "max: an unknown plan is read, and a plan name with more spaces is known" {
+    assert max_kind("new plan", "9") == ledger.Kind.Normal
+    assert max_kind("new plan", "2") == ledger.Kind.Installments
+    assert max_kind("תשלום\t\tחודשי", "2") == ledger.Kind.Normal
+    assert max_kind("העברה לסל מצטבר", "9") == ledger.Kind.Normal
+}
+
+test "max: a row without a payment date is pending, however the date is absent" {
+    for date in ["", "\"paymentDate\":\"\",", "\"paymentDate\":null,"] {
+        let body: str = "{\"result\":{\"transactions\":[{\"shortCardNumber\":\"1\",\"planName\":\"רגילה\",${date}\"purchaseDate\":\"2024-03-14T00:00:00\",\"originalAmount\":2,\"originalCurrency\":\"ILS\",\"actualPaymentAmount\":2,\"paymentCurrency\":376}]}}"
+        let month: Option<MaxMonth> = max_month(body, [])?
+        assert month is .Some(_)
+        if month is .Some(found) {
+            assert found.rows[0].transaction.status == ledger.Status.Pending
+        }
+    }
+}
+
+test "max: the month in the address matches upstream's date format" {
+    assert max_month_url(2024, 3).contains("date%22%3A%222024-3-01")
+    assert max_month_url(2024, 11).contains("date%22%3A%222024-11-01")
+}
+
+test "max: a month that fails makes the snapshots incomplete, and the rest is read" {
+    let routes: Vec<Route> = [
+        route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\"}]}}}"),
+        route("date%22%3A%222024-3-01", MAX_MARCH),
+        route("date%22%3A%222024-2-01", "{\"result\":{}}"),
+        route("date%22%3A%222024-4-01", "{}"),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(routes) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            // The categories, January and April did not answer.
+            assert scraped.failures.len() == 3
+            assert !scraped.snapshots[0].complete
+            assert scraped.snapshots[0].transactions.len() == 3
+        }
+        provide { FakeBank([]) } {
+            assert failure_of(try max_scrape(test_window()?)) == "BankError.Http { status: 404 }"
+        }
+        provide { FakeBank([route("getTransactionsAndGraphs", "{\"result\":{\"items\":[]}}")]) } {
+            assert failure_of(try max_scrape(test_window()?)) == "BankError.ChangedPage { at: transactions }"
+        }
+    }
+}
+
+test "max: a null or missing current month is incomplete, an empty future month is not" {
+    let missing_current: Vec<Route> = [
+        route("/api/contents/getCategories", "{\"result\":[]}"),
+        route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\"}]}}}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":null}}"),
+        route("date%22%3A%222024-3-01", "{\"result\":{}}"),
+        route("date%22%3A%222024-4-01", "{}"),
+    ]
+    let empty: Vec<Route> = [
+        route("/api/contents/getCategories", "{\"result\":[]}"),
+        route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\"}]}}}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-3-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-4-01", "{}"),
+    ]
+    let missing_result: Vec<Route> = [
+        route("/api/contents/getCategories", "{\"result\":[]}"),
+        route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\"}]}}}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-3-01", "{}"),
+        route("date%22%3A%222024-4-01", "{\"result\":{}}"),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(missing_current) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 2
+            assert !scraped.snapshots[0].complete
+        }
+        provide { FakeBank(empty) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 0
+            assert scraped.snapshots[0].complete
+            assert scraped.snapshots[0].transactions.len() == 0
+        }
+        provide { FakeBank(missing_result) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 1
+            assert !scraped.snapshots[0].complete
+        }
+    }
+}
+
+test "max: a missing home page card list is a failure but snapshots stay complete" {
+    let routes: Vec<Route> = [
+        route("/api/contents/getCategories", "{\"result\":[]}"),
+        route("/api/registered/getHomePageData", "{}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-3-01", MAX_MARCH),
+        route("date%22%3A%222024-4-01", "{\"result\":{\"transactions\":[]}}"),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(routes) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 1
+            assert "${scraped.failures[0]}" == "BankError.ChangedPage { at: cards }"
+            assert scraped.snapshots.len() == 1
+            assert scraped.snapshots[0].complete
+        }
+    }
+}
+
+test "max: numeric codes compare by value" {
+    assert failure_of(try max_login_result("{\"ReturnCode\":0.0,\"Result\":{\"LoginStatus\":0.0}}")) == "ok"
+    assert max_version("{\"ReturnCode\":0.0,\"Result\":{\"IsAuthenticated\":false,\"Version\":\"V1\"}}")? == "V1"
+    assert max_kind("new plan", "2.0") == ledger.Kind.Installments
+    let body: str = "{\"result\":{\"transactions\":[{\"shortCardNumber\":\"1\",\"planName\":\"new plan\",\"planTypeId\":2.0,\"purchaseDate\":\"2024-03-14T00:00:00\",\"originalAmount\":10,\"originalCurrency\":\"USD\",\"actualPaymentAmount\":\"37.55\",\"paymentCurrency\":840.0,\"merchantName\":\"Test\"}]}}"
+    let month: Option<MaxMonth> = max_month(body, [])?
+    assert month is .Some(_)
+    if month is .Some(found) {
+        assert found.rows[0].transaction.kind == ledger.Kind.Installments
+        assert found.rows[0].transaction.charged.currency == "USD"
+    }
+    let fallback: str = "{\"result\":{\"transactions\":[{\"shortCardNumber\":\"1\",\"planName\":\"new plan\",\"planTypeId\":5,\"purchaseDate\":\"2024-03-14T00:00:00\",\"originalAmount\":25,\"originalCurrency\":\"USD\",\"actualPaymentAmount\":\"25.00\",\"paymentCurrency\":null,\"merchantName\":\"Test\"}]}}"
+    let month2: Option<MaxMonth> = max_month(fallback, [])?
+    if month2 is .Some(found) {
+        assert found.rows[0].transaction.charged.currency == "USD"
+    } else {
+        assert false
+    }
+}
+
+test "max: the login answer" {
+    assert failure_of(try max_login_result("{\"ReturnCode\":0,\"Result\":{\"LoginStatus\":0}}")) == "ok"
+    assert failure_of(try max_login_result("{\"ReturnCode\":0,\"Result\":{\"LoginStatus\":1}}")) == "BankError.ChangePassword"
+    assert failure_of(try max_login_result("{\"ReturnCode\":0,\"Result\":{\"LoginStatus\":4,\"LoginCode\":11}}")) == "BankError.InvalidPassword"
+    assert failure_of(try max_login_result("{\"ReturnCode\":0,\"Result\":{\"LoginStatus\":4,\"LoginCode\":13}}")) == "BankError.LoginUnrecognized"
+    assert failure_of(try max_login_result("{\"ReturnCode\":3}")) == "BankError.LoginUnrecognized"
+}

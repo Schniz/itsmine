@@ -1,0 +1,107 @@
+/// Helpers for the tests of this package. Every fixture in these tests is made up by hand from the
+/// shapes that the upstream code reads. No value comes from a real account, and no institution has
+/// confirmed a shape.
+namespace bank;
+
+/// Noon in Israel on 2024-03-15.
+priv fn test_now() -> i64 {
+    1710496800
+}
+
+priv fn test_window() -> Window fails { BankError } {
+    Window.of(test_now(), 60)?
+}
+
+priv fn day(text: str) -> ledger.Date fails { BankError } {
+    iso_date(text, "test date")?
+}
+
+/// One transaction as one line.
+priv fn line_of(t: ledger.Transaction) -> str {
+    let status: str = if t.status == ledger.Status.Pending { "pending" } else { "done" }
+    let part: str = match t.installment {
+        .Some(payment) => "${payment.number}/${payment.total}",
+        .None => "-",
+    }
+    "${ledger.Date.to_text(t.date)} ${ledger.Date.to_text(t.processed_date)} ${t.original.minor}${t.original.currency} ${t.charged.minor}${t.charged.currency} ${status} ${part} [${t.identifier}] ${t.description}"
+}
+
+priv fn balance_text(s: ledger.Snapshot) -> str {
+    match s.account.balance {
+        .Some(balance) => "${balance.amount.minor}${balance.amount.currency}",
+        .None => "none",
+    }
+}
+
+/// Asserts that the ledger accepts the snapshots.
+priv fn check_snapshots(snapshots: [ledger.Snapshot]) {
+    let outcome = try ledger.Snapshot.validate_all(snapshots)
+    assert outcome is Result.Ok(_)
+}
+
+priv fn check_snapshot(s: ledger.Snapshot) {
+    let outcome = try ledger.Snapshot.validate(s)
+    assert outcome is Result.Ok(_)
+}
+
+/// `ok`, or the failure.
+priv fn failure_of<T>(outcome: Result<T, BankError>) -> str {
+    match outcome {
+        Result.Ok(_) => "ok",
+        Result.Err(error) => "${error}",
+    }
+}
+
+/// One answer of the fake institution.
+priv struct Route {
+    url_part: str,
+    body_part: str,
+    status: u16,
+    answer: str,
+}
+
+priv fn route(url_part: str, answer: str) -> Route {
+    Route { url_part: url_part.clone(), body_part: "", status: 200, answer: answer.clone() }
+}
+
+priv fn route_with(url_part: str, body_part: str, answer: str) -> Route {
+    Route { url_part: url_part.clone(), body_part: body_part.clone(), status: 200, answer: answer.clone() }
+}
+
+priv fn route_status(url_part: str, status: u16) -> Route {
+    Route { url_part: url_part.clone(), body_part: "", status, answer: "" }
+}
+
+/// Answers with the first route whose URL part and body part the request holds, and 404 otherwise.
+priv layer FakeBank(routes: Vec<Route>): Transport {
+    fn send(request: Request) -> Response fails { BankError } {
+        for candidate in routes {
+            if request.url.contains(candidate.url_part) && request.body.contains(candidate.body_part) {
+                let body: std.bytes.Bytes = std.bytes.Bytes.new()
+                body.push_str(candidate.answer)
+                return Response { status: candidate.status, body: body.view_of().to_vec() }
+            }
+        }
+        Response { status: 404, body: [] }
+    }
+}
+
+priv fn row(move cells: Vec<str>) -> Row {
+    Row { cells: move cells }
+}
+
+/// The institution `id`, which must be listed.
+priv fn listed(id: str) -> Company fails { BankError } {
+    match company_named(id) {
+        .Some(company) => company.clone(),
+        .None => fail BankError.Setup { field: "institution" },
+    }
+}
+
+/// The login form of `id`, which must have one.
+priv fn listed_form(id: str) -> LoginForm fails { BankError } {
+    match login_form(id) {
+        .Some(form) => form.clone(),
+        .None => fail BankError.Setup { field: "login form" },
+    }
+}

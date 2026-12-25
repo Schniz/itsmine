@@ -1,0 +1,123 @@
+/// One scrape of one login in a browser, and the `[[bank]]` configuration it needs.
+namespace bank;
+
+/// Logs in to `institution` and reads the accounts, in the browser that is provided.
+pub fn bank_scrape(institution: str, credentials: Credentials, window: Window) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
+    let mark: LoginMark = LoginMark.none()
+    bank_scrape_marked(institution, credentials, window, mut mark)?
+}
+
+priv fn bank_scrape_marked(institution: str, credentials: Credentials, window: Window, mut mark: LoginMark) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
+    let home: str = if institution == "hapoalim" {
+        HAPOALIM_URL.clone()
+    } else if institution == "leumi" {
+        LEUMI_URL.clone()
+    } else if institution == "max" {
+        MAX_URL.clone()
+    } else if institution == "isracard" {
+        isracard_site().url
+    } else {
+        fail BankError.Setup { field: "company" }
+    }
+    bank_scrape_at(site_of(institution, home), credentials, window, mut mark)?
+}
+
+priv fn bank_scrape_at(web: Site, credentials: Credentials, window: Window, mut mark: LoginMark) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
+    let company: Company = match company_named(web.institution) {
+        .Some(found) => found.clone(),
+        .None => fail BankError.Setup { field: "company" },
+    }
+    // Nothing is opened for a configuration that lacks a value.
+    Company.check_credentials(company, credentials)?
+    if web.institution == "hapoalim" {
+        hapoalim_browse(web, credentials, window, mut mark)?
+    } else if web.institution == "leumi" {
+        leumi_browse(web, credentials, window, mut mark)?
+    } else if web.institution == "max" {
+        max_browse(web, credentials, window, mut mark)?
+    } else {
+        isracard_browse(web, credentials, window, mut mark)?
+    }
+}
+
+/// A browser for one scrape, started or connected to, and ended.
+priv fn browse_once(institution: str, credentials: Credentials, browser: cdp.Source, window: Window, mut mark: LoginMark) -> Scraped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { BankError } {
+    let outcome: Result<Scraped, BankError> = try {
+        provide { cdp.Browser.Live(cdp.Config { source: browser.clone() }) } {
+            let scraped: Result<Scraped, BankError> = try bank_scrape_marked(institution, credentials, window, mut mark)
+            scraped
+        }
+    } catch {
+        _ => Result.Err(BankError.BrowserUnavailable { at: "${institution}: start the browser" }),
+    }
+    match move outcome {
+        Result.Ok(found) => found.clone(),
+        Result.Err(error) => fail error,
+    }
+}
+
+/// The `Scraper` of one login. Each scrape starts or connects to the browser and ends it, so one
+/// login never has two sessions: `run` scrapes one time after the other.
+pub layer Scraper.Live(institution: str, credentials: Credentials, browser: cdp.Source): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } {
+    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+        browse_once(institution, credentials, browser, window, mut mark)?
+    }
+}
+
+/// What a configuration value holds.
+@derive(Copy, std.Eq, std.Show)
+pub enum ConfigKind {
+    /// A text value.
+    Text,
+    /// A whole number from `min` to `max`, both included.
+    Integer { min: i64, max: i64 },
+    /// A true or false value.
+    Flag,
+    /// A table of strings. Its keys are the `Company.fields` of the company.
+    Credentials,
+}
+
+/// One key of a `[[bank]]` table.
+pub struct ConfigKey {
+    /// The key in the table.
+    pub name: str,
+    /// What the value holds.
+    pub kind: ConfigKind,
+    /// Whether the key must be present.
+    pub required: bool,
+    /// The value of an absent optional key, as TOML writes it. Empty when there is none.
+    pub default: str,
+    /// What the key is for.
+    pub doc: str,
+}
+
+priv fn config_key(name: str, kind: ConfigKind, required: bool, default: str, doc: str) -> ConfigKey {
+    ConfigKey { name: name.clone(), kind, required, default: default.clone(), doc: doc.clone() }
+}
+
+/// The keys of a `[[bank]]` table, for the configuration check and the JSON Schema of the app.
+pub fn bank_config_keys() -> Vec<ConfigKey> {
+    [
+        config_key("name", ConfigKind.Text, true, "", "The name of this login: a-z, 0-9, _ and -."),
+        config_key("company", ConfigKind.Text, true, "", "The institution: hapoalim, leumi, max or isracard."),
+        config_key("database", ConfigKind.Text, true, "", "The ledger file of this login. Each login has its own file."),
+        config_key("credentials", ConfigKind.Credentials, true, "", "The login values. They are secrets."),
+        config_key("interval_minutes", ConfigKind.Integer { min: 60, max: 43200 }, false, "360", "Time between scrapes."),
+        config_key("lookback_days", ConfigKind.Integer { min: 1, max: 3650 }, false, "45", "How far back a later scrape reads. The first one reads as far as the institution permits."),
+        config_key("browser_endpoint", ConfigKind.Text, false, "", "A browser that runs already, as http://host:port or a ws:// URL. It has no authentication: use a private network."),
+        config_key("browser_executable", ConfigKind.Text, false, "", "The Chrome or Chromium to start. Without this and browser_endpoint, the usual places are searched."),
+        config_key("headless", ConfigKind.Flag, false, "true", "Set to false to see the window of a started browser, when a site refuses a headless one."),
+    ]
+}
+
+/// The browser of a `[[bank]]` table. Empty text is an absent key.
+pub fn browser_source(endpoint: str, executable: str, headless: bool) -> cdp.Source fails { BankError } {
+    if endpoint.len() > 0 {
+        if executable.len() > 0 {
+            fail BankError.Setup { field: "browser_executable" }
+        }
+        return cdp.Source.Connect { endpoint: endpoint.clone() }
+    }
+    let path: Option<str> = if executable.len() > 0 { .Some(executable.clone()) } else { .None }
+    cdp.Source.Launch { options: cdp.LaunchOptions { executable: move path, headless } }
+}

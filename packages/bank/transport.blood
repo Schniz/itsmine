@@ -1,0 +1,118 @@
+/// One HTTP exchange with an institution, and the fixed rules for it: retry only network faults,
+/// never send a login twice, and stop when the institution says that it blocks automation.
+namespace bank;
+
+/// Largest answer that the package reads.
+pub const MAX_BODY_BYTES: u64 = 16777216
+
+/// Times a data request is sent before its network fault is reported.
+pub const DATA_ATTEMPTS: u64 = 3
+
+/// The HTTP method of a request.
+@derive(Copy, std.Eq, std.Show)
+pub enum Method {
+    /// Read data.
+    Get,
+    /// Send data or start an action.
+    Post,
+}
+
+/// One request header.
+pub struct Header {
+    /// The header name.
+    pub name: str,
+    /// The header value.
+    pub value: str,
+}
+
+/// A request can hold a password. It has no `std.Show`.
+pub struct Request {
+    /// The HTTP method.
+    pub method: Method,
+    /// The full URL, with its query.
+    pub url: str,
+    /// The headers to send.
+    pub headers: Vec<Header>,
+    /// Empty means no body.
+    pub body: str,
+}
+
+/// One answer from a `Transport`.
+pub struct Response {
+    /// The HTTP status.
+    pub status: u16,
+    /// The raw body.
+    pub body: Vec<u8>,
+}
+
+/// Sends one request. For an institution that needs a browser, this is a `fetch` inside the page
+/// that logged in, with its cookies. A layer does not follow redirects and does not retry.
+pub service Transport {
+    fn send(request: Request) -> Response fails { BankError }
+}
+
+/// A GET request with no headers or body.
+pub fn Request.get(url: str) -> Request {
+    Request { method: Method.Get, url: url.clone(), headers: [], body: "" }
+}
+
+/// A POST request with a `Content-Type` header.
+pub fn Request.post(url: str, content_type: str, body: str) -> Request {
+    let request = Request { method: Method.Post, url: url.clone(), headers: [], body: body.clone() }
+    Request.with_header(move request, "Content-Type", content_type)
+}
+
+/// The request with one more header.
+pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
+    let request = move r
+    request.headers.push(Header { name: name.clone(), value: value.clone() })
+    request
+}
+
+/// Sends a request that only reads data. A network fault is retried up to `DATA_ATTEMPTS` times in
+/// all. Returns the body. A 204 answer gives an empty body.
+pub fn send_data(request: Request) -> Vec<u8> needs { Transport, std.sys.Clock } fails { BankError } {
+    let attempt: u64 = 1
+    loop {
+        let outcome: Result<Vec<u8>, BankError> = try send_once(request)
+        match move outcome {
+            Result.Ok(body) => return body,
+            Result.Err(error) => {
+                if attempt >= DATA_ATTEMPTS || !BankError.is_network_fault(error) {
+                    fail error
+                }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(1000i64 * attempt.to_i64()))
+        attempt += 1
+    }
+}
+
+/// Sends a request one time. Use it for every request that carries a password or a code.
+pub fn send_once(request: Request) -> Vec<u8> needs { Transport } fails { BankError } {
+    let response: Response = Transport.send(request)?
+    let status: u16 = response.status
+    if status == 429 || body_says_blocked(response.body.view_of()) {
+        fail BankError.ClientRefused
+    }
+    if status == 204 {
+        return []
+    }
+    if status < 200 || status > 299 {
+        fail BankError.Http { status: status }
+    }
+    if response.body.len() > MAX_BODY_BYTES {
+        fail changed("answer size")
+    }
+    response.body.clone()
+}
+
+/// The two phrases that upstream `helpers/fetch.ts` reads as a block. Only short answers are
+/// searched, so that a transaction description cannot look like a block page.
+priv fn body_says_blocked(body: [u8]) -> bool {
+    if body.len > 4096 {
+        return false
+    }
+    let text: str = std.text.ascii_lower_str(utf8_or_empty(body))
+    text.contains("block automation") || text.contains("bot detection")
+}

@@ -104,6 +104,8 @@ https://github.com/eshaham/israeli-bank-scrapers
 
 The transaction model of `packages/ledger` follows its `src/transactions.ts`. `packages/cdp` is written for the ports of its scrapers. `Page.mask_headless_user_agent` is ported from `src/helpers/browser.ts`.
 
+`packages/bank` is a port of its Hapoalim, Leumi, Max and Isracard scrapers: the files under `src/scrapers` and `src/helpers` that they use, and `src/definitions.ts`. The data of its tests is made up.
+
 ```
 MIT License
 

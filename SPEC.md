@@ -1,6 +1,6 @@
 # itsmine: specification
 
-Keep a private, queryable copy of your own chat data. Source connectors write it to SQLite and files. MCP serves it. A second contract stores bank and credit card data; no connector writes to it yet.
+Keep a private, queryable copy of your own chat and bank data. Source connectors write it to SQLite and files. MCP serves it. Bank connectors are tested against fake sites only.
 
 **Status key**
 
@@ -42,7 +42,7 @@ WhatsApp ──WebSocket──▶ socket actor ──▶ connector.Sink ──�
 MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog ──▶ archive (read)
                                   └──▶ ledger.LedgerCatalog ──▶ ledger_archive (read)
 
-bank connector (not built) ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
+bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 ```
 
 | Package | Responsibility | Status |
@@ -69,12 +69,13 @@ bank connector (not built) ──▶ ledger.LedgerSink ──▶ ledger_archive 
 | `tg_live` | Manual check of `tg_mtproto` against a Telegram test server | 🟢 test DC |
 | `tg_store` | Telegram keys, update positions, backfill, media jobs | ✅ |
 | `telegram` | Login, history, updates, media | ✅ against scripted and fake servers only |
-| `cdp` | Chrome DevTools Protocol client, for bank connectors. Not used by `app` yet | ✅ local Chrome and Chrome sidecar |
+| `cdp` | Chrome DevTools Protocol client, used by the bank connectors and app | ✅ local Chrome and Chrome sidecar |
+| `bank` | Hapoalim, Leumi, Max and Isracard connectors | 🟡 tested against fake sites only |
 | `app` | TOML config, wiring, `main` | ✅ |
 
 **A new chat source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change. In `app`: a section in `spec.blood`, a `ConnectorConfig` variant and parser in `config.blood`, and an arm in `connectors.blood`.
 
-**Bank and card sources** use `ledger.LedgerSink` (see 5.1). The app serves an empty ledger catalog until a connector and its config exist.
+**Bank and card sources** use `ledger.LedgerSink` (see 5.1). The app serves their ledgers through MCP (see 5.2).
 
 **`cdp` known gaps**
 
@@ -106,6 +107,12 @@ TOML. `itsmine.schema.json` is generated from the same definitions as the parser
 | `[[telegram]] media_workers` | 2 (1 to 8) |
 | `[[telegram]] max_media_mb` | 64 (1 to 4096) |
 | `[[telegram]] channel_media` | `false` |
+| `[[bank]] name` | required, `[a-z0-9_-]+`, unique across kinds |
+| `[[bank]] company`, `database`, `credentials` | required |
+| `[[bank]] interval_minutes` | 360 (60 to 43200) |
+| `[[bank]] lookback_days` | 45 (1 to 3650) |
+| `[[bank]] browser_endpoint`, `browser_executable` | optional; not both |
+| `[[bank]] headless` | `true` |
 
 - At least one connector table, of any kind. ✅
 - Secrets are plain text in the file. No environment, secret file or password manager support. A start warns when the file holds one and the group or others can read it. ✅
@@ -258,7 +265,7 @@ Media files are `media_dir/<2 hex>/<sha256>.<ext>`.
 
 ### 5.1 Ledger (bank and credit card data)
 
-Built and tested offline. No connector uses it yet, and it has not seen real bank data.
+Built and tested offline. The app runs the bank connectors, but the ledger has not seen real bank data.
 
 **Contract** (`ledger`)
 
@@ -289,6 +296,63 @@ Built and tested offline. No connector uses it yet, and it has not seen real ban
 - Amount filters compare currencies without conversion.
 - Balance history has no MCP tool.
 - Not tested: a writer and a reader at the same time, performance.
+
+### 5.2 Bank connectors
+
+`bank` is a port of `israeli-bank-scrapers`. **Status: tested against fake sites only.** No connector has contacted a real bank. The fake sites follow the selectors and endpoints of upstream, so they show that the code does what upstream does, not that a bank still works that way. 🟡
+
+**Scope:** Hapoalim, Leumi, Max and Isracard. Accounts, cards, balances and transactions. No loans, mortgages or investments. No entry of one-time codes.
+
+**Confidence that a connector works on its real site.** This is a judgement, not a measurement.
+
+| Institution | Confidence | Main risk |
+|---|---|---|
+| Hapoalim | medium | the login page or the application data changed |
+| Max | medium | the site refuses the login that the page sends |
+| Isracard | low to medium | bot detection |
+| Leumi | low | it depends on many selectors and on page timing |
+
+**Browser**
+
+- Each scrape has its own isolated page context. It is closed on every way out. ✅
+- A credential is typed or sent only on the https origin of the institution. ✅
+- No screenshot or full page of a bank is saved or logged. The source JSON of each transaction is kept in the ledger (`raw`), and MCP does not serve it. A failure names the institution and the step. ✅
+- Max logs off. The other three have no logout upstream; closing the context ends the session in the browser. ✅
+
+**Login safety.** Each login has a state file, `<database>.login`, mode 0600. It holds times, the last refusal and a salted argon2id digest of the credentials, never the credentials. MCP does not read it.
+
+- The attempt is written, durably, before the browser starts, as unfinished. A file that cannot be read or written means no login. A crash before a result waits 24 hours. ✅
+- The login step records when a credential can first leave the process and when the institution confirmed the login. ✅
+- A refused or expired password: no login until the configured credentials change. ✅
+- A blocked account, a refused browser (403 or 429), or a code request: one login in 24 hours, unless the credentials change. ✅
+- An unknown answer, or a failure after a credential can have left the process and before the login is confirmed: `LoginUnrecognized`, one login in 24 hours, even if the credentials change. A failed Max logoff before login is this failure and waits 24 hours. ✅
+- A failure before any credential can leave the process (browser unavailable, login page timeout, network error, changed page, HTTP error): no hold and not unfinished. The next try is after 5 minutes for `BrowserUnavailable`, and after one hour for other failures. An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays. ✅
+- A failure after the institution confirmed the login (for example a data page timeout or a ledger write error): no 24-hour hold; the configured interval applies, at least one hour. A `ClientRefused` after a confirmed login keeps its 24-hour wait unless the credentials change. ✅
+- A successful login is saved as finished. After a restart the next scrape is due at the last login attempt plus the configured interval, at least one hour, not at once. ✅
+- When the result cannot be saved, memory keeps it and the file still says unfinished, so a restart waits 24 hours. ✅
+- In every case, one hour or more between two logins, also across restarts. ✅
+- The connector does not stop with a failure after a refusal. It waits, and logs once why and until when. ✅
+- The last success is kept across restarts. A ledger that holds no account gets the full history again. ✅
+- A stored long scrape with no failure is complete. It moves the last success and clears the partial marks. A short scrape never moves the last success and never clears the partial marks. ✅
+- A stored scrape whose failures are all `ChangedPage` is partial. A clean short scrape while a gap is open is also partial. It does not move the last success. It saves the partial time; a long `ChangedPage` scrape also saves the long-read time. Other failures keep the window as before. ✅
+- While a gap is open, the next scrape uses the short window from the partial time. This holds until 7 days after the last long read. Then one scrape uses the long window from the last success. Only a long scrape without a failure closes the gap. A long-read time in the future counts as old. An empty ledger uses the long window. Older state files stay valid. ✅
+
+**Known gaps**
+
+- When a result cannot be written after a login, only memory holds it. After a restart, the unfinished attempt in the file waits 24 hours; this does not guarantee an indefinite hold for a refused password.
+- The state belongs to the database path. A new path, or a removed state file, forgets a refusal.
+- A clock that jumps forward shortens a wait.
+- The config check refuses two bank logins with the same company and credentials.
+- A partial scrape can miss data until the next long read: the first scrape that is 7 days or more after the last one.
+- A long scrape in which a part fails with another error than `ChangedPage`, such as `Http` or `Timeout`, is repeated with the full window on the next scrape. The same is true for a scrape that fails completely, also with `ChangedPage`.
+- Absent Leumi savings, Max categories and Isracard balances are not reported as a failure.
+- A code page is found only by `input[autocomplete="one-time-code"]`. Another code page reads as an unknown answer.
+- Isracard keeps the page cache on. Upstream turns it off, and an open upstream pull request reports 403 with it off.
+- Hapoalim: a full single day, or more than 16 transaction requests for one account, marks the account incomplete and reports a failure. Full pages are split into date ranges.
+- Leumi: a row without `DateUTC` fails its account. The time zone of dates and the completeness of a search are not confirmed.
+- Max: the currency of a row with no payment currency is a guess.
+- Isracard: transaction categories are not read.
+- CI does not run the tests. The browser tests do nothing when no Chrome is installed.
 
 ## 6. MCP
 

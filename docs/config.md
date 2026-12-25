@@ -11,9 +11,9 @@ See `itsmine.example.toml`. Every key is checked: an unknown key is an error, an
 
 `[mcp]` may be left out; the defaults apply.
 
-Each account is one `[[whatsapp]]` or `[[telegram]]` table. The file must hold at least one, of any kind.
+Each account is one `[[whatsapp]]`, `[[telegram]]` or `[[bank]]` table. The file must hold at least one, of any kind.
 
-Keys of both kinds:
+Keys of both chat kinds:
 
 | Key | Required | Rule |
 |---|---|---|
@@ -60,9 +60,67 @@ database path for a new archive; do not delete or edit the old archive to bypass
 Telegram media downloads run concurrently. After logout, in-flight workers are cancelled and joined
 before another login. Jobs interrupted by logout are retried after the account check succeeds.
 
+## Banks
+
+Bank support is experimental and has not been verified with a real bank. Login failures can lock an account, and automated access may violate the bank's terms.
+
+| Key | Required | Rule |
+|---|---|---|
+| `name` | yes | Unique source name: `a-z`, `0-9`, `_`, `-` |
+| `company` | yes | `hapoalim`, `leumi`, `max` or `isracard` |
+| `database` | yes | One SQLite ledger per login |
+| `credentials` | yes | `[bank.credentials]` table; keys below |
+| `interval_minutes` | no (`360`) | 60–43200 |
+| `lookback_days` | no (`45`) | 1–3650; institution limits still apply |
+| `browser_endpoint` | no | Existing browser's HTTP or WebSocket endpoint |
+| `browser_executable` | no | Chrome or Chromium executable; cannot be combined with `browser_endpoint` |
+| `headless` | no (`true`) | Whether a locally started browser is headless |
+
+Credentials must be nonempty TOML strings without line breaks. Quote numeric values to preserve leading zeroes.
+
+| Company | Credential keys |
+|---|---|
+| `hapoalim` | `user_code`, `password` |
+| `leumi` | `username`, `password` |
+| `max` | `username`, `password` |
+| `isracard` | `id`, `card6_digits`, `password` |
+
+```toml
+[[bank]]
+name = "card"
+company = "max"
+database = "data/card.db"
+[bank.credentials]
+username = "your-user"
+password = "your-password"
+```
+
+The login state and lock are `<database>.login` and `<database>.login.lock`. They live beside the ledger and are owner-only. Do not delete or move the state to bypass a wait: it prevents repeated logins that can lock the account.
+
+The attempt is written before the browser starts, with the credential digest. The connector records whether a credential could have left the process and whether the institution confirmed the login. The waits are:
+
+| Wait | When it applies | How to end it |
+|---|---|---|
+| No time ends it | The institution refused the password or asks for a new one (`InvalidPassword`, `ChangePassword`) | Change the credentials in the config |
+| 24 hours, even with new credentials | An unknown answer, a failure after a credential could have left the process and before the institution confirmed the login (including a failed Max logoff before login), or an unfinished attempt after a crash | Wait 24 hours |
+| 24 hours, unless credentials change | A blocked account, a refused browser (403/429), including after a confirmed login, or a one-time-code request. No code can be entered by this connector | Wait 24 hours, or change the credentials. New credentials still wait one hour after the last attempt |
+| 5 minutes | No browser was available, before any credential was sent | Wait 5 minutes, or configure `browser_endpoint` or install Chrome |
+| One hour | A failure before any credential was sent: login page timeout, network error, changed page or HTTP error. Also the minimum between two logins | Wait one hour, and fix the site, network or page |
+| `interval_minutes` (at least one hour) | A successful scrape, or a login that the institution confirmed followed by a data-page or ledger-write failure (except a refused browser, which keeps its 24-hour wait unless credentials change) | Wait the configured interval |
+
+If a bank leaves out a part of its answer, `itsmine` stores what it got and logs the part that is missing. The next scrapes read only recent weeks. The full period is read again after 7 days, until nothing is missing. A part that fails in another way, such as a timeout, or a scrape that reads nothing, makes the next scrape read the full period again.
+
+- An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays when a later attempt fails before sending any credential.
+- A successful login is saved as finished. After a restart, the next scrape is due at the last login attempt plus `interval_minutes`, and at least one hour later. It does not wait 24 hours.
+- If the result cannot be saved, memory keeps it and the file still says the attempt is unfinished, so a restart waits 24 hours. A refusal that could not be saved remains in memory, but an indefinite password hold is not guaranteed after a restart.
+- An unreadable or unwritable state file stops logins; the connector checks again hourly. Fix its permissions or storage.
+- Changing `headless` or the network does **not** end the wait after a refused browser. Wait for the stated time or change the credentials.
+- Removing the state file forgets all holds and waits, including a refused password hold.
+- The source JSON of each transaction is kept in the ledger (`raw`); MCP does not serve it.
+
 ## Secrets
 
-`api_hash` and `password` are plain text in the config file. There is no other way to give them: no environment variable, no separate file.
+Telegram and bank credentials are plain text in the config file. There is no other way to give them: no environment variable, no separate file.
 
 - Keep the file owner-only: `chmod 600 itsmine.toml`.
 - At start, `itsmine` prints one `WARNING` when the file holds a secret and the group or other users can read it.
@@ -75,6 +133,7 @@ Rules across connectors (the schema cannot state these, so the parser checks the
 
 - Names are unique.
 - Database, session and media paths are unique. A session may not equal its own database.
+- Bank login-state and lock paths also must not collide with any other path. Two bank tables may not use the same company and credentials.
 - A media directory may not equal any database or session path.
 - Media directories may not nest: none may sit inside another.
 
