@@ -49,6 +49,32 @@ test "hapoalim: a full page of rows is an incomplete snapshot, an empty answer i
     assert empty.transactions.len() == 0
 }
 
+test "hapoalim: a full page is reported as a failure in the scrape" {
+    let many: std.bytes.Bytes = std.bytes.Bytes.new()
+    many.push_str("{\"transactions\":[")
+    for i in 0..1000u64 {
+        if i > 0 {
+            many.push_str(",")
+        }
+        many.push_str("{\"eventDate\":20240310,\"eventAmount\":1,\"eventActivityTypeCode\":2,\"serialNumber\":1}")
+    }
+    many.push_str("]}")
+    let routes: Vec<Route> = [
+        route("/ServerServices/general/accounts", "[{\"bankNumber\":12,\"branchNumber\":345,\"accountNumber\":111111,\"accountClosingReasonCode\":0}]"),
+        route("/ctx/current-account/composite/balanceAndCreditLimit?accountId=12-345-111111&", "{}"),
+        route_with("/ctx/current-account/transactions?accountId=12-345-111111&", "[]", utf8_or_empty(many.view_of())),
+    ]
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { FakeBank(routes) } {
+            let scraped: Scraped = hapoalim_scrape(HapoalimSession { rest_context: "/ctx", xsrf_token: "t" }, test_window()?)?
+            assert scraped.snapshots.len() == 1
+            assert !scraped.snapshots[0].complete
+            assert scraped.failures.len() == 1
+            assert "${scraped.failures[0]}" == "BankError.ChangedPage { at: transactions }"
+        }
+    }
+}
+
 test "hapoalim: a changed answer is a failure, not a short list" {
     assert failure_of(try hapoalim_accounts("{\"accounts\":[]}")) == "BankError.ChangedPage { at: accounts }"
     assert failure_of(try hapoalim_accounts("[{\"accountNumber\":1}]")) == "BankError.ChangedPage { at: accountClosingReasonCode }"

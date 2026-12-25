@@ -146,6 +146,43 @@ test "isracard: numeric codes compare by value" {
     }
 }
 
+test "isracard: a card with no list in any month is a failure" {
+    let both: str = "{\"Header\":{\"Status\":\"1\"},\"DashboardMonthBean\":{\"cardsCharges\":[{\"cardIndex\":\"0\",\"cardNumber\":\"7777\",\"billingDate\":\"02/04/2024\"},{\"cardIndex\":\"1\",\"cardNumber\":\"8888\",\"billingDate\":\"02/04/2024\"}]}}"
+    let only_first: str = "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{\"Index0\":{\"CurrentCardTransactions\":[]}}}"
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank([route("reqName=DashboardMonth", both), route("reqName=CardsTransactionsList", only_first)]) } {
+            let scraped: Scraped = isracard_scrape(isracard_site(), "", test_window()?)?
+            assert scraped.failures.len() == 1
+            assert "${scraped.failures[0]}" == "BankError.ChangedPage { at: card transactions }"
+            assert !"${scraped.failures[0]}".contains("8888")
+            assert scraped.snapshots.len() == 2
+            for snapshot in scraped.snapshots {
+                if snapshot.account.id == "7777" {
+                    assert snapshot.complete
+                } else {
+                    assert !snapshot.complete
+                }
+            }
+        }
+    }
+}
+
+test "isracard: no billed cards in any month is a success" {
+    let no_cards_routes: Vec<Route> = [
+        route("reqName=DashboardMonth&actionCode=0&billingDate=2024-03-01", "{\"Header\":{\"Status\":\"1\"},\"DashboardMonthBean\":{\"cardsCharges\":[]}}"),
+        route("reqName=DashboardMonth&actionCode=0&billingDate=2024-04-01", "{\"Header\":{\"Status\":\"1\"},\"DashboardMonthBean\":{\"cardsCharges\":null}}"),
+        route("reqName=DashboardMonth", "{\"Header\":{\"Status\":\"1\"},\"DashboardMonthBean\":{}}"),
+        route("reqName=CardsTransactionsList", "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{}}"),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(no_cards_routes) } {
+            let scraped: Scraped = isracard_scrape(isracard_site(), "", test_window()?)?
+            assert scraped.failures.len() == 0
+            assert scraped.snapshots.len() == 0
+        }
+    }
+}
+
 test "isracard: a row without the date or the name of its side uses the other ones" {
     let april: str = "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{\"Index0\":{\"CurrentCardTransactions\":[{\"txnAbroad\":[{\"dealSumOutbound\":5,\"paymentSumOutbound\":18,\"currencyId\":\"NIS\",\"fullPurchaseDate\":\"09/03/2024\",\"fullPaymentDate\":\"soon\",\"fullSupplierNameHeb\":\"Test Kiosk\"}]}]}}}"
     let routes: Vec<Route> = [

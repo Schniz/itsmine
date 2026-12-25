@@ -23,6 +23,12 @@ pub fn hapoalim_company() -> Company {
     company_of("hapoalim", "Bank Hapoalim", [secret("user_code", "The user code of the online account."), password_field()], 364)
 }
 
+/// One snapshot and, when the answer has a full page, its failure.
+pub struct HapoalimRead {
+    pub snapshot: ledger.Snapshot,
+    pub failure: Option<BankError>,
+}
+
 /// One account that fails does not stop the other accounts.
 pub fn hapoalim_scrape(session: HapoalimSession, window: Window) -> Scraped needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
     let context: str = hapoalim_context(session.rest_context)?
@@ -31,9 +37,16 @@ pub fn hapoalim_scrape(session: HapoalimSession, window: Window) -> Scraped need
     let snapshots: Vec<ledger.Snapshot> = []
     let failures: Vec<BankError> = []
     for id in accounts {
-        let outcome: Result<ledger.Snapshot, BankError> = try hapoalim_account(api, id, session.xsrf_token, window)
+        let outcome: Result<HapoalimRead, BankError> = try hapoalim_account(api, id, session.xsrf_token, window)
         match move outcome {
-            Result.Ok(snapshot) => snapshots.push(snapshot.clone()),
+            Result.Ok(found) => {
+                let HapoalimRead { snapshot, failure } = move found
+                snapshots.push(snapshot.clone())
+                match move failure {
+                    .Some(error) => keep_going(error, mut failures)?,
+                    .None => (),
+                }
+            },
             Result.Err(error) => keep_going(error, mut failures)?,
         }
     }
@@ -43,7 +56,7 @@ pub fn hapoalim_scrape(session: HapoalimSession, window: Window) -> Scraped need
     Scraped { snapshots: move snapshots, failures: move failures }
 }
 
-priv fn hapoalim_account(api: str, id: str, xsrf_token: str, window: Window) -> ledger.Snapshot needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
+priv fn hapoalim_account(api: str, id: str, xsrf_token: str, window: Window) -> HapoalimRead needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
     let balance_url: str = "${api}/current-account/composite/balanceAndCreditLimit?accountId=${id}&view=details&lang=he"
     let balance: Option<ledger.Money> = hapoalim_balance(send_data(Request.get(balance_url))?.view_of())?
     let from: str = hapoalim_date(window.from_date)
@@ -56,7 +69,7 @@ priv fn hapoalim_account(api: str, id: str, xsrf_token: str, window: Window) -> 
         request = Request.with_header(move request, "X-XSRF-TOKEN", xsrf_token)
     }
     let body: Vec<u8> = send_data(request)?
-    hapoalim_snapshot(id, move balance, body.view_of(), window)?
+    hapoalim_snapshot_read(id, move balance, body.view_of(), window)?
 }
 
 priv fn hapoalim_browse(web: Site, credentials: Credentials, window: Window, mut mark: LoginMark) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
@@ -158,6 +171,11 @@ pub fn hapoalim_balance(body: [u8]) -> Option<ledger.Money> fails { BankError } 
 /// The snapshot of one account from the answer of the transaction request. An empty body is an
 /// account without rows.
 pub fn hapoalim_snapshot(id: str, move balance: Option<ledger.Money>, body: [u8], window: Window) -> ledger.Snapshot fails { BankError } {
+    hapoalim_snapshot_read(id, move balance, body, window)?.snapshot.clone()
+}
+
+/// Reads one account. A full page is incomplete and also a failure.
+priv fn hapoalim_snapshot_read(id: str, move balance: Option<ledger.Money>, body: [u8], window: Window) -> HapoalimRead fails { BankError } {
     let rows: Vec<ledger.Transaction> = []
     let listed: u64 = 0
     if body.len > 0 {
@@ -171,8 +189,13 @@ pub fn hapoalim_snapshot(id: str, move balance: Option<ledger.Money>, body: [u8]
         .Some(amount) => .Some(balance_of(window, move amount, .None)),
         .None => .None,
     }
+    let complete: bool = listed < HAPOALIM_PAGE
+    let failure: Option<BankError> = if complete { .None } else { .Some(changed("transactions")) }
     let account: ledger.Account = account_of("hapoalim", id, "ILS", move held)?
-    snapshot_of(move account, window, listed < HAPOALIM_PAGE, move rows)
+    HapoalimRead {
+        snapshot: snapshot_of(move account, window, complete, move rows),
+        failure: move failure,
+    }
 }
 
 priv fn hapoalim_row(row: std.json.Cursor) -> ledger.Transaction fails { BankError } {

@@ -50,9 +50,21 @@ pub fn leumi_account_id(label: str) -> str fails { BankError } {
     id
 }
 
+/// The snapshot of one current account, and its failure when one list is absent.
+pub struct LeumiRead {
+    pub snapshot: ledger.Snapshot,
+    pub failure: Option<BankError>,
+}
+
 /// The snapshot of one current account. `label` is its text in the account list. `body` is the
 /// answer of the search.
 pub fn leumi_snapshot(label: str, body: [u8], window: Window) -> ledger.Snapshot fails { BankError } {
+    leumi_snapshot_read(label, body, window)?.snapshot.clone()
+}
+
+/// Reads one current account. When exactly one transaction list is absent, the snapshot holds the
+/// readable rows with `complete = false` and `failure` names the absent key.
+priv fn leumi_snapshot_read(label: str, body: [u8], window: Window) -> LeumiRead fails { BankError } {
     let id: str = leumi_account_id(label)?
     let outer: std.json.Cursor = json_document(body)?
     let inner: str = json_required_text(outer, "jsonResp")?
@@ -62,6 +74,13 @@ pub fn leumi_snapshot(label: str, body: [u8], window: Window) -> ledger.Snapshot
     if !has_today && !has_history {
         fail changed("HistoryTransactionsItems")
     }
+    let failure: Option<BankError> = if !has_today {
+        .Some(changed("TodayTransactionsItems"))
+    } else if !has_history {
+        .Some(changed("HistoryTransactionsItems"))
+    } else {
+        .None
+    }
     let rows: Vec<ledger.Transaction> = []
     leumi_rows(root, "TodayTransactionsItems", ledger.Status.Pending, mut rows)?
     leumi_rows(root, "HistoryTransactionsItems", ledger.Status.Completed, mut rows)?
@@ -70,7 +89,10 @@ pub fn leumi_snapshot(label: str, body: [u8], window: Window) -> ledger.Snapshot
         .None => .None,
     }
     let account: ledger.Account = account_of("leumi", id, "ILS", move balance)?
-    snapshot_of(move account, window, has_today && has_history, in_window(move rows, window.from_date))
+    LeumiRead {
+        snapshot: snapshot_of(move account, window, has_today && has_history, in_window(move rows, window.from_date)),
+        failure: move failure,
+    }
 }
 
 priv fn leumi_rows(root: std.json.Cursor, key: str, status: ledger.Status, mut rows: Vec<ledger.Transaction>) fails { BankError } {
@@ -254,9 +276,16 @@ priv fn leumi_browse(web: Site, credentials: Credentials, window: Window, mut ma
     let snapshots: Vec<ledger.Snapshot> = []
     let failures: Vec<BankError> = []
     for label in labels {
-        let outcome: Result<ledger.Snapshot, BankError> = try leumi_account(web, page, label, labels.len() > 1, window)
+        let outcome: Result<LeumiRead, BankError> = try leumi_account(web, page, label, labels.len() > 1, window)
         match move outcome {
-            Result.Ok(found) => snapshots.push(found.clone()),
+            Result.Ok(found) => {
+                let LeumiRead { snapshot, failure } = move found
+                snapshots.push(snapshot.clone())
+                match move failure {
+                    .Some(error) => keep_going(error, mut failures)?,
+                    .None => (),
+                }
+            },
             Result.Err(error) => keep_going(error, mut failures)?,
         }
     }
@@ -353,7 +382,7 @@ priv fn xpath_literal(text: str) -> str {
     "concat(${joined(parts.view_of(), ", \"'\", ")})"
 }
 
-priv fn leumi_account(web: Site, page: cdp.Page, label: str, several: bool, window: Window) -> ledger.Snapshot needs { cdp.Browser } fails { BankError } {
+priv fn leumi_account(web: Site, page: cdp.Page, label: str, several: bool, window: Window) -> LeumiRead needs { cdp.Browser } fails { BankError } {
     if several {
         let combo: str = "xpath//*[contains(@class, \"number\") and contains(@class, \"combo-inner\")]"
         visible(web, page, combo, "select the account")?
@@ -380,7 +409,7 @@ priv fn leumi_account(web: Site, page: cdp.Page, label: str, several: bool, wind
         fail BankError.Http { status: status_of(answer.status) }
     }
     let body: Vec<u8> = on(web, "search answer", try page.response_body(answer))?
-    leumi_snapshot(label, body.view_of(), window)?
+    leumi_snapshot_read(label, body.view_of(), window)?
 }
 
 priv fn leumi_read_savings(web: Site, page: cdp.Page, label: str, window: Window) -> Vec<ledger.Snapshot> needs { cdp.Browser, std.sys.Clock } fails { BankError } {
@@ -413,9 +442,17 @@ priv fn leumi_forex_accounts(web: Site, page: cdp.Page) -> Vec<(str, str)> needs
         "foreign currency accounts",
     )?
     let texts: Vec<str> = text_list(answer)?
+    leumi_forex_list(texts)?
+}
+
+/// Pairs of option value and text. A partial pair or more than 50 accounts is a changed page.
+priv fn leumi_forex_list(texts: Vec<str>) -> Vec<(str, str)> fails { BankError } {
+    if texts.len() % 2 != 0 || texts.len() > 100 {
+        fail changed("foreign currency accounts")
+    }
     let accounts: Vec<(str, str)> = []
     let i: u64 = 0
-    while i + 1 < texts.len() && accounts.len() < 50 {
+    while i + 1 < texts.len() {
         accounts.push((texts[i].clone(), texts[i + 1].clone()))
         i += 2
     }

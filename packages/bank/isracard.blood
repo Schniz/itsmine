@@ -142,15 +142,19 @@ pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) 
     let buckets: Vec<Bucket> = []
     let failures: Vec<BankError> = []
     let incomplete: Vec<str> = []
+    let with_list: Vec<str> = []
     let had_cards: bool = false
-    let any_list: bool = false
     let months: Vec<Month> = months_of(window.from_date, window.today, 1)
     for month in months {
         let outcome: Result<IsracardMonth, BankError> = try isracard_read_month(site, month.year, month.month)
         match move outcome {
             Result.Ok(found) => {
                 had_cards = had_cards || found.had_cards
-                any_list = any_list || found.any_list
+                for card in found.with_list {
+                    if !with_list.contains(card.clone()) {
+                        with_list.push(card.clone())
+                    }
+                }
                 for card in found.incomplete {
                     if !incomplete.contains(card.clone()) {
                         incomplete.push(card.clone())
@@ -170,9 +174,10 @@ pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) 
     if !had_cards {
         fail changed("cardsCharges")
     }
-    if !any_list {
+    if buckets.len() > 0 && with_list.len() == 0 {
         fail changed("month answer")
     }
+    let months_ok: bool = failures.len() == 0
     let balances: Vec<CardBalance> = isracard_balances(card_list_text, window.today)
     let snapshots: Vec<ledger.Snapshot> = []
     for bucket in buckets {
@@ -182,7 +187,11 @@ pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) 
                 balance = .Some(balance_of(window, found.amount.clone(), found.date))
             }
         }
-        let complete: bool = failures.len() == 0 && !incomplete.contains(bucket.id.clone())
+        let listed: bool = with_list.contains(bucket.id.clone())
+        let complete: bool = months_ok && listed && !incomplete.contains(bucket.id.clone())
+        if !listed {
+            keep_going(changed("card transactions"), mut failures)?
+        }
         let account: ledger.Account = account_of(site.institution, bucket.id, "ILS", move balance)?
         snapshots.push(snapshot_of(move account, window, complete, in_window(bucket.rows.clone(), window.from_date)))
     }
@@ -193,8 +202,8 @@ priv struct IsracardMonth {
     buckets: Vec<Bucket>,
     /// Whether the cards answer named `cardsCharges`, even as `null` or `[]`.
     had_cards: bool,
-    /// Whether any listed card had a transaction list in this month.
-    any_list: bool,
+    /// Listed cards that had a transaction list in this month.
+    with_list: Vec<str>,
     /// Cards that were listed but had no `Index<n>` or no `CurrentCardTransactions`.
     incomplete: Vec<str>,
 }
@@ -212,11 +221,11 @@ priv fn isracard_read_month(site: IsracardSite, year: u32, month: u32) -> Israca
     let body: Vec<u8> = send_data(Request.get(isracard_month_url(site, year, month)))?
     let buckets: Vec<Bucket> = []
     let incomplete: Vec<str> = []
-    let any_list: bool = match isracard_month(body.view_of(), cards.view_of(), mut buckets, mut incomplete)? {
-        .Some(found) => found,
-        .None => fail changed("month answer"),
+    let with_list: Vec<str> = []
+    if !isracard_month(body.view_of(), cards.view_of(), mut buckets, mut incomplete, mut with_list)? {
+        fail changed("month answer")
     }
-    IsracardMonth { buckets, had_cards, any_list, incomplete }
+    IsracardMonth { buckets, had_cards, with_list, incomplete }
 }
 
 /// The cards billed in one month. `.None` when the answer is not a success.
@@ -262,18 +271,16 @@ priv fn isracard_ok(root: std.json.Cursor) -> bool fails { BankError } {
     }
 }
 
-/// Adds the rows of one month to the card buckets. `.None` when the answer is not a success. Some
-/// holds whether any listed card had a transaction list.
-priv fn isracard_month(body: [u8], cards: [IsracardCard], mut buckets: Vec<Bucket>, mut incomplete: Vec<str>) -> Option<bool> fails { BankError } {
+/// Adds the rows of one month to the card buckets. False when the answer is not a success.
+priv fn isracard_month(body: [u8], cards: [IsracardCard], mut buckets: Vec<Bucket>, mut incomplete: Vec<str>, mut with_list: Vec<str>) -> bool fails { BankError } {
     let root: std.json.Cursor = json_document(body)?
     if !isracard_ok(root)? {
-        return .None
+        return false
     }
     let lists: std.json.Cursor = match json_get(root, "CardsTransactionsListBean")? {
         .Some(value) => value,
-        .None => return .None,
+        .None => return false,
     }
-    let any_list: bool = false
     for card in cards {
         let at: u64 = bucket_at(mut buckets, card.number)?
         let key: str = "Index${card.index}"
@@ -288,7 +295,7 @@ priv fn isracard_month(body: [u8], cards: [IsracardCard], mut buckets: Vec<Bucke
             incomplete.push(card.number.clone())
             continue
         }
-        any_list = true
+        with_list.push(card.number.clone())
         let groups: std.json.Cursor = json_array(own, "CurrentCardTransactions")?
         let count: u64 = 0
         while json_next(mut groups, mut count)? is .Some(group) {
@@ -296,7 +303,7 @@ priv fn isracard_month(body: [u8], cards: [IsracardCard], mut buckets: Vec<Bucke
             isracard_rows(group, "txnAbroad", card.billing_date, mut buckets[at].rows)?
         }
     }
-    .Some(any_list)
+    true
 }
 
 priv fn isracard_rows(group: std.json.Cursor, key: str, billing_date: ledger.Date, mut rows: Vec<ledger.Transaction>) fails { BankError } {

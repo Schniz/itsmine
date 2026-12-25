@@ -104,10 +104,14 @@ pub fn max_scrape(window: Window) -> Scraped needs { Transport, std.sys.Clock } 
         Result.Err(error) => keep_going(error, mut failures)?,
     }
     let cards: Vec<MaxCard> = []
+    let home_ok: bool = true
     let home: Result<Vec<MaxCard>, BankError> = try max_read_cards()
     match move home {
         Result.Ok(found) => Vec.append_move(mut cards, found.clone()),
-        Result.Err(error) => keep_going(error, mut failures)?,
+        Result.Err(error) => {
+            keep_going(error, mut failures)?
+            home_ok = false
+        },
     }
     let rows: Vec<MaxRow> = []
     let missing: u64 = 0
@@ -140,7 +144,7 @@ pub fn max_scrape(window: Window) -> Scraped needs { Transport, std.sys.Clock } 
     if !listed {
         fail changed("transactions")
     }
-    Scraped { snapshots: max_snapshots(move cards, move rows, missing == 0, window)?, failures: move failures }
+    Scraped { snapshots: max_snapshots(move cards, move rows, missing == 0 && home_ok, window)?, failures: move failures }
 }
 
 priv fn max_read_categories() -> Vec<MaxCategory> needs { Transport, std.sys.Clock } fails { BankError } {
@@ -173,17 +177,20 @@ pub fn max_categories(body: [u8]) -> Vec<MaxCategory> fails { BankError } {
     out
 }
 
-/// The cards of the home page, with their balances.
+/// The cards of the home page, with their balances. A missing card list is a changed page.
 pub fn max_cards(body: [u8]) -> Vec<MaxCard> fails { BankError } {
     let out: Vec<MaxCard> = []
     let root: std.json.Cursor = json_document(body)?
     let result: std.json.Cursor = match json_get(root, "Result")? {
         .Some(value) => value,
-        .None => return out,
+        .None => fail changed("cards"),
     }
     let user: std.json.Cursor = match json_get(result, "UserCards")? {
         .Some(value) => value,
-        .None => return out,
+        .None => fail changed("cards"),
+    }
+    if !json_has(user, "Cards")? {
+        fail changed("cards")
     }
     if json_get(user, "Cards")? is .None {
         return out

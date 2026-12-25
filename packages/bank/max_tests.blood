@@ -133,6 +133,26 @@ test "max: a missing current month is incomplete, an empty future month is not" 
     }
 }
 
+test "max: a missing home page card list is a failure and makes snapshots incomplete" {
+    let routes: Vec<Route> = [
+        route("/api/contents/getCategories", "{\"result\":[]}"),
+        route("/api/registered/getHomePageData", "{}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-3-01", MAX_MARCH),
+        route("date%22%3A%222024-4-01", "{\"result\":{\"transactions\":[]}}"),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(routes) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 1
+            assert "${scraped.failures[0]}" == "BankError.ChangedPage { at: cards }"
+            assert scraped.snapshots.len() == 1
+            assert !scraped.snapshots[0].complete
+        }
+    }
+}
+
 test "max: numeric codes compare by value" {
     assert failure_of(try max_login_result("{\"ReturnCode\":0.0,\"Result\":{\"LoginStatus\":0.0}}")) == "ok"
     assert max_kind("new plan", "2.0") == ledger.Kind.Installments
