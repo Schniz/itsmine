@@ -18,10 +18,13 @@ pub struct MediaRef {
     pub msg_id: i32,
     /// The kind of the message: "image", "video", "audio", "document" or "sticker".
     pub kind: str,
+    /// The MIME type from the server.
     pub mime: str,
+    /// The file name from the document attributes. Empty when there is none.
     pub file_name: str,
     /// Bytes. 0 when unknown.
     pub size: u64,
+    /// The data centre that holds the file.
     pub dc_id: i32,
     /// The id of the photo or document.
     pub file_id: i64,

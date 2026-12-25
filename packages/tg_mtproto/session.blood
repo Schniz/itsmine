@@ -114,7 +114,7 @@ pub struct Session {
     priv server_session: u64,
 }
 
-/// A session on a saved key.
+/// A session on a saved key. Fails `BadState` when the key is not 256 bytes.
 pub fn Session.new(state: AuthState) -> Session needs { std.sys.Random } fails { MtError } {
     if state.auth_key.len() != tg_crypto.AUTH_KEY_LEN {
         fail MtError.BadState
@@ -154,6 +154,10 @@ pub fn Session.state(s: Session) -> AuthState {
 pub fn Session.pending(s: Session) -> u64 { s.requests.len() }
 
 /// Queues a request. `body` is one serialized API method. `flush` sends it.
+///
+/// Fails `BadRequest` when `body` is empty, is not a multiple of 4 bytes or is over
+/// `REQUEST_MAX_LEN`; `Busy` when `PENDING_MAX` requests wait; `DuplicateToken` when `token` is
+/// already pending.
 pub fn Session.send(mut s: Session, token: u64, body: [u8]) fails { MtError } {
     if body.len == 0 || body.len % 4 != 0 || body.len > REQUEST_MAX_LEN {
         fail MtError.BadRequest
@@ -169,7 +173,7 @@ pub fn Session.send(mut s: Session, token: u64, body: [u8]) fails { MtError } {
     s.requests.push(Request { token: token, body: copy_bytes(body), msg_id: 0, seq_no: 0, container_id: 0, sent: false, resends: 0 })
 }
 
-/// Forgets a request. Its answer, if one comes, is ignored.
+/// Forgets a request. Its answer, if one comes, is ignored. Returns whether a request had `token`.
 pub fn Session.cancel(mut s: Session, token: u64) -> bool {
     for i in 0..s.requests.len() {
         if s.requests[i].token == token {

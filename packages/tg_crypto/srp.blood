@@ -10,8 +10,11 @@ pub const SRP_SECRET_LEN: u64 = 256
 
 /// The parameters of the algorithm, from `account.password`.
 pub struct SrpAlgo {
+    /// The outer salt of the password hash.
     pub salt1: Vec<u8>,
+    /// The inner salt of the password hash.
     pub salt2: Vec<u8>,
+    /// Small generator, 2 to 7.
     pub g: u32,
     /// The prime, big-endian, 256 bytes.
     pub p: Vec<u8>,
@@ -19,7 +22,9 @@ pub struct SrpAlgo {
 
 /// The values of `inputCheckPasswordSRP`: `A` and `M1`.
 pub struct SrpProof {
+    /// `A`, 256 bytes, big-endian. It is in the range of `check_dh_value`.
     pub a: Vec<u8>,
+    /// `M1`, 32 bytes.
     pub m1: Vec<u8>,
 }
 

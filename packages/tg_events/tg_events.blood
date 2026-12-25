@@ -23,14 +23,18 @@ pub struct Context {
 /// (a deleted message in a private chat or basic group).
 @derive(Eq, Show)
 pub struct MessageKey {
+    /// The marked chat id. Empty when the server does not say it.
     pub chat_id: str,
+    /// The message id inside the chat.
     pub id: i32,
     /// Unix seconds. 0 when unknown.
     pub date_s: i64,
 }
 
+/// The kind of a marked chat id.
 @derive(Copy, Eq, Show)
 pub enum PeerKind {
+    /// A private chat with a user.
     User
     /// A basic group.
     Group
@@ -42,7 +46,9 @@ pub enum PeerKind {
 /// peer in a request.
 @derive(Eq, Show)
 pub struct Peer {
+    /// The marked chat id.
     pub chat_id: str,
+    /// Which kind of peer `chat_id` names.
     pub kind: PeerKind,
     /// The id without the marking.
     pub id: i64,
@@ -67,12 +73,15 @@ pub struct Peer {
 /// One entry of the chat list.
 @derive(Eq, Show)
 pub struct Dialog {
+    /// The marked chat id.
     pub chat_id: str,
+    /// The id of the top message.
     pub top_message: i32,
     /// The date of the top message. 0 when the response does not carry it.
     pub top_date_s: i64,
     /// The update position of a channel.
     pub pts: Option<i32>,
+    /// The folder: 0 is the main list, 1 is the archive.
     pub folder_id: i32,
 }
 
@@ -81,7 +90,9 @@ pub struct Dialog {
 /// write `event(chat_id)`.
 @derive(Copy, Eq, Show)
 pub struct Deletion {
+    /// The message id inside the chat.
     pub message_id: i32,
+    /// Unix seconds of the deletion.
     pub date_s: i64,
 }
 
@@ -89,25 +100,35 @@ pub struct Deletion {
 /// channel that has its own.
 @derive(Eq, Show)
 pub struct Pts {
+    /// Empty for the common position, else the marked channel id.
     pub chat_id: str,
+    /// The position that the update moved to.
     pub pts: i32,
+    /// The number of updates that the position covers.
     pub count: i32,
 }
 
 /// The common update state (`updates.state`).
 @derive(Copy, Eq, Show)
 pub struct State {
+    /// The common update position.
     pub pts: i32,
+    /// The secret-chat update position.
     pub qts: i32,
+    /// Unix seconds of the state.
     pub date_s: i64,
+    /// The sequence number at that position.
     pub seq: i32,
 }
 
 /// The sequence numbers of an `updates` container. `seq` 0 means the container has none.
 @derive(Copy, Eq, Show)
 pub struct Sequence {
+    /// Unix seconds of the container.
     pub date_s: i64,
+    /// The first sequence number in the container.
     pub seq_start: i32,
+    /// The last sequence number in the container.
     pub seq: i32,
 }
 
@@ -137,18 +158,27 @@ pub struct Output {
     pub events: Vec<connector.Event> = [],
     /// Every message of the input, in input order.
     pub messages: Vec<MessageKey> = [],
+    /// Files to download, in input order.
     pub media: Vec<MediaRef> = [],
+    /// Peers described by the input. A full description replaces a reduced one.
     pub peers: Vec<Peer> = [],
+    /// Entries of the chat list.
     pub dialogs: Vec<Dialog> = [],
+    /// Deleted messages of private chats and basic groups.
     pub deletions: Vec<Deletion> = [],
+    /// Update position moves of the input.
     pub pts: Vec<Pts> = [],
+    /// The common update state, when the input holds one.
     pub state: Option<State> = .None,
+    /// The sequence numbers, when the input is an `updates` container.
     pub sequence: Option<Sequence> = .None,
+    /// Missed updates that need a difference.
     pub gaps: Vec<Gap> = [],
     /// The position after an `updates.channelDifference*` of the channel that was asked for.
     pub channel_pts: Option<i32> = .None,
     /// True when the response is one part: ask for the next page or difference.
     pub more: bool = false,
+    /// Values that could not be stored. Each fault is reported.
     pub faults: Vec<Fault> = [],
 }
 

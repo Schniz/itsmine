@@ -4,6 +4,7 @@
 /// The file holds keys that give full access to the account. It is readable by its owner only.
 namespace tg_store;
 
+/// Why a store call failed.
 @derive(Eq, Show)
 pub enum StoreError {
     /// The file belongs to another account.
@@ -104,11 +105,14 @@ pub struct MessageChat {
 
 /// The order of the media queue: every job of a lower lane goes first.
 pub const LANE_LIVE: u32 = 0
+/// History of private chats and groups.
 pub const LANE_CHATS: u32 = 1
+/// History of broadcast channels.
 pub const LANE_CHANNELS: u32 = 2
 
 /// Why a file was not downloaded. It stays recorded.
 pub const SKIP_TOO_LARGE: str = "larger than max_media_mb"
+/// A history file of a broadcast channel, kept only unless `channel_media` is on.
 pub const SKIP_CHANNEL: str = "history of a broadcast channel"
 
 /// One file to download. `chat_id`, `message_id` and `file_id` name it: a second job for the same
@@ -145,13 +149,16 @@ pub struct MediaJob {
     pub attempts: u64,
 }
 
+/// How one claimed media job ended.
 pub enum Settle {
+    /// The file is in the archive.
     Done
     /// Try again no earlier than `next_ms`. `count` adds a failed attempt: a wait that the server
     /// asked for is not one.
     Retry { next_ms: i64, error: str, count: bool }
     /// Never again. `error` says why, in words that hold no secret.
     Failed { error: str }
+    /// The file stays recorded and is not queued.
     Skipped { reason: str }
 }
 
@@ -174,30 +181,41 @@ pub struct Commit {
     pub retries: Vec<ChatRetry> = [],
 }
 
+/// Session state in one SQLite file: keys, update positions, backfill progress and media jobs.
+/// Calls fail `StoreError` and never expose SQL text.
 pub service Store {
     /// The account this file is pinned to.
     fn account() -> Option<i64> fails { StoreError }
     /// Pins the file to `user_id` on first use. Fails `AccountMismatch` for any other account.
     fn pin(user_id: i64) fails { StoreError }
+    /// A saved number by name, such as `pts` or `authorized`. None when it is not set.
     fn number(name: str) -> Option<i64> fails { StoreError }
+    /// The saved authorization key of data centre `dc`.
     fn dc_key(dc: i32) -> Option<DcKey> fails { StoreError }
+    /// Adds or replaces the key of `key.dc`.
     fn save_dc_key(key: DcKey) fails { StoreError }
+    /// Removes the saved key of data centre `dc`. Does nothing when there is none.
     fn remove_dc_key(dc: i32) fails { StoreError }
     /// Removes every key and `authorized`. Keeps the pin, the positions and the progress.
     fn forget_login() fails { StoreError }
+    /// Applies all changes in one transaction. A failure leaves the file as before.
     fn commit(changes: Commit) fails { StoreError }
+    /// The saved description of a peer, by its marked chat id.
     fn peer(chat_id: str) -> Option<Peer> fails { StoreError }
+    /// The saved backfill and update state of a chat.
     fn chat(chat_id: str) -> Option<Chat> fails { StoreError }
     /// The chats of these message ids. Ids that are not known are left out.
     fn chats_of(message_ids: [i32]) -> Vec<MessageChat> fails { StoreError }
     /// The next chat with history to fetch: lowest priority number, then newest. Chats whose
     /// retry time is after `now_ms` are skipped.
     fn next_backfill(now_ms: i64) -> Option<Chat> fails { StoreError }
-    /// A channel with missed updates.
+    /// A channel with missed updates. None when there is none.
     fn next_gap() -> Option<Chat> fails { StoreError }
+    /// The saved chat-list position of folder `folder`.
     fn dialog_cursor(folder: i32) -> Option<DialogCursor> fails { StoreError }
     /// Takes the next due job of a lane up to `max_lane`: lower lanes first, then newest first.
     fn claim_media(now_ms: i64, max_lane: u32) -> Option<MediaJob> fails { StoreError }
+    /// Moves a claimed job to its outcome. A job that is not claimed is not changed.
     fn settle_media(id: u64, move outcome: Settle) fails { StoreError }
     /// A new file reference for a claimed job.
     fn relocate_media(id: u64, dc_id: i32, access_hash: i64, file_reference: Vec<u8>) fails { StoreError }
