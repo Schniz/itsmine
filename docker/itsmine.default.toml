@@ -15,3 +15,14 @@ name = "personal"
 database = "/data/personal.db"
 session = "/state/personal.session.db"
 media_dir = "/data/personal.media"
+
+# A Telegram user account. Fill in api_id and api_hash of your own application from
+# https://my.telegram.org, then remove the leading "# ". The [[whatsapp]] table above can be
+# deleted if you only want Telegram. See docs/config.md in the repository.
+# [[telegram]]
+# name = "telegram"
+# database = "/data/telegram.db"
+# session = "/state/telegram.session.db"
+# media_dir = "/data/telegram.media"
+# api_id = 0
+# api_hash = ""

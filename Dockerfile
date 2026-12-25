@@ -89,6 +89,13 @@ COPY packages/ledger/package.blood packages/ledger/
 COPY packages/ledger_archive/package.blood packages/ledger_archive/
 COPY packages/mcp/package.blood packages/mcp/
 COPY packages/qr/package.blood packages/qr/
+COPY packages/telegram/package.blood packages/telegram/
+COPY packages/tg_crypto/package.blood packages/tg_crypto/
+COPY packages/tg_events/package.blood packages/tg_events/
+COPY packages/tg_live/package.blood packages/tg_live/
+COPY packages/tg_mtproto/package.blood packages/tg_mtproto/
+COPY packages/tg_store/package.blood packages/tg_store/
+COPY packages/tg_tl/package.blood packages/tg_tl/
 COPY packages/wa_binary/package.blood packages/wa_binary/
 COPY packages/wa_events/package.blood packages/wa_events/
 COPY packages/wa_inbound/package.blood packages/wa_inbound/

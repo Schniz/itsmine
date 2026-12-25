@@ -24,6 +24,8 @@ pub enum Kind {
     TextList,
     /// A whole number (TOML integer) from `min` to `max`, both included.
     Integer { min: i64, max: i64 },
+    /// `true` or `false`.
+    Bool,
 }
 
 /// What a key holds when the file leaves it out.
@@ -36,6 +38,10 @@ pub enum Fallback {
     Int { value: i64 },
     /// The key is optional and holds an empty array.
     Empty,
+    /// The key is optional and holds the truth value `value`.
+    Flag { value: bool },
+    /// The key is optional and holds nothing.
+    Absent,
     /// The key is optional and is computed from another key. `how` says how, for the docs.
     Derived { how: str },
 }
@@ -69,17 +75,19 @@ pub struct Key {
 pub struct Section {
     pub name: str,
     pub repeated: bool,
-    /// The table must be present. For a repeated table, at least one must be.
-    pub required: bool,
+    /// The table is one connector instance. The file must hold at least one, of any kind.
+    pub connector: bool,
     pub doc: str,
     pub keys: Vec<Key>,
 }
 
-/// The tables of the file, in the order the schema shows them.
+/// The tables of the file, in the order the schema shows them. A new connector kind is a repeated
+/// section with `connector: true` here; see `ConnectorConfig` for the rest.
 pub fn sections() -> Vec<Section> {
     [
-        Section { name: "mcp", repeated: false, required: false, doc: "The MCP endpoint that serves the archives to AI clients.", keys: mcp_keys() },
-        Section { name: "whatsapp", repeated: true, required: true, doc: "One WhatsApp account. At least one table is required.", keys: whatsapp_keys() },
+        Section { name: "mcp", repeated: false, connector: false, doc: "The MCP endpoint that serves the archives to AI clients.", keys: mcp_keys() },
+        Section { name: "whatsapp", repeated: true, connector: true, doc: "One WhatsApp account.", keys: whatsapp_keys() },
+        Section { name: "telegram", repeated: true, connector: true, doc: "One Telegram user account.", keys: telegram_keys() },
     ]
 }
 
@@ -113,8 +121,8 @@ pub fn mcp_keys() -> Vec<Key> {
     ]
 }
 
-/// The keys of a `[[whatsapp]]` table.
-pub fn whatsapp_keys() -> Vec<Key> {
+/// The keys of every connector: its name and where it writes.
+pub fn storage_keys() -> Vec<Key> {
     [
         Key {
             name: "name",
@@ -144,14 +152,68 @@ pub fn whatsapp_keys() -> Vec<Key> {
             fallback: Fallback.Derived { how: "the database path with .media in place of .db" },
             doc: "Directory for downloaded media. Must not equal, or sit inside, another connector's media directory.",
         },
-        Key {
-            name: "media_workers",
-            kind: Kind.Integer { min: whatsapp.MEDIA_WORKERS_MIN.to_i64(), max: whatsapp.MEDIA_WORKERS_MAX.to_i64() },
-            rule: Rule.Any,
-            fallback: Fallback.Int { value: whatsapp.MEDIA_WORKERS_DEFAULT.to_i64() },
-            doc: "Media downloads that run at once. Two is the least that leaves live media a worker while backfill runs.",
-        },
     ]
+}
+
+/// The keys of a `[[whatsapp]]` table.
+pub fn whatsapp_keys() -> Vec<Key> {
+    let keys = storage_keys()
+    keys.push(Key {
+        name: "media_workers",
+        kind: Kind.Integer { min: whatsapp.MEDIA_WORKERS_MIN.to_i64(), max: whatsapp.MEDIA_WORKERS_MAX.to_i64() },
+        rule: Rule.Any,
+        fallback: Fallback.Int { value: whatsapp.MEDIA_WORKERS_DEFAULT.to_i64() },
+        doc: "Media downloads that run at once. Two is the least that leaves live media a worker while backfill runs.",
+    })
+    keys
+}
+
+/// The keys of a `[[telegram]]` table. There is no key for Telegram's test servers.
+pub fn telegram_keys() -> Vec<Key> {
+    let keys = storage_keys()
+    keys.push(Key {
+        name: "api_id",
+        kind: Kind.Integer { min: 1, max: 2147483647 },
+        rule: Rule.Any,
+        fallback: Fallback.Required,
+        doc: "The api_id of your own application, from https://my.telegram.org.",
+    })
+    keys.push(Key {
+        name: "api_hash",
+        kind: Kind.Text,
+        rule: Rule.NonEmpty,
+        fallback: Fallback.Required,
+        doc: "The api_hash of your own application. A secret: keep this file readable by you only.",
+    })
+    keys.push(Key {
+        name: "password",
+        kind: Kind.Text,
+        rule: Rule.Any,
+        fallback: Fallback.Absent,
+        doc: "The two-step verification password of the account, if it has one. A secret.",
+    })
+    keys.push(Key {
+        name: "media_workers",
+        kind: Kind.Integer { min: 1, max: telegram.MEDIA_WORKERS_MAX.to_i64() },
+        rule: Rule.Any,
+        fallback: Fallback.Int { value: telegram.MEDIA_WORKERS_DEFAULT.to_i64() },
+        doc: "Media downloads that run at once.",
+    })
+    keys.push(Key {
+        name: "max_media_mb",
+        kind: Kind.Integer { min: 1, max: telegram.MAX_MEDIA_MB_MAX.to_i64() },
+        rule: Rule.Any,
+        fallback: Fallback.Int { value: telegram.MAX_MEDIA_MB_DEFAULT.to_i64() },
+        doc: "Larger files are recorded and not downloaded. A file is held in memory while it downloads.",
+    })
+    keys.push(Key {
+        name: "channel_media",
+        kind: Kind.Bool,
+        rule: Rule.Any,
+        fallback: Fallback.Flag { value: false },
+        doc: "Also download the files in the history of broadcast channels. Their new posts are always downloaded.",
+    })
+    keys
 }
 
 /// The JSON Schema `pattern` that states `r`, or `""` when the rule is a plain type or a length.

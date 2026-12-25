@@ -1,0 +1,206 @@
+/// The state of one Telegram connector: the authorization keys, the update position, what is left
+/// to backfill and the media queue. It holds no messages; those go to the archive.
+///
+/// The file holds keys that give full access to the account. It is readable by its owner only.
+namespace tg_store;
+
+@derive(Eq, Show)
+pub enum StoreError {
+    /// The file belongs to another account.
+    AccountMismatch
+    /// `step` names the call, never a value.
+    Storage { step: str }
+}
+
+/// The authorization key of one data centre.
+pub struct DcKey {
+    pub dc: i32,
+    pub auth_key: Vec<u8>,
+    pub server_salt: u64,
+    pub time_offset: i64,
+}
+
+/// What names a user, group or channel in a request.
+pub struct Peer {
+    pub chat_id: str,
+    pub access_hash: Option<i64>,
+    /// From a reduced description, whose `access_hash` cannot be used in a request.
+    pub min: bool,
+    /// A broadcast channel.
+    pub broadcast: bool,
+    pub left: bool,
+    pub is_self: bool,
+}
+
+/// A chat with history to fetch.
+pub struct Chat {
+    pub chat_id: str,
+    /// Lower goes first.
+    pub priority: u32,
+    /// The date of the newest message known. Newer chats go first within a priority.
+    pub top_s: i64,
+    /// The next page starts below this message id. 0 starts at the newest.
+    pub next_id: i32,
+    /// The history is wanted down to this id, not included.
+    pub stop_id: i32,
+    pub done: bool,
+    /// The newest message id seen.
+    pub newest_id: i32,
+    /// The update position of a channel. 0 when there is none.
+    pub pts: i32,
+    /// The channel has updates that were not received.
+    pub gap: bool,
+    /// Failed history pages in a row.
+    pub failures: u32,
+    /// No history page before this time, in ms of the wall clock.
+    pub retry_at_ms: i64,
+}
+
+/// A failed history page of one chat.
+pub struct ChatRetry {
+    pub chat_id: str,
+    pub failures: u32,
+    pub retry_at_ms: i64,
+}
+
+/// A chat that was seen. It adds the chat when it is new and moves its newest message forward.
+pub struct ChatSeen {
+    pub chat_id: str,
+    pub priority: u32,
+    pub top_s: i64,
+    pub newest_id: i32,
+}
+
+/// How far the history of a chat has come.
+pub struct Progress {
+    pub chat_id: str,
+    pub next_id: i32,
+    pub done: bool,
+}
+
+/// The update position of a channel, and whether it has a gap. A `pts` of 0 keeps the saved one,
+/// and a negative one clears it.
+pub struct ChannelPosition {
+    pub chat_id: str,
+    pub pts: i32,
+    pub gap: bool,
+}
+
+/// Where the listing of one dialog folder stands.
+pub struct DialogCursor {
+    pub folder: i32,
+    pub offset_date: i32,
+    pub offset_id: i32,
+    /// Empty for the first page.
+    pub offset_chat: str,
+    pub done: bool,
+}
+
+/// Which chat a message is in, for the deletions that do not say it.
+pub struct MessageChat {
+    pub message_id: i32,
+    pub chat_id: str,
+}
+
+/// The order of the media queue: every job of a lower lane goes first.
+pub const LANE_LIVE: u32 = 0
+pub const LANE_CHATS: u32 = 1
+pub const LANE_CHANNELS: u32 = 2
+
+/// Why a file was not downloaded. It stays recorded.
+pub const SKIP_TOO_LARGE: str = "larger than max_media_mb"
+pub const SKIP_CHANNEL: str = "history of a broadcast channel"
+
+/// One file to download. `chat_id`, `message_id` and `file_id` name it: a second job for the same
+/// file only brings a newer location.
+pub struct Media {
+    pub chat_id: str,
+    pub message_id: str,
+    pub msg_id: i32,
+    pub mime: str,
+    pub file_name: str,
+    pub size: u64,
+    pub dc_id: i32,
+    pub file_id: i64,
+    /// A photo, else a document.
+    pub photo: bool,
+    pub access_hash: i64,
+    pub file_reference: Vec<u8>,
+    pub thumb_size: str,
+}
+
+/// A new job. `skip` not empty records the file and does not queue it.
+pub struct MediaSpec {
+    pub media: Media,
+    pub lane: u32,
+    pub sort_s: i64,
+    pub skip: str,
+}
+
+/// A claimed job. `attempts` counts the failures so far.
+pub struct MediaJob {
+    pub id: u64,
+    pub media: Media,
+    pub lane: u32,
+    pub attempts: u64,
+}
+
+pub enum Settle {
+    Done
+    /// Try again no earlier than `next_ms`. `count` adds a failed attempt: a wait that the server
+    /// asked for is not one.
+    Retry { next_ms: i64, error: str, count: bool }
+    /// Never again. `error` says why, in words that hold no secret.
+    Failed { error: str }
+    Skipped { reason: str }
+}
+
+/// Changes of one `Store.commit`, all in one transaction.
+pub struct Commit {
+    /// Small named numbers: the update position, flags and wait times.
+    pub numbers: Vec<(str, i64)> = [],
+    pub peers: Vec<Peer> = [],
+    pub chats: Vec<ChatSeen> = [],
+    pub progress: Vec<Progress> = [],
+    pub channels: Vec<ChannelPosition> = [],
+    pub message_chats: Vec<MessageChat> = [],
+    pub media: Vec<MediaSpec> = [],
+    pub cursors: Vec<DialogCursor> = [],
+    /// Chats to fetch again, from the newest message down to what is known.
+    pub resync: Vec<str> = [],
+    /// Fetch every chat without an update position of its own again.
+    pub resync_common: bool = false,
+    /// Chat history failures and their retry times.
+    pub retries: Vec<ChatRetry> = [],
+}
+
+pub service Store {
+    /// The account this file is pinned to.
+    fn account() -> Option<i64> fails { StoreError }
+    /// Pins the file to `user_id` on first use. Fails `AccountMismatch` for any other account.
+    fn pin(user_id: i64) fails { StoreError }
+    fn number(name: str) -> Option<i64> fails { StoreError }
+    fn dc_key(dc: i32) -> Option<DcKey> fails { StoreError }
+    fn save_dc_key(key: DcKey) fails { StoreError }
+    fn remove_dc_key(dc: i32) fails { StoreError }
+    /// Removes every key and `authorized`. Keeps the pin, the positions and the progress.
+    fn forget_login() fails { StoreError }
+    fn commit(changes: Commit) fails { StoreError }
+    fn peer(chat_id: str) -> Option<Peer> fails { StoreError }
+    fn chat(chat_id: str) -> Option<Chat> fails { StoreError }
+    /// The chats of these message ids. Ids that are not known are left out.
+    fn chats_of(message_ids: [i32]) -> Vec<MessageChat> fails { StoreError }
+    /// The next chat with history to fetch: lowest priority number, then newest. Chats whose
+    /// retry time is after `now_ms` are skipped.
+    fn next_backfill(now_ms: i64) -> Option<Chat> fails { StoreError }
+    /// A channel with missed updates.
+    fn next_gap() -> Option<Chat> fails { StoreError }
+    fn dialog_cursor(folder: i32) -> Option<DialogCursor> fails { StoreError }
+    /// Takes the next due job of a lane up to `max_lane`: lower lanes first, then newest first.
+    fn claim_media(now_ms: i64, max_lane: u32) -> Option<MediaJob> fails { StoreError }
+    fn settle_media(id: u64, move outcome: Settle) fails { StoreError }
+    /// A new file reference for a claimed job.
+    fn relocate_media(id: u64, dc_id: i32, access_hash: i64, file_reference: Vec<u8>) fails { StoreError }
+    /// Makes claimed jobs due again, and queues the skipped ones that are now allowed.
+    fn requeue_media(max_bytes: u64, channel_history: bool) fails { StoreError }
+}

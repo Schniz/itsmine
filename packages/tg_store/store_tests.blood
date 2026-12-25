@@ -1,0 +1,195 @@
+namespace tg_store;
+
+priv fn mode_bits(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    st.mode & 511u16
+}
+
+priv fn a_peer(move chat_id: str, access_hash: Option<i64>, min: bool) -> Peer {
+    Peer { chat_id: chat_id, access_hash: access_hash, min: min, broadcast: false, left: false, is_self: false }
+}
+
+priv fn seen(move chat_id: str, priority: u32, top_s: i64, newest_id: i32) -> ChatSeen {
+    ChatSeen { chat_id: chat_id, priority: priority, top_s: top_s, newest_id: newest_id }
+}
+
+priv fn a_media(move message_id: str, size: u64, lane: u32, sort_s: i64, move skip: str) -> MediaSpec {
+    MediaSpec {
+        media: Media {
+            chat_id: "1",
+            message_id: message_id,
+            msg_id: 1,
+            mime: "image/jpeg",
+            file_name: "",
+            size: size,
+            dc_id: 2,
+            file_id: 7,
+            photo: true,
+            access_hash: 8,
+            file_reference: [1u8, 2u8],
+            thumb_size: "y",
+        },
+        lane: lane,
+        sort_s: sort_s,
+        skip: skip,
+    }
+}
+
+priv fn claimed(max_lane: u32) -> str needs { Store } fails { StoreError } {
+    match Store.claim_media(1000, max_lane)? {
+        .Some(job) => job.media.message_id.clone(),
+        .None => "",
+    }
+}
+
+test "the file is owner-only, and the pin and keys survive a reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tg-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "session.db")
+        provide { Store.Sqlite(path) } {
+            assert Store.account()? is .None
+            Store.pin(5)?
+            Store.save_dc_key(DcKey { dc: 2, auth_key: [9u8, 9u8], server_salt: 0xffff_ffff_ffff_fff0, time_offset: -3 })?
+            Store.commit(Commit { numbers: [("authorized", 1), ("pts", 10)] })?
+        }
+        assert mode_bits(path)? == 384u16
+        provide { Store.Sqlite(path) } {
+            assert Store.account()? == Option.Some(5)
+            Store.pin(5)?
+            let other = try Store.pin(6)
+            assert other is .Err(StoreError.AccountMismatch)
+            let .Some(key) = Store.dc_key(2)? else {
+                assert false
+                return
+            }
+            assert key.server_salt == 0xffff_ffff_ffff_fff0
+            assert key.auth_key == [9u8, 9u8]
+            Store.forget_login()?
+            assert Store.dc_key(2)? is .None
+            assert Store.number("authorized")? is .None
+            assert Store.number("pts")? == Option.Some(10)
+            assert Store.account()? == Option.Some(5)
+        }
+    }
+}
+
+test "a reduced peer does not replace a full access hash" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tg-store-peer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Store.Sqlite(std.path.join(std.r#test.TempDir.path(dir), "session.db")) } {
+            Store.commit(Commit { peers: [a_peer("1", .Some(111), true)] })?
+            Store.commit(Commit { peers: [a_peer("1", .Some(222), false)] })?
+            Store.commit(Commit { peers: [a_peer("1", .Some(333), true)] })?
+            Store.commit(Commit { peers: [a_peer("1", .None, false)] })?
+            let .Some(p) = Store.peer("1")? else {
+                assert false
+                return
+            }
+            assert p.access_hash == Option.Some(222)
+            assert !p.min
+        }
+    }
+}
+
+test "backfill order, resync and channel gaps" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tg-store-chats")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Store.Sqlite(std.path.join(std.r#test.TempDir.path(dir), "session.db")) } {
+            Store.commit(Commit {
+                peers: [a_peer("1", .Some(1), false), a_peer("2", .Some(2), false), a_peer("-1000000000003", .Some(3), false), a_peer("4", .Some(4), true)],
+                chats: [seen("-1000000000003", 2, 900, 9), seen("1", 0, 100, 5), seen("2", 0, 200, 6), seen("4", 0, 999, 1)],
+            })?
+            // A reduced peer cannot be named in a request, so chat 4 waits.
+            let .Some(first) = Store.next_backfill(0)? else {
+                assert false
+                return
+            }
+            assert first.chat_id == "2"
+            // A failed chat waits for its retry time.
+            Store.commit(Commit { retries: [ChatRetry { chat_id: "2", failures: 1, retry_at_ms: 1000 }] })?
+            let .Some(other) = Store.next_backfill(999)? else {
+                assert false
+                return
+            }
+            assert other.chat_id == "1" && other.failures == 0
+            let .Some(retried) = Store.next_backfill(1000)? else {
+                assert false
+                return
+            }
+            assert retried.chat_id == "2" && retried.failures == 1 && retried.retry_at_ms == 1000
+            // A fetched page clears the failure count and the retry time.
+            Store.commit(Commit { progress: [Progress { chat_id: "2", next_id: 1, done: true }] })?
+            let .Some(cleared) = Store.chat("2")? else {
+                assert false
+                return
+            }
+            assert cleared.failures == 0 && cleared.retry_at_ms == 0
+            let .Some(second) = Store.next_backfill(0)? else {
+                assert false
+                return
+            }
+            assert second.chat_id == "1"
+            // Resync of a finished chat stops at what was known before this commit.
+            Store.commit(Commit { resync: ["2"], chats: [seen("2", 0, 300, 20)] })?
+            let .Some(again) = Store.chat("2")? else {
+                assert false
+                return
+            }
+            assert !again.done && again.next_id == 0 && again.stop_id == 6 && again.newest_id == 20
+            assert Store.next_gap()? is .None
+            Store.commit(Commit { channels: [ChannelPosition { chat_id: "-1000000000003", pts: 40, gap: true }] })?
+            Store.commit(Commit { channels: [ChannelPosition { chat_id: "-1000000000003", pts: 0, gap: true }] })?
+            let .Some(gap) = Store.next_gap()? else {
+                assert false
+                return
+            }
+            assert gap.pts == 40
+            Store.commit(Commit {
+                message_chats: [MessageChat { message_id: 4, chat_id: "1" }, MessageChat { message_id: 5, chat_id: "2" }],
+            })?
+            let found = Store.chats_of([3i32, 4, 5])?
+            assert found.len() == 2 && found[0].chat_id == "1" && found[1].chat_id == "2"
+        }
+    }
+}
+
+test "media claims go by lane and date, and skipped files are queued again when allowed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tg-store-media")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Store.Sqlite(std.path.join(std.r#test.TempDir.path(dir), "session.db")) } {
+            Store.commit(Commit {
+                media: [
+                    a_media("old", 10, LANE_CHATS, 1, ""),
+                    a_media("new", 10, LANE_CHATS, 2, ""),
+                    a_media("live", 10, LANE_LIVE, 0, ""),
+                    a_media("big", 500, LANE_LIVE, 9, SKIP_TOO_LARGE.clone()),
+                    a_media("channel", 10, LANE_CHANNELS, 9, SKIP_CHANNEL.clone()),
+                ],
+            })?
+            assert claimed(LANE_LIVE)? == "live"
+            assert claimed(LANE_LIVE)? == ""
+            assert claimed(LANE_CHANNELS)? == "new"
+            // A crash leaves claimed jobs; a start makes them due again.
+            Store.requeue_media(100, false)?
+            assert claimed(LANE_LIVE)? == "live"
+            assert claimed(LANE_CHANNELS)? == "new"
+            let .Some(old) = Store.claim_media(1000, LANE_CHANNELS)? else {
+                assert false
+                return
+            }
+            Store.settle_media(old.id, Settle.Retry { next_ms: 2000, error: "offline", count: true })?
+            assert claimed(LANE_CHANNELS)? == ""
+            let .Some(later) = Store.claim_media(2000, LANE_CHANNELS)? else {
+                assert false
+                return
+            }
+            assert later.attempts == 1 && later.media.file_reference == [1u8, 2u8]
+            Store.requeue_media(500, true)?
+            assert claimed(LANE_LIVE)? == "big"
+        }
+    }
+}

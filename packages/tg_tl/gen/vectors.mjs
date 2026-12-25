@@ -193,6 +193,7 @@ const messageIds = [{ _: 'inputMessageID', id: 1 }, { _: 'inputMessageID', id: 2
 
 const requests = [
   ['invoke_with_layer', { _: 'invokeWithLayer', layer: 236, query }],
+  ['invoke_without_updates', { _: 'invokeWithoutUpdates', query }],
   ['init_connection', {
     _: 'initConnection',
     apiId: 12345,

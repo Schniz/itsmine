@@ -25,14 +25,16 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 | `packages/wa_store` | Session state (keys, Signal sessions) in its own SQLite file |
 | `packages/wa_inbound` | `<message>` stanza to events, state changes and replies. Never writes. |
 | `packages/whatsapp` | The connector: socket loop, pairing, login, history |
+| `packages/tg_tl` | Telegram TL codec: schema tables, decoder, request encoders |
+| `packages/tg_events` | Telegram API values to `connector.Event`. Pure. |
 | `packages/tg_crypto` | MTProto 2.0 cryptography and the SRP proof. Sans-I/O. |
 | `packages/tg_mtproto` | MTProto key exchange, transport and encrypted session. Sans-I/O. |
 | `packages/tg_live` | Manual check of `tg_mtproto` against a Telegram test server |
-| `packages/tg_tl` | Telegram TL codec: schema tables, decoder, request encoders |
-| `packages/tg_events` | Telegram API values to `connector.Event`. Pure. |
+| `packages/tg_store` | Telegram session state (keys, update positions, backfill, media jobs) in its own SQLite file |
+| `packages/telegram` | The Telegram connector: QR login, history, updates, media |
 | `app` | TOML config, connector wiring, `main` |
 
-The WhatsApp connector is receive-only: it never sends user messages.
+The connectors are receive-only: they never send user messages.
 
 ## Upstream references (read-only, not in git)
 
@@ -42,7 +44,7 @@ Clone into `.tmp.dontcommit/`:
 - `whatsapp-rust`: https://github.com/oxidezap/whatsapp-rust at `ec30606e790b56e357213901eab07a3e2ebf18f4`
 - `blood-src`: https://github.com/anomalyco/blood
 - `tdlib`: https://github.com/tdlib/td at `c6174a257e2032d142c62eab429847989078ecca` (`packages/tg_tl/gen/telegram_api.tl` is its schema)
-- `mtcute`: https://github.com/mtcute/mtcute at `caa94e8379d9fb15ac5f02603b6c12cc00cae829` (the vector generators use its npm packages)
+- `mtcute`: https://github.com/mtcute/mtcute at `caa94e8379d9fb15ac5f02603b6c12cc00cae829` (the vector generators use its npm packages; `packages/tg_crypto` and `packages/tg_mtproto` are ported from it)
 
 Test vectors are in `fixtures/`.
 
@@ -57,5 +59,5 @@ Test vectors are in `fixtures/`.
 
 ## Product decisions
 
-- There is no required pairing step. When the server runs and a connector has no session, or WhatsApp logs it out, it prints a QR code to stdout and keeps serving (MCP and other connectors).
+- There is no required pairing step. When the server runs and a connector has no session, or WhatsApp or Telegram logs it out, it prints a QR code to stdout and keeps serving (MCP and other connectors).
 - A database is pinned to the first account that pairs. A different account is refused.

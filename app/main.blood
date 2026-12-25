@@ -120,6 +120,7 @@ priv fn serve_config(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys
     } catch {
         ConfigError { message } => fail AppError { message },
     }
+    warn_open_config(path, config.connectors)
     for c in config.connectors.clone() {
         prepare_archive(c)?
     }
@@ -128,6 +129,34 @@ priv fn serve_config(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys
     let served: Result<(), AppError> = try serve_catalog(move sources, move config, watcher)
     close_watcher(move watcher)?
     served?
+}
+
+/// The permission bits that let the group and others read a file (`0o044`).
+priv const OTHERS_READ: u16 = 36u16
+
+/// Warns once when the config file holds a secret and the group or others can read it. A file whose
+/// mode cannot be read is not reported.
+priv fn warn_open_config(path: str, connectors: Vec<ConnectorConfig>) -> () needs { std.sys.Fs, std.sys.Stdio } {
+    let secret: bool = false
+    for c in connectors {
+        if ConnectorConfig.holds_secret(c) {
+            secret = true
+        }
+    }
+    if secret && others_can_read(path) {
+        std.sys.Stdio.eprintln("itsmine: WARNING: ${path} holds a secret, and other users of this machine can read it. Run: chmod 600 '${path}'")
+    }
+}
+
+priv fn others_can_read(path: str) -> bool needs { std.sys.Fs } {
+    let mode: u16 = try {
+        // `stat` answers for a link itself; the mode that counts is the file's.
+        let real: str = std.sys.Fs.resolve(path)?
+        std.sys.Fs.stat(real)?.mode
+    } catch {
+        std.sys.IoError { .. } => 0u16,
+    }
+    (mode & OTHERS_READ) != 0u16
 }
 
 /// The archive `source` for every connector: its name and its database file.

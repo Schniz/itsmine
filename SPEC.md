@@ -62,14 +62,16 @@ bank connector (not built) ──▶ ledger.LedgerSink ──▶ ledger_archive 
 | `wa_store` | Keys, sessions, job queue | ✅ |
 | `whatsapp` | Socket, pairing, login, workers | 🟢 up to the QR code |
 | `qr` | Terminal QR code | ✅ |
-| `tg_crypto` | MTProto 2.0 cryptography, SRP proof | ✅ |
-| `tg_mtproto` | MTProto key exchange, transport, encrypted session | ✅ (key exchange and ping are 🟢, test DC) |
 | `tg_tl` | Telegram TL codec, API layer 236 | ✅ |
 | `tg_events` | Telegram API values to events | ✅ |
+| `tg_crypto` | MTProto 2.0 cryptography, SRP proof | ✅ |
+| `tg_mtproto` | MTProto key exchange, transport, encrypted session | ✅ (key exchange and ping are 🟢, test DC) |
+| `tg_store` | Telegram keys, update positions, backfill, media jobs | ✅ |
+| `telegram` | Login, history, updates, media | ✅ against scripted and fake servers only |
 | `cdp` | Chrome DevTools Protocol client, for bank connectors. Not used by `app` yet | ✅ local Chrome and Chrome sidecar |
 | `app` | TOML config, wiring, `main` | ✅ |
 
-**A new chat source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change.
+**A new chat source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change. In `app`: a section in `spec.blood`, a `ConnectorConfig` variant and parser in `config.blood`, and an arm in `connectors.blood`.
 
 **Bank and card sources** use `ledger.LedgerSink` (see 5.1). The app serves an empty ledger catalog until a connector and its config exist.
 
@@ -93,11 +95,20 @@ TOML. `itsmine.schema.json` is generated from the same definitions as the parser
 |---|---|
 | `[mcp] listen` | `127.0.0.1:8765` |
 | `[mcp] allowed_origins` | `[]` |
-| `[[whatsapp]] name` | required, `[a-z0-9_-]+`, unique |
-| `[[whatsapp]] database` | required |
-| `[[whatsapp]] session` | `<database>.session.db` |
-| `[[whatsapp]] media_dir` | `<database>.media` |
+| `[[whatsapp]]`, `[[telegram]]`: `name` | required, `[a-z0-9_-]+`, unique across kinds |
+| `database` | required |
+| `session` | `<database>.session.db` |
+| `media_dir` | `<database>.media` |
 | `[[whatsapp]] media_workers` | 4 (2 to 16) |
+| `[[telegram]] api_id`, `api_hash` | required |
+| `[[telegram]] password` | none |
+| `[[telegram]] media_workers` | 2 (1 to 8) |
+| `[[telegram]] max_media_mb` | 64 (1 to 4096) |
+| `[[telegram]] channel_media` | `false` |
+
+- At least one connector table, of any kind. ✅
+- Secrets are plain text in the file. No environment, secret file or password manager support. A start warns when the file holds one and the group or others can read it. ✅
+- The container creates its default config with mode `600`. ✅
 
 ## 4. WhatsApp connector
 
@@ -150,16 +161,65 @@ The order is mandatory. A crash then causes redelivery, not loss.
 
 ### 4.5 Telegram
 
-There is no Telegram connector yet. The parts below are built and tested offline.
+`packages/telegram` is a receive-only client for a user account. It never sends a message, never marks one as read and never sets the account online. It shows as "itsmine" in the account's device list.
+
+| Behaviour | Status |
+|---|---|
+| QR login on stdout, new code before expiry, move to the account's data centre | ✅ |
+| Two-step password. A missing or wrong password waits for a restart. A wrong one is tried once | ✅ |
+| Revoked login: new keys and a new code. The archive stays. The session file stays pinned to the first account | ✅ |
+| Archive identity pin: first Telegram account claims a newly initialized archive; resumed and replacement sessions must match before archive or media job activity | ✅ |
+| Existing archives without a pin marker are refused before migration; no automatic adoption | ✅ |
+| All chats of the main list and the archive. Private chats first, then groups, then broadcast channels | ✅ |
+| Text history, newest first, resumes after a restart. A failed page parks only that chat and other chats go on | ✅ subject to access and Telegram retaining the messages |
+| A partly unreadable page, or one with messages outside its range, archives what is readable and advances | ✅ |
+| Updates, gap recovery (common and channel), deletions | 🟡 edits and deletions in a gap that Telegram no longer returns can be missing |
+| A failed common difference retries with backoff; after 5 failures or `PERSISTENT_TIMESTAMP_INVALID` it takes the server state and starts over. `differenceTooLong` starts over at once | ✅ |
+| `FLOOD_WAIT` honoured exactly, also after a restart. One history request at a time | ✅ |
+| Media: queue, workers, other data centres, expired references, size cap (`max_media_mb`, default 64) | ✅ |
+| Files of a broadcast channel's history | recorded only, unless `channel_media`. New posts are downloaded |
+| Link over MTProto: key, saved key, `rpc_error`, unknown key (404) | ✅ 🟢 test DC 2 only |
+| Test data centres (`test_mode`, not a config key) | ✅ |
+| A wrong `api_id` or `api_hash`: said once, no further requests until a restart | ✅ |
+| A media worker that fails ends the run, and the app starts the connector again with backoff | ✅ |
+| Reconnect, request time limit, silent server, 404, salt change, bad frames, cancellation | ✅ against a fake server on loopback |
+
+The parts below it are built and tested offline.
+
+History failures stay in one chat. An unreadable, wrong-type, refused or unnameable page does not
+change the chat's next id or mark it done. It logs one line for each failure without message
+content, sets a retry time of 1 hour that doubles up to 24 hours, and other chats go on at once.
+Access refusals (`CHANNEL_PRIVATE`, `CHANNEL_INVALID`, `CHAT_ADMIN_REQUIRED`,
+`USER_BANNED_IN_CHANNEL`, `PEER_ID_INVALID`) wait 24 hours directly. A parked chat does not hold
+back `text_done` or other chats. A successful page clears the failure count and retry time. A page
+in which some messages cannot be read, or that holds messages outside the requested range,
+archives what is readable, logs the fault count, advances by the lowest message id of that chat,
+and is not retried because a retry returns the same bytes. A page in which no message can be read
+fails like an unreadable one. A page that cannot advance ends that
+chat instead of looping for ever.
+
+A failed common difference does not advance the saved position and retries with the normal
+backoff. After 5 consecutive failures, or at once when the server refuses the position (`PERSISTENT_TIMESTAMP_INVALID`), it takes the
+server state (`updates.getState`) and starts over: it resynchronizes the chats and starts a new
+listing. `updates.differenceTooLong` is a normal protocol answer: it starts over at once with the
+position the server gives. In both start-over cases, edits and deletions made during the gap can
+be missing, because reading message history cannot reconstruct them. If `updates.getState` also
+fails, sync backs off and keeps the saved position. A difference with `out.faults` archives what is
+readable, logs the fault count and advances. A successful difference sets the consecutive failure
+count to 0. Sync stops for protocol answers only on a wrong `api_id` or `api_hash`; a refused or
+unreadable chat does not stop the connector. For a channel difference that is too long, the current
+channel history rescan can likewise miss older edits and deletions.
+
+Telegram media downloads run concurrently. The identity gate serializes only queue mutations and
+archive appends with revocation. On logout, the connector closes the gate, cancels and joins the
+workers, then removes login keys before a new attempt. A job claimed before logout but not settled
+is made due again after the next successful identity check. An append completed just before
+revocation can be repeated; archive writes are idempotent. A worker's in-flight transport may
+still save or remove a data-centre key while cancellation completes; joining the workers before
+the logout key cleanup prevents that state from surviving into the next attempt.
 
 | Part | Status |
 |---|---|
-| MTProto 2.0 cryptography | ✅ |
-| Key exchange, encrypted ping and pong, one API call and its `rpc_error` | ✅ 🟢 test DC 2 only |
-| Salt rotation, `bad_server_salt`, `bad_msg_notification`, reconnect | ✅ not verified against a real server |
-| Login and the SRP proof against a real server. Production data centres | ❌ not verified |
-| Timing properties of the cryptography. Source review only, no audit | 🟡 |
-| PFS, MTProxy, WebSocket, CDN data centres | ❌ |
 | Decode every type of the API schema (TDLib, layer 236). Request encoders for receive-only methods | ✅ |
 | Messages, captions, service messages, replies, edits, deletions, reactions, polls, contacts, locations to events | ✅ |
 | Names of users, groups and channels. Media descriptors | ✅ |
@@ -168,6 +228,17 @@ There is no Telegram connector yet. The parts below are built and tested offline
 | Files inside polls, stories, paid media and web previews. Video of a live photo | ❌ |
 | Text inside rich messages. Kept in `raw` only | ❌ |
 | Secret chats, scheduled messages, poll votes | ❌ |
+| MTProto 2.0 cryptography | ✅ |
+| Key exchange, encrypted ping and pong, one API call and its `rpc_error` | ✅ 🟢 test DC 2 only |
+| Salt rotation, `bad_server_salt`, `bad_msg_notification`, reconnect | ✅ not verified against a real server |
+| Login and the SRP proof against a real server. Production data centres | ❌ not verified |
+| Timing properties of the cryptography. Source review only, no audit | 🟡 |
+| PFS, MTProxy, WebSocket, CDN data centres | ❌ |
+
+Not verified:
+
+- Login, history, updates and media with a real account.
+- Reconnect of the link and request time limits against a real server.
 
 ## 5. Storage
 

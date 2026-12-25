@@ -1,0 +1,535 @@
+/// `Store.Sqlite`: the session state in one SQLite file. Each call opens the file, runs its
+/// statements and closes it again. No error text reaches a caller.
+namespace tg_store;
+
+/// Owner read and write, nothing for anyone else.
+priv const OWNER_ONLY: u32 = 384
+/// How long a connection waits for a lock that another task holds, in ms.
+priv const BUSY_MS: u64 = 5000
+/// Ids in one `IN` list.
+priv const IN_CHUNK: u64 = 500
+
+priv fn open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions { trusted: true, busy_ms: BUSY_MS }
+}
+
+priv fn storage(move step: str) -> StoreError {
+    StoreError.Storage { step: step }
+}
+
+/// Creates `path` with mode 0600 when it is missing, and sets 0600 on an existing file.
+priv fn ensure_private_file(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, OWNER_ONLY)?
+    } catch { _ => fail storage("create") }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.set_file_mode(fd, OWNER_ONLY)? } catch { _ => fail storage("chmod") }
+}
+
+/// SQLite makes the `-wal` and `-shm` files with mode 0644 and they hold page images with keys, so
+/// they are made first. SQLite deletes them when the last connection closes.
+priv fn ensure_private(path: str) needs { std.sys.Fs } fails { StoreError } {
+    ensure_private_file("${path}-wal")?
+    ensure_private_file("${path}-shm")?
+}
+
+priv fn prepare_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    ensure_private_file(path)?
+    ensure_private(path)?
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let steps = migrations()
+            let _ = sql.migrate(steps.view_of())?
+        }
+    } catch { _ => fail storage("migrate") }
+}
+
+@derive(sql.Row)
+priv struct KeyRow {
+    dc: i64,
+    auth_key: Vec<u8>,
+    server_salt: i64,
+    time_offset: i64,
+}
+
+@derive(sql.Row)
+priv struct PeerRow {
+    chat_id: str,
+    access_hash: i64,
+    has_hash: i64,
+    min: i64,
+    broadcast: i64,
+    is_left: i64,
+    is_self: i64,
+}
+
+@derive(sql.Row)
+priv struct ChatRow {
+    chat_id: str,
+    priority: i64,
+    top_s: i64,
+    next_id: i64,
+    stop_id: i64,
+    done: i64,
+    newest_id: i64,
+    pts: i64,
+    gap: i64,
+    failures: i64,
+    retry_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct MessageRow {
+    message_id: i64,
+    chat_id: str,
+}
+
+@derive(sql.Row)
+priv struct CursorRow {
+    folder: i64,
+    offset_date: i64,
+    offset_id: i64,
+    offset_chat: str,
+    done: i64,
+}
+
+@derive(sql.Row)
+priv struct MediaRow {
+    id: i64,
+    chat_id: str,
+    message_id: str,
+    file_id: i64,
+    msg_id: i64,
+    mime: str,
+    file_name: str,
+    size: i64,
+    dc_id: i64,
+    photo: i64,
+    access_hash: i64,
+    file_reference: Vec<u8>,
+    thumb_size: str,
+    lane: i64,
+    attempts: i64,
+}
+
+priv fn flag(b: bool) -> i64 {
+    if b { 1 } else { 0 }
+}
+
+priv fn chat_of_row(move r: ChatRow) -> Chat {
+    Chat {
+        chat_id: r.chat_id,
+        priority: r.priority.to_u32(),
+        top_s: r.top_s,
+        next_id: r.next_id.to_i32(),
+        stop_id: r.stop_id.to_i32(),
+        done: r.done == 1,
+        newest_id: r.newest_id.to_i32(),
+        pts: r.pts.to_i32(),
+        gap: r.gap == 1,
+        failures: r.failures.to_u32(),
+        retry_at_ms: r.retry_at_ms,
+    }
+}
+
+priv fn job_of_row(move r: MediaRow) -> MediaJob {
+    MediaJob {
+        id: r.id.to_u64(),
+        lane: r.lane.to_u32(),
+        attempts: r.attempts.to_u64(),
+        media: Media {
+            chat_id: r.chat_id,
+            message_id: r.message_id,
+            msg_id: r.msg_id.to_i32(),
+            mime: r.mime,
+            file_name: r.file_name,
+            size: r.size.to_u64(),
+            dc_id: r.dc_id.to_i32(),
+            file_id: r.file_id,
+            photo: r.photo == 1,
+            access_hash: r.access_hash,
+            file_reference: r.file_reference,
+            thumb_size: r.thumb_size,
+        },
+    }
+}
+
+/// A reduced description never replaces the hash of a full one.
+priv fn write_peer(tx: sql.Tx, p: Peer) needs { sql.Db } fails { sql.Error } {
+    let hash: i64 = p.access_hash ?? 0
+    let has: i64 = flag(p.access_hash is .Some(_))
+    let _ = tx.exec(sql"INSERT INTO peers (chat_id, access_hash, has_hash, min, broadcast, is_left, is_self) VALUES (${p.chat_id}, ${hash}, ${has}, ${flag(p.min)}, ${flag(p.broadcast)}, ${flag(p.left)}, ${flag(p.is_self)}) ON CONFLICT (chat_id) DO UPDATE SET access_hash = CASE WHEN excluded.has_hash = 1 AND (excluded.min = 0 OR peers.min = 1 OR peers.has_hash = 0) THEN excluded.access_hash ELSE peers.access_hash END, min = CASE WHEN excluded.has_hash = 1 AND (excluded.min = 0 OR peers.min = 1 OR peers.has_hash = 0) THEN excluded.min ELSE peers.min END, has_hash = MAX(peers.has_hash, excluded.has_hash), broadcast = CASE WHEN excluded.min = 0 THEN excluded.broadcast ELSE peers.broadcast END, is_left = CASE WHEN excluded.min = 0 THEN excluded.is_left ELSE peers.is_left END, is_self = MAX(peers.is_self, excluded.is_self)")?
+}
+
+priv fn write_media(tx: sql.Tx, spec: MediaSpec) needs { sql.Db } fails { sql.Error } {
+    let m = spec.media
+    let state: i64 = if spec.skip == "" { 0 } else { 4 }
+    let size: i64 = if m.size > 0x7fff_ffff_ffff_ffff { 0x7fff_ffff_ffff_ffff } else { m.size.to_i64() }
+    let _ = tx.exec(sql"INSERT INTO media (chat_id, message_id, file_id, msg_id, mime, file_name, size, dc_id, photo, access_hash, file_reference, thumb_size, lane, sort_s, state, attempts, next_ms, note) VALUES (${m.chat_id}, ${m.message_id}, ${m.file_id}, ${m.msg_id}, ${m.mime}, ${m.file_name}, ${size}, ${m.dc_id}, ${flag(m.photo)}, ${m.access_hash}, ${m.file_reference}, ${m.thumb_size}, ${spec.lane}, ${spec.sort_s}, ${state}, 0, 0, ${spec.skip}) ON CONFLICT (chat_id, message_id, file_id) DO UPDATE SET access_hash = excluded.access_hash, file_reference = excluded.file_reference, dc_id = excluded.dc_id")?
+}
+
+/// Writes one commit in the open transaction. `resync` runs before `chats`, so that it sees the
+/// newest id from before this commit.
+priv fn write_commit(tx: sql.Tx, changes: Commit) needs { sql.Db } fails { sql.Error } {
+    for n in changes.numbers {
+        let _ = tx.exec(sql"INSERT INTO numbers (name, value) VALUES (${n.0}, ${n.1}) ON CONFLICT (name) DO UPDATE SET value = excluded.value")?
+    }
+    for p in changes.peers { write_peer(tx, p)? }
+    if changes.resync_common {
+        let _ = tx.exec(sql"UPDATE chats SET next_id = 0, stop_id = CASE WHEN done = 1 THEN newest_id ELSE 0 END, done = 0 WHERE pts = 0")?
+    }
+    for chat_id in changes.resync {
+        let _ = tx.exec(sql"UPDATE chats SET next_id = 0, stop_id = CASE WHEN done = 1 THEN newest_id ELSE 0 END, done = 0 WHERE chat_id = ${chat_id}")?
+    }
+    for c in changes.chats {
+        let _ = tx.exec(sql"INSERT INTO chats (chat_id, priority, top_s, next_id, stop_id, done, newest_id, pts, gap, failures, retry_at_ms) VALUES (${c.chat_id}, ${c.priority}, ${c.top_s}, 0, 0, 0, ${c.newest_id}, 0, 0, 0, 0) ON CONFLICT (chat_id) DO UPDATE SET priority = excluded.priority, top_s = MAX(chats.top_s, excluded.top_s), newest_id = MAX(chats.newest_id, excluded.newest_id)")?
+    }
+    for p in changes.progress {
+        let _ = tx.exec(sql"UPDATE chats SET next_id = ${p.next_id}, done = ${flag(p.done)}, failures = 0, retry_at_ms = 0 WHERE chat_id = ${p.chat_id}")?
+    }
+    for r in changes.retries {
+        let _ = tx.exec(sql"UPDATE chats SET failures = ${r.failures}, retry_at_ms = ${r.retry_at_ms} WHERE chat_id = ${r.chat_id}")?
+    }
+    for c in changes.channels {
+        let _ = tx.exec(sql"UPDATE chats SET pts = CASE WHEN ${c.pts} > 0 THEN ${c.pts} WHEN ${c.pts} < 0 THEN 0 ELSE pts END, gap = ${flag(c.gap)} WHERE chat_id = ${c.chat_id}")?
+    }
+    for m in changes.message_chats {
+        let _ = tx.exec(sql"INSERT OR REPLACE INTO message_chats (message_id, chat_id) VALUES (${m.message_id}, ${m.chat_id})")?
+    }
+    for spec in changes.media { write_media(tx, spec)? }
+    for c in changes.cursors {
+        let _ = tx.exec(sql"INSERT OR REPLACE INTO dialog_cursors (folder, offset_date, offset_id, offset_chat, done) VALUES (${c.folder}, ${c.offset_date}, ${c.offset_id}, ${c.offset_chat}, ${flag(c.done)})")?
+    }
+}
+
+priv fn commit_file(path: str, changes: Commit) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            sql.tx_write({ mut tx: sql.Tx =>
+                write_commit(tx, changes)?
+            })?
+        }
+    } catch { _ => fail storage("commit") }
+}
+
+/// Runs one statement that changes data.
+priv fn execute(path: str, step: str, move query: sql.Query) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            let _ = (move query).exec()?
+        }
+    } catch { _ => fail storage(step.clone()) }
+}
+
+priv fn read_number(path: str, move query: sql.Query) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let row: Option<NumberRow> = (move query).query_opt<NumberRow>()?
+            match row {
+                .Some(r) => .Some(r.value),
+                .None => .None,
+            }
+        }
+    } catch { _ => fail storage("read number") }
+}
+
+@derive(sql.Row, Copy)
+priv struct NumberRow {
+    value: i64,
+}
+
+priv fn read_chat(path: str, move query: sql.Query) -> Option<Chat> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let row: Option<ChatRow> = (move query).query_opt<ChatRow>()?
+            match move row {
+                .Some(r) => .Some(chat_of_row(r)),
+                .None => .None,
+            }
+        }
+    } catch { _ => fail storage("read chat") }
+}
+
+priv fn pin_file(path: str, user_id: i64) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let pinned: i64 = try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            let _ = sql"INSERT OR IGNORE INTO account_pin (id, user_id) VALUES (1, ${user_id})".exec()?
+            let row: Option<NumberRow> = sql"SELECT user_id AS value FROM account_pin WHERE id = 1".query_opt<NumberRow>()?
+            match row {
+                .Some(r) => r.value,
+                .None => 0,
+            }
+        }
+    } catch { _ => fail storage("pin") }
+    if pinned != user_id { fail StoreError.AccountMismatch }
+}
+
+priv fn read_key(path: str, dc: i32) -> Option<DcKey> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let row: Option<KeyRow> = sql"SELECT dc, auth_key, server_salt, time_offset FROM dc_keys WHERE dc = ${dc}".query_opt<KeyRow>()?
+            match move row {
+                .Some(r) => .Some(DcKey { dc: r.dc.to_i32(), auth_key: r.auth_key.clone(), server_salt: r.server_salt.cast_unsigned(), time_offset: r.time_offset }),
+                .None => .None,
+            }
+        }
+    } catch { _ => fail storage("read key") }
+}
+
+priv fn write_key(path: str, key: DcKey) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    execute(path, "save key", sql"INSERT OR REPLACE INTO dc_keys (dc, auth_key, server_salt, time_offset) VALUES (${key.dc}, ${key.auth_key}, ${key.server_salt.cast_signed()}, ${key.time_offset})")?
+}
+
+priv fn forget_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            sql.tx_write({ mut tx: sql.Tx =>
+                let _ = tx.exec(sql"DELETE FROM dc_keys")?
+                let _ = tx.exec(sql"DELETE FROM numbers WHERE name = 'authorized'")?
+            })?
+        }
+    } catch { _ => fail storage("forget") }
+}
+
+priv fn read_peer(path: str, chat_id: str) -> Option<Peer> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let row: Option<PeerRow> = sql"SELECT chat_id, access_hash, has_hash, min, broadcast, is_left, is_self FROM peers WHERE chat_id = ${chat_id}".query_opt<PeerRow>()?
+            match move row {
+                .Some(r) => .Some(Peer {
+                    chat_id: r.chat_id.clone(),
+                    access_hash: if r.has_hash == 1 { .Some(r.access_hash) } else { .None },
+                    min: r.min == 1,
+                    broadcast: r.broadcast == 1,
+                    left: r.is_left == 1,
+                    is_self: r.is_self == 1,
+                }),
+                .None => .None,
+            }
+        }
+    } catch { _ => fail storage("read peer") }
+}
+
+priv fn read_message_chats(path: str, ids: [i32]) -> Vec<MessageChat> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if ids.len == 0 { return [] }
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let out: Vec<MessageChat> = []
+            let from: u64 = 0
+            while from < ids.len {
+                let chunk: Vec<i64> = []
+                let to = if ids.len - from > IN_CHUNK { from + IN_CHUNK } else { ids.len }
+                for i in from..to { chunk.push(ids[i].to_i64()) }
+                let rows: Vec<MessageRow> = sql"SELECT message_id, chat_id FROM message_chats WHERE message_id IN ${sql.list(chunk.view_of())} ORDER BY message_id".query_as<MessageRow>()?
+                for r in rows {
+                    out.push(MessageChat { message_id: r.message_id.to_i32(), chat_id: r.chat_id.clone() })
+                }
+                from = to
+            }
+            out
+        }
+    } catch { _ => fail storage("read message chats") }
+}
+
+priv fn read_cursor(path: str, folder: i32) -> Option<DialogCursor> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let row: Option<CursorRow> = sql"SELECT folder, offset_date, offset_id, offset_chat, done FROM dialog_cursors WHERE folder = ${folder}".query_opt<CursorRow>()?
+            match move row {
+                .Some(r) => .Some(DialogCursor {
+                    folder: r.folder.to_i32(),
+                    offset_date: r.offset_date.to_i32(),
+                    offset_id: r.offset_id.to_i32(),
+                    offset_chat: r.offset_chat.clone(),
+                    done: r.done == 1,
+                }),
+                .None => .None,
+            }
+        }
+    } catch { _ => fail storage("read cursor") }
+}
+
+priv fn claim_in(tx: sql.Tx, now_ms: i64, max_lane: u32) -> Option<MediaJob> needs { sql.Db } fails { sql.Error } {
+    let row: Option<MediaRow> = tx.query_opt<MediaRow>(sql"SELECT id, chat_id, message_id, file_id, msg_id, mime, file_name, size, dc_id, photo, access_hash, file_reference, thumb_size, lane, attempts FROM media WHERE state = 0 AND lane <= ${max_lane} AND next_ms <= ${now_ms} ORDER BY lane ASC, sort_s DESC, id DESC LIMIT 1")?
+    match move row {
+        .None => .None,
+        .Some(r) => {
+            let _ = tx.exec(sql"UPDATE media SET state = 1 WHERE id = ${r.id}")?
+            .Some(job_of_row(r))
+        },
+    }
+}
+
+priv fn claim_file(path: str, now_ms: i64, max_lane: u32) -> Option<MediaJob> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            sql.tx_write({ mut tx: sql.Tx =>
+                claim_in(tx, now_ms, max_lane)?
+            })?
+        }
+    } catch { _ => fail storage("claim") }
+}
+
+priv fn settle_query(id: u64, outcome: Settle) -> sql.Query {
+    let row: i64 = id.to_i64()
+    match outcome {
+        Settle.Done => sql"UPDATE media SET state = 2, note = '' WHERE id = ${row} AND state = 1",
+        Settle.Retry { next_ms, error, count } => sql"UPDATE media SET state = 0, next_ms = ${next_ms}, attempts = attempts + ${flag(count)}, note = ${error} WHERE id = ${row} AND state = 1",
+        Settle.Failed { error } => sql"UPDATE media SET state = 3, note = ${error} WHERE id = ${row} AND state = 1",
+        Settle.Skipped { reason } => sql"UPDATE media SET state = 4, note = ${reason} WHERE id = ${row} AND state = 1",
+    }
+}
+
+priv fn requeue_file(path: str, max_bytes: u64, channel_history: bool) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let limit: i64 = if max_bytes > 0x7fff_ffff_ffff_ffff { 0x7fff_ffff_ffff_ffff } else { max_bytes.to_i64() }
+    let channels: i64 = flag(channel_history)
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.exec_script("PRAGMA synchronous = FULL")?
+            sql.tx_write({ mut tx: sql.Tx =>
+                let _ = tx.exec(sql"UPDATE media SET state = 0, next_ms = 0 WHERE state = 1")?
+                let _ = tx.exec(sql"UPDATE media SET state = 0, next_ms = 0, note = '' WHERE state = 4 AND note = ${SKIP_TOO_LARGE} AND size > 0 AND size <= ${limit}")?
+                let _ = tx.exec(sql"UPDATE media SET state = 0, next_ms = 0, note = '' WHERE state = 4 AND note = ${SKIP_CHANNEL} AND ${channels} = 1")?
+            })?
+        }
+    } catch { _ => fail storage("requeue") }
+}
+
+/// `Store` over the SQLite file at `path`. Creates the file (owner-only) and applies the
+/// migrations when the layer is provided.
+pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let prepared: () = prepare_file(path)?
+    // One connection of this process at a time: two that open the file at once can fail `Busy`.
+    let gate: std.sync.Shared<std.sync.Mutex<()>> = std.sync.Shared.new_mutex<()>(())
+
+    fn account() -> Option<i64> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Option<i64>>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            read_number(path, sql"SELECT user_id AS value FROM account_pin WHERE id = 1")?
+        })
+    }
+
+    fn pin(user_id: i64) fails { StoreError } {
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            pin_file(path, user_id)?
+        })
+    }
+
+    fn number(name: str) -> Option<i64> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Option<i64>>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            read_number(path, sql"SELECT value FROM numbers WHERE name = ${name}")?
+        })
+    }
+
+    fn dc_key(dc: i32) -> Option<DcKey> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Option<DcKey>>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            read_key(path, dc)?
+        })
+    }
+
+    fn save_dc_key(key: DcKey) fails { StoreError } {
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            write_key(path, key)?
+        })
+    }
+
+    fn remove_dc_key(dc: i32) fails { StoreError } {
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            execute(path, "remove key", sql"DELETE FROM dc_keys WHERE dc = ${dc}")?
+        })
+    }
+
+    fn forget_login() fails { StoreError } {
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            forget_file(path)?
+        })
+    }
+
+    fn commit(changes: Commit) fails { StoreError } {
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            commit_file(path, changes)?
+        })
+    }
+
+    fn peer(chat_id: str) -> Option<Peer> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Option<Peer>>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            read_peer(path, chat_id)?
+        })
+    }
+
+    fn chat(chat_id: str) -> Option<Chat> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Option<Chat>>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            read_chat(path, sql"SELECT chat_id, priority, top_s, next_id, stop_id, done, newest_id, pts, gap, failures, retry_at_ms FROM chats WHERE chat_id = ${chat_id}")?
+        })
+    }
+
+    fn chats_of(message_ids: [i32]) -> Vec<MessageChat> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Vec<MessageChat>>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            read_message_chats(path, message_ids)?
+        })
+    }
+
+    fn next_backfill(now_ms: i64) -> Option<Chat> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Option<Chat>>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            read_chat(path, sql"SELECT c.chat_id, c.priority, c.top_s, c.next_id, c.stop_id, c.done, c.newest_id, c.pts, c.gap, c.failures, c.retry_at_ms FROM chats c JOIN peers p ON p.chat_id = c.chat_id WHERE c.done = 0 AND c.retry_at_ms <= ${now_ms} AND p.has_hash = 1 AND p.min = 0 ORDER BY c.priority ASC, c.top_s DESC, c.chat_id ASC LIMIT 1")?
+        })
+    }
+
+    fn next_gap() -> Option<Chat> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Option<Chat>>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            read_chat(path, sql"SELECT c.chat_id, c.priority, c.top_s, c.next_id, c.stop_id, c.done, c.newest_id, c.pts, c.gap, c.failures, c.retry_at_ms FROM chats c JOIN peers p ON p.chat_id = c.chat_id WHERE c.gap = 1 AND c.pts > 0 AND p.has_hash = 1 AND p.min = 0 ORDER BY c.priority ASC, c.top_s DESC, c.chat_id ASC LIMIT 1")?
+        })
+    }
+
+    fn dialog_cursor(folder: i32) -> Option<DialogCursor> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Option<DialogCursor>>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            read_cursor(path, folder)?
+        })
+    }
+
+    fn claim_media(now_ms: i64, max_lane: u32) -> Option<MediaJob> fails { StoreError } {
+        std.sync.Shared.with_mutex<(), Option<MediaJob>>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            claim_file(path, now_ms, max_lane)?
+        })
+    }
+
+    fn settle_media(id: u64, move outcome: Settle) fails { StoreError } {
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            execute(path, "settle", settle_query(id, outcome))?
+        })
+    }
+
+    fn relocate_media(id: u64, dc_id: i32, access_hash: i64, file_reference: Vec<u8>) fails { StoreError } {
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            execute(path, "relocate", sql"UPDATE media SET dc_id = ${dc_id}, access_hash = ${access_hash}, file_reference = ${file_reference} WHERE id = ${id.to_i64()}")?
+        })
+    }
+
+    fn requeue_media(max_bytes: u64, channel_history: bool) fails { StoreError } {
+        std.sync.Shared.with_mutex<(), ()>(gate, |mut _g: ()| {
+            ensure_private(path)?
+            requeue_file(path, max_bytes, channel_history)?
+        })
+    }
+}

@@ -1,0 +1,247 @@
+/// Writes what one response or update said: the events to the sink first, then the peers, chats and
+/// media jobs into the changes that the caller saves together with its position. So a position is
+/// never saved for messages that are not archived, and a crash between the two only repeats work.
+namespace telegram;
+
+/// Where a value came from. It decides the order of the media downloads.
+@derive(Copy, Eq)
+priv enum Source {
+    /// An update or a difference.
+    Live
+    /// History and chat listings.
+    Backfill
+}
+
+/// What `apply` needs to know about the account and the options.
+@derive(Copy)
+priv struct Policy {
+    self_id: i64,
+    max_bytes: u64,
+    channel_media: bool,
+}
+
+priv fn policy_of(options: Options, self_id: i64) -> Policy {
+    Policy { self_id: self_id, max_bytes: options.max_media_mb * 1048576, channel_media: options.channel_media }
+}
+
+priv fn is_channel(chat_id: str) -> bool {
+    tg_events.parse_chat_id(chat_id) is .Some(tg_events.ChatRef.Channel(_))
+}
+
+priv fn stored_peer(chat_id: str) -> Option<tg_store.Peer> needs { tg_store.Store } fails { Error } {
+    let got: Result<Option<tg_store.Peer>, tg_store.StoreError> = try tg_store.Store.peer(chat_id)
+    match move got {
+        .Ok(p) => p,
+        .Err(e) => fail store_error(e),
+    }
+}
+
+priv fn stored_chat(chat_id: str) -> Option<tg_store.Chat> needs { tg_store.Store } fails { Error } {
+    let got: Result<Option<tg_store.Chat>, tg_store.StoreError> = try tg_store.Store.chat(chat_id)
+    match move got {
+        .Ok(c) => c,
+        .Err(e) => fail store_error(e),
+    }
+}
+
+/// The name of a peer in a request. None when the client cannot name it yet.
+priv fn input_peer(self_id: i64, chat_id: str) -> Option<tg_tl.InputPeer> needs { tg_store.Store } fails { Error } {
+    let .Some(chat) = tg_events.parse_chat_id(chat_id) else { return .None }
+    let hash: Option<i64> = .None
+    if stored_peer(chat_id)? is .Some(p) {
+        if !p.min { hash = p.access_hash }
+    }
+    match chat {
+        tg_events.ChatRef.User(id) => {
+            if id == self_id { return .Some(tg_tl.InputPeer.Myself) }
+            let .Some(h) = hash else { return .None }
+            .Some(tg_tl.InputPeer.User { user_id: id, access_hash: h })
+        },
+        tg_events.ChatRef.Group(id) => .Some(tg_tl.InputPeer.Chat { chat_id: id }),
+        tg_events.ChatRef.Channel(id) => {
+            let .Some(h) = hash else { return .None }
+            .Some(tg_tl.InputPeer.Channel { channel_id: id, access_hash: h })
+        },
+    }
+}
+
+priv fn input_channel(chat_id: str) -> Option<tg_tl.InputChannel> needs { tg_store.Store } fails { Error } {
+    let .Some(tg_tl.InputPeer.Channel { channel_id, access_hash }) = input_peer(0, chat_id)? else { return .None }
+    .Some(tg_tl.InputChannel { channel_id: channel_id, access_hash: access_hash })
+}
+
+priv fn peer_row(p: tg_events.Peer) -> tg_store.Peer {
+    // A basic group needs no hash to be named.
+    let hash: Option<i64> = if p.kind == tg_events.PeerKind.Group { .Some(0) } else { p.access_hash }
+    tg_store.Peer {
+        chat_id: p.chat_id.clone(),
+        access_hash: hash,
+        min: p.min,
+        broadcast: p.kind == tg_events.PeerKind.Channel && !p.is_group,
+        left: p.left,
+        is_self: p.is_self,
+    }
+}
+
+/// Private chats first, then groups, then broadcast channels.
+priv fn priority_of(chat_id: str, broadcast: bool) -> u32 {
+    match tg_events.parse_chat_id(chat_id) {
+        .Some(tg_events.ChatRef.User(_)) => 0,
+        .Some(tg_events.ChatRef.Group(_)) => 1,
+        _ => if broadcast { 2 } else { 1 },
+    }
+}
+
+priv fn broadcast_of(out: tg_events.Output, chat_id: str) -> bool needs { tg_store.Store } fails { Error } {
+    for p in out.peers {
+        if p.chat_id == chat_id && !p.min {
+            return p.kind == tg_events.PeerKind.Channel && !p.is_group
+        }
+    }
+    match stored_peer(chat_id)? {
+        .Some(p) => p.broadcast,
+        .None => false,
+    }
+}
+
+priv struct Newest {
+    chat_id: str,
+    newest_id: i32,
+    top_s: i64,
+}
+
+priv fn note(mut chats: Vec<Newest>, mut at: Map<str, u64>, chat_id: str, id: i32, date_s: i64) {
+    if at.lookup(chat_id.clone()) is .Some(i) {
+        if id > chats[i].newest_id { chats[i].newest_id = id }
+        if date_s > chats[i].top_s { chats[i].top_s = date_s }
+    } else {
+        at.insert(chat_id.clone(), chats.len())
+        chats.push(Newest { chat_id: chat_id.clone(), newest_id: id, top_s: date_s })
+    }
+}
+
+priv fn media_spec(policy: Policy, source: Source, m: tg_events.MediaRef, sort_s: i64, broadcast: bool) -> Option<tg_store.MediaSpec> {
+    let (photo, access_hash, reference, thumb) = match m.location {
+        tg_tl.FileLocation.Photo { access_hash, file_reference, thumb_size, .. } => (true, access_hash, file_reference.clone(), thumb_size.clone()),
+        tg_tl.FileLocation.Document { access_hash, file_reference, thumb_size, .. } => (false, access_hash, file_reference.clone(), thumb_size.clone()),
+        _ => return .None,
+    }
+    let lane: u32 = if source == Source.Live {
+        tg_store.LANE_LIVE
+    } else if broadcast {
+        tg_store.LANE_CHANNELS
+    } else {
+        tg_store.LANE_CHATS
+    }
+    let skip: str = if m.size > policy.max_bytes {
+        tg_store.SKIP_TOO_LARGE.clone()
+    } else if source == Source.Backfill && broadcast && !policy.channel_media {
+        tg_store.SKIP_CHANNEL.clone()
+    } else {
+        ""
+    }
+    .Some(tg_store.MediaSpec {
+        media: tg_store.Media {
+            chat_id: m.chat_id.clone(),
+            message_id: m.message_id.clone(),
+            msg_id: m.msg_id,
+            mime: m.mime.clone(),
+            file_name: m.file_name.clone(),
+            size: m.size,
+            dc_id: m.dc_id,
+            file_id: m.file_id,
+            photo: photo,
+            access_hash: access_hash,
+            file_reference: reference,
+            thumb_size: thumb,
+        },
+        lane: lane,
+        sort_s: sort_s,
+        skip: skip,
+    })
+}
+
+/// The rows of the deletions that do not name their chat. A message that was never seen has no row.
+priv fn deletion_events(out: tg_events.Output, mut events: Vec<connector.Event>) needs { tg_store.Store } fails { Error } {
+    if out.deletions.is_empty() { return }
+    let here: Map<str, str> = Map.new()
+    for m in out.messages {
+        if m.chat_id != "" && !is_channel(m.chat_id) { here.insert("${m.id}", m.chat_id.clone()) }
+    }
+    let unknown: Vec<i32> = []
+    for d in out.deletions {
+        if here.lookup("${d.message_id}") is .None { unknown.push(d.message_id) }
+    }
+    let got: Result<Vec<tg_store.MessageChat>, tg_store.StoreError> = try tg_store.Store.chats_of(unknown.view_of())
+    let found: Vec<tg_store.MessageChat> = match move got {
+        .Ok(f) => f,
+        .Err(e) => fail store_error(e),
+    }
+    for f in found { here.insert("${f.message_id}", f.chat_id.clone()) }
+    for d in out.deletions {
+        if here.lookup("${d.message_id}") is .Some(chat_id) {
+            events.push(d.event(chat_id))
+        }
+    }
+}
+
+/// Appends the events of `out` to the sink, then adds its peers, chats and media to `changes`. When
+/// the sink refuses them, returns why, and `changes` is as before.
+priv fn apply(policy: Policy, source: Source, out: tg_events.Output, mut changes: tg_store.Commit) -> Option<str> needs { connector.Sink, tg_store.Store } fails { Error } {
+    try {
+        apply_events(policy, source, out, mut changes)?
+        .None
+    } catch {
+        connector.SinkError { message } => .Some(message.clone()),
+        _ => ?,
+    }
+}
+
+priv fn apply_events(policy: Policy, source: Source, out: tg_events.Output, mut changes: tg_store.Commit) needs { connector.Sink, tg_store.Store } fails { Error, connector.SinkError } {
+    let events: Vec<connector.Event> = out.events.clone()
+    deletion_events(out, mut events)?
+    if !events.is_empty() {
+        let _ = connector.Sink.append(events.view_of())?
+    }
+
+    for p in out.peers {
+        changes.peers.push(peer_row(p))
+        // The group that a supergroup replaced keeps its own history.
+        if p.migrated_to != "" {
+            changes.chats.push(tg_store.ChatSeen { chat_id: p.chat_id.clone(), priority: 1, top_s: 0, newest_id: 0 })
+        }
+    }
+
+    let chats: Vec<Newest> = []
+    let at: Map<str, u64> = Map.new()
+    let dates: Map<str, i64> = Map.new()
+    for m in out.messages {
+        if m.chat_id == "" || m.id <= 0 { continue }
+        note(mut chats, mut at, m.chat_id, m.id, m.date_s)
+        dates.insert("${m.chat_id}/${m.id}", m.date_s)
+        if !is_channel(m.chat_id) {
+            changes.message_chats.push(tg_store.MessageChat { message_id: m.id, chat_id: m.chat_id.clone() })
+        }
+    }
+    for d in out.dialogs {
+        note(mut chats, mut at, d.chat_id, d.top_message, d.top_date_s)
+    }
+    let broadcast: Map<str, bool> = Map.new()
+    for c in chats {
+        let is_broadcast = broadcast_of(out, c.chat_id)?
+        broadcast.insert(c.chat_id.clone(), is_broadcast)
+        changes.chats.push(tg_store.ChatSeen {
+            chat_id: c.chat_id.clone(),
+            priority: priority_of(c.chat_id, is_broadcast),
+            top_s: c.top_s,
+            newest_id: c.newest_id,
+        })
+    }
+
+    for m in out.media {
+        let sort_s = dates.lookup("${m.chat_id}/${m.msg_id}") ?? 0
+        if media_spec(policy, source, m, sort_s, broadcast.lookup(m.chat_id.clone()) ?? false) is .Some(spec) {
+            changes.media.push(spec)
+        }
+    }
+}

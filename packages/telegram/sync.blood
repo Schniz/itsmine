@@ -1,0 +1,776 @@
+/// The sync engine. It applies what the server pushes, and sends at most one request per step, so
+/// that requests never run in parallel and every one is paced. In order: the update state, the
+/// difference, channels with missed updates, the chat lists, the contacts, then one page of
+/// history.
+///
+/// An update position is saved only together with, or after, the messages it covers.
+namespace telegram;
+
+/// The least time between two requests of the engine, in ms.
+priv const REQUEST_GAP_MS: i64 = 1000
+/// The first and longest wait after a failure, in ms.
+priv const BACKOFF_FIRST_MS: i64 = 2000
+priv const BACKOFF_MAX_MS: i64 = 300000
+/// The chat lists are read again this often, to find channels with missed updates.
+priv const REFRESH_MS: i64 = 1800000
+/// The first and longest wait after a failed history page of one chat, in ms.
+priv const CHAT_RETRY_FIRST_MS: i64 = 3600000
+priv const CHAT_RETRY_MAX_MS: i64 = 86400000
+priv const PAGE: i32 = 100
+/// The main chat list and the archive.
+priv const FOLDERS: [i32; 2] = [0, 1]
+
+priv struct Engine {
+    name: str,
+    policy: Policy,
+    home: i32,
+    pts: i32,
+    qts: i32,
+    date_s: i64,
+    seq: i32,
+    has_state: bool,
+    need_difference: bool,
+    contacts_due: bool,
+    text_done: bool,
+    /// No request before this time.
+    not_before_ms: i64,
+    backoff_ms: i64,
+    /// Consecutive failures of the common difference.
+    diff_failures: u32,
+    refresh_at_ms: i64,
+}
+
+@derive(Copy)
+priv enum Step {
+    /// Something was done; step again.
+    Busy
+    /// Nothing is due for this long.
+    Idle { ms: i64 }
+    /// The server does not accept the login any more.
+    LoggedOut
+}
+
+/// The result of one request.
+priv enum Reply {
+    Value(tg_tl.Doc)
+    /// The answer does not decode.
+    Unreadable
+    /// The server refused it for good.
+    Refused { message: str }
+    /// Try again after `not_before_ms`.
+    Later
+    LoggedOut
+}
+
+priv fn say(name: str, line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("telegram ${name}: ${line}")
+}
+
+/// Reads the saved position and starts a new pass over the chat lists, unless one is unfinished.
+priv fn engine_start(options: Options, self_id: i64, home: i32) -> Engine needs { tg_store.Store, std.sys.Clock } fails { Error } {
+    let got: Result<Option<i64>, tg_store.StoreError> = try tg_store.Store.number("pts")
+    let pts: Option<i64> = match got {
+        .Ok(v) => v,
+        .Err(e) => fail store_error(e),
+    }
+    let e = Engine {
+        name: options.name.clone(),
+        policy: policy_of(options, self_id),
+        home: home,
+        pts: 0,
+        qts: number("qts")?.to_i32(),
+        date_s: number("date")?,
+        seq: number("seq")?.to_i32(),
+        has_state: pts is .Some(_),
+        // Updates sent while this client was not running.
+        need_difference: pts is .Some(_),
+        contacts_due: true,
+        text_done: number("text_done")? == 1,
+        not_before_ms: number("flood_sync")?,
+        backoff_ms: 0,
+        diff_failures: 0,
+        refresh_at_ms: now_ms() + REFRESH_MS,
+    }
+    if pts is .Some(v) { e.pts = v.to_i32() }
+    restart_listing(false)?
+    e
+}
+
+priv fn cursor_of(folder: i32) -> Option<tg_store.DialogCursor> needs { tg_store.Store } fails { Error } {
+    let got: Result<Option<tg_store.DialogCursor>, tg_store.StoreError> = try tg_store.Store.dialog_cursor(folder)
+    match move got {
+        .Ok(c) => c,
+        .Err(e) => fail store_error(e),
+    }
+}
+
+priv fn first_page(folder: i32) -> tg_store.DialogCursor {
+    tg_store.DialogCursor { folder: folder, offset_date: 0, offset_id: 0, offset_chat: "", done: false }
+}
+
+/// Starts the chat lists again. Without `all`, a pass that was not finished goes on.
+priv fn restart_listing(all: bool) needs { tg_store.Store } fails { Error } {
+    let finished = true
+    for folder in FOLDERS {
+        if cursor_of(folder)? is .Some(c) {
+            if !c.done { finished = false }
+        } else {
+            finished = false
+        }
+    }
+    if finished || all {
+        save(tg_store.Commit { cursors: [first_page(FOLDERS[0]), first_page(FOLDERS[1])] })?
+    }
+}
+
+/// The folder whose list is not finished.
+priv fn open_listing() -> Option<tg_store.DialogCursor> needs { tg_store.Store } fails { Error } {
+    for folder in FOLDERS {
+        match cursor_of(folder)? {
+            .Some(c) => { if !c.done { return .Some(c.clone()) } },
+            .None => return .Some(first_page(folder)),
+        }
+    }
+    .None
+}
+
+priv fn position_numbers(e: Engine, mut changes: tg_store.Commit) {
+    changes.numbers.push(("pts", e.pts.to_i64()))
+    changes.numbers.push(("qts", e.qts.to_i64()))
+    changes.numbers.push(("date", e.date_s))
+    changes.numbers.push(("seq", e.seq.to_i64()))
+}
+
+priv fn back_off(mut e: Engine) needs { std.sys.Clock } {
+    let next = if e.backoff_ms == 0 { BACKOFF_FIRST_MS } else { e.backoff_ms * 2 }
+    e.backoff_ms = if next > BACKOFF_MAX_MS { BACKOFF_MAX_MS } else { next }
+    e.not_before_ms = now_ms() + e.backoff_ms
+}
+
+/// Later than any run lasts, in ms of the wall clock.
+priv const NEVER_MS: i64 = 9000000000000000
+
+priv fn moved_to(message: str) -> Option<i32> {
+    for prefix in ["USER_MIGRATE_", "NETWORK_MIGRATE_", "PHONE_MIGRATE_"] {
+        if suffix_number(message, prefix) is .Some(dc) { return .Some(dc.to_i32()) }
+    }
+    .None
+}
+
+/// Sends one request of the engine and says what to do with the answer. A flood wait is kept in the
+/// session file, so a restart honours it too.
+priv fn request(mut e: Engine, query: Vec<u8>) -> Reply needs { Api, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let got: Result<Vec<u8>, ApiError> = try Api.call(e.home, query.view_of())
+    e.not_before_ms = now_ms() + REQUEST_GAP_MS
+    match move got {
+        .Ok(bytes) => {
+            let doc: Result<tg_tl.Doc, tg_tl.TlError> = try tg_tl.decode(bytes.clone())
+            match move doc {
+                .Ok(d) => {
+                    e.backoff_ms = 0
+                    Reply.Value(d)
+                },
+                .Err(err) => {
+                    say(e.name, "an answer does not decode: ${err}")
+                    Reply.Unreadable
+                },
+            }
+        },
+        .Err(ApiError.Offline) => {
+            back_off(mut e)
+            Reply.Later
+        },
+        .Err(ApiError.Rpc { code, message }) => {
+            if flood_seconds(message) is .Some(seconds) {
+                say(e.name, "the server asks to wait ${seconds} s")
+                e.not_before_ms = now_ms() + seconds * MS_PER_S
+                save_number("flood_sync", e.not_before_ms)?
+                Reply.Later
+            } else if is_setup_error(message) {
+                // No retry can change the answer, so the engine waits for a restart.
+                say(e.name, "api_id or api_hash is wrong. Get them from https://my.telegram.org and restart")
+                e.not_before_ms = NEVER_MS
+                Reply.Later
+            } else if is_revoked(code, message) {
+                say(e.name, "the login was revoked: ${message}")
+                Reply.LoggedOut
+            } else if moved_to(message) is .Some(target) {
+                // The account lives in another data centre now.
+                let moved: Result<(), ApiError> = try import_login(e.home, target)
+                if moved is .Ok(_) {
+                    say(e.name, "the account moved to data centre ${target}")
+                    e.home = target
+                    save_number("home_dc", target.to_i64())?
+                } else {
+                    back_off(mut e)
+                }
+                Reply.Later
+            } else if code >= 500 || code < 0 || code == 420 || message == "PERSISTENT_TIMESTAMP_OUTDATED" {
+                say(e.name, "the server failed with ${code} ${message}; trying again")
+                back_off(mut e)
+                Reply.Later
+            } else {
+                Reply.Refused { message: message.clone() }
+            }
+        },
+    }
+}
+
+/// The position after `moves` of (pts, pts_count), and whether an update before one of them is
+/// missing. Updates at or before `local` were already received.
+priv fn advance(local: i32, mut moves: Vec<(i32, i32)>) -> (i32, bool) {
+    moves.sort_by({ (a: (i32, i32), b: (i32, i32)) -> Ordering => a.0.cmp(b.0) })
+    let at = local
+    for m in moves {
+        if m.0 <= at { continue }
+        if m.0.to_i64() - m.1.to_i64() > at.to_i64() { return (at, true) }
+        at = m.0
+    }
+    (at, false)
+}
+
+/// Moves the positions of the channels that `out` has updates of.
+priv fn channel_moves(out: tg_events.Output, mut changes: tg_store.Commit) needs { tg_store.Store } fails { Error } {
+    let done: Set<str> = Set.new()
+    for p in out.pts {
+        if p.chat_id == "" || done.contains(p.chat_id.clone()) { continue }
+        let _ = done.insert(p.chat_id.clone())
+        let moves: Vec<(i32, i32)> = []
+        let last: i32 = 0
+        for q in out.pts {
+            if q.chat_id == p.chat_id {
+                moves.push((q.pts, q.count))
+                if q.pts > last { last = q.pts }
+            }
+        }
+        let local: i32 = 0
+        let gapped = false
+        if stored_chat(p.chat_id)? is .Some(c) {
+            local = c.pts
+            gapped = c.gap
+        }
+        if gapped { continue }
+        // The first position of a channel is taken as it is.
+        let (next, missing) = if local == 0 { (last, false) } else { advance(local, mut moves) }
+        changes.channels.push(tg_store.ChannelPosition { chat_id: p.chat_id.clone(), pts: next, gap: missing })
+    }
+}
+
+/// Records the gaps that `out` names.
+priv fn note_gaps(mut e: Engine, out: tg_events.Output, mut changes: tg_store.Commit) needs { tg_store.Store } fails { Error } {
+    for g in out.gaps {
+        match g {
+            tg_events.Gap.Channel { chat_id, pts } => {
+                let stored: i32 = if stored_chat(chat_id)? is .Some(c) { c.pts } else { 0 }
+                let from: i32 = if stored == 0 { pts ?? 0 } else { 0 }
+                changes.chats.push(tg_store.ChatSeen { chat_id: chat_id.clone(), priority: priority_of(chat_id, broadcast_of(out, chat_id)?), top_s: 0, newest_id: 0 })
+                changes.channels.push(tg_store.ChannelPosition { chat_id: chat_id.clone(), pts: from, gap: true })
+            },
+            _ => e.need_difference = true,
+        }
+    }
+}
+
+/// A message of a chat whose name the client does not know and the value does not give.
+priv fn names_unknown_chat(out: tg_events.Output) -> bool needs { tg_store.Store } fails { Error } {
+    let given: Set<str> = Set.new()
+    for p in out.peers { let _ = given.insert(p.chat_id.clone()) }
+    for m in out.messages {
+        if m.chat_id != "" && !given.contains(m.chat_id.clone()) && stored_peer(m.chat_id)? is .None {
+            return true
+        }
+    }
+    false
+}
+
+/// Applies one pushed `Updates` value.
+priv fn on_update(mut e: Engine, move bytes: Vec<u8>) needs { connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let doc: Result<tg_tl.Doc, tg_tl.TlError> = try tg_tl.decode(move bytes)
+    let d: tg_tl.Doc = match move doc {
+        .Ok(d) => d,
+        .Err(err) => {
+            say(e.name, "an update does not decode: ${err}")
+            e.need_difference = true
+            return
+        },
+    }
+    // Answers to the login, typing notices and the like carry nothing to keep.
+    let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
+    if names_unknown_chat(out)? { e.need_difference = true }
+    let changes = tg_store.Commit {}
+    let applied: Option<str> = apply(e.policy, Source.Live, out, mut changes)?
+    if applied is .Some(why) {
+        say(e.name, "the archive did not take an update: ${why}")
+        // The difference brings it again.
+        e.need_difference = true
+        back_off(mut e)
+        return
+    }
+    note_gaps(mut e, out, mut changes)?
+    if e.has_state && !e.need_difference {
+        if out.sequence is .Some(s) {
+            if s.seq != 0 {
+                if s.seq_start.to_i64() > e.seq.to_i64() + 1 {
+                    e.need_difference = true
+                } else if s.seq > e.seq {
+                    e.seq = s.seq
+                    e.date_s = s.date_s
+                }
+            }
+        }
+        let moves: Vec<(i32, i32)> = []
+        for p in out.pts {
+            if p.chat_id == "" { moves.push((p.pts, p.count)) }
+        }
+        if !e.need_difference {
+            let (next, missing) = advance(e.pts, mut moves)
+            e.pts = next
+            if missing { e.need_difference = true }
+        }
+        position_numbers(e, mut changes)
+    }
+    channel_moves(out, mut changes)?
+    save(move changes)?
+}
+
+priv fn on_pushes(mut e: Engine, move pushes: Vec<Push>) needs { connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    for push in pushes {
+        match push {
+            Push.Update(bytes) => on_update(mut e, bytes.clone())?,
+            Push.Missed => e.need_difference = true,
+        }
+    }
+}
+
+priv fn get_state(mut e: Engine) -> Step needs { Api, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    match request(mut e, tg_tl.updates_get_state())? {
+        .Value(d) => {
+            let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
+            if out.state is .Some(s) {
+                e.pts = s.pts
+                e.qts = s.qts
+                e.date_s = s.date_s
+                e.seq = s.seq
+                e.has_state = true
+                let changes = tg_store.Commit {}
+                position_numbers(e, mut changes)
+                save(move changes)?
+            } else {
+                back_off(mut e)
+            }
+        },
+        .LoggedOut => return Step.LoggedOut,
+        .Unreadable | .Refused { .. } => back_off(mut e),
+        .Later => {},
+    }
+    Step.Busy
+}
+
+/// The server cannot send what was missed: take its new position and read the chats again.
+/// Edits and deletions that happened in the gap are gone.
+priv fn start_over(mut e: Engine, pts: i32) needs { tg_store.Store, std.sys.Stdio } fails { Error } {
+    say(e.name, "too many updates were missed; edits and deletions made in the gap can be missing; reading the history again")
+    e.pts = pts
+    e.need_difference = true
+    let changes = tg_store.Commit { resync_common: true }
+    position_numbers(e, mut changes)
+    save(move changes)?
+    restart_listing(true)?
+}
+
+/// Takes the server's position and starts over. When the request fails, the saved position stays.
+priv fn start_from_state(mut e: Engine, clear_difference: bool) -> Step needs { Api, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    match request(mut e, tg_tl.updates_get_state())? {
+        .Value(d) => {
+            let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
+            if out.state is .Some(s) {
+                e.qts = s.qts
+                e.date_s = s.date_s
+                e.seq = s.seq
+                e.has_state = true
+                start_over(mut e, s.pts)?
+                if clear_difference { e.need_difference = false }
+                e.diff_failures = 0
+            } else {
+                say(e.name, "the server state is missing; keeping the saved position")
+                back_off(mut e)
+            }
+            Step.Busy
+        },
+        .LoggedOut => Step.LoggedOut,
+        .Unreadable | .Refused { .. } => {
+            say(e.name, "the server state cannot be read; keeping the saved position")
+            back_off(mut e)
+            Step.Busy
+        },
+        .Later => Step.Busy,
+    }
+}
+
+/// The wait after `failures` failures in a row: 2 s, then double, at most 5 min.
+priv fn backoff_after(failures: u32) -> i64 {
+    let delay = BACKOFF_FIRST_MS
+    let n: u32 = 1
+    while n < failures && delay < BACKOFF_MAX_MS {
+        delay = delay * 2
+        if delay > BACKOFF_MAX_MS { delay = BACKOFF_MAX_MS }
+        n += 1
+    }
+    delay
+}
+
+/// One failed common difference: count it and back off, or start over after five.
+priv fn difference_retry(mut e: Engine) -> Step needs { Api, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    if e.diff_failures < 1000000 { e.diff_failures += 1 }
+    if e.diff_failures >= 5 {
+        say(e.name, "the common difference failed ${e.diff_failures} times in a row; taking the server state")
+        return start_from_state(mut e, true)?
+    }
+    say(e.name, "the common difference failed ${e.diff_failures} of 5 times; retrying without advancing")
+    e.not_before_ms = now_ms() + backoff_after(e.diff_failures)
+    Step.Busy
+}
+
+priv fn difference(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let query = tg_tl.updates_get_difference(tg_tl.DifferenceQuery {
+        pts: e.pts,
+        pts_total_limit: .None,
+        date: e.date_s.to_i32(),
+        qts: e.qts,
+    })
+    match request(mut e, query)? {
+        .Value(d) => {
+            let id = d.id(d.root())
+            if id == tg_tl.ctor.UPDATES_DIFFERENCE_TOO_LONG {
+                let pts = d.int(d.root(), tg_tl.field.PTS)
+                start_over(mut e, pts)?
+                e.diff_failures = 0
+                return Step.Busy
+            }
+            let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
+            let complete = if id == tg_tl.ctor.UPDATES_DIFFERENCE_EMPTY {
+                out.sequence.is_some()
+            } else {
+                (id == tg_tl.ctor.UPDATES_DIFFERENCE || id == tg_tl.ctor.UPDATES_DIFFERENCE_SLICE) && out.state.is_some()
+            }
+            if !complete {
+                return difference_retry(mut e)?
+            }
+            if !out.faults.is_empty() {
+                say(e.name, "the difference has faults: ${out.faults.len()}; archiving the readable updates")
+            }
+            let changes = tg_store.Commit {}
+            let applied: Option<str> = apply(e.policy, Source.Live, out, mut changes)?
+            if applied is .Some(why) {
+                say(e.name, "the archive did not take the difference: ${why}")
+                back_off(mut e)
+                return Step.Busy
+            }
+            e.diff_failures = 0
+            e.need_difference = out.more
+            note_gaps(mut e, out, mut changes)?
+            channel_moves(out, mut changes)?
+            if out.state is .Some(s) {
+                e.pts = s.pts
+                e.qts = s.qts
+                e.date_s = s.date_s
+                e.seq = s.seq
+            } else if out.sequence is .Some(s) {
+                e.seq = s.seq
+                e.date_s = s.date_s
+            }
+            position_numbers(e, mut changes)
+            save(move changes)?
+        },
+        .LoggedOut => return Step.LoggedOut,
+        .Unreadable => return difference_retry(mut e)?,
+        .Refused { message } => {
+            if message.starts_with("PERSISTENT_TIMESTAMP_") {
+                say(e.name, "the saved update position is old; taking the server state")
+                return start_from_state(mut e, true)?
+            }
+            return difference_retry(mut e)?
+        },
+        .Later => {},
+    }
+    Step.Busy
+}
+
+priv fn channel_difference(mut e: Engine, chat: tg_store.Chat) -> Step needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let chat_id = chat.chat_id.clone()
+    let .Some(channel) = input_channel(chat_id)? else {
+        save(tg_store.Commit { channels: [tg_store.ChannelPosition { chat_id: chat_id.clone(), pts: 0, gap: false }] })?
+        return Step.Busy
+    }
+    match request(mut e, tg_tl.updates_get_channel_difference(channel, chat.pts, PAGE, false))? {
+        .Value(d) => {
+            let too_long = d.id(d.root()) == tg_tl.ctor.UPDATES_CHANNEL_DIFFERENCE_TOO_LONG
+            let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
+            let changes = tg_store.Commit {}
+            let applied: Option<str> = apply(e.policy, Source.Live, out, mut changes)?
+            if applied is .Some(why) {
+                say(e.name, "the archive did not take a channel difference: ${why}")
+                back_off(mut e)
+                return Step.Busy
+            }
+            if too_long { changes.resync.push(chat_id.clone()) }
+            changes.channels.push(tg_store.ChannelPosition {
+                chat_id: chat_id.clone(),
+                pts: out.channel_pts ?? 0,
+                gap: !too_long && out.more,
+            })
+            save(move changes)?
+        },
+        .LoggedOut => return Step.LoggedOut,
+        .Unreadable => save(tg_store.Commit {
+            resync: [chat_id.clone()],
+            channels: [tg_store.ChannelPosition { chat_id: chat_id.clone(), pts: -1, gap: false }],
+        })?,
+        .Refused { message } => {
+            say(e.name, "the updates of a channel cannot be read: ${message}")
+            // A position that the server does not accept is dropped, and the history is read again.
+            let changes = tg_store.Commit {
+                channels: [tg_store.ChannelPosition { chat_id: chat_id.clone(), pts: -1, gap: false }],
+            }
+            if message.starts_with("PERSISTENT_TIMESTAMP_") { changes.resync.push(chat_id.clone()) }
+            save(move changes)?
+        },
+        .Later => {},
+    }
+    Step.Busy
+}
+
+priv fn dialogs_page(mut e: Engine, cursor: tg_store.DialogCursor) -> Step needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let folder = cursor.folder
+    let finished = tg_store.DialogCursor { folder: folder, offset_date: 0, offset_id: 0, offset_chat: "", done: true }
+    let offset_peer = tg_tl.InputPeer.Empty
+    if cursor.offset_chat != "" {
+        if input_peer(e.policy.self_id, cursor.offset_chat)? is .Some(p) { offset_peer = p }
+    }
+    let query = tg_tl.messages_get_dialogs(tg_tl.DialogsQuery {
+        exclude_pinned: cursor.offset_date != 0,
+        folder_id: .Some(folder),
+        offset_date: cursor.offset_date,
+        offset_id: cursor.offset_id,
+        offset_peer: offset_peer,
+        limit: PAGE,
+        hash: 0,
+    })
+    match request(mut e, query)? {
+        .Value(d) => {
+            let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
+            let changes = tg_store.Commit {}
+            let applied: Option<str> = apply(e.policy, Source.Backfill, out, mut changes)?
+            if applied is .Some(why) {
+                say(e.name, "the archive did not take a chat list: ${why}")
+                back_off(mut e)
+                return Step.Busy
+            }
+            for entry in out.dialogs {
+                let .Some(pts) = entry.pts else { continue }
+                let stored: i32 = if stored_chat(entry.chat_id)? is .Some(c) { c.pts } else { 0 }
+                if stored == 0 {
+                    changes.channels.push(tg_store.ChannelPosition { chat_id: entry.chat_id.clone(), pts: pts, gap: false })
+                } else if pts > stored {
+                    changes.channels.push(tg_store.ChannelPosition { chat_id: entry.chat_id.clone(), pts: 0, gap: true })
+                }
+            }
+            // The next page starts after the last chat whose top message has a date.
+            let next: tg_store.DialogCursor = finished
+            if out.more {
+                for entry in out.dialogs {
+                    if entry.top_date_s > 0 {
+                        next = tg_store.DialogCursor {
+                            folder: folder,
+                            offset_date: entry.top_date_s.to_i32(),
+                            offset_id: entry.top_message,
+                            offset_chat: entry.chat_id.clone(),
+                            done: false,
+                        }
+                    }
+                }
+                // No progress would ask for the same page for ever.
+                if !next.done && next.offset_chat == cursor.offset_chat && next.offset_id == cursor.offset_id {
+                    next.done = true
+                }
+            }
+            changes.cursors.push(next)
+            save(move changes)?
+        },
+        .LoggedOut => return Step.LoggedOut,
+        .Unreadable => {
+            say(e.name, "a chat list is left unfinished")
+            save(tg_store.Commit { cursors: [finished] })?
+        },
+        .Refused { message } => {
+            say(e.name, "a chat list cannot be read: ${message}")
+            save(tg_store.Commit { cursors: [finished] })?
+        },
+        .Later => {},
+    }
+    Step.Busy
+}
+
+priv fn contacts(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    match request(mut e, tg_tl.contacts_get_contacts(0))? {
+        .Value(d) => {
+            let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
+            let changes = tg_store.Commit {}
+            let applied: Option<str> = apply(e.policy, Source.Backfill, out, mut changes)?
+            if applied is .Some(why) {
+                say(e.name, "the archive did not take the contacts: ${why}")
+                back_off(mut e)
+                return Step.Busy
+            }
+            save(move changes)?
+            e.contacts_due = false
+        },
+        .LoggedOut => return Step.LoggedOut,
+        .Unreadable | .Refused { .. } => e.contacts_due = false,
+        .Later => {},
+    }
+    Step.Busy
+}
+
+/// 1 h, then double, at most 24 h.
+priv fn chat_retry_delay(failures: u32) -> i64 {
+    let delay = CHAT_RETRY_FIRST_MS
+    let n: u32 = 1
+    while n < failures && delay < CHAT_RETRY_MAX_MS {
+        delay = delay * 2
+        if delay > CHAT_RETRY_MAX_MS { delay = CHAT_RETRY_MAX_MS }
+        n += 1
+    }
+    delay
+}
+
+priv fn chat_access_refusal(message: str) -> bool {
+    message == "CHANNEL_PRIVATE" || message == "CHANNEL_INVALID" ||
+        message == "CHAT_ADMIN_REQUIRED" || message == "USER_BANNED_IN_CHANNEL" ||
+        message == "PEER_ID_INVALID"
+}
+
+/// Records one failed history page of one chat. The cursor and `done` stay as they are, and the
+/// other chats go on.
+priv fn fail_history(name: str, chat: tg_store.Chat, what: str, access: bool) needs { tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let next: u32 = if chat.failures >= 1000000 { 1000000 } else { chat.failures + 1 }
+    let delay = if access { CHAT_RETRY_MAX_MS } else { chat_retry_delay(next) }
+    let retry_at = now_ms() + delay
+    say(name, "history of one chat failed (${what}); retrying after ${delay / 60000} min")
+    save(tg_store.Commit {
+        retries: [tg_store.ChatRetry { chat_id: chat.chat_id.clone(), failures: next, retry_at_ms: retry_at }],
+    })?
+}
+
+priv fn history_page(mut e: Engine, chat: tg_store.Chat) -> Step needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let chat_id = chat.chat_id.clone()
+    let .Some(peer) = input_peer(e.policy.self_id, chat_id)? else {
+        fail_history(e.name, chat, "the chat cannot be named yet", false)?
+        return Step.Busy
+    }
+    let query = tg_tl.messages_get_history(tg_tl.HistoryQuery {
+        peer: peer,
+        offset_id: chat.next_id,
+        offset_date: 0,
+        add_offset: 0,
+        limit: PAGE,
+        max_id: 0,
+        min_id: chat.stop_id,
+        hash: 0,
+    })
+    match request(mut e, query)? {
+        .Value(d) => {
+            let id = d.id(d.root())
+            if id != tg_tl.ctor.MESSAGES_MESSAGES && id != tg_tl.ctor.MESSAGES_MESSAGES_SLICE && id != tg_tl.ctor.MESSAGES_CHANNEL_MESSAGES {
+                fail_history(e.name, chat, "the answer is not a page of messages", false)?
+                return Step.Busy
+            }
+            let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
+            if !out.faults.is_empty() {
+                say(e.name, "a history page has faults: ${out.faults.len()}; archiving the readable messages")
+            }
+            let readable = false
+            for m in out.messages {
+                if m.chat_id == chat_id && m.id > 0 { readable = true }
+            }
+            if !out.faults.is_empty() && !readable {
+                // Nothing says where the next page starts, so the history is not at its end.
+                fail_history(e.name, chat, "no message of a page can be read", false)?
+                return Step.Busy
+            }
+            let changes = tg_store.Commit {}
+            let applied: Option<str> = apply(e.policy, Source.Backfill, out, mut changes)?
+            if applied is .Some(why) {
+                say(e.name, "the archive did not take a page of history: ${why}")
+                back_off(mut e)
+                return Step.Busy
+            }
+            let lowest: i32 = 0
+            let outside = false
+            for m in out.messages {
+                if m.chat_id != chat_id || m.id <= chat.stop_id || (chat.next_id != 0 && m.id >= chat.next_id) {
+                    outside = true
+                }
+                if m.chat_id == chat_id && m.id > 0 && (lowest == 0 || m.id < lowest) { lowest = m.id }
+            }
+            if outside {
+                say(e.name, "a history page holds messages outside the requested range; keeping the readable messages")
+            }
+            // A retry gives the same page, so a page without progress ends the chat here.
+            let no_progress = lowest == 0 || (chat.next_id != 0 && lowest >= chat.next_id)
+            let done = lowest <= 1 || !out.more || no_progress
+            changes.progress.push(tg_store.Progress { chat_id: chat_id.clone(), next_id: lowest, done: done })
+            save(move changes)?
+        },
+        .LoggedOut => return Step.LoggedOut,
+        .Unreadable => {
+            fail_history(e.name, chat, "the answer does not decode", false)?
+        },
+        .Refused { message } => {
+            let access = chat_access_refusal(message)
+            fail_history(e.name, chat, "the server refused it: ${message}", access)?
+        },
+        .Later => {},
+    }
+    Step.Busy
+}
+
+/// Does the most urgent piece of work.
+priv fn step(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let now = now_ms()
+    if now < e.not_before_ms {
+        return Step.Idle { ms: e.not_before_ms - now }
+    }
+    if !e.has_state { return get_state(mut e)? }
+    if e.need_difference { return difference(mut e)? }
+
+    let gap: Result<Option<tg_store.Chat>, tg_store.StoreError> = try tg_store.Store.next_gap()
+    match move gap {
+        .Ok(found) => {
+            if found is .Some(chat) { return channel_difference(mut e, chat.clone())? }
+        },
+        .Err(err) => fail store_error(err),
+    }
+    if open_listing()? is .Some(cursor) { return dialogs_page(mut e, cursor)? }
+    if e.contacts_due { return contacts(mut e)? }
+
+    let due: Result<Option<tg_store.Chat>, tg_store.StoreError> = try tg_store.Store.next_backfill(now)
+    let next: Option<tg_store.Chat> = match move due {
+        .Ok(found) => found,
+        .Err(err) => fail store_error(err),
+    }
+    // Files of the history wait until the text of the private chats and groups is in.
+    let text_done = if next is .Some(chat) { chat.priority >= 2 } else { true }
+    if text_done && !e.text_done {
+        e.text_done = true
+        save_number("text_done", 1)?
+    }
+    if next is .Some(chat) { return history_page(mut e, chat.clone())? }
+
+    if now >= e.refresh_at_ms {
+        e.refresh_at_ms = now + REFRESH_MS
+        restart_listing(true)?
+        return Step.Busy
+    }
+    Step.Idle { ms: e.refresh_at_ms - now }
+}
