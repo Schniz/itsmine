@@ -481,7 +481,7 @@ priv fn check_browser_turn(institution: str, company: Company, mut guard: LoginG
 }
 
 priv fn check_browser_restart(path: str, company: Company, credentials: Credentials, seen: str) -> () needs { std.sys.Clock, std.sys.Fs } fails { BankError } {
-    assert seen.contains("password")
+    assert seen.split("password").len() == 2
     let restarted: LoginGuard = LoginGuard.new(company, credentials, path)?
     let pause: Option<Pause> = LoginGuard.pause(mut restarted, now_s() + HOUR)
     assert pause is .Some(_)

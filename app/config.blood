@@ -203,6 +203,9 @@ priv fn credential_integer_key(text: str, line: u64) -> Option<str> {
     let parts: Vec<str> = lines[line - 1].split("=")
     if parts.len() < 2 { return .None }
     let key: str = parts[0].trim()
+    if key.len() >= 2 && ((key.starts_with("\"") && key.ends_with("\"")) || (key.starts_with("'") && key.ends_with("'"))) {
+        key = key[1..key.len() - 1].clone()
+    }
     for company in bank.companies() {
         for field in company.fields {
             if field.name == key { return .Some(key) }

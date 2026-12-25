@@ -159,6 +159,7 @@ test "bank credentials are strings specific to the institution" {
     assert error_of(with_bank("max", "username = 'u'\npassword = 'p'\nextra = 'p'")).contains("unknown key 'extra'")
     assert error_of(with_bank("isracard", "id = 12345\ncard6_digits = '000123'\npassword = 'p'")).contains("id must be a string")
     assert error_of(with_bank("isracard", "id = 012345\ncard6_digits = '000123'\npassword = 'p'")).contains("id must be a string")
+    assert error_of(with_bank("isracard", "\"id\" = 012345\ncard6_digits = '000123'\npassword = 'p'")).contains("id must be a string")
 }
 
 test "bank errors never print credentials" {
