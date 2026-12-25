@@ -222,7 +222,7 @@ Media files are `media_dir/<2 hex>/<sha256>.<ext>`.
 
 ### 5.1 Ledger (bank and credit card data)
 
-Built and tested offline. The app does not run a connector yet, and the ledger has not seen real bank data.
+Built and tested offline. The app runs the bank connectors, but the ledger has not seen real bank data.
 
 **Contract** (`ledger`)
 
