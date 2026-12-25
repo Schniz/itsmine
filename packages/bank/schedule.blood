@@ -106,8 +106,9 @@ pub fn run_once(source: str, company: Company, schedule: Schedule, mut guard: Lo
     }
     let written: Result<ledger.Recorded, ledger.SinkError> = try ledger.LedgerSink.record(scraped.snapshots.view_of())
     let complete_at_s: Option<i64> = if written.is_ok() && scraped.failures.len() == 0 { .Some(now_s) } else { .None }
-    // The login worked, also when the ledger did not take the result.
-    LoginGuard.finish(mut guard, .None, complete_at_s)
+    // A result that was not stored must not permit an early retry.
+    let failure: Option<BankError> = if written.is_ok() { .None } else { .Some(BankError.Storage) }
+    LoginGuard.finish(mut guard, failure, complete_at_s)
     match written {
         .Ok(recorded) => Turn.Done(Stored { recorded: recorded, failures: scraped.failures.clone() }),
         .Err(_) => fail BankError.Storage,

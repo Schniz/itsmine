@@ -4,8 +4,8 @@
 /// - The attempt is written, durably, before the browser starts. A process that ends in the middle
 ///   has still used an attempt. When the file cannot be read or written, there is no login.
 /// - A refused or expired password: no login until the configured credentials change.
-/// - A blocked account, a refused client, a one-time code, an unknown login answer, or two logins
-///   in a row that recorded no result: one login in 24 hours, unless the credentials change.
+/// - A blocked account, a refused client or a one-time code: one login in 24 hours unless the
+///   credentials change. An uncertain answer or unfinished attempt always waits 24 hours.
 /// - In every case, at least `MIN_INTERVAL_S` between two logins.
 ///
 /// The file has mode 0600. It holds times, the reason of the last refusal and a salted argon2id
@@ -76,8 +76,8 @@ pub fn Pause.text(pause: Pause) -> str {
 
 priv const STATE_VERSION: u32 = 1
 priv const STATE_MAX_BYTES: u64 = 4096
-/// Logins with no recorded result, in a row, from which one login a day is permitted.
-priv const UNFINISHED_LIMIT: u32 = 2
+/// One unfinished login is enough to require a daily wait.
+priv const UNFINISHED_LIMIT: u32 = 1
 
 /// Argon2id with 19 MiB, 2 passes and 1 lane.
 priv const DIGEST_MEM_KIB: u32 = 19456
@@ -116,7 +116,8 @@ priv fn judge(state: LoginState, same: bool, now_s: i64) -> Option<Pause> {
         .Some(at) => at,
         .None => return .None,
     }
-    let daily: bool = same && (state.hold.is_some() || state.unfinished >= UNFINISHED_LIMIT)
+    let daily: bool = state.unfinished >= UNFINISHED_LIMIT ||
+        state.hold == .Some(LoginHold.LoginUnrecognized) || (same && state.hold.is_some())
     let gap: i64 = if daily { DAY_S } else { MIN_INTERVAL_S.to_i64() }
     if now_s >= last + gap {
         return .None
@@ -298,10 +299,11 @@ fn LoginGuard.finish(mut guard: LoginGuard, failure: Option<BankError>, complete
     state.unfinished = 0
     match failure {
         .None => state.hold = .None,
-        // A failure that is no refusal says nothing about an earlier one, which stays.
         .Some(error) => {
             if BankError.login_hold(error) is .Some(hold) {
                 state.hold = .Some(hold)
+            } else {
+                state.hold = .Some(LoginHold.LoginUnrecognized)
             }
         },
     }
@@ -315,6 +317,7 @@ fn LoginGuard.finish(mut guard: LoginGuard, failure: Option<BankError>, complete
     }
     // The next look reports a file that cannot be used.
     if outcome is .Err(_) {
+        state.unfinished = 1
         guard.unsaved = .Some(state.clone())
     }
 }

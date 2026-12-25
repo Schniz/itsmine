@@ -280,14 +280,15 @@ Built and tested offline. The app does not run a connector yet, and the ledger h
 
 - The attempt is written, durably, before the browser starts. A file that cannot be read or written means no login. ✅
 - A refused or expired password: no login until the configured credentials change. ✅
-- A blocked account, a refused browser (403 or 429), a code request, an unknown login answer, or two logins in a row with no recorded result: one login in 24 hours, unless the credentials change. ✅
+- A blocked account, a refused browser (403 or 429), or a code request: one login in 24 hours, unless the credentials change. ✅
+- An unknown answer, timeout, network error, HTTP error, storage error, or unfinished attempt: one login in 24 hours, even if the credentials change. ✅
 - In every case, one hour or more between two logins, also across restarts. ✅
 - The connector does not stop with a failure after a refusal. It waits, and logs once why and until when. ✅
 - The last success is kept across restarts. A ledger that holds no account gets the full history again. ✅
 
 **Known gaps**
 
-- When a result cannot be written after a login, only memory holds it. After a restart, the attempt still counts, but a refused password can be tried one more time.
+- When a refusal cannot be written after a login, only memory holds it. After a restart, an unfinished attempt waits 24 hours; this does not guarantee an indefinite hold for a refused password.
 - The state belongs to the database path. A new path, or a removed state file, forgets a refusal.
 - A clock that jumps forward shortens a wait.
 - Two configured logins with the same credentials are two sessions. The config check must refuse them.

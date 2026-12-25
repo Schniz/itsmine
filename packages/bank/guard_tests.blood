@@ -163,7 +163,9 @@ priv fn permits_one_a_day(error: BankError, path: str) -> () needs { std.sys.Clo
     assert restart(path, PASSWORD, Says.Fails(BankError.Network), true)? == "tried 1460"
     pass_s(HOUR)
     assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
-    // New credentials do not wait for the day.
+    // A changed credential ends a known refusal, but not an uncertain attempt.
+    assert restart(path, OTHER_PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
+    pass_s(23 * HOUR)
     assert restart(path, OTHER_PASSWORD, Says.Reads, true)? == "tried 1460"
 }
 
@@ -192,7 +194,7 @@ test "a code request and an unknown answer permit one login a day" {
 test "every login is at least an hour after the one before, and the last success is kept" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
-            for says in [Says.Reads, Says.Partly, Says.Fails(BankError.Network), Says.Fails(BankError.Storage)] {
+            for says in [Says.Reads, Says.Partly] {
                 let dir = std.r#test.TempDir.with_prefix("bank-guard")?
                 defer std.r#test.TempDir.close_quiet(move dir)
                 let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
@@ -232,7 +234,7 @@ test "a new or missing ledger gets the full history, until one scrape read every
     }
 }
 
-test "an attempt with no result counts, and the second one in a row waits a day" {
+test "an unfinished attempt waits a day across restart" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
             let dir = std.r#test.TempDir.with_prefix("bank-guard")?
@@ -243,14 +245,49 @@ test "an attempt with no result counts, and the second one in a row waits a day"
             // The process ends between the record of the attempt and its result.
             let first: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
             assert (try LoginGuard.begin(mut first, now_s(), false)) is .Ok(_)
-            assert restart(path, PASSWORD, Says.Reads, true)? == "waits 3600"
-            pass_s(HOUR)
-            let second: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
-            assert (try LoginGuard.begin(mut second, now_s(), false)) is .Ok(_)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DAY_S}"
             pass_s(HOUR)
             assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
             pass_s(23 * HOUR)
             assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+        }
+    }
+}
+
+test "uncertain failures wait a day across restart" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-uncertain")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            permits_one_a_day(BankError.Timeout, std.path.join(std.r#test.TempDir.path(dir), "timeout"))?
+            permits_one_a_day(BankError.Network, std.path.join(std.r#test.TempDir.path(dir), "network"))?
+            permits_one_a_day(BankError.Storage, std.path.join(std.r#test.TempDir.path(dir), "storage"))?
+            permits_one_a_day(BankError.Http { status: 503 }, std.path.join(std.r#test.TempDir.path(dir), "http"))?
+        }
+    }
+}
+
+test "an unfinished attempt for each company waits a day after restart" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-company-crash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            for company in companies() {
+                let path: str = std.path.join(std.r#test.TempDir.path(dir), company.id)
+                let credentials: Credentials = Credentials.empty()
+                for field in company.fields {
+                    credentials = Credentials.with(move credentials, field.name, "fictitious")
+                }
+                set_clock(test_now())
+                let first: LoginGuard = LoginGuard.new(company, credentials, path)?
+                assert (try LoginGuard.begin(mut first, now_s(), false)) is .Ok(_)
+                let restarted: LoginGuard = LoginGuard.new(company, credentials, path)?
+                let pause: Option<Pause> = LoginGuard.pause(mut restarted, now_s() + HOUR)
+                assert pause is .Some(_)
+                if pause is .Some(found) {
+                    assert found.until_s == .Some(now_s() + DAY_S)
+                }
+            }
         }
     }
 }
@@ -338,6 +375,27 @@ test "a refusal that the file cannot take is kept in memory" {
                 assert described(try run_once("max", company, Schedule.default(), mut guard), "") == REFUSED
                 assert std.sync.Channel.len(log) == 1
             }
+        }
+    }
+}
+
+test "an unsaved refusal leaves an unfinished attempt across restart" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-unsaved")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let company: Company = listed("max")?
+            let log: std.sync.Channel<i64> = std.sync.Channel.new<i64>(8)
+            defer std.sync.Channel.release<i64>(move log)
+            set_clock(test_now())
+            let guard: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            provide { LockingScraper(path, log), EmptyLedger, FakeCatalog(true) } {
+                assert (try run_once("max", company, Schedule.default(), mut guard)) is .Err(_)
+            }
+            set_mode(path, 0o600)?
+            pass_s(HOUR)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
         }
     }
 }
