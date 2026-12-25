@@ -1,6 +1,6 @@
 # itsmine: specification
 
-Keep a private, queryable copy of your own chat data. Source connectors write it to SQLite and files. MCP serves it. A second contract stores bank and credit card data. The bank connectors that write to it are tested against fake sites only, and the app does not use them yet.
+Keep a private, queryable copy of your own chat and bank data. Source connectors write it to SQLite and files. MCP serves it. Bank connectors are tested against fake sites only.
 
 **Status key**
 
@@ -42,7 +42,7 @@ WhatsApp ──WebSocket──▶ socket actor ──▶ connector.Sink ──�
 MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog ──▶ archive (read)
                                   └──▶ ledger.LedgerCatalog ──▶ ledger_archive (read)
 
-bank (not in app yet) ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
+bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 ```
 
 | Package | Responsibility | Status |
@@ -68,13 +68,13 @@ bank (not in app yet) ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLi
 | `tg_mtproto` | MTProto key exchange, transport, encrypted session | ✅ (key exchange and ping are 🟢, test DC) |
 | `tg_store` | Telegram keys, update positions, backfill, media jobs | ✅ |
 | `telegram` | Login, history, updates, media | ✅ against scripted and fake servers only |
-| `cdp` | Chrome DevTools Protocol client, for bank connectors. Not used by `app` yet | ✅ local Chrome and Chrome sidecar |
-| `bank` | Hapoalim, Leumi, Max and Isracard connectors. Not used by `app` yet | 🟡 tested against fake sites only |
+| `cdp` | Chrome DevTools Protocol client, for bank connectors | ✅ local Chrome and Chrome sidecar |
+| `bank` | Hapoalim, Leumi, Max and Isracard connectors | 🟡 tested against fake sites only |
 | `app` | TOML config, wiring, `main` | ✅ |
 
 **A new chat source** adds a package that writes to `connector.Sink`, and a `[[kind]]` table in the config. Archive and MCP do not change. In `app`: a section in `spec.blood`, a `ConnectorConfig` variant and parser in `config.blood`, and an arm in `connectors.blood`.
 
-**Bank and card sources** use `ledger.LedgerSink` (see 5.1). The app serves an empty ledger catalog until it wires a connector and its config (see 5.2).
+**Bank and card sources** use `ledger.LedgerSink` (see 5.1). The app serves their ledgers through MCP (see 5.2).
 
 **`cdp` known gaps**
 
@@ -256,7 +256,7 @@ Built and tested offline. The app does not run a connector yet, and the ledger h
 
 ### 5.2 Bank connectors
 
-`bank` is a port of `israeli-bank-scrapers`. **Status: tested against fake sites only.** No connector has contacted a real bank. The fake sites follow the selectors and endpoints of upstream, so they show that the code does what upstream does, not that a bank still works that way. The app does not use the package yet. 🟡
+`bank` is a port of `israeli-bank-scrapers`. **Status: tested against fake sites only.** No connector has contacted a real bank. The fake sites follow the selectors and endpoints of upstream, so they show that the code does what upstream does, not that a bank still works that way. 🟡
 
 **Scope:** Hapoalim, Leumi, Max and Isracard. Accounts, cards, balances and transactions. No loans, mortgages or investments. No entry of one-time codes.
 
@@ -291,7 +291,7 @@ Built and tested offline. The app does not run a connector yet, and the ledger h
 - When a refusal cannot be written after a login, only memory holds it. After a restart, an unfinished attempt waits 24 hours; this does not guarantee an indefinite hold for a refused password.
 - The state belongs to the database path. A new path, or a removed state file, forgets a refusal.
 - A clock that jumps forward shortens a wait.
-- Two configured logins with the same credentials are two sessions. The config check must refuse them.
+- The config check refuses two bank logins with the same company and credentials.
 - A part that fails on every scrape keeps the window at the full history.
 - A code page is found only by `input[autocomplete="one-time-code"]`. Another code page reads as an unknown answer.
 - Isracard keeps the page cache on. Upstream turns it off, and an open upstream pull request reports 403 with it off.

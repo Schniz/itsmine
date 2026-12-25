@@ -4,6 +4,9 @@ Package {
     deps: [
         Dep { name: "connector" }
         Dep { name: "ledger" }
+        Dep { name: "ledger_archive", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bank", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "cdp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "archive", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "whatsapp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

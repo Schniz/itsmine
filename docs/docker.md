@@ -22,7 +22,7 @@ docker pull ghcr.io/schniz/itsmine:latest
 | Volume | Holds |
 |---|---|
 | `/config` | `itsmine.toml`, written on first start and never overwritten. `itsmine.schema.json`, rewritten on every start so it matches the binary. |
-| `/data` | Archive databases and media. |
+| `/data` | Archive databases, media, bank ledgers and their `.login` and `.login.lock` files. |
 | `/state` | WhatsApp and Telegram session state. It holds keys, so it is owner-only. |
 
 `compose.yaml` in this repository:
@@ -139,7 +139,7 @@ The committed `itsmine.schema.json` is checked against `itsmine schema` by `dock
 
 ## Browser sidecar (optional)
 
-A headless Chrome in its own container, for bank connectors. Without it you get no Chrome. No connector uses it yet, and the app has no config key for it yet.
+A headless Chrome in its own container, for bank connectors. The runtime image has no browser. Without a sidecar, a bank reports that no browser is available and waits before another attempt.
 
 > **Warning.** Chrome DevTools has **no authentication**. Whoever can open port 9222 controls the browser, and can read its cookies and what is typed into it, passwords included. **Never publish the port**: add no `ports:` to `chrome` or `chrome-gate`. Containers on the same Docker network can connect. On a Linux host, local processes can reach container addresses without a published port.
 
@@ -147,7 +147,7 @@ A headless Chrome in its own container, for bank connectors. Without it you get 
 docker compose -f compose.yaml -f docker/compose.browser.yaml up -d
 ```
 
-The endpoint for the client is `http://chrome-gate:9222`.
+Set `browser_endpoint = "http://chrome-gate:9222"` in each `[[bank]]` table. Use a ledger path under `/data`, such as `/data/card.db`. The login state and lock are `/data/card.db.login` and `/data/card.db.login.lock`; the connector creates them with mode 0600. The entrypoint's `/data` ownership walk includes them when `PUID` or `PGID` changes. With `--user`, you must set the volume ownership yourself.
 
 The services are in [`docker/compose.browser.yaml`](../docker/compose.browser.yaml).
 

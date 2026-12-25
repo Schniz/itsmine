@@ -91,3 +91,76 @@ test "the warning is only for a config that holds a secret, and names the fix" {
         }
     }
 }
+
+test "bank ledger catalog uses the configured source name" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("itsmine-bank-catalog")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg: Config = parse("[[bank]]\nname = 'my-card'\ndatabase = 'card.db'\ncompany = 'max'\n[bank.credentials]\nusername = 'u'\npassword = 'p'\n", dir.path())?
+        prepare_archive(cfg.connectors[0])?
+        let day: ledger.Date = ledger.Date.parse("2024-01-01")?
+        let snapshot: ledger.Snapshot = ledger.Snapshot {
+            account: ledger.Account { id: "fictitious", institution: "max", currency: "ILS", balance: .None },
+            from_date: day, to_date: day, complete: true, transactions: [],
+        }
+        provide { ledger_archive.Writer(ConnectorConfig.database(cfg.connectors[0])) } {
+            let _ = ledger.LedgerSink.record([snapshot])?
+        }
+        provide { ledger_archive.Reader(ledgers_of(cfg.connectors)) } {
+            assert ledger.LedgerCatalog.accounts("my-card")?.len() == 1
+            assert (try ledger.LedgerCatalog.accounts("max")) is .Err(_)
+        }
+        assert sources_of(cfg.connectors).is_empty()
+    }
+}
+
+priv layer NamedBankCatalog(seen: std.sync.Channel<str>, stop: std.tasks.CancelSource): ledger.LedgerCatalog {
+    fn sources() -> Vec<str> { [] }
+    fn accounts(source: str) -> Vec<ledger.Account> fails { ledger.CatalogError } {
+        let _ = std.sync.Channel.send(seen, source.clone())
+        stop.cancel()
+        []
+    }
+    fn transactions(source: str, query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> fails { ledger.CatalogError } { [] }
+    fn balances(source: str, account_id: str, limit: u64) -> Vec<ledger.Balance> fails { ledger.CatalogError } { [] }
+}
+
+priv layer EmptyBankScraper: bank.Scraper {
+    fn scrape(window: bank.Window) -> bank.Scraped fails { bank.BankError } {
+        bank.Scraped { snapshots: [], failures: [] }
+    }
+}
+
+priv layer EmptyBankSink: ledger.LedgerSink {
+    fn record(snapshots: [ledger.Snapshot]) -> ledger.Recorded fails { ledger.SinkError } {
+        ledger.Recorded { added: 0, removed: 0 }
+    }
+}
+
+test "bank runner asks the catalog for its configured source name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("itsmine-bank-name")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg: Config = parse("[[bank]]\nname = 'my-card'\ndatabase = 'card.db'\ncompany = 'max'\n[bank.credentials]\nusername = 'u'\npassword = 'p'\n", dir.path())?
+        let seen: std.sync.Channel<str> = std.sync.Channel.new<str>(2)
+        defer std.sync.Channel.release<str>(move seen)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        if cfg.connectors[0] is .Bank { config } {
+            provide { NamedBankCatalog(seen, stop), EmptyBankScraper, EmptyBankSink } {
+                run_bank_service(config, stop.token())?
+            }
+        }
+        assert std.sync.Channel.recv(seen)? == "my-card"
+    }
+}
+
+test "a bank ledger that cannot be created does not stop startup" {
+    provide { std.sys.Host } {
+        let cfg: Config = parse("[[bank]]\nname = 'bad'\ndatabase = '/dev/null/ledger.db'\ncompany = 'max'\n[bank.credentials]\nusername = 'u'\npassword = 'p'\n", "/cfg")?
+        provide { std.sys.Stdio.Capture } {
+            prepare_connectors(cfg.connectors)?
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("could not prepare its ledger")
+        }
+    }
+}

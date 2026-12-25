@@ -54,12 +54,24 @@ pub struct TelegramConfig {
     pub channel_media: bool,
 }
 
+/// One bank login and its ledger. Credentials are never displayed.
+pub struct BankConfig {
+    pub section: str,
+    pub name: str,
+    pub database: str,
+    pub company: bank.Company,
+    pub credentials: bank.Credentials,
+    pub schedule: bank.Schedule,
+    pub browser: cdp.Source,
+}
+
 /// One connector instance, by kind. A new kind is a new `[[table]]` in `spec.sections`, a new variant
 /// here, a new arm in `parse_connector`, in each `ConnectorConfig` accessor, and in the runner. The
 /// uniqueness and path rules then apply to it too.
 pub enum ConnectorConfig {
     WhatsApp { config: WhatsAppConfig },
     Telegram { config: TelegramConfig },
+    Bank { config: BankConfig },
 }
 
 /// The whole configuration.
@@ -102,6 +114,7 @@ pub fn ConnectorConfig.name(c: ConnectorConfig) -> str {
     match c {
         .WhatsApp { config } => config.name.clone(),
         .Telegram { config } => config.name.clone(),
+        .Bank { config } => config.name.clone(),
     }
 }
 
@@ -110,22 +123,25 @@ pub fn ConnectorConfig.database(c: ConnectorConfig) -> str {
     match c {
         .WhatsApp { config } => config.database.clone(),
         .Telegram { config } => config.database.clone(),
+        .Bank { config } => config.database.clone(),
     }
 }
 
 /// The session file the connector keeps its login in.
-pub fn ConnectorConfig.session(c: ConnectorConfig) -> str {
+pub fn ConnectorConfig.session(c: ConnectorConfig) -> Option<str> {
     match c {
-        .WhatsApp { config } => config.session.clone(),
-        .Telegram { config } => config.session.clone(),
+        .WhatsApp { config } => .Some(config.session.clone()),
+        .Telegram { config } => .Some(config.session.clone()),
+        .Bank { .. } => .None,
     }
 }
 
 /// The directory the connector stores media in.
-pub fn ConnectorConfig.media_dir(c: ConnectorConfig) -> str {
+pub fn ConnectorConfig.media_dir(c: ConnectorConfig) -> Option<str> {
     match c {
-        .WhatsApp { config } => config.media_dir.clone(),
-        .Telegram { config } => config.media_dir.clone(),
+        .WhatsApp { config } => .Some(config.media_dir.clone()),
+        .Telegram { config } => .Some(config.media_dir.clone()),
+        .Bank { .. } => .None,
     }
 }
 
@@ -134,6 +150,7 @@ priv fn ConnectorConfig.section(c: ConnectorConfig) -> str {
     match c {
         .WhatsApp { config } => config.section.clone(),
         .Telegram { config } => config.section.clone(),
+        .Bank { config } => config.section.clone(),
     }
 }
 
@@ -142,6 +159,7 @@ pub fn ConnectorConfig.holds_secret(c: ConnectorConfig) -> bool {
     match c {
         .WhatsApp { .. } => false,
         .Telegram { config } => !config.api_hash.is_empty() || !config.password.is_empty(),
+        .Bank { .. } => true,
     }
 }
 
@@ -156,12 +174,41 @@ priv fn root_entries(text: str) -> Vec<toml.Entry> fails { ConfigError } {
     let doc: toml.Value = try {
         toml.parse(text)?
     } catch {
-        toml.Error { line, col, msg, .. } => fail ConfigError { message: "config line ${line}, column ${col}: ${msg}" },
+        toml.Error { line, col, msg, .. } => {
+            if msg.contains("leading zero") {
+                if credential_integer_key(text, line) is .Some(key) {
+                    fail ConfigError { message: "bank.credentials.${key} must be a string" }
+                }
+            }
+            fail ConfigError { message: "config line ${line}, column ${col}: ${msg}" }
+        },
     }
     match doc {
         toml.Value.Table { entries } => entries,
         _ => fail ConfigError { message: "config must be a TOML table" },
     }
+}
+
+priv fn credential_integer_key(text: str, line: u64) -> Option<str> {
+    let lines: Vec<str> = text.lines()
+    if line == 0 || line > lines.len() { return .None }
+    let in_credentials: bool = false
+    for i in 0..line {
+        let current: str = lines[i].trim()
+        if current.starts_with("[") {
+            in_credentials = current == "[bank.credentials]"
+        }
+    }
+    if !in_credentials { return .None }
+    let parts: Vec<str> = lines[line - 1].split("=")
+    if parts.len() < 2 { return .None }
+    let key: str = parts[0].trim()
+    for company in bank.companies() {
+        for field in company.fields {
+            if field.name == key { return .Some(key) }
+        }
+    }
+    .None
 }
 
 /// Checks the whole document against `spec.sections()`: no unknown top-level key, every table present
@@ -302,6 +349,11 @@ priv fn check_value(entries: Vec<toml.Entry>, label: str, key: Key) -> () fails 
                 fail ConfigError { message: "${path} must be true or false" }
             }
         },
+        .Credentials => {
+            if !(value is toml.Value.Table { .. }) {
+                fail ConfigError { message: "${path} must be a table" }
+            }
+        },
     }
 }
 
@@ -422,8 +474,51 @@ priv fn parse_connector(kind: str, section: str, entries: Vec<toml.Entry>, dir: 
     match kind {
         "whatsapp" => .WhatsApp { config: parse_whatsapp(section, entries, dir)? },
         "telegram" => .Telegram { config: parse_telegram(section, entries, dir)? },
+        "bank" => .Bank { config: parse_bank(section, entries, dir)? },
         _ => fail ConfigError { message: "top level: unknown key '${kind}'" },
     }
+}
+
+priv fn parse_bank(section: str, entries: Vec<toml.Entry>, dir: str) -> BankConfig fails { ConfigError } {
+    let company_id: str = required_str(entries, section, "company")?
+    let company: bank.Company = match bank.company_named(company_id) {
+        .Some(c) => c,
+        .None => fail ConfigError { message: "${section}.company must name a supported institution" },
+    }
+    let label: str = "${section}.credentials"
+    let fields: Vec<toml.Entry> = match find(entries, "credentials") {
+        .Some(toml.Value.Table { entries: found }) => found,
+        _ => fail ConfigError { message: "${label} must be a table" },
+    }
+    for entry in fields {
+        let known: bool = false
+        for field in company.fields {
+            if field.name == entry.key { known = true }
+        }
+        if !known { fail ConfigError { message: "${label}: unknown key '${entry.key}'" } }
+    }
+    let credentials: bank.Credentials = bank.Credentials.empty()
+    for field in company.fields {
+        let value: str = required_str(fields, label, field.name)?
+        if value.is_empty() { fail ConfigError { message: "${label}.${field.name} must not be empty" } }
+        if value.contains("\n") || value.contains("\r") { fail ConfigError { message: "${label}.${field.name} must not contain a line break" } }
+        credentials = bank.Credentials.with(move credentials, field.name, value)
+    }
+    let minutes: u64 = count_value(entries, section, "interval_minutes", 360)?
+    let days: u64 = count_value(entries, section, "lookback_days", 45)?
+    let schedule: bank.Schedule = try { bank.Schedule.new(minutes * 60, days.to_u32())? } catch {
+        _ => fail ConfigError { message: "${section}: invalid bank schedule" },
+    }
+    let endpoint: str = str_value(entries, section, "browser_endpoint")? ?? ""
+    let executable: str = str_value(entries, section, "browser_executable")? ?? ""
+    let headless: bool = match find(entries, "headless") {
+        .Some(value) => value is toml.Value.Bool { v: true },
+        .None => true,
+    }
+    let browser: cdp.Source = try { bank.browser_source(endpoint, executable, headless)? } catch {
+        _ => fail ConfigError { message: "${section}.browser_executable cannot be set with browser_endpoint" },
+    }
+    BankConfig { section: section.clone(), name: required_str(entries, section, "name")?, database: resolve(dir, required_str(entries, section, "database")?), company, credentials, schedule, browser }
 }
 
 /// The keys every connector has, with the paths resolved.
@@ -541,13 +636,42 @@ priv fn check_unique(connectors: Vec<ConnectorConfig>) -> () fails { ConfigError
         let section: str = ConnectorConfig.section(c)
         names.push(Claim { key: "${section}.name", value: ConnectorConfig.name(c) })
         paths.push(Claim { key: "${section}.database", value: ConnectorConfig.database(c) })
-        paths.push(Claim { key: "${section}.session", value: ConnectorConfig.session(c) })
-        paths.push(Claim { key: "${section}.media_dir", value: ConnectorConfig.media_dir(c) })
-        media.push(Claim { key: "${section}.media_dir", value: ConnectorConfig.media_dir(c) })
+        if ConnectorConfig.session(c) is .Some(session) {
+            paths.push(Claim { key: "${section}.session", value: session.clone() })
+        }
+        if ConnectorConfig.media_dir(c) is .Some(dir) {
+            paths.push(Claim { key: "${section}.media_dir", value: dir.clone() })
+            media.push(Claim { key: "${section}.media_dir", value: dir.clone() })
+        }
+        if c is .Bank { config } {
+            let state: str = bank.login_state_path(config.database)
+            paths.push(Claim { key: "${section}.login", value: state.clone() })
+            paths.push(Claim { key: "${section}.login.lock", value: "${state}.lock" })
+        }
     }
     check_claims(names, "name")?
     check_claims(paths, "path")?
     check_nesting(media)?
+    check_duplicate_banks(connectors)?
+}
+
+priv fn check_duplicate_banks(connectors: Vec<ConnectorConfig>) -> () fails { ConfigError } {
+    for i in 0..connectors.len() {
+        if connectors[i] is .Bank { config: a } {
+            for j in 0..i {
+                if connectors[j] is .Bank { config: b } {
+                    if a.company.id != b.company.id { continue }
+                    let same: bool = true
+                    for field in a.company.fields {
+                        let av: str = bank.Credentials.get(a.credentials, field.name) ?? ""
+                        let bv: str = bank.Credentials.get(b.credentials, field.name) ?? ""
+                        if av != bv { same = false }
+                    }
+                    if same { fail ConfigError { message: "${a.section} duplicates credentials of ${b.section}" } }
+                }
+            }
+        }
+    }
 }
 
 /// Fails at the first claim whose value an earlier claim already holds.

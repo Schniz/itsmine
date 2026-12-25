@@ -151,14 +151,20 @@ pub fn run(name: str, company: Company, credentials: Credentials, schedule: Sche
                     .None
                 },
                 Result.Err(error) => {
-                    std.sys.Stdio.eprintln("bank ${name}: scrape failed: ${error}")
+                    if error is BankError.BrowserUnavailable { .. } {
+                        std.sys.Stdio.eprintln("bank ${name}: no browser is available; configure browser_endpoint or install Chrome")
+                    } else {
+                        std.sys.Stdio.eprintln("bank ${name}: scrape failed: ${error}")
+                    }
                     // Say at once when the next login is permitted.
-                    if BankError.login_hold(error).is_some() { LoginGuard.pause(mut guard, now_s) } else { .None }
+                    LoginGuard.pause(mut guard, now_s)
                 },
             }
             if pause is .Some(found) {
                 let until_s: i64 = found.until_s ?? (now_s + RECHECK_S)
-                if until_s > due_s {
+                if found.until_s.is_none() {
+                    due_s = until_s
+                } else if until_s > due_s {
                     due_s = until_s
                 }
                 let line: str = Pause.text(found)

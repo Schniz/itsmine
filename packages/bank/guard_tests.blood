@@ -520,3 +520,17 @@ test "run tries a blocked account once a day, and says until when" {
         }
     }
 }
+
+test "a missing browser does not cause a tight retry loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-no-browser")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            set_clock(test_now())
+            let (logins, passed, logged): (u64, i64, str) = run_for(BankError.BrowserUnavailable { at: "browser" }, 2, std.path.join(std.r#test.TempDir.path(dir), "state"))?
+            assert logins == 2
+            assert passed >= DAY_S
+            assert count_of(logged, "no browser is available") == 2
+        }
+    }
+}

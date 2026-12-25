@@ -84,6 +84,8 @@ COPY workspace.blood package.lock ./
 # layer does not see it. The build stage copies the whole source regardless.
 COPY app/package.blood app/
 COPY packages/archive/package.blood packages/archive/
+COPY packages/bank/package.blood packages/bank/
+COPY packages/cdp/package.blood packages/cdp/
 COPY packages/connector/package.blood packages/connector/
 COPY packages/ledger/package.blood packages/ledger/
 COPY packages/ledger_archive/package.blood packages/ledger_archive/

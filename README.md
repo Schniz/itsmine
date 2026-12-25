@@ -4,13 +4,14 @@
 > **Experimental, and completely vibe coded.** AI agents wrote this code. No human has reviewed it line by line.
 > - Pairing and everything after it has **not been verified against a real WhatsApp account**.
 > - Login and everything after it has **not been verified against a real Telegram account**.
+> - Bank and card logins have **not been verified with a real bank**. A failed login can lock your account. Automated access may be against the institution's terms.
 > - It uses [Blood](https://github.com/anomalyco/blood), a pre-alpha language whose cryptography and TLS are unaudited. The Signal and MTProto protocols here are fresh, unaudited ports.
 > - It is an unofficial client. WhatsApp and Telegram can restrict or ban accounts that use one.
 > - It is not affiliated with or endorsed by WhatsApp, Meta or Telegram.
 >
 > Use it at your own risk.
 
-Keep your own copy of your chat data. `itsmine` links to WhatsApp as a companion device and to Telegram as a user account, archives messages and media into SQLite, and serves them to AI clients over [MCP](docs/mcp.md). It never sends messages.
+Keep your own copy of your chat and bank data. `itsmine` links to WhatsApp as a companion device and to Telegram as a user account, and can read Hapoalim, Leumi, Max and Isracard. It archives data into SQLite and serves it over [MCP](docs/mcp.md). It never sends messages.
 
 ## Quick start
 
@@ -34,6 +35,10 @@ Scan the QR code on your phone, in WhatsApp: **Linked devices → Link a device*
 
 See [docs/config.md](docs/config.md#telegram). Telegram has **not been verified with a real account**.
 
+### Banks
+
+Add a `[[bank]]` table as shown in [docs/config.md](docs/config.md#banks). A browser is required. Credentials are plain text: restrict the config file to your user.
+
 With Docker (see [docs/docker.md](docs/docker.md)). The published image is `ghcr.io/schniz/itsmine`: `docker pull ghcr.io/schniz/itsmine:latest`.
 
 ```sh
@@ -52,11 +57,11 @@ docker compose logs -f itsmine
 
 ## Security
 
-- **There is no authentication.** `Auth.Open` admits every request. Any client that can open a connection to the listen address reads every archived message. Only loopback is safe with it. A non-loopback `listen` prints a `WARNING` at start-up.
+- **There is no authentication.** `Auth.Open` admits every request. Everyone who can reach the MCP port can read all archived messages and bank data. Only loopback is safe with it. A non-loopback `listen` prints a `WARNING` at start-up.
 - **Loopback is the default**, and it is the boundary. Any process on the machine, under any user account, can reach it.
 - **The `Origin` and `Host` checks are what stop a browser page.** A page on another site cannot read responses from a loopback server, but it can send a request. `Origin` refuses a foreign page, and `Host` refuses DNS rebinding, where a foreign name resolves to 127.0.0.1. Neither check stops a local program.
 - **To require credentials**, write a layer for `mcp.Auth` that reads the `AuthRequest` and fails with `Unauthorized` when the request is not admitted, then provide it in `app/main.blood` in place of `mcp.Auth.Open`. The `Origin` and `Host` checks run before the layer, so it cannot skip them.
-- **The files are not encrypted.** A session database holds your login keys. Treat it like a logged-in WhatsApp Web or Telegram Desktop. The config file holds the Telegram `api_hash` and password in plain text. The message database is currently readable by other users of the machine.
+- **The files are not encrypted.** A session database holds your login keys. Treat it like a logged-in WhatsApp Web or Telegram Desktop. The config file holds Telegram and bank credentials in plain text. The message database is currently readable by other users of the machine.
 
 ## Development
 

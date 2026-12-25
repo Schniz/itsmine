@@ -11,9 +11,9 @@ See `itsmine.example.toml`. Every key is checked: an unknown key is an error, an
 
 `[mcp]` may be left out; the defaults apply.
 
-Each account is one `[[whatsapp]]` or `[[telegram]]` table. The file must hold at least one, of any kind.
+Each account is one `[[whatsapp]]`, `[[telegram]]` or `[[bank]]` table. The file must hold at least one, of any kind.
 
-Keys of both kinds:
+Keys of both chat kinds:
 
 | Key | Required | Rule |
 |---|---|---|
@@ -48,9 +48,53 @@ Keys of both kinds:
 
 If the account has two-step verification, set `password` too. A missing or wrong password is reported once and waits for a restart. A wrong `api_id` or `api_hash` does the same.
 
+## Banks
+
+Bank support is experimental and has not been verified with a real bank. Login failures can lock an account, and automated access may violate the bank's terms.
+
+| Key | Required | Rule |
+|---|---|---|
+| `name` | yes | Unique source name: `a-z`, `0-9`, `_`, `-` |
+| `company` | yes | `hapoalim`, `leumi`, `max` or `isracard` |
+| `database` | yes | One SQLite ledger per login |
+| `credentials` | yes | `[bank.credentials]` table; keys below |
+| `interval_minutes` | no (`360`) | 60–43200 |
+| `lookback_days` | no (`45`) | 1–3650; institution limits still apply |
+| `browser_endpoint` | no | Existing browser's HTTP or WebSocket endpoint |
+| `browser_executable` | no | Chrome or Chromium executable; cannot be combined with `browser_endpoint` |
+| `headless` | no (`true`) | Whether a locally started browser is headless |
+
+Credentials must be nonempty TOML strings without line breaks. Quote numeric values to preserve leading zeroes.
+
+| Company | Credential keys |
+|---|---|
+| `hapoalim` | `user_code`, `password` |
+| `leumi` | `username`, `password` |
+| `max` | `username`, `password` |
+| `isracard` | `id`, `card6_digits`, `password` |
+
+```toml
+[[bank]]
+name = "card"
+company = "max"
+database = "data/card.db"
+[bank.credentials]
+username = "your-user"
+password = "your-password"
+```
+
+The login state and lock are `<database>.login` and `<database>.login.lock`. They live beside the ledger and are owner-only. Do not delete or move the state to bypass a wait: it prevents repeated logins that can lock the account.
+
+- A refused or expired password waits until credentials change.
+- A blocked account, refused client (403/429), or one-time-code request waits 24 hours unless credentials change. No code can be entered by this connector.
+- An unknown, failed or unfinished attempt waits 24 hours even if credentials change. All attempts are at least one hour apart.
+- An unreadable or unwritable state file stops logins; the connector checks again hourly. Fix its permissions or storage.
+- Changing `headless` or the network does **not** end a ClientRefused wait. Wait for the stated time or change the credentials.
+- A refusal that could not be saved remains in memory. After restart, the unfinished attempt waits 24 hours, but an indefinite password hold is not guaranteed.
+
 ## Secrets
 
-`api_hash` and `password` are plain text in the config file. There is no other way to give them: no environment variable, no separate file.
+Telegram and bank credentials are plain text in the config file. There is no other way to give them: no environment variable, no separate file.
 
 - Keep the file owner-only: `chmod 600 itsmine.toml`.
 - At start, `itsmine` prints one `WARNING` when the file holds a secret and the group or other users can read it.
@@ -63,6 +107,7 @@ Rules across connectors (the schema cannot state these, so the parser checks the
 
 - Names are unique.
 - Database, session and media paths are unique. A session may not equal its own database.
+- Bank login-state and lock paths also must not collide with any other path. Two bank tables may not use the same company and credentials.
 - A media directory may not equal any database or session path.
 - Media directories may not nest: none may sit inside another.
 

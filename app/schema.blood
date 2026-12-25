@@ -65,6 +65,23 @@ priv fn section_schema(section: Section) -> str {
         table.push(field("required", arr(required)))
     }
     table.push(field("properties", obj(props)))
+    if section.name == "bank" {
+        let variants: Vec<str> = []
+        for company in bank.companies() {
+            let fields: Vec<str> = []
+            let required_fields: Vec<str> = []
+            for credential in company.fields {
+                let rules: Vec<str> = rule_members(Rule.NonEmpty)
+                rules.push(field("pattern", q(r"^[^\r\n]+$")))
+                fields.push(field(credential.name, obj(rules)))
+                required_fields.push(q(credential.name))
+            }
+            let credentials: Vec<str> = [field("type", q("object")), field("additionalProperties", "false"), field("required", arr(required_fields)), field("properties", obj(fields))]
+            let props: Vec<str> = [field("company", obj([field("const", q(company.id))])), field("credentials", obj(credentials))]
+            variants.push(obj([field("properties", obj(props))]))
+        }
+        table.push(field("oneOf", arr(variants)))
+    }
     if section.repeated {
         let members: Vec<str> = [
             field("type", q("array")),
@@ -94,6 +111,7 @@ priv fn key_schema(key: Key) -> str {
             field("maximum", "${max}"),
         ],
         .Bool => [field("type", q("boolean"))],
+        .Credentials => [field("type", q("object"))],
     }
     members.push(field("description", q(description_of(key))))
     match key.fallback {
