@@ -108,13 +108,13 @@ The attempt is written before the browser starts, with the credential digest. Th
 | One hour | A failure before any credential was sent: login page timeout, network error, changed page or HTTP error. Also the minimum between two logins | Wait one hour, and fix the site, network or page |
 | `interval_minutes` (at least one hour) | A successful scrape, or a login that the institution confirmed followed by a data-page or ledger-write failure (except a refused browser, which keeps its 24-hour wait unless credentials change) | Wait the configured interval |
 
-If a bank leaves out a part of its answer, `itsmine` stores what it got and logs what is missing. Normal scrapes stay short. It reads the full period again at most one time in 7 days, until nothing is missing.
+If a bank leaves out a part of its answer, `itsmine` stores what it got and logs the part that is missing. The next scrapes read only recent weeks. The full period is read again after 7 days, until nothing is missing. A part that fails in another way, such as a timeout, or a scrape that reads nothing, makes the next scrape read the full period again.
 
 - An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays when a later attempt fails before sending any credential.
 - A successful login is saved as finished. After a restart, the next scrape is due at the last login attempt plus `interval_minutes`, and at least one hour later. It does not wait 24 hours.
 - If the result cannot be saved, memory keeps it and the file still says the attempt is unfinished, so a restart waits 24 hours. A refusal that could not be saved remains in memory, but an indefinite password hold is not guaranteed after a restart.
 - An unreadable or unwritable state file stops logins; the connector checks again hourly. Fix its permissions or storage.
-- Changing `headless` or the network does **not** end a ClientRefused wait. Wait for the stated time or change the credentials.
+- Changing `headless` or the network does **not** end the wait after a refused browser. Wait for the stated time or change the credentials.
 - Removing the state file forgets all holds and waits, including a refused password hold.
 - The source JSON of each transaction is kept in the ledger (`raw`); MCP does not serve it.
 

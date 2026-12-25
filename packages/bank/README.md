@@ -16,7 +16,7 @@ Israeli bank and credit card connectors: Hapoalim, Leumi, Max and Isracard. The 
 ## Main API
 
 - `run(name, company, credentials, schedule, state_path, cancel)` scrapes until `cancel`, stores snapshots and logs to stderr.
-- `Scraper.Live(institution, credentials, browser)` provides the `Scraper` service. Each scrape starts or connects to the browser, then closes it.
+- `Scraper.Live(institution, credentials, browser)` provides the `Scraper` service. Each scrape starts a browser and stops it, or connects to a running browser and closes only its own pages.
 - `bank_scrape(institution, credentials, window)` does one scrape in a provided `cdp.Browser`.
 - `companies`, `company_named`, `Credentials`, `Schedule`, `bank_config_keys` and `browser_source` hold the configuration contract.
 - `hapoalim_scrape`, `leumi_snapshot`, `leumi_savings`, `leumi_fetch_savings`, `leumi_forex_snapshot`, `max_scrape` and `isracard_scrape` are the institution parsers.
@@ -33,15 +33,15 @@ Here `config` is the app's `BankConfig`. This is the wiring in `app/connectors.b
 
 ## Rules and limits
 
-- Login waits and holds are in [docs/config.md](../../docs/config.md#banks). A refused password waits for new credentials. A block, a refused browser, a code request or an unknown answer waits 24 hours. Other early failures wait one hour, or five minutes when no browser is available.
+- Login waits and holds are in [docs/config.md](../../docs/config.md#banks). A refused password waits for new credentials. A block, a refused browser or a code request waits 24 hours, unless the credentials change. An unknown answer waits 24 hours in every case. A failure before the password is sent waits one hour, or five minutes when no browser is available; it does not end an earlier hold.
 - The login state is `<database>.login` and `<database>.login.lock`, mode 0600. It holds times, a refusal reason and a salted argon2id digest, never a credential.
-- If a bank leaves out a part of its answer, the package stores what it got and reports the failure. Normal scrapes stay short. It reads the full period again at most one time in 7 days, until nothing is missing.
+- If a bank leaves out a part of its answer, the package stores what it got and reports a `ChangedPage` failure. The next scrapes use a short window, and the full window runs again after 7 days, until nothing is missing. Another failure, or a scrape that reads nothing, keeps the full window. See [SPEC.md](../../SPEC.md).
 - The configured interval is 60 to 43200 minutes, default 360. `lookback_days` is 1 to 3650, default 45. The first scrape and a ledger with no account read as far as the institution allows: Hapoalim 364 days, Leumi 1095, Max 1460, Isracard 365.
-- A data answer is at most 16 MiB. A data request retries a network fault up to 3 times. A request with a password or a code is sent one time.
-- Hapoalim splits a full transaction page of 1000 rows into date ranges, with at most 16 requests per account in one scrape. A full single day, or the request limit, marks the account incomplete and reports a failure.
+- A data answer is at most 16 MiB. A data request is sent at most 3 times when the network fails. A request with a password or a code is sent one time.
+- Hapoalim splits a full transaction page of 1000 rows into date ranges, with at most 16 requests per account in one scrape, not counting network retries. A full single day, or the request limit, marks the account incomplete and reports a failure.
 - Max logs off. Hapoalim, Leumi and Isracard close the page context, because upstream has no logout.
 - No one-time codes, loans, mortgages or investments. Isracard transaction categories are not read. Max does not use the website login from upstream pull request 1274.
-- Every input is untrusted. An unknown shape is `ChangedPage`, not a shorter list. A failure carries fixed names, never account data or credentials.
+- Every input is untrusted. An unknown shape of a transaction list is `ChangedPage`, not a shorter list. Absent savings, Max categories and Isracard balances are not reported. A failure carries fixed names, never account data or credentials.
 
 ## Tests
 

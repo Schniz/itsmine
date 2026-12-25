@@ -95,7 +95,7 @@ pub struct MaxRow {
 pub struct MaxMonth {
     /// The rows of the month.
     pub rows: Vec<MaxRow>,
-    /// Whether the answer has a transaction list (or `null`). A month without rows can lack it.
+    /// Whether the answer has a transaction list. A future month can lack it.
     pub listed: bool,
     /// Whether a current or past month has no usable answer.
     pub missing: bool,
@@ -107,7 +107,7 @@ pub fn max_month_url(year: u32, month: u32) -> str {
     "${MAX_URL}/api/registered/transactionDetails/getTransactionsAndGraphs?filterData=${url_encode(filter)}&firstCallCardIndex=-1"
 }
 
-/// Reads all accounts, cards and months. A missing part goes into `Scraped.failures`.
+/// Reads all accounts, cards and months. A month or a card list that is missing goes into `Scraped.failures`.
 pub fn max_scrape(window: Window) -> Scraped needs { Transport, std.sys.Clock } fails { BankError } {
     let failures: Vec<BankError> = []
     let categories: Vec<MaxCategory> = []

@@ -7,7 +7,7 @@ Contract for bank and credit card data: exact money, calendar dates, snapshots, 
 `package.blood` lists no dependencies.
 
 - `ledger_archive` depends on `ledger` and implements `LedgerSink` and `LedgerCatalog`.
-- `bank` depends on `ledger` and returns validated `Snapshot` values.
+- `bank` depends on `ledger` and returns `Snapshot` values. `ledger_archive` validates them before it writes.
 - `mcp` depends on `ledger` and reads `LedgerCatalog`.
 - `app` depends on `ledger`, `ledger_archive` and `bank`. It wires `ledger_archive.Writer` to each bank connector and `ledger_archive.Reader` to MCP.
 

@@ -126,7 +126,7 @@ priv struct LoginState {
     unfinished: u32,
     /// The wait after the last attempt. Missing in older files means the normal wait.
     wait: Option<WaitKind>,
-    /// The last stored scrape whose failures were all `ChangedPage`. Missing in older files.
+    /// The last partial scrape, or the last clean short scrape while a gap is open. Missing in older files.
     last_partial_s: Option<i64>,
     /// The last partial scrape that used the long window. Missing in older files.
     last_long_s: Option<i64>,

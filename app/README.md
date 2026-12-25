@@ -40,7 +40,7 @@ let cfg: Config = parse(
 
 Run `blood test app` from the repository root. The tests need no network, no real account and no Chrome.
 
-- `config_tests.blood` checks every key and rule and the exact error text.
+- `config_tests.blood` checks the config keys, the rules and the error text.
 - `main_tests.blood` checks argument parsing, address formatting, the secret warning, startup archive paths and pins, and bank ledger startup and MCP listing.
 - `schema_tests.blood` reads `itsmine.schema.json` at the repository root, so run the tests from the root.
 - CI does not run these tests. [.github/workflows/image.yml](../.github/workflows/image.yml) only builds and smoke-tests the image.
