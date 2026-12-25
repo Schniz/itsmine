@@ -9,6 +9,7 @@ namespace mcp;
 /// What an authentication layer reads from the request head. A scheme that needs another header adds
 /// a field here and fills it in `serve`.
 pub struct AuthRequest {
+    /// HTTP method of the request.
     pub method: http.Method,
     /// The `Host` header. `.None` when the request has none.
     pub host: Option<str>,
@@ -20,6 +21,7 @@ pub struct AuthRequest {
 
 /// The caller of an admitted request.
 pub struct Principal {
+    /// Identity chosen by the layer. The server does not use it after `authenticate` returns.
     pub subject: str,
 }
 
@@ -35,7 +37,7 @@ pub service Auth {
 }
 
 /// Admits every request. The endpoint then has no authentication: any client that can reach the listen
-/// address reads every archived message and transaction. Only loopback is safe with this layer; `serve` warns otherwise.
+/// address reads every archived message and transaction. Only loopback is safe with this layer; the caller warns otherwise.
 pub layer Auth.Open: Auth {
     fn authenticate(_req: AuthRequest) -> Principal fails { Unauthorized } {
         Principal { subject: "anonymous" }

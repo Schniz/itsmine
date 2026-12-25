@@ -76,27 +76,36 @@ pub struct Account {
     pub balance: Option<Balance>,
 }
 
+/// Settlement state of a transaction as the institution reports it.
 @derive(Copy, std.Eq, std.Show)
 pub enum Status {
+    /// The institution booked the transaction.
     Completed,
+    /// The institution holds the transaction but did not book it yet.
     Pending,
 }
 
+/// Whether a transaction is a single charge or part of an installment plan.
 @derive(Copy, std.Eq, std.Show)
 pub enum Kind {
+    /// A single charge.
     Normal,
+    /// Part of an installment plan.
     Installments,
 }
 
 /// Payment `number` of `total`.
 @derive(Copy, std.Eq)
 pub struct Installment {
+    /// Payment number in the plan, as the source reports it.
     pub number: u32,
+    /// Total number of payments in the plan.
     pub total: u32,
 }
 
 /// One line of a statement.
 pub struct Transaction {
+    /// Booking date as the institution reports it.
     pub date: Date,
     /// When the institution books or debits it. Same as `date` when it does not say.
     pub processed_date: Date,
@@ -104,10 +113,13 @@ pub struct Transaction {
     pub original: Money,
     /// What the account pays. For installments, this payment.
     pub charged: Money,
+    /// Merchant or transaction text from the source.
     pub description: str,
     /// Empty when there is none.
     pub memo: str,
+    /// Whether the institution booked the transaction.
     pub status: Status,
+    /// Single charge or installment plan.
     pub kind: Kind,
     /// `.None` when the source gives no numbers, also for `Kind.Installments`.
     pub installment: Option<Installment>,
@@ -152,6 +164,7 @@ pub service LedgerSink {
     fn record(snapshots: [Snapshot]) -> Recorded fails { SinkError }
 }
 
+/// Filters and page size for `LedgerCatalog.transactions`.
 pub struct TransactionQuery {
     /// Empty matches every account.
     pub account_id: str,
@@ -169,8 +182,11 @@ pub struct TransactionQuery {
     pub limit: u64,
 }
 
+/// One transaction row with the identity of its account.
 pub struct StoredTransaction {
+    /// Account id from `Account.id`.
     pub account_id: str,
+    /// Institution name from `Account.institution`.
     pub institution: str,
     pub transaction: Transaction,
 }
@@ -182,9 +198,11 @@ pub struct CatalogError {
 
 /// Read side of every configured bank or card source. `source` is the instance name.
 pub service LedgerCatalog {
+    /// Names of the configured ledger sources.
     fn sources() -> Vec<str> fails { CatalogError }
     /// Ordered by institution and id. `balance` is the latest one read.
     fn accounts(source: str) -> Vec<Account> fails { CatalogError }
+    /// Newest first. Readers clamp `query.limit` to 1..=500.
     fn transactions(source: str, query: TransactionQuery) -> Vec<StoredTransaction> fails { CatalogError }
     /// One entry for each change of the account's balance, newest first.
     fn balances(source: str, account_id: str, limit: u64) -> Vec<Balance> fails { CatalogError }
@@ -224,6 +242,9 @@ pub fn Snapshot.validate_all(snapshots: [Snapshot]) fails { SinkError } {
     }
 }
 
+/// Checks one snapshot: field lengths, currency codes, dates, window order, balance time and the
+/// transaction count. Fails `SinkError` on the first fault. Does not check duplicates across a
+/// batch; use `Snapshot.validate_all`.
 pub fn Snapshot.validate(s: Snapshot) fails { SinkError } {
     check_text(s.account.id, 1, MAX_ID_BYTES, "account id")?
     check_text(s.account.institution, 1, MAX_ID_BYTES, "institution")?

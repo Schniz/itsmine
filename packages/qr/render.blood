@@ -1,3 +1,4 @@
+/// QR terminal renderer: Unicode half blocks with terminal or explicit palette colours.
 namespace qr;
 
 /// How `render_half_blocks_with` colours the symbol.
@@ -12,8 +13,10 @@ pub enum Colors {
     Explicit,
 }
 
+/// Options for `render_half_blocks_with`.
 @derive(Copy)
 pub struct RenderOptions {
+    /// Colour mode for the rendered cells.
     pub colors: Colors,
 }
 
