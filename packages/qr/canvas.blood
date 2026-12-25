@@ -1,3 +1,4 @@
+/// Symbol construction: function patterns, format and version bits, data placement and mask choice.
 namespace qr;
 
 // Symbol under construction. `dark` holds module colours, `reserved` marks function

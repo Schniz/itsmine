@@ -138,7 +138,9 @@ pub fn Conn.evaluate(mut c: Conn, frame: Frame, function: str, args: [std.json.V
 
 /// A handle of one element, in the session where it lives.
 struct Element {
+    /// The session where the remote object lives.
     session: str,
+    /// The remote object id in that session.
     object: str,
 }
 
@@ -285,6 +287,7 @@ pub fn Conn.click(mut c: Conn, frame: Frame, selector: str, index: u64) needs { 
     mouse(mut c, root, "mouseReleased", px, py, 0, until)?
 }
 
+/// Focuses the first match of `selector`.
 pub fn Conn.focus(mut c: Conn, frame: Frame, selector: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let until: u64 = deadline_ns(limit_of(c, frame.page, 0)?)
     let target: Element = element(mut c, frame, selector, 0, until)?
@@ -334,6 +337,7 @@ priv fn char_code(ch: str) -> u64 {
     0
 }
 
+/// Sends `key` down and up to the main session of the page.
 pub fn Conn.press(mut c: Conn, page: u64, key: Key) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let until: u64 = deadline_ns(limit_of(c, page, 0)?)
     let session: str = page_session(c, page)?
@@ -411,17 +415,22 @@ priv fn poll_function(mut c: Conn, frame: Frame, function: str, args: [std.json.
     }
 }
 
+/// Polls `function(...args)` until it returns a truthy value and returns that value. A
+/// `timeout_ms` of 0 uses the page default.
 pub fn Conn.wait_for_function(mut c: Conn, frame: Frame, function: str, args: [std.json.Value], timeout_ms: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let until: u64 = deadline_ns(limit_of(c, frame.page, timeout_ms)?)
     poll_function(mut c, frame, function, args, "wait for a function", until)?
 }
 
+/// Waits until the first match of `selector` is in `state`. `Hidden` also passes when no element
+/// matches. A `timeout_ms` of 0 uses the page default.
 pub fn Conn.wait_for_selector(mut c: Conn, frame: Frame, selector: str, state: SelectorState, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let until: u64 = deadline_ns(limit_of(c, frame.page, timeout_ms)?)
     let args: Vec<std.json.Value> = [js(selector), js(state_name(state))]
     let _ = poll_function(mut c, frame, probe_js(), args.view_of(), "wait for selector ${selector}", until)?
 }
 
+/// Waits until the URL of `frame` passes `want`. A `timeout_ms` of 0 uses the page default.
 pub fn Conn.wait_for_url(mut c: Conn, frame: Frame, want: UrlMatch, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let until: u64 = deadline_ns(limit_of(c, frame.page, timeout_ms)?)
     loop {
@@ -489,6 +498,7 @@ pub fn Conn.new_page(mut c: Conn, options: PageOptions) -> u64 needs { std.sys.N
     id
 }
 
+/// Closes page `page` and removes it from the model. Does nothing if the page is not in the model.
 pub fn Conn.close_page(mut c: Conn, page: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let at: u64 = c.model.page_index(page) ?? return
     let target: str = c.model.pages[at].target.clone()
@@ -594,6 +604,8 @@ priv fn exchange_passes(e: Exchange, want: UrlMatch, method: str) -> bool {
     (method.len() == 0 || e.method == method) && want.matches(e.url)
 }
 
+/// Waits for the first request of `page` after `since` whose URL passes `want` and whose method
+/// is `method`. An empty `method` means any method. A `timeout_ms` of 0 uses the page default.
 pub fn Conn.wait_for_request(mut c: Conn, page: u64, since: Mark, want: UrlMatch, method: str, timeout_ms: u64) -> Request needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let deadline: u64 = deadline_ns(limit_of(c, page, timeout_ms)?)
     loop {
@@ -607,6 +619,9 @@ pub fn Conn.wait_for_request(mut c: Conn, page: u64, since: Mark, want: UrlMatch
     }
 }
 
+/// Waits for the first response of `page` after `since` whose URL passes `want` and whose method
+/// is `method`. It skips `OPTIONS` preflight responses. An empty `method` means any method. A
+/// `timeout_ms` of 0 uses the page default.
 pub fn Conn.wait_for_response(mut c: Conn, page: u64, since: Mark, want: UrlMatch, method: str, timeout_ms: u64) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let deadline: u64 = deadline_ns(limit_of(c, page, timeout_ms)?)
     loop {
@@ -660,6 +675,7 @@ pub fn Conn.response_body(mut c: Conn, page: u64, exchange: u64) -> Vec<u8> need
     }
 }
 
+/// A PNG image of the view, or of the whole page when `full_page` is true.
 pub fn Conn.screenshot(mut c: Conn, page: u64, full_page: bool) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let limit: u64 = limit_of(c, page, 0)?
     let session: str = page_session(c, page)?
@@ -674,6 +690,7 @@ pub fn Conn.screenshot(mut c: Conn, page: u64, full_page: bool) -> Vec<u8> needs
     decode_base64(jstr(reply, "data"))?
 }
 
+/// Sets the viewport size in CSS pixels, with device scale factor 1 and mobile off.
 pub fn Conn.set_viewport(mut c: Conn, page: u64, viewport: Viewport) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let session: str = page_session(c, page)?
     let params: std.json.Value = jobj([("width", jn(viewport.width)), ("height", jn(viewport.height)), ("deviceScaleFactor", jn(1)), ("mobile", jb(false))])
@@ -688,12 +705,16 @@ priv fn every_session(mut c: Conn, page: u64, command: Command) needs { std.sys.
     }
 }
 
+/// Stores `user_agent` in the page settings and applies it to the page session and each child
+/// frame session.
 pub fn Conn.set_user_agent(mut c: Conn, page: u64, user_agent: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let at: u64 = page_at(c, page)?
     c.model.pages[at].settings.user_agent = user_agent.clone()
     every_session(mut c, page, user_agent_command("", user_agent))?
 }
 
+/// Stores `headers` in the page settings and applies them as extra HTTP headers to the page
+/// session and each child frame session.
 pub fn Conn.set_headers(mut c: Conn, page: u64, headers: [Header]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let at: u64 = page_at(c, page)?
     let kept: Vec<Header> = []
@@ -741,6 +762,7 @@ pub fn Conn.cookies(mut c: Conn, page: u64) -> Vec<Cookie> needs { std.sys.Net, 
     out
 }
 
+/// Sets `cookies` in the page session. A cookie with `.None` expiry is a session cookie.
 pub fn Conn.set_cookies(mut c: Conn, page: u64, cookies: [Cookie]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let session: str = page_session(c, page)?
     let items: Vec<std.json.Value> = []

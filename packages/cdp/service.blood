@@ -34,6 +34,8 @@ pub enum Action {
     Idle { duration_ms: u64 },
 }
 
+/// The result of one [[Action]]. Each API function accepts one variant; another variant is an
+/// [[Error.Protocol]] from the API function.
 pub enum Reply {
     Done,
     Opened(Page),

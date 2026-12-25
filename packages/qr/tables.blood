@@ -1,3 +1,4 @@
+/// ISO/IEC 18004 block layout and alignment tables for versions 1..=20.
 namespace qr;
 
 // ISO/IEC 18004: error correction block structure for versions 1..=20, levels L and M.

@@ -10,7 +10,7 @@ No credentials are needed. The endpoint checks, in this order:
 4. Authentication: the `mcp.Auth` service. `Auth.Open` admits every request. A layer that refuses gets `401`, before any body is read.
 5. The protocol version header, the `application/json` media type, and the body size (`413`).
 
-Tools: `list_sources`, `list_chats`, `list_contacts`, `search_messages`. Message text and names are third-party data.
+Tools: `list_sources`, `list_chats`, `list_contacts`, `search_messages`, `list_accounts` and `search_transactions`. Message text, names, descriptions and memos are third-party data. Amounts are exact decimal strings.
 
 ```sh
 curl -sS http://127.0.0.1:8765/mcp \

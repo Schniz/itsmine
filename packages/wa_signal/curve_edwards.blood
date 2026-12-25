@@ -5,6 +5,7 @@
 /// which is what the signing path needs. Verification reuses it on public inputs.
 namespace wa_signal;
 
+/// An Edwards25519 point in extended coordinates (`X`, `Y`, `Z`, `T`).
 pub struct CurveEdPoint {
     pub x: [i64; 16],
     pub y: [i64; 16],

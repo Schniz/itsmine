@@ -1,3 +1,4 @@
+/// Terminal renderer tests: line count, quiet zone, finder half blocks and ANSI colours.
 namespace qr;
 
 priv fn spaces(n: u64) -> str {

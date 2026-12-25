@@ -1,3 +1,4 @@
+/// Codec tests for the Noise certificate chain vectors.
 namespace wa_proto;
 
 test "cert chain decodes both certificates and their details" {

@@ -1,1 +1,2 @@
+/// Curve25519, XEdDSA, Signal wire messages, sessions and sender keys. Sans-I/O.
 namespace wa_signal;

@@ -104,6 +104,7 @@ pub struct Rpc {
     priv pending: Vec<Pending>,
 }
 
+/// An empty table: no command waits for a reply, and the first id is 1.
 pub fn Rpc.new() -> Rpc {
     Rpc { next: 1, pending: [] }
 }

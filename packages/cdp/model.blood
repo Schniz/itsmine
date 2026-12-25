@@ -9,9 +9,11 @@ namespace cdp;
 pub const MAX_EXCHANGES: u64 = 2000
 
 /// The most frames of one browser.
+/// The most frames kept for one browser.
 priv const MAX_FRAMES: u64 = 512
 
 /// The most bytes of one request body kept.
+/// The most bytes of a request body kept for a request.
 priv const MAX_POST_BYTES: u64 = 1048576
 
 priv const LIFE_DOM: u64 = 1
@@ -37,19 +39,25 @@ pub struct Settings {
     pub blocked: Vec<UrlMatch> = [],
 }
 
+/// State of one open page: its browser target, its main session, its wait limit and its settings.
 pub struct PageState {
+    /// The client page id from [[Model.add_page]].
     pub id: u64,
     /// The target id, which is also the id of the main frame.
     pub target: str,
+    /// The main session of the page.
     pub session: str,
     /// The isolated browser context, or empty.
     pub context: str,
+    /// The default limit of a wait, in ms.
     pub timeout_ms: u64,
+    /// Settings applied to the page session and to each child frame session.
     pub settings: Settings,
     /// When the main frame last got a new document.
     pub document_seq: u64,
     /// When the main frame last moved inside its document.
     pub history_seq: u64,
+    /// Set when the browser reports that the page crashed.
     pub crashed: bool,
 }
 
@@ -61,38 +69,58 @@ pub struct ChildSession {
     pub frame: str,
 }
 
+/// State of one frame of a page: its place in the frame tree, its URL and its current document.
 pub struct FrameState {
     pub page: u64,
+    /// The frame id in the browser. The main frame uses the page target id.
     pub id: str,
+    /// The id of the parent frame, or empty for the main frame.
     pub parent: str,
+    /// The `name` or `id` attribute of the frame element.
     pub name: str,
+    /// The current URL of the frame.
     pub url: str,
+    /// The session where this frame lives.
     pub session: str,
     /// The execution context of the frame's main world, or 0 when there is none yet.
     pub context: u64,
+    /// The loader id of the current document, or empty.
     pub loader: str,
+    /// A bit mask of lifecycle bits from [[life_bit]] for the current document.
     pub life: u64,
 }
 
+/// One request and its response, kept for waits and for response bodies. A redirect starts a new
+/// exchange with the same request id.
 pub struct Exchange {
+    /// The client id that [[Request.id]] and [[Response.id]] carry.
     pub id: u64,
+    /// The client page id.
     pub page: u64,
+    /// The session that reported the exchange.
     pub session: str,
+    /// The browser request id. A redirect reuses it.
     pub request_id: str,
     pub url: str,
     pub method: str,
     pub headers: Vec<Header>,
     pub post_data: Option<str>,
-    /// When the request was sent.
+    /// The `seq` value when the request was sent.
     pub sent_seq: u64,
-    /// When the response arrived, or 0.
+    /// The `seq` value when the response arrived, or 0.
     pub response_seq: u64,
+    /// HTTP status, or 0 before a response.
     pub status: u64,
+    /// Headers from the response.
     pub response_headers: Vec<Header>,
+    /// Whether loading finished or failed.
     pub finished: bool,
+    /// The failure text, or empty.
     pub failed: str,
 }
 
+/// All state built from events: pages, child sessions, frames and exchanges. `seq` orders events
+/// and exchanges for [[Mark]].
 pub struct Model {
     pub pages: Vec<PageState>,
     pub children: Vec<ChildSession>,
@@ -109,6 +137,7 @@ pub struct Reaction {
     pub purpose: Purpose,
 }
 
+/// An empty model with no pages, frames or exchanges.
 pub fn Model.new() -> Model {
     Model { pages: [], children: [], frames: [], exchanges: [], seq: 0, next_page: 1, next_exchange: 1 }
 }
@@ -142,6 +171,7 @@ pub fn Model.add_page(mut m: Model, target: str, session: str, context: str, opt
     id
 }
 
+/// The index of page `id` in `pages`, or `.None` when the page is not there.
 pub fn Model.page_index(m: Model, id: u64) -> Option<u64> {
     for i in 0..m.pages.len() {
         if m.pages[i].id == id {

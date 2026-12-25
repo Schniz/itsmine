@@ -19,6 +19,7 @@ priv const MAX_DRAWS: u64 = 64
 pub struct HandshakeOptions {
     /// 1 to 5 today.
     pub dc_id: u32,
+    /// Use Telegram's test data centres and test server keys.
     pub test_mode: bool,
     /// A media-only data centre. Not a CDN.
     pub media: bool,

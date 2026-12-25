@@ -1,3 +1,4 @@
+/// Tests of the `Store.Sqlite` layer: owner-only files, pins, backfill order, gaps and media jobs.
 namespace tg_store;
 
 priv fn mode_bits(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {

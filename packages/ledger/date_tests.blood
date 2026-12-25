@@ -1,3 +1,4 @@
+/// Date tests: parsing, ordering, validation and month arithmetic.
 namespace ledger;
 
 priv fn shown(date: Result<Date, DateError>) -> str {

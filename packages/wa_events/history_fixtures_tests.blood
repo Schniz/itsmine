@@ -1,3 +1,4 @@
+/// Zlib-compressed history bundle fixtures built from `wa_proto` history vectors.
 namespace wa_events;
 
 // zlib (RFC 1950) of the wa_proto HistorySync vectors in vectors_tests.blood, compressed with node 26

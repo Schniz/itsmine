@@ -16,6 +16,7 @@ pub enum ConfigError {
 pub struct Config {
     /// IPv4 address to bind, host byte order. [[Config.new]] sets loopback (127.0.0.1).
     pub addr: u32,
+    /// TCP port to listen on.
     pub port: u16,
     /// Exact `Origin` values a browser may send. A request with no `Origin` header did not come
     /// from a browser page and is accepted; one with an `Origin` not listed here gets `403`.

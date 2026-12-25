@@ -5,6 +5,7 @@ namespace ledger;
 priv const MIN_YEAR: u32 = 1900
 priv const MAX_YEAR: u32 = 2200
 
+/// A value is not a calendar date in the accepted range.
 @derive(Copy, std.Eq, std.Show)
 pub enum DateError {
     Invalid,
@@ -27,6 +28,7 @@ pub fn Date.new(year: u32, month: u32, day: u32) -> Date fails { DateError } {
     date
 }
 
+/// True when `d` is a real calendar date in the years 1900 to 2200.
 pub fn Date.is_valid(d: Date) -> bool {
     d.year >= MIN_YEAR && d.year <= MAX_YEAR && d.month >= 1 && d.month <= 12 && d.day >= 1 && d.day <= days_in_month(d.year, d.month)
 }

@@ -74,6 +74,7 @@ pub struct Key {
 /// One table of the file: `[name]`, or `[[name]]` when `repeated`.
 pub struct Section {
     pub name: str,
+    /// True for `[[name]]`, false for `[name]`.
     pub repeated: bool,
     /// The table is one connector instance. The file must hold at least one, of any kind.
     pub connector: bool,
@@ -260,7 +261,9 @@ pub fn Rule.hint(r: Rule) -> str {
 /// An IPv4 address and a port, as `[mcp] listen` writes them.
 @derive(Copy)
 pub struct Listen {
+    /// IPv4 address in host byte order.
     pub addr: u32,
+    /// TCP port, from 1 to 65535.
     pub port: u16,
 }
 

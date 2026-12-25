@@ -4,7 +4,9 @@
 /// source, is a tool result with `isError: true`; a bad argument is a JSON-RPC `-32602` error.
 namespace mcp;
 
+/// Page size used when a tool call omits `limit`.
 pub const DEFAULT_LIMIT: u64 = 50
+/// Largest page size a tool accepts; larger values clamp to it.
 pub const MAX_LIMIT: u64 = 500
 
 /// `tools/list` result. Every tool is read-only.

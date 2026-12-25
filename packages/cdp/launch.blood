@@ -27,9 +27,11 @@ exec >/dev/null
 wait
 """
 
+/// A browser process under the watchdog script, with the private profile made for it.
 pub struct Launched {
+    /// The watchdog shell process. Killing it stops the browser and removes the profile.
     pub child: std.sys.IoChild,
-    /// The private profile to remove, or empty.
+    /// The private profile to remove, or empty for a profile the caller gave.
     pub temp_dir: str,
 }
 

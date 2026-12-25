@@ -13,8 +13,11 @@ priv const END_MONOFORUM_ID: i64 = 3_000_000_000_000
 /// A chat id taken apart. The number is the id without the marking.
 @derive(Copy, Eq, Show)
 pub enum ChatRef {
+    /// A private chat with a user; the number is the user id.
     User(i64),
+    /// A basic group; the number is the group id.
     Group(i64),
+    /// A channel or supergroup; the number is the channel id.
     Channel(i64),
 }
 
