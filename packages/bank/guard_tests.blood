@@ -316,6 +316,25 @@ test "clock correction never writes a finished success to disk" {
     }
 }
 
+test "an older finished state is treated conservatively after upgrade" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-older-state")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let company: Company = listed("max")?
+            set_clock(test_now())
+            let guard: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            assert (try LoginGuard.begin(mut guard, now_s(), false)) is .Ok(_)
+            let old: LoginState = read_state(path)?
+            old.unfinished = 0
+            write_state(path, old)?
+            pass_s(HOUR)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
+        }
+    }
+}
+
 test "uncertain failures wait a day across restart" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {

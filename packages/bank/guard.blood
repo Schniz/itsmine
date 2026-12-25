@@ -391,7 +391,12 @@ priv fn read_state(path: str) -> LoginState needs { std.sys.Fs } fails { Pause }
             if state.version != STATE_VERSION {
                 fail blocked("${UNREADABLE}: ${path}")
             }
-            state.clone()
+            let safe: LoginState = state.clone()
+            // Older versions could save a finished state after an uncertain result.
+            if safe.last_attempt_s.is_some() && safe.hold.is_none() {
+                safe.unfinished = 1
+            }
+            safe
         },
         .Err(_) => fail blocked("${UNREADABLE}: ${path}"),
     }
