@@ -4,10 +4,13 @@
 /// - The attempt is written, durably, before the browser starts. A process that ends in the middle
 ///   has still used an attempt. When the file cannot be read or written, there is no login.
 /// - A refused or expired password: no login until the configured credentials change.
-/// - A blocked account, a refused client or a one-time code: one login in 24 hours unless the
-///   credentials change. An uncertain answer or unfinished attempt always waits 24 hours.
-/// - After a successful login, a restart also waits 24 hours. This avoids treating a published
-///   result as durable when the directory sync failed after the file was replaced.
+/// - A blocked account, a refused client, a one-time code or an unknown answer: one login in 24
+///   hours unless the credentials change, except that an unknown answer always waits 24 hours.
+/// - A failure before a credential was sent: no hold. The next try is five minutes later when the
+///   browser was not available, and `MIN_INTERVAL_S` later for other failures. An earlier password,
+///   change-password or blocked hold stays.
+/// - A failure after the institution confirmed the login, or a successful login: the configured
+///   interval applies, at least `MIN_INTERVAL_S`.
 /// - In every case, at least `MIN_INTERVAL_S` between two logins.
 ///
 /// The file has mode 0600. It holds times, the reason of the last refusal and a salted argon2id
@@ -80,6 +83,19 @@ priv const STATE_VERSION: u32 = 1
 priv const STATE_MAX_BYTES: u64 = 4096
 /// One unfinished login is enough to require a daily wait.
 priv const UNFINISHED_LIMIT: u32 = 1
+/// Wait after a failure that happened before any credential could be sent and the browser was missing.
+priv const BROWSER_RETRY_S: i64 = 300
+
+/// The wait after the last attempt, when no daily hold applies.
+@derive(Copy, std.Eq, std.Json)
+priv enum WaitKind {
+    /// The configured scrape interval, at least `MIN_INTERVAL_S`.
+    Normal,
+    /// `MIN_INTERVAL_S`: the last attempt sent no credential, or a known refusal cleared.
+    Min,
+    /// `BROWSER_RETRY_S`: the last attempt failed before submit because no browser was available.
+    Browser,
+}
 
 /// Argon2id with 19 MiB, 2 passes and 1 lane.
 priv const DIGEST_MEM_KIB: u32 = 19456
@@ -99,14 +115,17 @@ priv struct LoginState {
     hold: Option<LoginHold>,
     /// Logins in a row that recorded no result.
     unfinished: u32,
+    /// The wait after the last attempt. Missing in older files means the normal wait.
+    wait: Option<WaitKind>,
 }
 
 priv fn empty_state() -> LoginState {
-    LoginState { version: STATE_VERSION, salt: "", digest: "", last_attempt_s: .None, last_success_s: .None, hold: .None, unfinished: 0 }
+    LoginState { version: STATE_VERSION, salt: "", digest: "", last_attempt_s: .None, last_success_s: .None, hold: .None, unfinished: 0, wait: .None }
 }
 
 /// Whether a login is permitted. `same` says whether the credentials are those of the last login.
-priv fn judge(state: LoginState, same: bool, now_s: i64) -> Option<Pause> {
+/// `interval_s` is the configured time between scrapes.
+priv fn judge(state: LoginState, same: bool, now_s: i64, interval_s: i64) -> Option<Pause> {
     if same {
         if state.hold is .Some(hold) {
             if LoginHold.needs_new_credentials(hold) {
@@ -120,16 +139,23 @@ priv fn judge(state: LoginState, same: bool, now_s: i64) -> Option<Pause> {
     }
     let daily: bool = state.unfinished >= UNFINISHED_LIMIT ||
         state.hold == .Some(LoginHold.LoginUnrecognized) || (same && state.hold.is_some())
-    let gap: i64 = if daily { DAY_S } else { MIN_INTERVAL_S.to_i64() }
+    let normal_s: i64 = if interval_s < MIN_INTERVAL_S.to_i64() { MIN_INTERVAL_S.to_i64() } else { interval_s }
+    let (gap, why): (i64, str) = if daily {
+        let reason: str = if state.hold is .Some(hold) {
+            LoginHold.reason(hold)
+        } else {
+            "the last logins recorded no result"
+        }
+        (DAY_S, move reason)
+    } else {
+        match state.wait {
+            .Some(WaitKind.Browser) => (BROWSER_RETRY_S, "the browser was not available; the next try is five minutes later"),
+            .Some(WaitKind.Min) => (MIN_INTERVAL_S.to_i64(), "two logins of one account are at least one hour apart"),
+            _ => (normal_s, "the configured interval between scrapes has not passed"),
+        }
+    }
     if now_s >= last + gap {
         return .None
-    }
-    let why: str = if !daily {
-        "two logins of one account are at least one hour apart"
-    } else if state.hold is .Some(hold) {
-        LoginHold.reason(hold)
-    } else {
-        "the last logins recorded no result"
     }
     .Some(Pause { until_s: .Some(last + gap), why: move why })
 }
@@ -236,22 +262,19 @@ priv fn LoginGuard.digest(mut guard: LoginGuard, salt: str) -> str fails { Pause
 
 /// Writes the state, or keeps it in memory when the file cannot take it.
 priv fn LoginGuard.save(mut guard: LoginGuard, state: LoginState) -> () needs { std.sys.Fs } fails { Pause } {
-    let recorded: LoginState = state.clone()
-    if recorded.last_attempt_s.is_some() && recorded.hold.is_none() {
-        recorded.unfinished = 1
-    }
-    let outcome: Result<(), std.sys.IoError> = try write_state(guard.path, recorded)
+    let outcome: Result<(), std.sys.IoError> = try write_state(guard.path, state)
     match outcome {
         .Ok(_) => guard.unsaved = .None,
         .Err(_) => {
-            guard.unsaved = .Some(recorded.clone())
+            guard.unsaved = .Some(state.clone())
             fail blocked("${UNWRITABLE}: ${guard.path}")
         },
     }
 }
 
 /// Why there is no login at `now_s`, or `.None` when one is permitted. It records no attempt.
-pub fn LoginGuard.pause(mut guard: LoginGuard, now_s: i64) -> Option<Pause> needs { std.sys.Fs } {
+/// `interval_s` is the configured time between scrapes.
+pub fn LoginGuard.pause(mut guard: LoginGuard, now_s: i64, interval_s: i64 = 21600) -> Option<Pause> needs { std.sys.Fs } {
     let outcome: Result<Option<Pause>, Pause> = try {
         let lock: std.os.Fd = lock_state(guard.path)?
         defer std.sys.Fs.close_quiet(move lock)
@@ -259,7 +282,7 @@ pub fn LoginGuard.pause(mut guard: LoginGuard, now_s: i64) -> Option<Pause> need
         if looked.corrected {
             LoginGuard.save(mut guard, looked.state)?
         }
-        judge(looked.state, looked.same, now_s)
+        judge(looked.state, looked.same, now_s, interval_s)
     }
     match outcome {
         .Ok(found) => found.clone(),
@@ -269,13 +292,13 @@ pub fn LoginGuard.pause(mut guard: LoginGuard, now_s: i64) -> Option<Pause> need
 
 /// Records an attempt at `now_s`, when one is permitted. Returns the last success. Log in only
 /// after it returns. A ledger that holds nothing forgets the last success, so that the history is
-/// read again.
-fn LoginGuard.begin(mut guard: LoginGuard, now_s: i64, ledger_is_empty: bool) -> Option<i64> needs { std.sys.Fs, std.sys.Random } fails { Pause } {
+/// read again. `interval_s` is the configured time between scrapes.
+fn LoginGuard.begin(mut guard: LoginGuard, now_s: i64, ledger_is_empty: bool, interval_s: i64 = 21600) -> Option<i64> needs { std.sys.Fs, std.sys.Random } fails { Pause } {
     let lock: std.os.Fd = lock_state(guard.path)?
     defer std.sys.Fs.close_quiet(move lock)
     let looked: Looked = LoginGuard.look(mut guard, now_s)?
     let state: LoginState = looked.state.clone()
-    if judge(state, looked.same, now_s) is .Some(pause) {
+    if judge(state, looked.same, now_s, interval_s) is .Some(pause) {
         if looked.corrected {
             LoginGuard.save(mut guard, state)?
         }
@@ -306,22 +329,49 @@ fn LoginGuard.begin(mut guard: LoginGuard, now_s: i64, ledger_is_empty: bool) ->
     state.last_success_s
 }
 
-/// Records the result of the attempt. When the file cannot take it, memory keeps it.
-fn LoginGuard.finish(mut guard: LoginGuard, failure: Option<BankError>, complete_at_s: Option<i64>) -> () needs { std.sys.Fs } {
+/// Whether a hold must survive a failure that sent no credential.
+priv fn LoginHold.survives_early_failure(hold: LoginHold) -> bool {
+    hold == LoginHold.InvalidPassword || hold == LoginHold.ChangePassword || hold == LoginHold.Blocked
+}
+
+/// Records the result of the attempt. When the file cannot take it, memory keeps it and the file
+/// keeps the unfinished attempt.
+fn LoginGuard.finish(mut guard: LoginGuard, failure: Option<BankError>, complete_at_s: Option<i64>, mark: LoginMark) -> () needs { std.sys.Fs } {
     let state: LoginState = match guard.attempt {
         .Some(found) => found.clone(),
         .None => return,
     }
-    // A failed directory sync can leave the replacement visible after restart. Keep the
-    // attempt unfinished on disk even when the result is a success.
-    state.unfinished = if failure.is_none() { 1 } else { 0 }
+    state.unfinished = 0
     match failure {
-        .None => state.hold = .None,
+        .None => {
+            state.hold = .None
+            state.wait = .Some(WaitKind.Normal)
+        },
         .Some(error) => {
             if BankError.login_hold(error) is .Some(hold) {
                 state.hold = .Some(hold)
-            } else {
+                state.wait = .Some(WaitKind.Min)
+            } else if mark.was_confirmed() {
+                // The login was good; only the data read or its storage failed.
+                state.hold = .None
+                state.wait = .Some(WaitKind.Normal)
+            } else if mark.was_submitted() {
+                // The password can have been refused in a way that the connector does not know.
                 state.hold = .Some(LoginHold.LoginUnrecognized)
+                state.wait = .Some(WaitKind.Normal)
+            } else {
+                let keep: bool = match state.hold {
+                    .Some(hold) => hold.survives_early_failure(),
+                    .None => false,
+                }
+                if !keep {
+                    state.hold = .None
+                }
+                if error is BankError.BrowserUnavailable { .. } {
+                    state.wait = .Some(WaitKind.Browser)
+                } else {
+                    state.wait = .Some(WaitKind.Min)
+                }
             }
         },
     }
@@ -331,15 +381,9 @@ fn LoginGuard.finish(mut guard: LoginGuard, failure: Option<BankError>, complete
     let outcome: Result<(), Pause> = try {
         let lock: std.os.Fd = lock_state(guard.path)?
         defer std.sys.Fs.close_quiet(move lock)
-        LoginGuard.save(mut guard, state)?
+        LoginGuard.save(mut guard, state.clone())?
     }
-    // The next look reports a file that cannot be used.
     if outcome is .Err(_) {
-        state.unfinished = 1
-        guard.unsaved = .Some(state.clone())
-    } else if failure.is_none() {
-        // Only this process knows that the success was committed without an error.
-        state.unfinished = 0
         guard.unsaved = .Some(state.clone())
     }
 }
@@ -391,12 +435,7 @@ priv fn read_state(path: str) -> LoginState needs { std.sys.Fs } fails { Pause }
             if state.version != STATE_VERSION {
                 fail blocked("${UNREADABLE}: ${path}")
             }
-            let safe: LoginState = state.clone()
-            // Older versions could save a finished state after an uncertain result.
-            if safe.last_attempt_s.is_some() && safe.hold.is_none() {
-                safe.unfinished = 1
-            }
-            safe
+            state.clone()
         },
         .Err(_) => fail blocked("${UNREADABLE}: ${path}"),
     }

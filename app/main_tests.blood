@@ -126,7 +126,7 @@ priv layer NamedBankCatalog(seen: std.sync.Channel<str>, stop: std.tasks.CancelS
 }
 
 priv layer EmptyBankScraper: bank.Scraper {
-    fn scrape(window: bank.Window) -> bank.Scraped fails { bank.BankError } {
+    fn scrape(window: bank.Window, mut mark: bank.LoginMark) -> bank.Scraped fails { bank.BankError } {
         bank.Scraped { snapshots: [], failures: [] }
     }
 }

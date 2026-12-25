@@ -46,15 +46,23 @@ priv fn isracard_service(site: IsracardSite, query: str) -> str {
 
 /// Logs in from the login page. Each request is sent one time.
 pub fn isracard_login(site: IsracardSite, credentials: Credentials) -> () needs { Transport } fails { BankError } {
+    let mark: LoginMark = LoginMark.none()
+    isracard_login_marked(site, credentials, mut mark)?
+}
+
+priv fn isracard_login_marked(site: IsracardSite, credentials: Credentials, mut mark: LoginMark) -> () needs { Transport } fails { BankError } {
     let id: str = json_quoted(Credentials.get(credentials, "id")?)
     let suffix: str = json_quoted(Credentials.get(credentials, "card6_digits")?)
     let password: str = json_quoted(Credentials.get(credentials, "password")?)
     let check: str = "{\"id\":${id},\"cardSuffix\":${suffix},\"countryCode\":\"212\",\"idType\":\"1\",\"checkLevel\":\"1\",\"companyCode\":\"${site.company_code}\"}"
+    // The validation request carries the identity values to the site.
+    mark.submitted()
     let validated: Vec<u8> = send_once(Request.post(isracard_service(site, "reqName=ValidateIdData"), ISRACARD_FORM, check))?
     let user: str = isracard_validation(validated.view_of())?
     let logon: str = "{\"KodMishtamesh\":${json_quoted(user)},\"MisparZihuy\":${id},\"Sisma\":${password},\"cardSuffix\":${suffix},\"countryCode\":\"212\",\"idType\":\"1\"}"
     let answer: Vec<u8> = send_once(Request.post(isracard_service(site, "reqName=performLogonI"), ISRACARD_FORM, logon))?
     isracard_logon_result(answer.view_of())?
+    mark.confirmed()
 }
 
 /// Judges the first login request and returns the user name for the second one.
@@ -490,7 +498,7 @@ priv fn isracard_frame_balances(text: str, today: ledger.Date, mut balances: Vec
     }
 }
 
-priv fn isracard_browse(web: Site, credentials: Credentials, window: Window) -> Scraped needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+priv fn isracard_browse(web: Site, credentials: Credentials, window: Window, mut mark: LoginMark) -> Scraped needs { cdp.Browser, std.sys.Clock } fails { BankError } {
     let listed_site: IsracardSite = isracard_site()
     let site: IsracardSite = IsracardSite { institution: listed_site.institution.clone(), url: listed_site.url.clone(), company_code: listed_site.company_code.clone(), pause_ms: web.pause_ms }
     let page: cdp.Page = open_page(web, cdp.PageOptions { cache_disabled: false })?
@@ -499,17 +507,17 @@ priv fn isracard_browse(web: Site, credentials: Credentials, window: Window) -> 
     on(web, "set up the page", try page.mask_headless_user_agent())?
     open(web, page, "${site.url}/personalarea/Login", cdp.WaitUntil.Load, "login page")?
     expect_origin(web, page)?
-    isracard_sign_in(web, page, site, credentials)?
+    isracard_sign_in(web, page, site, credentials, mut mark)?
     let cards: str = isracard_card_list(web, page, site)?
     provide { PageTransport(web, page) } {
         isracard_scrape(site, cards, window)?
     }
 }
 
-priv fn isracard_sign_in(web: Site, page: cdp.Page, site: IsracardSite, credentials: Credentials) -> () needs { cdp.Browser } fails { BankError } {
+priv fn isracard_sign_in(web: Site, page: cdp.Page, site: IsracardSite, credentials: Credentials, mut mark: LoginMark) -> () needs { cdp.Browser } fails { BankError } {
     let outcome: Result<(), BankError> = try {
         provide { PageTransport(web, page) } {
-            isracard_login(site, credentials)?
+            isracard_login_marked(site, credentials, mut mark)?
         }
     }
     match move outcome {

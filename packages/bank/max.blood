@@ -468,7 +468,7 @@ priv fn max_login_answer(web: Site, answer: str) -> () fails { BankError } {
     }
 }
 
-priv fn max_browse(web: Site, credentials: Credentials, window: Window) -> Scraped needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+priv fn max_browse(web: Site, credentials: Credentials, window: Window, mut mark: LoginMark) -> Scraped needs { cdp.Browser, std.sys.Clock } fails { BankError } {
     let username: str = Credentials.get(credentials, "username")?
     let password: str = Credentials.get(credentials, "password")?
     let page: cdp.Page = open_page(web, cdp.PageOptions {})?
@@ -478,6 +478,8 @@ priv fn max_browse(web: Site, credentials: Credentials, window: Window) -> Scrap
     let shown: str = page_text(web, page, "function () { const pre = document.querySelector('pre'); return pre ? pre.textContent : document.body.innerText; }", [], "login bootstrap")?
     let version: str = max_version(shown)?
     let args: Vec<str> = [web.origin.clone(), version.clone(), move username, move password]
+    // The login script sends the password to the site.
+    mark.submitted()
     let answered: Result<str, BankError> = try page_text(web, page, max_login_js(), args.view_of(), "login")
     let answer: str = match move answered {
         Result.Ok(text) => text.clone(),
@@ -485,6 +487,7 @@ priv fn max_browse(web: Site, credentials: Credentials, window: Window) -> Scrap
         Result.Err(_) => fail BankError.LoginUnrecognized,
     }
     max_login_answer(web, answer)?
+    mark.confirmed()
 
     let scraped: Result<Scraped, BankError> = try max_read(web, page, window)
     // Best effort: closing the page context ends the session in any case.

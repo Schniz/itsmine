@@ -85,13 +85,23 @@ password = "your-password"
 
 The login state and lock are `<database>.login` and `<database>.login.lock`. They live beside the ledger and are owner-only. Do not delete or move the state to bypass a wait: it prevents repeated logins that can lock the account.
 
-- A refused or expired password waits until credentials change.
-- A blocked account, refused client (403/429), or one-time-code request waits 24 hours unless credentials change. No code can be entered by this connector.
-- An unknown, failed or unfinished attempt waits 24 hours even if credentials change. All attempts are at least one hour apart.
-- After a successful login, a restart also waits 24 hours from that login. While the same process keeps running, the configured interval applies. This prevents a failed disk sync after a file replacement from looking like a confirmed result. Existing state files from earlier versions get the same conservative wait.
+The attempt is written before the browser starts, with the credential digest. The connector records whether a credential could have left the process and whether the institution confirmed the login. The waits are:
+
+| Wait | When it applies | How to end it |
+|---|---|---|
+| No time ends it | The institution refused the password or asks for a new one (`InvalidPassword`, `ChangePassword`) | Change the credentials in the config |
+| 24 hours, even with new credentials | An unknown answer, a failure after a credential could have left the process and before the institution confirmed the login, or an unfinished attempt after a crash | Wait 24 hours |
+| 24 hours, unless credentials change | A blocked account, a refused browser (403/429), or a one-time-code request. No code can be entered by this connector | Wait 24 hours, or change the credentials. New credentials still wait one hour after the last attempt |
+| 5 minutes | No browser was available, before any credential was sent | Wait 5 minutes, or configure `browser_endpoint` or install Chrome |
+| One hour | A failure before any credential was sent: login page timeout, network error, changed page or HTTP error. Also the minimum between two logins | Wait one hour, and fix the site, network or page |
+| `interval_minutes` (at least one hour) | A successful scrape, or a login that the institution confirmed followed by a data-page or ledger-write failure | Wait the configured interval |
+
+- An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays when a later attempt fails before sending any credential.
+- A successful login is saved as finished. After a restart, the next scrape is due at the last success plus `interval_minutes`, and at least one hour later. It does not wait 24 hours.
+- If the result cannot be saved, memory keeps it and the file still says the attempt is unfinished, so a restart waits 24 hours. A refusal that could not be saved remains in memory, but an indefinite password hold is not guaranteed after a restart.
 - An unreadable or unwritable state file stops logins; the connector checks again hourly. Fix its permissions or storage.
 - Changing `headless` or the network does **not** end a ClientRefused wait. Wait for the stated time or change the credentials.
-- A refusal that could not be saved remains in memory. After restart, the unfinished attempt waits 24 hours, but an indefinite password hold is not guaranteed.
+- Removing the state file forgets all holds and waits, including a refused password hold.
 
 ## Secrets
 

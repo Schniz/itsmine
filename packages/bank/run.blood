@@ -3,6 +3,11 @@ namespace bank;
 
 /// Logs in to `institution` and reads the accounts, in the browser that is provided.
 pub fn bank_scrape(institution: str, credentials: Credentials, window: Window) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
+    let mark: LoginMark = LoginMark.none()
+    bank_scrape_marked(institution, credentials, window, mut mark)?
+}
+
+priv fn bank_scrape_marked(institution: str, credentials: Credentials, window: Window, mut mark: LoginMark) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
     let home: str = if institution == "hapoalim" {
         HAPOALIM_URL.clone()
     } else if institution == "leumi" {
@@ -14,10 +19,10 @@ pub fn bank_scrape(institution: str, credentials: Credentials, window: Window) -
     } else {
         fail BankError.Setup { field: "company" }
     }
-    bank_scrape_at(site_of(institution, home), credentials, window)?
+    bank_scrape_at(site_of(institution, home), credentials, window, mut mark)?
 }
 
-priv fn bank_scrape_at(web: Site, credentials: Credentials, window: Window) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
+priv fn bank_scrape_at(web: Site, credentials: Credentials, window: Window, mut mark: LoginMark) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
     let company: Company = match company_named(web.institution) {
         .Some(found) => found.clone(),
         .None => fail BankError.Setup { field: "company" },
@@ -25,21 +30,21 @@ priv fn bank_scrape_at(web: Site, credentials: Credentials, window: Window) -> S
     // Nothing is opened for a configuration that lacks a value.
     Company.check_credentials(company, credentials)?
     if web.institution == "hapoalim" {
-        hapoalim_browse(web, credentials, window)?
+        hapoalim_browse(web, credentials, window, mut mark)?
     } else if web.institution == "leumi" {
-        leumi_browse(web, credentials, window)?
+        leumi_browse(web, credentials, window, mut mark)?
     } else if web.institution == "max" {
-        max_browse(web, credentials, window)?
+        max_browse(web, credentials, window, mut mark)?
     } else {
-        isracard_browse(web, credentials, window)?
+        isracard_browse(web, credentials, window, mut mark)?
     }
 }
 
 /// A browser for one scrape, started or connected to, and ended.
-priv fn browse_once(institution: str, credentials: Credentials, browser: cdp.Source, window: Window) -> Scraped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { BankError } {
+priv fn browse_once(institution: str, credentials: Credentials, browser: cdp.Source, window: Window, mut mark: LoginMark) -> Scraped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { BankError } {
     let outcome: Result<Scraped, BankError> = try {
         provide { cdp.Browser.Live(cdp.Config { source: browser.clone() }) } {
-            let scraped: Result<Scraped, BankError> = try bank_scrape(institution, credentials, window)
+            let scraped: Result<Scraped, BankError> = try bank_scrape_marked(institution, credentials, window, mut mark)
             scraped
         }
     } catch {
@@ -54,8 +59,8 @@ priv fn browse_once(institution: str, credentials: Credentials, browser: cdp.Sou
 /// The `Scraper` of one login. Each scrape starts or connects to the browser and ends it, so one
 /// login never has two sessions: `run` scrapes one time after the other.
 pub layer Scraper.Live(institution: str, credentials: Credentials, browser: cdp.Source): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } {
-    fn scrape(window: Window) -> Scraped fails { BankError } {
-        browse_once(institution, credentials, browser, window)?
+    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+        browse_once(institution, credentials, browser, window, mut mark)?
     }
 }
 

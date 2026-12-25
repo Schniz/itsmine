@@ -142,7 +142,7 @@ priv fn settle(web: Site, ms: u64, step: str) -> () needs { cdp.Browser } fails 
 }
 
 /// Fills the login form of the institution, submits it one time and reads the outcome.
-priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Credentials, until: cdp.WaitUntil) -> () needs { cdp.Browser } fails { BankError } {
+priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Credentials, until: cdp.WaitUntil, mut mark: LoginMark) -> () needs { cdp.Browser } fails { BankError } {
     let values: Vec<str> = []
     for field in form.inputs {
         let value: str = Credentials.get(credentials, field.field)?
@@ -161,6 +161,10 @@ priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Cred
     visible(web, page, form.submit, "login form")?
     for i in 0..values.len() {
         expect_origin(web, page)?
+        // The first typed value can already leave the process.
+        if i == 0 {
+            mark.submitted()
+        }
         fill(web, page, form.inputs[i].selector, values[i], "login form")?
     }
     expect_origin(web, page)?
@@ -170,6 +174,7 @@ priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Cred
     }
     // From here the password can have left the browser.
     login_outcome(web, page, form)?
+    mark.confirmed()
 }
 
 /// Waits for a sign of the form. No known sign in time is `LoginUnrecognized`.

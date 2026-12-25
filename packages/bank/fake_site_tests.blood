@@ -106,8 +106,8 @@ priv fn ascii(bytes: [u8]) -> str {
 }
 
 /// The sites of the four institutions on one origin. `log` gets one word for each event that a test
-/// counts.
-priv layer FakeSite(log: std.sync.Channel<str>): http.App {
+/// counts. `bad_login` answers every login page with HTTP 500.
+priv layer FakeSite(log: std.sync.Channel<str>, bad_login: bool): http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let id: u32 = 0
         for path in [
@@ -138,6 +138,12 @@ priv layer FakeSite(log: std.sync.Channel<str>): http.App {
         let body: str = ascii(req.body_bytes())
         let cookie: str = req.header("cookie") ?? ""
         let signed_in: bool = cookie.contains("session=ok")
+
+        if bad_login {
+            if path == "/cgi-bin/poalwwwc" || path == "/authenticate/logon" || path == "/api/registered/clientcontext" || path == "/personalarea/Login" {
+                return page(500, "<!doctype html><p>site error</p>", HTML)
+            }
+        }
 
         // Hapoalim.
         if path == "/cgi-bin/poalwwwc" {
@@ -283,10 +289,10 @@ priv layer FakeSite(log: std.sync.Channel<str>): http.App {
     }
 }
 
-priv fn serve_fake(listener: std.os.Fd, log: std.sync.Channel<str>, stop: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn serve_fake(listener: std.os.Fd, log: std.sync.Channel<str>, stop: std.tasks.CancelToken, bad_login: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let options: http.ServeOptions = http.ServeOptions { max_conns: 64, tick_ms: .Some(20) }
     try {
-        provide { FakeSite(log) } {
+        provide { FakeSite(log, bad_login) } {
             http.serve_on(listener, options, { _ => if stop.is_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue } })?
         }
     } catch {
@@ -313,7 +319,7 @@ priv fn fake_credentials(institution: str, password: str) -> Credentials fails {
 }
 
 /// One scrape of `institution` in a real Chrome against the fake site.
-priv fn scrape_at(origin: str, profiles: str, institution: str, password: str) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { cdp.Error, BankError } {
+priv fn scrape_at_marked(origin: str, profiles: str, institution: str, password: str, mut mark: LoginMark) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { cdp.Error, BankError } {
     let home: str = if institution == "hapoalim" {
         HAPOALIM_URL.clone()
     } else if institution == "leumi" {
@@ -328,9 +334,14 @@ priv fn scrape_at(origin: str, profiles: str, institution: str, password: str) -
     let options: cdp.LaunchOptions = cdp.LaunchOptions { temp_root: .Some(profiles.clone()), args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"] }
     let config: cdp.Config = cdp.Config { source: cdp.Source.Launch { options: move options } }
     provide { cdp.Browser.Live(config) } {
-        let outcome: Result<Scraped, BankError> = try bank_scrape_at(site, credentials, test_window()?)
+        let outcome: Result<Scraped, BankError> = try bank_scrape_at(site, credentials, test_window()?, mut mark)
         outcome
     }
+}
+
+priv fn scrape_at(origin: str, profiles: str, institution: str, password: str) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { cdp.Error, BankError } {
+    let mark: LoginMark = LoginMark.none()
+    scrape_at_marked(origin, profiles, institution, password, mut mark)?
 }
 
 /// What the server saw, in order.
@@ -343,8 +354,8 @@ priv fn events(log: std.sync.Channel<str>) -> str {
     joined(seen.view_of(), ",")
 }
 
-/// Serves the fake site, scrapes once and returns the result and what the server saw.
-priv fn run_fake(institution: str, password: str) -> (Result<Scraped, BankError>, str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Serves the fake site, scrapes once and returns the result, what the server saw and the login mark.
+priv fn run_fake_marked(institution: str, password: str, bad_login: bool) -> (Result<Scraped, BankError>, str, LoginMark) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("bank-chrome")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -355,10 +366,11 @@ priv fn run_fake(institution: str, password: str) -> (Result<Scraped, BankError>
     let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
     defer stop.close()
     let token: std.tasks.CancelToken = stop.token()
+    let mark: LoginMark = LoginMark.none()
     scope {
-        let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, log, token) }
+        let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, log, token, bad_login) }
         let outcome: Result<Scraped, BankError> = try {
-            let ran: Result<Scraped, BankError> = scrape_at(origin, std.r#test.TempDir.path(dir), institution, password)?
+            let ran: Result<Scraped, BankError> = scrape_at_marked(origin, std.r#test.TempDir.path(dir), institution, password, mut mark)?
             ran
         } catch {
             cdp.Error.Launch { what } => Result.Err(BankError.BrowserUnavailable { at: what.clone() }),
@@ -366,8 +378,13 @@ priv fn run_fake(institution: str, password: str) -> (Result<Scraped, BankError>
         }
         token.cancel()
         std.tasks.Task.join_ok(move server)
-        (move outcome, events(log))
+        (move outcome, events(log), mark)
     }
+}
+
+priv fn run_fake(institution: str, password: str) -> (Result<Scraped, BankError>, str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (outcome, seen, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, password, false)?
+    (move outcome, move seen)
 }
 
 /// The accounts of a scrape as lines, or the failure.
@@ -457,9 +474,9 @@ test "isracard in Chrome: the detector script is blocked, and the card list give
 }
 
 priv layer FakeBrowserScraper(origin: str, profiles: str, institution: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } {
-    fn scrape(window: Window) -> Scraped fails { BankError } {
+    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
         let result: Result<Scraped, BankError> = try {
-            scrape_at(origin, profiles, institution, "uncertain")?
+            scrape_at_marked(origin, profiles, institution, "uncertain", mut mark)?
         } catch {
             cdp.Error.Launch { what } => fail BankError.BrowserUnavailable { at: what.clone() },
             _ => fail BankError.BrowserUnavailable { at: "test browser" },
@@ -473,8 +490,9 @@ priv layer FakeBrowserScraper(origin: str, profiles: str, institution: str): Scr
 
 priv fn check_browser_turn(institution: str, company: Company, mut guard: LoginGuard, window: Window, crash: bool) -> () needs { Scraper, ledger.LedgerSink, ledger.LedgerCatalog, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if crash {
-        assert (try LoginGuard.begin(mut guard, now_s(), false)) is .Ok(_)
-        assert (try Scraper.scrape(window)) is .Err(_)
+        assert (try LoginGuard.begin(mut guard, now_s(), false, Schedule.default().interval_s.to_i64())) is .Ok(_)
+        let mark: LoginMark = LoginMark.none()
+        assert (try Scraper.scrape(window, mut mark)) is .Err(_)
     } else {
         assert (try run_once(institution, company, Schedule.default(), mut guard)) is .Err(_)
     }
@@ -483,7 +501,7 @@ priv fn check_browser_turn(institution: str, company: Company, mut guard: LoginG
 priv fn check_browser_restart(path: str, company: Company, credentials: Credentials, seen: str) -> () needs { std.sys.Clock, std.sys.Fs } fails { BankError } {
     assert seen.split("password").len() == 2
     let restarted: LoginGuard = LoginGuard.new(company, credentials, path)?
-    let pause: Option<Pause> = LoginGuard.pause(mut restarted, now_s() + HOUR)
+    let pause: Option<Pause> = LoginGuard.pause(mut restarted, now_s() + HOUR, Schedule.default().interval_s.to_i64())
     assert pause is .Some(_)
     if pause is .Some(found) {
         assert found.until_s is .Some(_)
@@ -511,7 +529,7 @@ priv fn check_browser_uncertain(institution: str, crash: bool) -> () needs { std
     let guard: LoginGuard = LoginGuard.new(company, credentials, path)?
     let window: Window = test_window()?
     scope {
-        let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, log, token) }
+        let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, log, token, false) }
         provide { FakeBrowserScraper(origin, std.r#test.TempDir.path(dir), institution), EmptyLedger, FakeCatalog(true) } {
             check_browser_turn(institution, company, mut guard, window, crash)
         }
@@ -519,6 +537,22 @@ priv fn check_browser_uncertain(institution: str, crash: bool) -> () needs { std
         std.tasks.Task.join_ok(move server)
     }
     check_browser_restart(path, company, credentials, events(log))?
+}
+
+test "the four sites report submitted only after a credential can leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        for institution in ["hapoalim", "leumi", "max", "isracard"] {
+            let (early, _, before): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, GOOD_PASSWORD, true)?
+            assert summary(early) == "BankError.Http { status: 500 }"
+            assert !before.was_submitted()
+            assert !before.was_confirmed()
+            let (late, _, after): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, "uncertain", false)?
+            assert summary(late).starts_with("BankError.")
+            assert after.was_submitted()
+            assert !after.was_confirmed()
+        }
+    }
 }
 
 test "hapoalim browser uncertain result and crash hold across restart" {
@@ -584,7 +618,7 @@ test "cancelling a browser login closes it within the Docker stop timeout" {
         defer stop.close()
         let token: std.tasks.CancelToken = stop.token()
         scope {
-            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, log, token) }
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, log, token, false) }
             check_cancelled_browser(origin, dir.path(), log)
             token.cancel()
             std.tasks.Task.join_ok(move server)

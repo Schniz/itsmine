@@ -40,7 +40,7 @@ pub fn Schedule.new(interval_s: u64, lookback_days: u32) -> Schedule fails { Ban
 
 /// One scrape of one login. A layer holds the credentials and the session of one institution.
 pub service Scraper {
-    fn scrape(window: Window) -> Scraped fails { BankError }
+    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError }
 }
 
 /// Longest sleep before the state file and the clock are looked at again.
@@ -89,18 +89,20 @@ priv fn ledger_is_empty(source: str) -> bool needs { ledger.LedgerCatalog } {
 pub fn run_once(source: str, company: Company, schedule: Schedule, mut guard: LoginGuard) -> Turn needs { Scraper, ledger.LedgerSink, ledger.LedgerCatalog, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BankError } {
     let now_s: i64 = wall_s()
     let empty: bool = ledger_is_empty(source)
-    let permitted: Result<Option<i64>, Pause> = try LoginGuard.begin(mut guard, now_s, empty)
+    let interval_s: i64 = schedule.interval_s.to_i64()
+    let permitted: Result<Option<i64>, Pause> = try LoginGuard.begin(mut guard, now_s, empty, interval_s)
     let last_success_s: Option<i64> = match permitted {
         .Ok(last) => last,
         .Err(pause) => return Turn.Waiting(pause.clone()),
     }
+    let mark: LoginMark = LoginMark.none()
     let outcome: Result<Scraped, BankError> = try {
-        Scraper.scrape(Window.after(company, schedule, last_success_s, now_s)?)?
+        Scraper.scrape(Window.after(company, schedule, last_success_s, now_s)?, mut mark)?
     }
     let scraped: Scraped = match move outcome {
         Result.Ok(found) => found,
         Result.Err(error) => {
-            LoginGuard.finish(mut guard, .Some(error.clone()), .None)
+            LoginGuard.finish(mut guard, .Some(error.clone()), .None, mark)
             fail error
         },
     }
@@ -108,7 +110,7 @@ pub fn run_once(source: str, company: Company, schedule: Schedule, mut guard: Lo
     let complete_at_s: Option<i64> = if written.is_ok() && scraped.failures.len() == 0 { .Some(now_s) } else { .None }
     // A result that was not stored must not permit an early retry.
     let failure: Option<BankError> = if written.is_ok() { .None } else { .Some(BankError.Storage) }
-    LoginGuard.finish(mut guard, failure, complete_at_s)
+    LoginGuard.finish(mut guard, failure, complete_at_s, mark)
     match written {
         .Ok(recorded) => Turn.Done(Stored { recorded: recorded, failures: scraped.failures.clone() }),
         .Err(_) => fail BankError.Storage,
@@ -135,19 +137,16 @@ pub fn run(name: str, company: Company, credentials: Credentials, schedule: Sche
             due_s = now_s
         }
         if now_s >= due_s {
-            due_s = now_s + schedule.interval_s.to_i64()
             let outcome: Result<Turn, BankError> = try run_once(name, company, schedule, mut guard)
             let pause: Option<Pause> = match move outcome {
-                Result.Ok(Turn.Waiting(found)) => {
-                    due_s = found.until_s ?? (now_s + RECHECK_S)
-                    .Some(found.clone())
-                },
+                Result.Ok(Turn.Waiting(found)) => .Some(found.clone()),
                 Result.Ok(Turn.Done(stored)) => {
                     std.sys.Stdio.eprintln("bank ${name}: stored ${stored.recorded.added} new and removed ${stored.recorded.removed} pending transactions")
                     for failure in stored.failures {
                         std.sys.Stdio.eprintln("bank ${name}: a part was not read: ${failure}")
                     }
                     said = ""
+                    due_s = now_s + schedule.interval_s.to_i64()
                     .None
                 },
                 Result.Err(error) => {
@@ -157,16 +156,11 @@ pub fn run(name: str, company: Company, credentials: Credentials, schedule: Sche
                         std.sys.Stdio.eprintln("bank ${name}: scrape failed: ${error}")
                     }
                     // Say at once when the next login is permitted.
-                    LoginGuard.pause(mut guard, now_s)
+                    LoginGuard.pause(mut guard, now_s, schedule.interval_s.to_i64())
                 },
             }
             if pause is .Some(found) {
-                let until_s: i64 = found.until_s ?? (now_s + RECHECK_S)
-                if found.until_s.is_none() {
-                    due_s = until_s
-                } else if until_s > due_s {
-                    due_s = until_s
-                }
+                due_s = found.until_s ?? (now_s + RECHECK_S)
                 let line: str = Pause.text(found)
                 if line != said {
                     std.sys.Stdio.eprintln("bank ${name}: ${line}")

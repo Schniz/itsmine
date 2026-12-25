@@ -105,8 +105,9 @@ priv fn failed_scrape(institution: str, broken: Broken) -> str needs { std.sys.C
     let credentials: Credentials = fake_credentials(institution, GOOD_PASSWORD)?
     let log: std.sync.Channel<str> = std.sync.Channel.new<str>(64)
     defer std.sync.Channel.release<str>(move log)
+    let mark: LoginMark = LoginMark.none()
     provide { FakeBrowser(broken, home, log) } {
-        let outcome: Result<Scraped, BankError> = try bank_scrape_at(site, credentials, test_window()?)
+        let outcome: Result<Scraped, BankError> = try bank_scrape_at(site, credentials, test_window()?, mut mark)
         seen(outcome, events(log))
     }
 }
@@ -145,8 +146,10 @@ test "a browser that does not start is a typed failure" {
         let credentials: Credentials = fake_credentials("max", GOOD_PASSWORD)?
         let source: cdp.Source = browser_source("", "/nonexistent/chrome", true)?
         provide { Scraper.Live("max", credentials, source) } {
-            let outcome: Result<Scraped, BankError> = try Scraper.scrape(test_window()?)
+            let mark: LoginMark = LoginMark.none()
+            let outcome: Result<Scraped, BankError> = try Scraper.scrape(test_window()?, mut mark)
             assert summary(outcome) == "BankError.BrowserUnavailable { at: max: start the browser }"
+            assert !mark.was_submitted()
         }
     }
 }

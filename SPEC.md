@@ -278,18 +278,22 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 
 **Login safety.** Each login has a state file, `<database>.login`, mode 0600. It holds times, the last refusal and a salted argon2id digest of the credentials, never the credentials. MCP does not read it.
 
-- The attempt is written, durably, before the browser starts. A file that cannot be read or written means no login. ✅
+- The attempt is written, durably, before the browser starts, as unfinished. A file that cannot be read or written means no login. A crash before a result waits 24 hours. ✅
+- The login step records when a credential can first leave the process and when the institution confirmed the login. ✅
 - A refused or expired password: no login until the configured credentials change. ✅
 - A blocked account, a refused browser (403 or 429), or a code request: one login in 24 hours, unless the credentials change. ✅
-- An unknown answer, timeout, network error, HTTP error, storage error, or unfinished attempt: one login in 24 hours, even if the credentials change. ✅
-- A successful login also waits 24 hours after a restart: the saved state remains conservative if a directory sync fails after replacement. The same process can use the configured interval. ✅
+- An unknown answer, or a failure after a credential can have left the process and before the login is confirmed: `LoginUnrecognized`, one login in 24 hours, even if the credentials change. ✅
+- A failure before any credential can leave the process (browser unavailable, login page timeout, network error, changed page, HTTP error): no hold and not unfinished. The next try is after 5 minutes for `BrowserUnavailable`, and after one hour for other failures. An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays. ✅
+- A failure after the institution confirmed the login (for example a data page timeout or a ledger write error): no 24-hour hold; the configured interval applies, at least one hour. ✅
+- A successful login is saved as finished. After a restart the next scrape is due at last success plus the configured interval, at least one hour, not at once. ✅
+- When the result cannot be saved, memory keeps it and the file still says unfinished, so a restart waits 24 hours. ✅
 - In every case, one hour or more between two logins, also across restarts. ✅
 - The connector does not stop with a failure after a refusal. It waits, and logs once why and until when. ✅
 - The last success is kept across restarts. A ledger that holds no account gets the full history again. ✅
 
 **Known gaps**
 
-- When a refusal cannot be written after a login, only memory holds it. After a restart, an unfinished attempt waits 24 hours; this does not guarantee an indefinite hold for a refused password.
+- When a result cannot be written after a login, only memory holds it. After a restart, the unfinished attempt in the file waits 24 hours; this does not guarantee an indefinite hold for a refused password.
 - The state belongs to the database path. A new path, or a removed state file, forgets a refusal.
 - A clock that jumps forward shortens a wait.
 - The config check refuses two bank logins with the same company and credentials.

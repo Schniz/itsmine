@@ -5,6 +5,47 @@
 /// Isracard logs in by request (`isracard_login`). Max logs in by requests that the page sends.
 namespace bank;
 
+/// How far a login attempt got with the credentials. A login step moves it forward at the moment
+/// before the first credential can leave the process and when the institution confirms the login.
+@derive(Copy, std.Eq)
+pub enum LoginStage {
+    NotSubmitted,
+    Submitted,
+    Confirmed,
+}
+
+/// The fact that a login step reports to the guard.
+@derive(Copy, std.Eq)
+pub struct LoginMark {
+    priv stage: LoginStage,
+}
+
+pub fn LoginMark.none() -> LoginMark {
+    LoginMark { stage: LoginStage.NotSubmitted }
+}
+
+/// Call directly before the first credential goes to the page or the site.
+pub fn LoginMark.submitted(mut mark: LoginMark) -> () {
+    if mark.stage == LoginStage.NotSubmitted {
+        mark.stage = LoginStage.Submitted
+    }
+}
+
+/// Call when the institution confirmed the login.
+pub fn LoginMark.confirmed(mut mark: LoginMark) -> () {
+    mark.stage = LoginStage.Confirmed
+}
+
+/// Whether a credential can have left the process.
+pub fn LoginMark.was_submitted(mark: LoginMark) -> bool {
+    mark.stage != LoginStage.NotSubmitted
+}
+
+/// Whether the institution confirmed the login.
+pub fn LoginMark.was_confirmed(mark: LoginMark) -> bool {
+    mark.stage == LoginStage.Confirmed
+}
+
 pub struct LoginInput {
     pub selector: str,
     /// The name of the `Company` field to type.

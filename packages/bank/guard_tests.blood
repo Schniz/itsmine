@@ -11,17 +11,37 @@ priv const OTHER_PASSWORD: str = "battery staple"
 priv enum Says {
     Reads,
     Partly,
-    Fails(BankError),
+    /// Fails after the login page can have received a credential.
+    After(BankError),
+    /// Fails before any credential can leave the process.
+    Before(BankError),
+    /// Fails after the institution confirmed the login.
+    Confirmed(BankError),
 }
 
 /// `log` gets the days of the window of each login.
 priv layer ScriptedScraper(says: Says, log: std.sync.Channel<i64>): Scraper {
-    fn scrape(window: Window) -> Scraped fails { BankError } {
+    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
         let _ = std.sync.Channel.send(log, days_between(window.from_date, window.today))
         match says {
-            .Reads => Scraped { snapshots: [], failures: [] },
-            .Partly => Scraped { snapshots: [], failures: [BankError.Network] },
-            .Fails(error) => fail error.clone(),
+            .Reads => {
+                mark.confirmed()
+                Scraped { snapshots: [], failures: [] }
+            },
+            .Partly => {
+                mark.confirmed()
+                Scraped { snapshots: [], failures: [BankError.Network] }
+            },
+            .After(error) => {
+                mark.submitted()
+                fail error.clone()
+            },
+            .Before(error) => fail error.clone(),
+            .Confirmed(error) => {
+                mark.submitted()
+                mark.confirmed()
+                fail error.clone()
+            },
         }
     }
 }
@@ -124,7 +144,7 @@ test "a refused or expired password is not tried again until the credentials cha
                 defer std.r#test.TempDir.close_quiet(move dir)
                 let path: str = std.path.join(std.r#test.TempDir.path(dir), "max.db.login")
                 set_clock(test_now())
-                assert restart(path, PASSWORD, Says.Fails(error.clone()), true)? == "tried 1460"
+                assert restart(path, PASSWORD, Says.After(error.clone()), true)? == "tried 1460"
                 assert restart(path, PASSWORD, Says.Reads, true)?.starts_with("held: ")
                 pass_s(400 * DAY_S)
                 assert restart(path, PASSWORD, Says.Reads, true)?.starts_with("held: ")
@@ -142,7 +162,7 @@ test "new credentials still wait an hour after the last login" {
             defer std.r#test.TempDir.close_quiet(move dir)
             let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
             set_clock(test_now())
-            assert restart(path, PASSWORD, Says.Fails(BankError.InvalidPassword), true)? == "tried 1460"
+            assert restart(path, PASSWORD, Says.After(BankError.InvalidPassword), true)? == "tried 1460"
             assert restart(path, PASSWORD, Says.Reads, true)? == REFUSED
             pass_s(600)
             assert restart(path, OTHER_PASSWORD, Says.Reads, true)? == "waits 3000"
@@ -155,12 +175,12 @@ test "new credentials still wait an hour after the last login" {
 /// One login a day after `error`, also across restarts.
 priv fn permits_one_a_day(error: BankError, path: str) -> () needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.sys.Random } fails { BankError } {
     set_clock(test_now())
-    assert restart(path, PASSWORD, Says.Fails(error.clone()), true)? == "tried 1460"
+    assert restart(path, PASSWORD, Says.After(error.clone()), true)? == "tried 1460"
     pass_s(23 * HOUR)
     assert restart(path, PASSWORD, Says.Reads, true)? == "waits 3600"
     // A network fault after the day does not forget the refusal.
     pass_s(HOUR)
-    assert restart(path, PASSWORD, Says.Fails(BankError.Network), true)? == "tried 1460"
+    assert restart(path, PASSWORD, Says.After(BankError.Network), true)? == "tried 1460"
     pass_s(HOUR)
     assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
     // A changed credential ends a known refusal, but not an uncertain attempt.
@@ -191,7 +211,7 @@ test "a code request and an unknown answer permit one login a day" {
     }
 }
 
-test "a successful login waits a day after restart, and the last success is kept" {
+test "a successful login waits the configured interval after restart, and the last success is kept" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
             for says in [Says.Reads, Says.Partly] {
@@ -200,9 +220,11 @@ test "a successful login waits a day after restart, and the last success is kept
                 let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
                 set_clock(test_now())
                 assert restart(path, PASSWORD, says, true)? == "tried 1460"
-                pass_s(HOUR - 60)
-                assert restart(path, PASSWORD, says, true)? == "waits ${23 * HOUR + 60}"
-                pass_s(23 * HOUR + 60)
+                assert read_state(path)?.unfinished == 0
+                assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DEFAULT_INTERVAL_S.to_i64()}"
+                pass_s(5 * HOUR)
+                assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${HOUR}"
+                pass_s(HOUR)
                 // Only a scrape that read everything shortens the next window.
                 let days: str = if says is .Reads { "tried 45" } else { "tried 1460" }
                 assert restart(path, PASSWORD, Says.Reads, true)? == days
@@ -244,7 +266,7 @@ test "an unfinished attempt waits a day across restart" {
             set_clock(test_now())
             // The process ends between the record of the attempt and its result.
             let first: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
-            assert (try LoginGuard.begin(mut first, now_s(), false)) is .Ok(_)
+            assert (try LoginGuard.begin(mut first, now_s(), false, DEFAULT_INTERVAL_S.to_i64())) is .Ok(_)
             assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DAY_S}"
             pass_s(HOUR)
             assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
@@ -254,7 +276,7 @@ test "an unfinished attempt waits a day across restart" {
     }
 }
 
-test "a saved success permits the next hour in process but is conservative after restart" {
+test "a saved success is finished in process and after restart" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
             let dir = std.r#test.TempDir.with_prefix("bank-success-restart")?
@@ -263,17 +285,20 @@ test "a saved success permits the next hour in process but is conservative after
             let company: Company = listed("max")?
             set_clock(test_now())
             let guard: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
-            assert (try LoginGuard.begin(mut guard, now_s(), false)) is .Ok(_)
-            LoginGuard.finish(mut guard, .None, .Some(now_s()))
-            // This is also the file visible when directory sync fails after rename.
-            assert read_state(path)?.unfinished == 1
+            assert (try LoginGuard.begin(mut guard, now_s(), false, DEFAULT_INTERVAL_S.to_i64())) is .Ok(_)
+            LoginGuard.finish(mut guard, .None, .Some(now_s()), LoginMark.none())
+            assert read_state(path)?.unfinished == 0
             pass_s(HOUR)
-            assert LoginGuard.pause(mut guard, now_s()).is_none()
-            let restarted: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
-            let pause: Option<Pause> = LoginGuard.pause(mut restarted, now_s())
+            let pause: Option<Pause> = LoginGuard.pause(mut guard, now_s(), DEFAULT_INTERVAL_S.to_i64())
             assert pause is .Some(_)
-            if pause is .Some(found) { assert found.until_s == .Some(now_s() + 23 * HOUR) }
-            assert (try LoginGuard.begin(mut guard, now_s(), false)) is .Ok(_)
+            if pause is .Some(found) { assert found.until_s == .Some(now_s() + 5 * HOUR) }
+            let restarted: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            let seen: Option<Pause> = LoginGuard.pause(mut restarted, now_s(), DEFAULT_INTERVAL_S.to_i64())
+            assert seen is .Some(_)
+            if seen is .Some(found) { assert found.until_s == .Some(now_s() + 5 * HOUR) }
+            pass_s(5 * HOUR)
+            assert LoginGuard.pause(mut guard, now_s(), DEFAULT_INTERVAL_S.to_i64()).is_none()
+            assert (try LoginGuard.begin(mut guard, now_s(), false, DEFAULT_INTERVAL_S.to_i64())) is .Ok(_)
         }
     }
 }
@@ -287,19 +312,19 @@ test "a newer attempt from another process overrides a cached success" {
             let company: Company = listed("max")?
             set_clock(test_now())
             let first: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
-            assert (try LoginGuard.begin(mut first, now_s(), false)) is .Ok(_)
-            LoginGuard.finish(mut first, .None, .Some(now_s()))
+            assert (try LoginGuard.begin(mut first, now_s(), false, DEFAULT_INTERVAL_S.to_i64())) is .Ok(_)
+            LoginGuard.finish(mut first, .None, .Some(now_s()), LoginMark.none())
             pass_s(DAY_S)
             let second: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
-            assert (try LoginGuard.begin(mut second, now_s(), false)) is .Ok(_)
-            let pause: Option<Pause> = LoginGuard.pause(mut first, now_s() + HOUR)
+            assert (try LoginGuard.begin(mut second, now_s(), false, DEFAULT_INTERVAL_S.to_i64())) is .Ok(_)
+            let pause: Option<Pause> = LoginGuard.pause(mut first, now_s() + HOUR, DEFAULT_INTERVAL_S.to_i64())
             assert pause is .Some(_)
             if pause is .Some(found) { assert found.until_s == .Some(now_s() + DAY_S) }
         }
     }
 }
 
-test "clock correction never writes a finished success to disk" {
+test "clock correction keeps a finished success finished" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
             let dir = std.r#test.TempDir.with_prefix("bank-success-clock")?
@@ -308,15 +333,15 @@ test "clock correction never writes a finished success to disk" {
             let company: Company = listed("max")?
             set_clock(test_now())
             let guard: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
-            assert (try LoginGuard.begin(mut guard, now_s(), false)) is .Ok(_)
-            LoginGuard.finish(mut guard, .None, .Some(now_s()))
-            let _ = LoginGuard.pause(mut guard, now_s() - HOUR)
-            assert read_state(path)?.unfinished == 1
+            assert (try LoginGuard.begin(mut guard, now_s(), false, DEFAULT_INTERVAL_S.to_i64())) is .Ok(_)
+            LoginGuard.finish(mut guard, .None, .Some(now_s()), LoginMark.none())
+            let _ = LoginGuard.pause(mut guard, now_s() - HOUR, DEFAULT_INTERVAL_S.to_i64())
+            assert read_state(path)?.unfinished == 0
         }
     }
 }
 
-test "an older finished state is treated conservatively after upgrade" {
+test "an older finished state is not made conservative after upgrade" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
             let dir = std.r#test.TempDir.with_prefix("bank-older-state")?
@@ -325,12 +350,12 @@ test "an older finished state is treated conservatively after upgrade" {
             let company: Company = listed("max")?
             set_clock(test_now())
             let guard: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
-            assert (try LoginGuard.begin(mut guard, now_s(), false)) is .Ok(_)
+            assert (try LoginGuard.begin(mut guard, now_s(), false, DEFAULT_INTERVAL_S.to_i64())) is .Ok(_)
             let old: LoginState = read_state(path)?
             old.unfinished = 0
             write_state(path, old)?
             pass_s(HOUR)
-            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${5 * HOUR}"
         }
     }
 }
@@ -348,6 +373,136 @@ test "uncertain failures wait a day across restart" {
     }
 }
 
+test "a failure before submit has no hold and waits an hour across restart" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-before")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let i: u64 = 0
+            for error in [BankError.Timeout, BankError.Network, BankError.ChangedPage { at: "login page" }, BankError.Http { status: 503 }] {
+                let path: str = std.path.join(std.r#test.TempDir.path(dir), "case-${i}")
+                i += 1
+                set_clock(test_now())
+                assert restart(path, PASSWORD, Says.Before(error.clone()), true)? == "tried 1460"
+                assert read_state(path)?.unfinished == 0
+                assert read_state(path)?.hold is .None
+                assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${HOUR}"
+                pass_s(HOUR - 60)
+                assert restart(path, PASSWORD, Says.Reads, true)? == "waits 60"
+                pass_s(60)
+                assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+            }
+        }
+    }
+}
+
+test "a missing browser waits five minutes across restart" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-browser-wait")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.Before(BankError.BrowserUnavailable { at: "browser" }), true)? == "tried 1460"
+            assert read_state(path)?.unfinished == 0
+            assert read_state(path)?.hold is .None
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits 300"
+            pass_s(240)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits 60"
+            pass_s(60)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+        }
+    }
+}
+
+test "a failure before submit keeps an earlier block hold" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-early-hold")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.After(BankError.Blocked), true)? == "tried 1460"
+            pass_s(DAY_S)
+            assert restart(path, PASSWORD, Says.Before(BankError.BrowserUnavailable { at: "browser" }), true)? == "tried 1460"
+            assert read_state(path)?.hold is .Some(LoginHold.Blocked)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DAY_S}"
+            pass_s(HOUR)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
+            pass_s(23 * HOUR)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+        }
+    }
+}
+
+test "a failure after a confirmed login uses the normal interval across restart" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-confirmed")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let i: u64 = 0
+            for error in [BankError.Timeout, BankError.ChangedPage { at: "card list" }, BankError.Http { status: 500 }] {
+                let path: str = std.path.join(std.r#test.TempDir.path(dir), "case-${i}")
+                i += 1
+                set_clock(test_now())
+                assert restart(path, PASSWORD, Says.Confirmed(error.clone()), true)? == "tried 1460"
+                assert read_state(path)?.unfinished == 0
+                assert read_state(path)?.hold is .None
+                assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DEFAULT_INTERVAL_S.to_i64()}"
+                pass_s(5 * HOUR)
+                assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${HOUR}"
+                pass_s(HOUR)
+                assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+            }
+        }
+    }
+}
+
+test "a ledger write failure after a confirmed login uses the normal interval" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-write-fail")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let company: Company = listed("max")?
+            let log: std.sync.Channel<i64> = std.sync.Channel.new<i64>(8)
+            defer std.sync.Channel.release<i64>(move log)
+            set_clock(test_now())
+            let guard: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            provide { ScriptedScraper(Says.Reads, log), FailingLedger, FakeCatalog(true) } {
+                assert (try run_once("max", company, Schedule.default(), mut guard)) is .Err(_)
+            }
+            assert read_state(path)?.unfinished == 0
+            assert read_state(path)?.hold is .None
+            pass_s(5 * HOUR)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${HOUR}"
+            pass_s(HOUR)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+        }
+    }
+}
+
+test "a success that the file cannot take stays in memory and waits a day after restart" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-unsaved-success")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let company: Company = listed("max")?
+            set_clock(test_now())
+            let guard: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            provide { LockingSuccessScraper(path.clone()), EmptyLedger, FakeCatalog(true) } {
+                assert (try run_once("max", company, Schedule.default(), mut guard)) is .Ok(_)
+                pass_s(HOUR)
+                assert described(try run_once("max", company, Schedule.default(), mut guard), "") == "waits ${5 * HOUR}"
+            }
+            set_mode(path, 0o600)?
+            pass_s(HOUR)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${22 * HOUR}"
+        }
+    }
+}
+
 test "an unfinished attempt for each company waits a day after restart" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
@@ -361,9 +516,9 @@ test "an unfinished attempt for each company waits a day after restart" {
                 }
                 set_clock(test_now())
                 let first: LoginGuard = LoginGuard.new(company, credentials, path)?
-                assert (try LoginGuard.begin(mut first, now_s(), false)) is .Ok(_)
+                assert (try LoginGuard.begin(mut first, now_s(), false, DEFAULT_INTERVAL_S.to_i64())) is .Ok(_)
                 let restarted: LoginGuard = LoginGuard.new(company, credentials, path)?
-                let pause: Option<Pause> = LoginGuard.pause(mut restarted, now_s() + HOUR)
+                let pause: Option<Pause> = LoginGuard.pause(mut restarted, now_s() + HOUR, DEFAULT_INTERVAL_S.to_i64())
                 assert pause is .Some(_)
                 if pause is .Some(found) {
                     assert found.until_s == .Some(now_s() + DAY_S)
@@ -380,7 +535,7 @@ test "a clock that goes back does not shorten a wait or make it longer than the 
             defer std.r#test.TempDir.close_quiet(move dir)
             let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
             set_clock(test_now())
-            assert restart(path, PASSWORD, Says.Fails(BankError.Blocked), true)? == "tried 1460"
+            assert restart(path, PASSWORD, Says.After(BankError.Blocked), true)? == "tried 1460"
             set_clock(test_now() - 100 * DAY_S)
             assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DAY_S}"
             // The corrected time is stored, so the end of the wait does not move.
@@ -428,11 +583,29 @@ test "a state file that cannot be read or written stops the login" {
 
 /// Takes the write permission of the state file while the login runs.
 priv layer LockingScraper(path: str, logins: std.sync.Channel<i64>): Scraper needs { std.sys.Fs } {
-    fn scrape(window: Window) -> Scraped fails { BankError } {
+    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
         let _ = std.sync.Channel.send(logins, 1i64)
         let locked: Result<(), std.sys.IoError> = try set_mode(path, 0o400)
         assert locked is .Ok(_)
+        mark.submitted()
         fail BankError.InvalidPassword
+    }
+}
+
+/// Takes the write permission of the state file and completes a scrape.
+priv layer LockingSuccessScraper(path: str): Scraper needs { std.sys.Fs } {
+    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+        let locked: Result<(), std.sys.IoError> = try set_mode(path, 0o400)
+        assert locked is .Ok(_)
+        mark.confirmed()
+        Scraped { snapshots: [], failures: [] }
+    }
+}
+
+/// A ledger that fails to store the snapshots.
+priv layer FailingLedger: ledger.LedgerSink {
+    fn record(snapshots: [ledger.Snapshot]) -> ledger.Recorded fails { ledger.SinkError } {
+        fail ledger.SinkError { message: "disk full" }
     }
 }
 
@@ -486,7 +659,7 @@ test "the state file is for its owner only and holds no credential" {
         let dir = std.r#test.TempDir.with_prefix("bank-guard")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
-        assert restart(path, PASSWORD, Says.Fails(BankError.InvalidPassword), true)?.starts_with("tried")
+        assert restart(path, PASSWORD, Says.After(BankError.InvalidPassword), true)?.starts_with("tried")
         assert mode_of(path)? == 384u16
         assert mode_of("${path}.lock")? == 384u16
         let text: str = std.sys.Fs.read_text(path)?
@@ -499,7 +672,7 @@ test "the state file is for its owner only and holds no credential" {
 priv fn try_begin(path: str, won: std.sync.Channel<u8>) -> () needs { std.sys.Fs, std.sys.Random } {
     let outcome: Result<(), BankError> = try {
         let guard: LoginGuard = LoginGuard.new(listed("max")?, max_credentials(PASSWORD), path)?
-        if (try LoginGuard.begin(mut guard, test_now(), false)) is .Ok(_) {
+        if (try LoginGuard.begin(mut guard, test_now(), false, DEFAULT_INTERVAL_S.to_i64())) is .Ok(_) {
             let _ = std.sync.Channel.send(won, 1u8)
         }
     }
@@ -549,7 +722,7 @@ priv layer StoppingCatalog(turns: std.sync.Channel<u8>, stop: std.tasks.CancelSo
 
 /// Runs the connector for `turns` turns of a failing login. Returns the number of logins, the
 /// seconds that passed and the log.
-priv fn run_for(error: BankError, turns: u64, path: str) -> (u64, i64, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { BankError, std.Malformed } {
+priv fn run_for(says: Says, turns: u64, path: str) -> (u64, i64, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { BankError, std.Malformed } {
     let company: Company = listed("max")?
     let log: std.sync.Channel<i64> = std.sync.Channel.new<i64>(64)
     defer std.sync.Channel.release<i64>(move log)
@@ -558,7 +731,7 @@ priv fn run_for(error: BankError, turns: u64, path: str) -> (u64, i64, str) need
     let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
     defer stop.close()
     let start: i64 = now_s()
-    provide { std.sys.Stdio.Capture, ScriptedScraper(Says.Fails(error.clone()), log), EmptyLedger, StoppingCatalog(counted, stop, turns) } {
+    provide { std.sys.Stdio.Capture, ScriptedScraper(says, log), EmptyLedger, StoppingCatalog(counted, stop, turns) } {
         run("max", company, max_credentials(PASSWORD), Schedule.default(), path, stop.token())?
         let logged: str = std.sys.Stdio.Capture.stderr_text()?
         (std.sync.Channel.len(log), now_s() - start, move logged)
@@ -575,7 +748,8 @@ test "run waits out a refused password without failing, and says it once" {
             let dir = std.r#test.TempDir.with_prefix("bank-guard")?
             defer std.r#test.TempDir.close_quiet(move dir)
             set_clock(test_now())
-            let (logins, passed, logged): (u64, i64, str) = run_for(BankError.InvalidPassword, 50, std.path.join(std.r#test.TempDir.path(dir), "state"))?
+            let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let (logins, passed, logged): (u64, i64, str) = run_for(Says.After(BankError.InvalidPassword), 50, state_path)?
             assert logins == 1
             assert passed >= 48 * HOUR
             assert count_of(logged, "waits") == 1
@@ -592,7 +766,8 @@ test "run tries a blocked account once a day, and says until when" {
             let dir = std.r#test.TempDir.with_prefix("bank-guard")?
             defer std.r#test.TempDir.close_quiet(move dir)
             set_clock(test_now())
-            let (logins, passed, logged): (u64, i64, str) = run_for(BankError.Blocked, 4, std.path.join(std.r#test.TempDir.path(dir), "state"))?
+            let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let (logins, passed, logged): (u64, i64, str) = run_for(Says.After(BankError.Blocked), 4, state_path)?
             assert logins == 4
             assert passed >= 3 * DAY_S && passed < 4 * DAY_S
             // One line for each new wait. 1710496800 is 2024-03-15T10:00:00Z.
@@ -608,9 +783,10 @@ test "a missing browser does not cause a tight retry loop" {
             let dir = std.r#test.TempDir.with_prefix("bank-no-browser")?
             defer std.r#test.TempDir.close_quiet(move dir)
             set_clock(test_now())
-            let (logins, passed, logged): (u64, i64, str) = run_for(BankError.BrowserUnavailable { at: "browser" }, 2, std.path.join(std.r#test.TempDir.path(dir), "state"))?
+            let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let (logins, passed, logged): (u64, i64, str) = run_for(Says.Before(BankError.BrowserUnavailable { at: "browser" }), 2, state_path)?
             assert logins == 2
-            assert passed >= DAY_S
+            assert passed >= 300 && passed < HOUR
             assert count_of(logged, "no browser is available") == 2
         }
     }
