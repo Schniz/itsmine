@@ -75,6 +75,10 @@ priv fn max_credentials(password: str) -> Credentials {
     Credentials.with(Credentials.with(Credentials.empty(), "username", "test-user"), "password", password)
 }
 
+priv fn hapoalim_credentials() -> Credentials {
+    Credentials.with(Credentials.with(Credentials.empty(), "user_code", "test-user"), "password", PASSWORD)
+}
+
 priv fn now_s() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1000000000i64
 }
@@ -231,6 +235,46 @@ test "a successful login waits the configured interval after restart, and the la
                 pass_s(DAY_S)
                 assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
             }
+        }
+    }
+}
+
+test "a split Hapoalim scrape through run_once advances last_success and shortens the window" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-hapoalim-split")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            let company: Company = listed("hapoalim")?
+            let credentials: Credentials = hapoalim_credentials()
+            let windows: std.sync.Channel<i64> = std.sync.Channel.new<i64>(4)
+            defer std.sync.Channel.release<i64>(move windows)
+            let requests: std.sync.Channel<str> = std.sync.Channel.new<str>(16)
+            defer std.sync.Channel.release<str>(move requests)
+            let full: str = full_body()
+            let guard: LoginGuard = LoginGuard.new(company, credentials, path)?
+            provide { std.sys.Random.Live, HapoalimRangeScraper(HapoalimRangeMode.RunOnce, "", windows), HapoalimRangeBank(HapoalimRangeMode.RunOnce, "", full, requests), EmptyLedger, FakeCatalog(true) } {
+                let outcome: Result<Turn, BankError> = try run_once("hapoalim", company, Schedule.default(), mut guard)
+                match outcome {
+                    Result.Ok(Turn.Done(stored)) => {
+                        assert stored.failures.len() == 0
+                        assert stored.recorded.added == 1
+                    },
+                    _ => assert false,
+                }
+            }
+            let state: LoginState = read_state(path)?
+            let last: i64 = match state.last_success_s {
+                .Some(at) => at,
+                .None => 0,
+            }
+            assert state.last_success_s is .Some(_)
+            assert last == now_s()
+            let next: Window = Window.after(company, Schedule.default(), state.last_success_s, now_s() + DEFAULT_INTERVAL_S.to_i64())?
+            assert days_between(next.from_date, next.today) == 45
+            let first: i64 = try { std.sync.Channel.recv(windows)? } catch { std.sync.ChannelClosed { .. } => 0 }
+            assert first == 364
         }
     }
 }

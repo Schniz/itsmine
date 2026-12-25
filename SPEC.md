@@ -342,7 +342,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - A part that fails on every scrape keeps the window at the full history.
 - A code page is found only by `input[autocomplete="one-time-code"]`. Another code page reads as an unknown answer.
 - Isracard keeps the page cache on. Upstream turns it off, and an open upstream pull request reports 403 with it off.
-- Hapoalim: 1000 rows marks the account incomplete.
+- Hapoalim: a full single day, or more than 16 transaction requests for one account, marks the account incomplete and reports a failure. Full pages are split into date ranges.
 - Leumi: a row without `DateUTC` fails its account. The time zone of dates and the completeness of a search are not confirmed.
 - Max: the currency of a row with no payment currency is a guess.
 - Isracard: transaction categories are not read.

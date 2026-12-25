@@ -12,6 +12,15 @@ priv const HAPOALIM_URL: str = "https://login.bankhapoalim.co.il"
 /// Rows that one transaction request asks for. A full answer can have left rows out.
 priv const HAPOALIM_PAGE: u64 = 1000
 
+/// Most transaction requests for one account in one scrape.
+priv const HAPOALIM_MAX_REQUESTS: u64 = 16
+
+@derive(Copy)
+priv struct HapoalimRange {
+    from: ledger.Date,
+    to: ledger.Date,
+}
+
 pub struct HapoalimSession {
     /// `window.bnhpApp.restContext`, with or without the leading `/`.
     pub rest_context: str,
@@ -23,28 +32,31 @@ pub fn hapoalim_company() -> Company {
     company_of("hapoalim", "Bank Hapoalim", [secret("user_code", "The user code of the online account."), password_field()], 364)
 }
 
-/// One snapshot and, when the answer has a full page, its failure.
+/// One snapshot and the failures of its account.
 pub struct HapoalimRead {
     pub snapshot: ledger.Snapshot,
-    pub failure: Option<BankError>,
+    pub failures: Vec<BankError>,
 }
 
 /// One account that fails does not stop the other accounts.
 pub fn hapoalim_scrape(session: HapoalimSession, window: Window) -> Scraped needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
+    hapoalim_scrape_page(session, window, HAPOALIM_PAGE)?
+}
+
+priv fn hapoalim_scrape_page(session: HapoalimSession, window: Window, page_size: u64) -> Scraped needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
     let context: str = hapoalim_context(session.rest_context)?
     let api: str = "${HAPOALIM_URL}/${context}"
     let accounts: Vec<str> = hapoalim_accounts(send_data(Request.get("${HAPOALIM_URL}/ServerServices/general/accounts"))?.view_of())?
     let snapshots: Vec<ledger.Snapshot> = []
     let failures: Vec<BankError> = []
     for id in accounts {
-        let outcome: Result<HapoalimRead, BankError> = try hapoalim_account(api, id, session.xsrf_token, window)
+        let outcome: Result<HapoalimRead, BankError> = try hapoalim_account(api, id, session.xsrf_token, window, page_size)
         match move outcome {
             Result.Ok(found) => {
-                let HapoalimRead { snapshot, failure } = move found
+                let HapoalimRead { snapshot, failures: account_failures } = move found
                 snapshots.push(snapshot.clone())
-                match move failure {
-                    .Some(error) => keep_going(error, mut failures)?,
-                    .None => (),
+                for error in account_failures {
+                    keep_going(error, mut failures)?
                 }
             },
             Result.Err(error) => keep_going(error, mut failures)?,
@@ -56,20 +68,145 @@ pub fn hapoalim_scrape(session: HapoalimSession, window: Window) -> Scraped need
     Scraped { snapshots: move snapshots, failures: move failures }
 }
 
-priv fn hapoalim_account(api: str, id: str, xsrf_token: str, window: Window) -> HapoalimRead needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
+priv fn hapoalim_account(api: str, id: str, xsrf_token: str, window: Window, page_size: u64) -> HapoalimRead needs { Transport, std.sys.Clock, std.sys.Random } fails { BankError } {
     let balance_url: str = "${api}/current-account/composite/balanceAndCreditLimit?accountId=${id}&view=details&lang=he"
     let balance: Option<ledger.Money> = hapoalim_balance(send_data(Request.get(balance_url))?.view_of())?
-    let from: str = hapoalim_date(window.from_date)
-    let to: str = hapoalim_date(window.today)
-    let url: str = "${api}/current-account/transactions?accountId=${id}&numItemsPerPage=${HAPOALIM_PAGE}&retrievalEndDate=${to}&retrievalStartDate=${from}&sortCode=1"
+    let rows: Vec<ledger.Transaction> = []
+    let failures: Vec<BankError> = []
+    let created: Result<std.SecureMap<str, ()>, std.sys.IoError> = try std.SecureMap.new<str, ()>()
+    let seen: std.SecureMap<str, ()> = match created {
+        Result.Ok(map) => map,
+        Result.Err(_) => fail changed("random"),
+    }
+    let ranges: Vec<HapoalimRange> = [HapoalimRange { from: window.from_date, to: window.today }]
+    let requests: u64 = 0
+    let incomplete: bool = false
+    let changed_reported: bool = false
+    while ranges.len() > 0 {
+        if requests >= HAPOALIM_MAX_REQUESTS {
+            incomplete = true
+            if !changed_reported {
+                failures.push(changed("transactions"))
+                changed_reported = true
+            }
+            break
+        }
+        let popped: Result<HapoalimRange, std.NotFound> = try ranges.pop()
+        let range: HapoalimRange = match popped {
+            Result.Ok(found) => found,
+            Result.Err(_) => break,
+        }
+        requests += 1
+        let request: Request = hapoalim_transaction_request(api, id, xsrf_token, range, page_size)?
+        let sent: Result<Vec<u8>, BankError> = try send_data(request)
+        let body: Vec<u8> = match move sent {
+            Result.Ok(found) => found,
+            Result.Err(error) => {
+                keep_going(error, mut failures)?
+                incomplete = true
+                continue
+            },
+        }
+        let parsed: Result<Vec<ledger.Transaction>, BankError> = try hapoalim_rows(body.view_of())
+        let answer: Vec<ledger.Transaction> = match move parsed {
+            Result.Ok(found) => found,
+            Result.Err(error) => {
+                keep_going(error, mut failures)?
+                incomplete = true
+                continue
+            },
+        }
+        let full: bool = answer.len() >= page_size
+        let single_day: bool = days_between(range.from, range.to) <= 0
+        if full && !single_day {
+            let split: Result<(HapoalimRange, HapoalimRange), BankError> = try hapoalim_split_range(range)
+            match move split {
+                Result.Ok(parts) => {
+                    ranges.push(parts.0)
+                    ranges.push(parts.1)
+                },
+                Result.Err(error) => {
+                    keep_going(error, mut failures)?
+                    incomplete = true
+                },
+            }
+            continue
+        }
+        let answer_raws: Vec<str> = []
+        for row in answer {
+            let raw: str = row.raw.clone()
+            let duplicate: bool = raw.len() > 0 && seen.contains_str(raw)
+            if raw.len() > 0 {
+                answer_raws.push(raw)
+            }
+            if !duplicate {
+                rows.push(row.clone())
+            }
+        }
+        for raw in answer_raws {
+            seen.insert(raw.clone(), ())
+        }
+        if full && single_day {
+            incomplete = true
+            if !changed_reported {
+                failures.push(changed("transactions"))
+                changed_reported = true
+            }
+        }
+    }
+    let held: Option<ledger.Balance> = match move balance {
+        .Some(amount) => .Some(balance_of(window, move amount, .None)),
+        .None => .None,
+    }
+    let account: ledger.Account = account_of("hapoalim", id, "ILS", move held)?
+    HapoalimRead {
+        snapshot: snapshot_of(move account, window, !incomplete, move rows),
+        failures: move failures,
+    }
+}
+
+priv fn hapoalim_transaction_request(api: str, id: str, xsrf_token: str, range: HapoalimRange, page_size: u64) -> Request needs { std.sys.Random } fails { BankError } {
+    let from: str = hapoalim_date(range.from)
+    let to: str = hapoalim_date(range.to)
+    let url: str = "${api}/current-account/transactions?accountId=${id}&numItemsPerPage=${page_size}&retrievalEndDate=${to}&retrievalStartDate=${from}&sortCode=1"
     let request: Request = Request.post(url, "application/json;charset=UTF-8", "[]")
     request = Request.with_header(move request, "pageUuid", "/current-account/transactions")
     request = Request.with_header(move request, "uuid", random_uuid()?)
     if xsrf_token.len() > 0 {
         request = Request.with_header(move request, "X-XSRF-TOKEN", xsrf_token)
     }
-    let body: Vec<u8> = send_data(request)?
-    hapoalim_snapshot_read(id, move balance, body.view_of(), window)?
+    request
+}
+
+/// Splits a range into an older and a newer half with no shared day.
+priv fn hapoalim_split_range(range: HapoalimRange) -> (HapoalimRange, HapoalimRange) fails { BankError } {
+    let start: i64 = day_number(range.from.year, range.from.month, range.from.day)
+    let end: i64 = day_number(range.to.year, range.to.month, range.to.day)
+    let days: i64 = end - start + 1
+    let older_days: i64 = days / 2
+    if older_days < 1 {
+        fail changed("date range")
+    }
+    let older_end: ledger.Date = date_of_day(start + older_days - 1)?
+    let newer_start: ledger.Date = date_of_day(start + older_days)?
+    (
+        HapoalimRange { from: range.from, to: older_end },
+        HapoalimRange { from: newer_start, to: range.to },
+    )
+}
+
+priv fn hapoalim_rows(body: [u8]) -> Vec<ledger.Transaction> fails { BankError } {
+    let rows: Vec<ledger.Transaction> = []
+    if body.len == 0 {
+        return rows
+    }
+    let root: std.json.Cursor = json_document(body)?
+    let list: std.json.Cursor = json_array(root, "transactions")?
+    let count: u64 = 0
+    while json_next(mut list, mut count)? is .Some(item) {
+        rows.push(hapoalim_row(item)?)
+    }
+    rows
 }
 
 priv fn hapoalim_browse(web: Site, credentials: Credentials, window: Window, mut mark: LoginMark) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
@@ -169,33 +306,16 @@ pub fn hapoalim_balance(body: [u8]) -> Option<ledger.Money> fails { BankError } 
 }
 
 /// The snapshot of one account from the answer of the transaction request. An empty body is an
-/// account without rows.
+/// account without rows. A full page is incomplete.
 pub fn hapoalim_snapshot(id: str, move balance: Option<ledger.Money>, body: [u8], window: Window) -> ledger.Snapshot fails { BankError } {
-    hapoalim_snapshot_read(id, move balance, body, window)?.snapshot.clone()
-}
-
-/// Reads one account. A full page is incomplete and also a failure.
-priv fn hapoalim_snapshot_read(id: str, move balance: Option<ledger.Money>, body: [u8], window: Window) -> HapoalimRead fails { BankError } {
-    let rows: Vec<ledger.Transaction> = []
-    let listed: u64 = 0
-    if body.len > 0 {
-        let root: std.json.Cursor = json_document(body)?
-        let list: std.json.Cursor = json_array(root, "transactions")?
-        while json_next(mut list, mut listed)? is .Some(item) {
-            rows.push(hapoalim_row(item)?)
-        }
-    }
+    let rows: Vec<ledger.Transaction> = hapoalim_rows(body)?
+    let complete: bool = rows.len() < HAPOALIM_PAGE
     let held: Option<ledger.Balance> = match move balance {
         .Some(amount) => .Some(balance_of(window, move amount, .None)),
         .None => .None,
     }
-    let complete: bool = listed < HAPOALIM_PAGE
-    let failure: Option<BankError> = if complete { .None } else { .Some(changed("transactions")) }
     let account: ledger.Account = account_of("hapoalim", id, "ILS", move held)?
-    HapoalimRead {
-        snapshot: snapshot_of(move account, window, complete, move rows),
-        failure: move failure,
-    }
+    snapshot_of(move account, window, complete, move rows)
 }
 
 priv fn hapoalim_row(row: std.json.Cursor) -> ledger.Transaction fails { BankError } {

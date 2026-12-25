@@ -74,6 +74,18 @@ test "leumi forex: whitespace collapses and an unknown currency is a failure" {
     assert failure_of(try leumi_forex_snapshot(unknown, test_window()?)) == "BankError.ChangedPage { at: currency }"
 }
 
+test "leumi forex: a partial pair or too many accounts is a changed page" {
+    assert failure_of(try leumi_forex_list(["v1"])) == "BankError.ChangedPage { at: foreign currency accounts }"
+    let long: Vec<str> = []
+    for i in 0..101u64 {
+        long.push("v${i}")
+        long.push("label ${i}")
+    }
+    assert failure_of(try leumi_forex_list(long)) == "BankError.ChangedPage { at: foreign currency accounts }"
+    let one: Vec<(str, str)> = leumi_forex_list(["v1", "label 1"])?
+    assert one.len() == 1
+}
+
 test "leumi: the bad password words are found in the page, and only their start counts" {
     let form: LoginForm = listed_form("leumi")?
     let page: PageState = PageState {
