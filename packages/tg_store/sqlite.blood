@@ -74,6 +74,8 @@ priv struct ChatRow {
     newest_id: i64,
     pts: i64,
     gap: i64,
+    failures: i64,
+    retry_at_ms: i64,
 }
 
 @derive(sql.Row)
@@ -125,6 +127,8 @@ priv fn chat_of_row(move r: ChatRow) -> Chat {
         newest_id: r.newest_id.to_i32(),
         pts: r.pts.to_i32(),
         gap: r.gap == 1,
+        failures: r.failures.to_u32(),
+        retry_at_ms: r.retry_at_ms,
     }
 }
 
@@ -178,10 +182,13 @@ priv fn write_commit(tx: sql.Tx, changes: Commit) needs { sql.Db } fails { sql.E
         let _ = tx.exec(sql"UPDATE chats SET next_id = 0, stop_id = CASE WHEN done = 1 THEN newest_id ELSE 0 END, done = 0 WHERE chat_id = ${chat_id}")?
     }
     for c in changes.chats {
-        let _ = tx.exec(sql"INSERT INTO chats (chat_id, priority, top_s, next_id, stop_id, done, newest_id, pts, gap) VALUES (${c.chat_id}, ${c.priority}, ${c.top_s}, 0, 0, 0, ${c.newest_id}, 0, 0) ON CONFLICT (chat_id) DO UPDATE SET priority = excluded.priority, top_s = MAX(chats.top_s, excluded.top_s), newest_id = MAX(chats.newest_id, excluded.newest_id)")?
+        let _ = tx.exec(sql"INSERT INTO chats (chat_id, priority, top_s, next_id, stop_id, done, newest_id, pts, gap, failures, retry_at_ms) VALUES (${c.chat_id}, ${c.priority}, ${c.top_s}, 0, 0, 0, ${c.newest_id}, 0, 0, 0, 0) ON CONFLICT (chat_id) DO UPDATE SET priority = excluded.priority, top_s = MAX(chats.top_s, excluded.top_s), newest_id = MAX(chats.newest_id, excluded.newest_id)")?
     }
     for p in changes.progress {
-        let _ = tx.exec(sql"UPDATE chats SET next_id = ${p.next_id}, done = ${flag(p.done)} WHERE chat_id = ${p.chat_id}")?
+        let _ = tx.exec(sql"UPDATE chats SET next_id = ${p.next_id}, done = ${flag(p.done)}, failures = 0, retry_at_ms = 0 WHERE chat_id = ${p.chat_id}")?
+    }
+    for r in changes.retries {
+        let _ = tx.exec(sql"UPDATE chats SET failures = ${r.failures}, retry_at_ms = ${r.retry_at_ms} WHERE chat_id = ${r.chat_id}")?
     }
     for c in changes.channels {
         let _ = tx.exec(sql"UPDATE chats SET pts = CASE WHEN ${c.pts} > 0 THEN ${c.pts} WHEN ${c.pts} < 0 THEN 0 ELSE pts END, gap = ${flag(c.gap)} WHERE chat_id = ${c.chat_id}")?
@@ -466,7 +473,7 @@ pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } fai
     fn chat(chat_id: str) -> Option<Chat> fails { StoreError } {
         std.sync.Shared.with_mutex<(), Option<Chat>>(gate, |mut _g: ()| {
             ensure_private(path)?
-            read_chat(path, sql"SELECT chat_id, priority, top_s, next_id, stop_id, done, newest_id, pts, gap FROM chats WHERE chat_id = ${chat_id}")?
+            read_chat(path, sql"SELECT chat_id, priority, top_s, next_id, stop_id, done, newest_id, pts, gap, failures, retry_at_ms FROM chats WHERE chat_id = ${chat_id}")?
         })
     }
 
@@ -477,17 +484,17 @@ pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } fai
         })
     }
 
-    fn next_backfill() -> Option<Chat> fails { StoreError } {
+    fn next_backfill(now_ms: i64) -> Option<Chat> fails { StoreError } {
         std.sync.Shared.with_mutex<(), Option<Chat>>(gate, |mut _g: ()| {
             ensure_private(path)?
-            read_chat(path, sql"SELECT c.chat_id, c.priority, c.top_s, c.next_id, c.stop_id, c.done, c.newest_id, c.pts, c.gap FROM chats c JOIN peers p ON p.chat_id = c.chat_id WHERE c.done = 0 AND p.has_hash = 1 AND p.min = 0 ORDER BY c.priority ASC, c.top_s DESC, c.chat_id ASC LIMIT 1")?
+            read_chat(path, sql"SELECT c.chat_id, c.priority, c.top_s, c.next_id, c.stop_id, c.done, c.newest_id, c.pts, c.gap, c.failures, c.retry_at_ms FROM chats c JOIN peers p ON p.chat_id = c.chat_id WHERE c.done = 0 AND c.retry_at_ms <= ${now_ms} AND p.has_hash = 1 AND p.min = 0 ORDER BY c.priority ASC, c.top_s DESC, c.chat_id ASC LIMIT 1")?
         })
     }
 
     fn next_gap() -> Option<Chat> fails { StoreError } {
         std.sync.Shared.with_mutex<(), Option<Chat>>(gate, |mut _g: ()| {
             ensure_private(path)?
-            read_chat(path, sql"SELECT c.chat_id, c.priority, c.top_s, c.next_id, c.stop_id, c.done, c.newest_id, c.pts, c.gap FROM chats c JOIN peers p ON p.chat_id = c.chat_id WHERE c.gap = 1 AND c.pts > 0 AND p.has_hash = 1 AND p.min = 0 ORDER BY c.priority ASC, c.top_s DESC, c.chat_id ASC LIMIT 1")?
+            read_chat(path, sql"SELECT c.chat_id, c.priority, c.top_s, c.next_id, c.stop_id, c.done, c.newest_id, c.pts, c.gap, c.failures, c.retry_at_ms FROM chats c JOIN peers p ON p.chat_id = c.chat_id WHERE c.gap = 1 AND c.pts > 0 AND p.has_hash = 1 AND p.min = 0 ORDER BY c.priority ASC, c.top_s DESC, c.chat_id ASC LIMIT 1")?
         })
     }
 

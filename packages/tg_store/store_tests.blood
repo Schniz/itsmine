@@ -103,13 +103,31 @@ test "backfill order, resync and channel gaps" {
                 chats: [seen("-1000000000003", 2, 900, 9), seen("1", 0, 100, 5), seen("2", 0, 200, 6), seen("4", 0, 999, 1)],
             })?
             // A reduced peer cannot be named in a request, so chat 4 waits.
-            let .Some(first) = Store.next_backfill()? else {
+            let .Some(first) = Store.next_backfill(0)? else {
                 assert false
                 return
             }
             assert first.chat_id == "2"
+            // A failed chat waits for its retry time.
+            Store.commit(Commit { retries: [ChatRetry { chat_id: "2", failures: 1, retry_at_ms: 1000 }] })?
+            let .Some(other) = Store.next_backfill(999)? else {
+                assert false
+                return
+            }
+            assert other.chat_id == "1" && other.failures == 0
+            let .Some(retried) = Store.next_backfill(1000)? else {
+                assert false
+                return
+            }
+            assert retried.chat_id == "2" && retried.failures == 1 && retried.retry_at_ms == 1000
+            // A fetched page clears the failure count and the retry time.
             Store.commit(Commit { progress: [Progress { chat_id: "2", next_id: 1, done: true }] })?
-            let .Some(second) = Store.next_backfill()? else {
+            let .Some(cleared) = Store.chat("2")? else {
+                assert false
+                return
+            }
+            assert cleared.failures == 0 && cleared.retry_at_ms == 0
+            let .Some(second) = Store.next_backfill(0)? else {
                 assert false
                 return
             }

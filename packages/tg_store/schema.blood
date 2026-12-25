@@ -39,7 +39,9 @@ priv fn migrations() -> Vec<sql.Migration> {
                 done INTEGER NOT NULL,
                 newest_id INTEGER NOT NULL,
                 pts INTEGER NOT NULL,
-                gap INTEGER NOT NULL
+                gap INTEGER NOT NULL,
+                failures INTEGER NOT NULL,
+                retry_at_ms INTEGER NOT NULL
             );
             CREATE INDEX chats_backfill ON chats (done, priority, top_s);
             CREATE TABLE message_chats (

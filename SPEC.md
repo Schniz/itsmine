@@ -171,8 +171,10 @@ The order is mandatory. A crash then causes redelivery, not loss.
 | Archive identity pin: first Telegram account claims a newly initialized archive; resumed and replacement sessions must match before archive or media job activity | ✅ |
 | Existing archives without a pin marker are refused before migration; no automatic adoption | ✅ |
 | All chats of the main list and the archive. Private chats first, then groups, then broadcast channels | ✅ |
-| Full text history, newest first, resumes after a restart | ✅ |
-| Updates, gap recovery (common and channel), deletions | ✅ |
+| Text history, newest first, resumes after a restart. A failed page parks only that chat and other chats go on | ✅ subject to access and Telegram retaining the messages |
+| A partly unreadable page, or one with messages outside its range, archives what is readable and advances | ✅ |
+| Updates, gap recovery (common and channel), deletions | 🟡 edits and deletions in a gap that Telegram no longer returns can be missing |
+| A failed common difference retries with backoff; after 5 failures or `PERSISTENT_TIMESTAMP_*` it takes the server state and starts over. `differenceTooLong` starts over at once | ✅ |
 | `FLOOD_WAIT` honoured exactly, also after a restart. One history request at a time | ✅ |
 | Media: queue, workers, other data centres, expired references, size cap (`max_media_mb`, default 64) | ✅ |
 | Files of a broadcast channel's history | recorded only, unless `channel_media`. New posts are downloaded |
@@ -183,6 +185,29 @@ The order is mandatory. A crash then causes redelivery, not loss.
 | Reconnect, request time limit, silent server, 404, salt change, bad frames, cancellation | ✅ against a fake server on loopback |
 
 The parts below it are built and tested offline.
+
+History failures stay in one chat. An unreadable, wrong-type, refused or unnameable page does not
+change the chat's next id or mark it done. It logs one line for each failure without message
+content, sets a retry time of 1 hour that doubles up to 24 hours, and other chats go on at once.
+Access refusals (`CHANNEL_PRIVATE`, `CHANNEL_INVALID`, `CHAT_ADMIN_REQUIRED`,
+`USER_BANNED_IN_CHANNEL`, `PEER_ID_INVALID`) wait 24 hours directly. A parked chat does not hold
+back `text_done` or other chats. A successful page clears the failure count and retry time. A page
+in which some messages cannot be read, or that holds messages outside the requested range,
+archives what is readable, logs the fault count, advances by the lowest message id of that chat,
+and is not retried because a retry returns the same bytes. A page that cannot advance ends that
+chat instead of looping for ever.
+
+A failed common difference does not advance the saved position and retries with the normal
+backoff. After 5 consecutive failures, or at once for `PERSISTENT_TIMESTAMP_*`, it takes the
+server state (`updates.getState`) and starts over: it resynchronizes the chats and starts a new
+listing. `updates.differenceTooLong` is a normal protocol answer: it starts over at once with the
+position the server gives. In both start-over cases, edits and deletions made during the gap can
+be missing, because reading message history cannot reconstruct them. If `updates.getState` also
+fails, sync backs off and keeps the saved position. A difference with `out.faults` archives what is
+readable, logs the fault count and advances. A successful difference sets the consecutive failure
+count to 0. Sync stops for protocol answers only on a wrong `api_id` or `api_hash`; a refused or
+unreadable chat does not stop the connector. For a channel difference that is too long, the current
+channel history rescan can likewise miss older edits and deletions.
 
 Telegram media downloads run concurrently. The identity gate serializes only queue mutations and
 archive appends with revocation. On logout, the connector closes the gate, cancels and joins the

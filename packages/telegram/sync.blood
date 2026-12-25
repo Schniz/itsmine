@@ -13,6 +13,9 @@ priv const BACKOFF_FIRST_MS: i64 = 2000
 priv const BACKOFF_MAX_MS: i64 = 300000
 /// The chat lists are read again this often, to find channels with missed updates.
 priv const REFRESH_MS: i64 = 1800000
+/// The first and longest wait after a failed history page of one chat, in ms.
+priv const CHAT_RETRY_FIRST_MS: i64 = 3600000
+priv const CHAT_RETRY_MAX_MS: i64 = 86400000
 priv const PAGE: i32 = 100
 /// The main chat list and the archive.
 priv const FOLDERS: [i32; 2] = [0, 1]
@@ -32,6 +35,8 @@ priv struct Engine {
     /// No request before this time.
     not_before_ms: i64,
     backoff_ms: i64,
+    /// Consecutive failures of the common difference.
+    diff_failures: u32,
     refresh_at_ms: i64,
 }
 
@@ -83,6 +88,7 @@ priv fn engine_start(options: Options, self_id: i64, home: i32) -> Engine needs 
         text_done: number("text_done")? == 1,
         not_before_ms: number("flood_sync")?,
         backoff_ms: 0,
+        diff_failures: 0,
         refresh_at_ms: now_ms() + REFRESH_MS,
     }
     if pts is .Some(v) { e.pts = v.to_i32() }
@@ -199,7 +205,7 @@ priv fn request(mut e: Engine, query: Vec<u8>) -> Reply needs { Api, tg_store.St
                     back_off(mut e)
                 }
                 Reply.Later
-            } else if code >= 500 || code < 0 || code == 420 || message == "PERSISTENT_TIMESTAMP_OUTDATED" {
+            } else if code >= 500 || code < 0 || code == 420 {
                 say(e.name, "the server failed with ${code} ${message}; trying again")
                 back_off(mut e)
                 Reply.Later
@@ -361,14 +367,68 @@ priv fn get_state(mut e: Engine) -> Step needs { Api, tg_store.Store, std.sys.Cl
 }
 
 /// The server cannot send what was missed: take its new position and read the chats again.
+/// Edits and deletions that happened in the gap are gone.
 priv fn start_over(mut e: Engine, pts: i32) needs { tg_store.Store, std.sys.Stdio } fails { Error } {
-    say(e.name, "too many updates were missed; reading the history again")
+    say(e.name, "too many updates were missed; edits and deletions made in the gap can be missing; reading the history again")
     e.pts = pts
     e.need_difference = true
     let changes = tg_store.Commit { resync_common: true }
     position_numbers(e, mut changes)
     save(move changes)?
     restart_listing(true)?
+}
+
+/// Takes the server's position and starts over. When the request fails, the saved position stays.
+priv fn start_from_state(mut e: Engine, clear_difference: bool) -> Step needs { Api, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    match request(mut e, tg_tl.updates_get_state())? {
+        .Value(d) => {
+            let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
+            if out.state is .Some(s) {
+                e.qts = s.qts
+                e.date_s = s.date_s
+                e.seq = s.seq
+                e.has_state = true
+                start_over(mut e, s.pts)?
+                if clear_difference { e.need_difference = false }
+                e.diff_failures = 0
+            } else {
+                say(e.name, "the server state is missing; keeping the saved position")
+                back_off(mut e)
+            }
+            Step.Busy
+        },
+        .LoggedOut => Step.LoggedOut,
+        .Unreadable | .Refused { .. } => {
+            say(e.name, "the server state cannot be read; keeping the saved position")
+            back_off(mut e)
+            Step.Busy
+        },
+        .Later => Step.Busy,
+    }
+}
+
+/// The wait after `failures` failures in a row: 2 s, then double, at most 5 min.
+priv fn backoff_after(failures: u32) -> i64 {
+    let delay = BACKOFF_FIRST_MS
+    let n: u32 = 1
+    while n < failures && delay < BACKOFF_MAX_MS {
+        delay = delay * 2
+        if delay > BACKOFF_MAX_MS { delay = BACKOFF_MAX_MS }
+        n += 1
+    }
+    delay
+}
+
+/// One failed common difference: count it and back off, or start over after five.
+priv fn difference_retry(mut e: Engine) -> Step needs { Api, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    if e.diff_failures < 1000000 { e.diff_failures += 1 }
+    if e.diff_failures >= 5 {
+        say(e.name, "the common difference failed ${e.diff_failures} times in a row; taking the server state")
+        return start_from_state(mut e, true)?
+    }
+    say(e.name, "the common difference failed ${e.diff_failures} of 5 times; retrying without advancing")
+    e.not_before_ms = now_ms() + backoff_after(e.diff_failures)
+    Step.Busy
 }
 
 priv fn difference(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
@@ -380,12 +440,24 @@ priv fn difference(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.
     })
     match request(mut e, query)? {
         .Value(d) => {
+            let id = d.id(d.root())
+            if id == tg_tl.ctor.UPDATES_DIFFERENCE_TOO_LONG {
+                let pts = d.int(d.root(), tg_tl.field.PTS)
+                start_over(mut e, pts)?
+                e.diff_failures = 0
+                return Step.Busy
+            }
             let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
-            for g in out.gaps {
-                if g is tg_events.Gap.Difference { pts } {
-                    start_over(mut e, pts)?
-                    return Step.Busy
-                }
+            let complete = if id == tg_tl.ctor.UPDATES_DIFFERENCE_EMPTY {
+                out.sequence.is_some()
+            } else {
+                (id == tg_tl.ctor.UPDATES_DIFFERENCE || id == tg_tl.ctor.UPDATES_DIFFERENCE_SLICE) && out.state.is_some()
+            }
+            if !complete {
+                return difference_retry(mut e)?
+            }
+            if !out.faults.is_empty() {
+                say(e.name, "the difference has faults: ${out.faults.len()}; archiving the readable updates")
             }
             let changes = tg_store.Commit {}
             let applied: Option<str> = apply(e.policy, Source.Live, out, mut changes)?
@@ -394,6 +466,7 @@ priv fn difference(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.
                 back_off(mut e)
                 return Step.Busy
             }
+            e.diff_failures = 0
             e.need_difference = out.more
             note_gaps(mut e, out, mut changes)?
             channel_moves(out, mut changes)?
@@ -410,22 +483,13 @@ priv fn difference(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.
             save(move changes)?
         },
         .LoggedOut => return Step.LoggedOut,
-        // It would fail the same way again.
-        .Unreadable | .Refused { .. } => {
-            match request(mut e, tg_tl.updates_get_state())? {
-                .Value(d) => {
-                    let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
-                    if out.state is .Some(s) {
-                        e.qts = s.qts
-                        e.date_s = s.date_s
-                        e.seq = s.seq
-                        start_over(mut e, s.pts)?
-                        e.need_difference = false
-                    }
-                },
-                .LoggedOut => return Step.LoggedOut,
-                _ => back_off(mut e),
+        .Unreadable => return difference_retry(mut e)?,
+        .Refused { message } => {
+            if message.starts_with("PERSISTENT_TIMESTAMP_") {
+                say(e.name, "the saved update position is old; taking the server state")
+                return start_from_state(mut e, true)?
             }
+            return difference_retry(mut e)?
         },
         .Later => {},
     }
@@ -568,11 +632,40 @@ priv fn contacts(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.St
     Step.Busy
 }
 
+/// 1 h, then double, at most 24 h.
+priv fn chat_retry_delay(failures: u32) -> i64 {
+    let delay = CHAT_RETRY_FIRST_MS
+    let n: u32 = 1
+    while n < failures && delay < CHAT_RETRY_MAX_MS {
+        delay = delay * 2
+        if delay > CHAT_RETRY_MAX_MS { delay = CHAT_RETRY_MAX_MS }
+        n += 1
+    }
+    delay
+}
+
+priv fn chat_access_refusal(message: str) -> bool {
+    message == "CHANNEL_PRIVATE" || message == "CHANNEL_INVALID" ||
+        message == "CHAT_ADMIN_REQUIRED" || message == "USER_BANNED_IN_CHANNEL" ||
+        message == "PEER_ID_INVALID"
+}
+
+/// Records one failed history page of one chat. The cursor and `done` stay as they are, and the
+/// other chats go on.
+priv fn fail_history(name: str, chat: tg_store.Chat, what: str, access: bool) needs { tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let next: u32 = if chat.failures >= 1000000 { 1000000 } else { chat.failures + 1 }
+    let delay = if access { CHAT_RETRY_MAX_MS } else { chat_retry_delay(next) }
+    let retry_at = now_ms() + delay
+    say(name, "history of one chat failed (${what}); retrying after ${delay / 60000} min")
+    save(tg_store.Commit {
+        retries: [tg_store.ChatRetry { chat_id: chat.chat_id.clone(), failures: next, retry_at_ms: retry_at }],
+    })?
+}
+
 priv fn history_page(mut e: Engine, chat: tg_store.Chat) -> Step needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let chat_id = chat.chat_id.clone()
-    let finished = tg_store.Progress { chat_id: chat_id.clone(), next_id: chat.next_id, done: true }
     let .Some(peer) = input_peer(e.policy.self_id, chat_id)? else {
-        save(tg_store.Commit { progress: [finished] })?
+        fail_history(e.name, chat, "the chat cannot be named yet", false)?
         return Step.Busy
     }
     let query = tg_tl.messages_get_history(tg_tl.HistoryQuery {
@@ -587,7 +680,15 @@ priv fn history_page(mut e: Engine, chat: tg_store.Chat) -> Step needs { Api, co
     })
     match request(mut e, query)? {
         .Value(d) => {
+            let id = d.id(d.root())
+            if id != tg_tl.ctor.MESSAGES_MESSAGES && id != tg_tl.ctor.MESSAGES_MESSAGES_SLICE && id != tg_tl.ctor.MESSAGES_CHANNEL_MESSAGES {
+                fail_history(e.name, chat, "the answer is not a page of messages", false)?
+                return Step.Busy
+            }
             let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
+            if !out.faults.is_empty() {
+                say(e.name, "a history page has faults: ${out.faults.len()}; archiving the readable messages")
+            }
             let changes = tg_store.Commit {}
             let applied: Option<str> = apply(e.policy, Source.Backfill, out, mut changes)?
             if applied is .Some(why) {
@@ -596,21 +697,29 @@ priv fn history_page(mut e: Engine, chat: tg_store.Chat) -> Step needs { Api, co
                 return Step.Busy
             }
             let lowest: i32 = 0
+            let outside = false
             for m in out.messages {
+                if m.chat_id != chat_id || m.id <= chat.stop_id || (chat.next_id != 0 && m.id >= chat.next_id) {
+                    outside = true
+                }
                 if m.chat_id == chat_id && m.id > 0 && (lowest == 0 || m.id < lowest) { lowest = m.id }
             }
-            let done = lowest <= 1 || !out.more || (chat.next_id != 0 && lowest >= chat.next_id)
+            if outside {
+                say(e.name, "a history page holds messages outside the requested range; keeping the readable messages")
+            }
+            // A retry gives the same page, so a page without progress ends the chat here.
+            let no_progress = lowest == 0 || (chat.next_id != 0 && lowest >= chat.next_id)
+            let done = lowest <= 1 || !out.more || no_progress
             changes.progress.push(tg_store.Progress { chat_id: chat_id.clone(), next_id: lowest, done: done })
             save(move changes)?
         },
         .LoggedOut => return Step.LoggedOut,
         .Unreadable => {
-            say(e.name, "the history of one chat stops at a page that does not decode")
-            save(tg_store.Commit { progress: [finished] })?
+            fail_history(e.name, chat, "the answer does not decode", false)?
         },
         .Refused { message } => {
-            say(e.name, "the history of one chat cannot be read: ${message}")
-            save(tg_store.Commit { progress: [finished] })?
+            let access = chat_access_refusal(message)
+            fail_history(e.name, chat, "the server refused it: ${message}", access)?
         },
         .Later => {},
     }
@@ -636,7 +745,7 @@ priv fn step(mut e: Engine) -> Step needs { Api, connector.Sink, tg_store.Store,
     if open_listing()? is .Some(cursor) { return dialogs_page(mut e, cursor)? }
     if e.contacts_due { return contacts(mut e)? }
 
-    let due: Result<Option<tg_store.Chat>, tg_store.StoreError> = try tg_store.Store.next_backfill()
+    let due: Result<Option<tg_store.Chat>, tg_store.StoreError> = try tg_store.Store.next_backfill(now)
     let next: Option<tg_store.Chat> = match move due {
         .Ok(found) => found,
         .Err(err) => fail store_error(err),

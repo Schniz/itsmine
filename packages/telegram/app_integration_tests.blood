@@ -1,0 +1,50 @@
+/// A test-only entry point for the app's real archive wiring, with an invented Telegram server.
+namespace telegram;
+
+pub fn fake_archive_session(path: str, self_id: i64, serial: i64) needs { ArchiveIdentity, connector.Sink, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let options = test_options(path.clone())
+    let world = std.sync.Shared.new_mutex<World>(new_world())
+    defer std.sync.Shared.release_mutex(move world)
+    let gate = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move gate)
+    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+        w.self_id = self_id
+        w.file_size = serial.to_u64() + 10
+        w.pts += (serial * 10).to_i32()
+        w.next_common_id = (serial * 10 + 100).to_i32()
+        live(mut w, ADA_CHAT.clone(), "fake account ${self_id} session ${serial}", serial, false)
+    })
+    try {
+        provide { tg_store.Store.Sqlite(path) } {
+            provide { Gate(gate, options) } {
+                scope {
+                    let cancel = std.tasks.scope_token()
+                    if number("authorized")? == 1 {
+                        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                            w.logged_in.push(2)
+                            w.accepted = true
+                        })
+                    }
+                    provide { FakeApi(world, cancel), FakeSrp } {
+                        provide { GatedSink(gate) } {
+                            if number("authorized")? == 1 {
+                                WriteGate.authorize(number("self_id")?)?
+                            } else {
+                                login(options, cancel)?
+                            }
+                            let e = started(options)?
+                            let _ = drive(mut e, 500)?
+                        }
+                        for _i in 0..50 {
+                            if !gated_media_step(options, gate, cancel)? { break }
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        tg_store.StoreError.AccountMismatch => fail Error.AccountMismatch,
+        tg_store.StoreError.Storage { step } => fail Error.Store { step },
+        _ => ?,
+    }
+}

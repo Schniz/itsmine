@@ -126,3 +126,50 @@ test "telegram startup refuses an existing unmarked archive without migrating it
         assert (try archive.claim_pin(database, "telegram", "123")) is .Err(_)
     }
 }
+
+priv fn integration_media_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    for folder in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, folder.name)
+        for file in std.sys.Fs.list(path)? { files.push("${folder.name}/${file.name}") }
+    }
+    files.sort()
+    files
+}
+
+test "real archive pin gates fake telegram sessions and media" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("itsmine-tg-integration")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.r#test.TempDir.path(dir)
+        let config = parse("[[telegram]]\nname='tg'\ndatabase='archive/db.sqlite'\napi_id=1\napi_hash='test'\n", base)?
+        let c = config.connectors[0]
+        prepare_archive(c)?
+        let database = ConnectorConfig.database(c)
+        let media = ConnectorConfig.media_dir(c)
+        let first = std.path.join(base, "first.session")
+        let replacement = std.path.join(base, "replacement.session")
+        let different = std.path.join(base, "different.session")
+        provide { archive.Writer(database, media), TelegramIdentity(database), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            telegram.fake_archive_session(first, 123, 1)?
+            telegram.fake_archive_session(first, 123, 2)?
+            telegram.fake_archive_session(replacement, 123, 3)?
+        }
+        let before = integration_media_files(media)?
+        assert before.len() == 3
+        let query = connector.MessageQuery { chat_id: "", contains: "fake account", since_s: 0, until_s: 0, limit: 100 }
+        provide { archive.Reader([archive.Source { name: "tg", path: database.clone() }]) } {
+            let messages = connector.Catalog.messages("tg", query)?
+            assert messages.len() == 3
+        }
+        provide { archive.Writer(database, media), TelegramIdentity(database), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            assert (try telegram.fake_archive_session(different, 456, 4)) is .Err(telegram.Error.AccountMismatch)
+        }
+        assert integration_media_files(media)? == before
+        provide { archive.Reader([archive.Source { name: "tg", path: database.clone() }]) } {
+            let messages = connector.Catalog.messages("tg", query)?
+            assert messages.len() == 3
+            for m in messages { assert !m.text.contains("456") }
+        }
+    }
+}
