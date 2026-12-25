@@ -108,12 +108,10 @@ The attempt is written before the browser starts, with the credential digest. Th
 | One hour | A failure before any credential was sent: login page timeout, network error, changed page or HTTP error. Also the minimum between two logins | Wait one hour, and fix the site, network or page |
 | `interval_minutes` (at least one hour) | A successful scrape, or a login that the institution confirmed followed by a data-page or ledger-write failure (except a refused browser, which keeps its 24-hour wait unless credentials change) | Wait the configured interval |
 
+If a bank leaves out a part of its answer, `itsmine` stores what it got and logs what is missing. Normal scrapes stay short. It reads the full period again at most one time in 7 days, until nothing is missing.
+
 - An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays when a later attempt fails before sending any credential.
-- A stored scrape with no failure is complete. It moves the last success and clears the partial marks.
-- A stored scrape whose failures are all changed pages is partial. It does not move the last success. It saves the partial time, and the long-read time if it used the long window. Other failures change no window mark.
-- After a partial scrape, the next scrape uses the short window from the partial time. This holds until 7 days after the last long read. Then one scrape uses the long window from the last success. The long window runs at most one time in 7 days. A long-read time in the future counts as old. An empty ledger uses the long window. An old state file still works.
-- Login waits do not change for a partial scrape.
-- A successful login is saved as finished. After a restart, the next scrape is due at the last success plus `interval_minutes`, and at least one hour later. It does not wait 24 hours.
+- A successful login is saved as finished. After a restart, the next scrape is due at the last login attempt plus `interval_minutes`, and at least one hour later. It does not wait 24 hours.
 - If the result cannot be saved, memory keeps it and the file still says the attempt is unfinished, so a restart waits 24 hours. A refusal that could not be saved remains in memory, but an indefinite password hold is not guaranteed after a restart.
 - An unreadable or unwritable state file stops logins; the connector checks again hourly. Fix its permissions or storage.
 - Changing `headless` or the network does **not** end a ClientRefused wait. Wait for the stated time or change the credentials.

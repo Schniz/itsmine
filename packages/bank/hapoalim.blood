@@ -21,6 +21,7 @@ priv struct HapoalimRange {
     to: ledger.Date,
 }
 
+/// Values from the logged-in Hapoalim page that the data requests need.
 pub struct HapoalimSession {
     /// `window.bnhpApp.restContext`, with or without the leading `/`.
     pub rest_context: str,
@@ -28,13 +29,16 @@ pub struct HapoalimSession {
     pub xsrf_token: str,
 }
 
+/// The configured fields and lookback limit of Bank Hapoalim.
 pub fn hapoalim_company() -> Company {
     company_of("hapoalim", "Bank Hapoalim", [secret("user_code", "The user code of the online account."), password_field()], 364)
 }
 
 /// One snapshot and the failures of its account.
 pub struct HapoalimRead {
+    /// The snapshot of the account.
     pub snapshot: ledger.Snapshot,
+    /// The failures for parts of this account.
     pub failures: Vec<BankError>,
 }
 

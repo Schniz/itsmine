@@ -25,6 +25,7 @@ pub fn Window.of(now_s: i64, days: u32) -> Window fails { BankError } {
 
 /// The text of each cell of one page table row, in page order.
 pub struct Row {
+    /// The text of each cell, in page order.
     pub cells: Vec<str>,
 }
 

@@ -5,8 +5,8 @@ Chrome DevTools Protocol client at the level of a page. It starts or connects to
 ## Where it fits
 
 - Uses the `http` package (`http.WsConn`) for the DevTools WebSocket. `package.blood` grants `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`.
-- No package imports it today. `app` does not use it yet; see [SPEC.md](../../SPEC.md).
-- It exists for the bank connectors, which are not on `main` yet. It is written for ports of the israeli-bank-scrapers scrapers.
+- `bank` depends on `cdp` for browser login, page reads and the requests from the page. `app` also depends on `cdp` for the browser configuration of `[[bank]]` tables.
+- It is written for ports of the israeli-bank-scrapers scrapers.
 
 ## Main API
 

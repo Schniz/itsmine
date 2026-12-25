@@ -91,8 +91,9 @@ Each package has a README with its contract, main API and limits. The app has on
 - [tg_live](packages/tg_live/README.md): manual check of `tg_mtproto` against a Telegram test server.
 - [telegram](packages/telegram/README.md): the Telegram connector: QR login, history, updates and media.
 
-**Browser**
+**Bank and browser**
 
+- [bank](packages/bank/README.md): Hapoalim, Leumi, Max and Isracard connectors. Browser login and scraping.
 - [cdp](packages/cdp/README.md): Chrome DevTools Protocol client at the level of a page. Knows nothing about banks.
 
 **Server and support**
@@ -127,7 +128,7 @@ Run these from the repository root. [AGENTS.md](AGENTS.md) has the layout and ru
 - [TDLib](https://github.com/tdlib/td) (Aliaksei Levin, Arseny Smirnov and contributors). The Telegram API schema.
 - [mtcute](https://github.com/mtcute/mtcute) (alina sireneva). The Telegram cryptography and MTProto packages are ported from it, and its packages and tests produced our Telegram test vectors.
 - [Telethon](https://github.com/LonamiWebs/Telethon) (LonamiWebs). mtcute's key exchange is heavily based on it.
-- [israeli-bank-scrapers](https://github.com/eshaham/israeli-bank-scrapers) (Elad Shaham and contributors). The bank transaction model follows it.
+- [israeli-bank-scrapers](https://github.com/eshaham/israeli-bank-scrapers) (Elad Shaham and contributors). The bank connectors are a port of its scrapers, and the bank transaction model follows it.
 - [Blood](https://github.com/anomalyco/blood) (Anomaly).
 
 Licences are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

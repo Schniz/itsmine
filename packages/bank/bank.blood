@@ -36,9 +36,11 @@ pub enum BankError {
     LoginUnrecognized,
     /// The configuration lacks a value or holds a bad one.
     Setup { field: str },
+    /// The request did not answer in time.
     Timeout,
     /// The request did not get an answer.
     Network,
+    /// The request got an HTTP status that is not 2xx.
     Http { status: u16 },
     /// An answer or a page does not have the expected shape.
     ChangedPage { at: str },
@@ -73,6 +75,7 @@ priv fn changed(at: str) -> BankError {
 
 /// What a scrape got.
 pub struct Scraped {
+    /// The snapshots that the scrape built.
     pub snapshots: Vec<ledger.Snapshot>,
     /// Why parts of the login (an account, a month) could not be read. The snapshots that a missing
     /// part touches are not `complete`.

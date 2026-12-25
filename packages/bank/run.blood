@@ -67,9 +67,11 @@ pub layer Scraper.Live(institution: str, credentials: Credentials, browser: cdp.
 /// What a configuration value holds.
 @derive(Copy, std.Eq, std.Show)
 pub enum ConfigKind {
+    /// A text value.
     Text,
     /// A whole number from `min` to `max`, both included.
     Integer { min: i64, max: i64 },
+    /// A true or false value.
     Flag,
     /// A table of strings. Its keys are the `Company.fields` of the company.
     Credentials,
@@ -77,11 +79,15 @@ pub enum ConfigKind {
 
 /// One key of a `[[bank]]` table.
 pub struct ConfigKey {
+    /// The key in the table.
     pub name: str,
+    /// What the value holds.
     pub kind: ConfigKind,
+    /// Whether the key must be present.
     pub required: bool,
     /// The value of an absent optional key, as TOML writes it. Empty when there is none.
     pub default: str,
+    /// What the key is for.
     pub doc: str,
 }
 

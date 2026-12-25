@@ -69,7 +69,7 @@ bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 | `tg_live` | Manual check of `tg_mtproto` against a Telegram test server | 🟢 test DC |
 | `tg_store` | Telegram keys, update positions, backfill, media jobs | ✅ |
 | `telegram` | Login, history, updates, media | ✅ against scripted and fake servers only |
-| `cdp` | Chrome DevTools Protocol client, for bank connectors | ✅ local Chrome and Chrome sidecar |
+| `cdp` | Chrome DevTools Protocol client, used by the bank connectors and app | ✅ local Chrome and Chrome sidecar |
 | `bank` | Hapoalim, Leumi, Max and Isracard connectors | 🟡 tested against fake sites only |
 | `app` | TOML config, wiring, `main` | ✅ |
 
@@ -328,14 +328,14 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - An unknown answer, or a failure after a credential can have left the process and before the login is confirmed: `LoginUnrecognized`, one login in 24 hours, even if the credentials change. A failed Max logoff before login is this failure and waits 24 hours. ✅
 - A failure before any credential can leave the process (browser unavailable, login page timeout, network error, changed page, HTTP error): no hold and not unfinished. The next try is after 5 minutes for `BrowserUnavailable`, and after one hour for other failures. An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays. ✅
 - A failure after the institution confirmed the login (for example a data page timeout or a ledger write error): no 24-hour hold; the configured interval applies, at least one hour. A `ClientRefused` after a confirmed login keeps its 24-hour wait unless the credentials change. ✅
-- A successful login is saved as finished. After a restart the next scrape is due at last success plus the configured interval, at least one hour, not at once. ✅
+- A successful login is saved as finished. After a restart the next scrape is due at the last login attempt plus the configured interval, at least one hour, not at once. ✅
 - When the result cannot be saved, memory keeps it and the file still says unfinished, so a restart waits 24 hours. ✅
 - In every case, one hour or more between two logins, also across restarts. ✅
 - The connector does not stop with a failure after a refusal. It waits, and logs once why and until when. ✅
 - The last success is kept across restarts. A ledger that holds no account gets the full history again. ✅
-- A stored scrape with no failure is complete. It moves the last success and clears the partial marks. ✅
-- A stored scrape whose failures are all `ChangedPage` is partial. It does not move the last success. It keeps the partial time, and the long-read time when it used the long window. Other failures keep the window as before. ✅
-- After a partial scrape, the next scrape uses the short window from the partial time. This holds until 7 days after the last long read. Then one scrape uses the long window from the last success. The long window runs at most one time in 7 days. A long-read time in the future counts as old. An empty ledger uses the long window. Older state files stay valid. ✅
+- A stored long scrape with no failure is complete. It moves the last success and clears the partial marks. A short scrape never moves the last success and never clears the partial marks. ✅
+- A stored scrape whose failures are all `ChangedPage` is partial. A clean short scrape while a gap is open is also partial. It does not move the last success. It saves the partial time; a long `ChangedPage` scrape also saves the long-read time. Other failures keep the window as before. ✅
+- While a gap is open, the next scrape uses the short window from the partial time. This holds until 7 days after the last long read. Then one scrape uses the long window from the last success. Only a long scrape without a failure closes the gap. The long window runs at most one time in 7 days. A long-read time in the future counts as old. An empty ledger uses the long window. Older state files stay valid. ✅
 
 **Known gaps**
 
@@ -344,6 +344,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - A clock that jumps forward shortens a wait.
 - The config check refuses two bank logins with the same company and credentials.
 - A partial scrape can miss data until the next long read, at most 7 days later.
+- A part that fails on every scrape with another error than `ChangedPage`, such as `Http` or `Timeout`, keeps the full window for each scrape.
 - A code page is found only by `input[autocomplete="one-time-code"]`. Another code page reads as an unknown answer.
 - Isracard keeps the page cache on. Upstream turns it off, and an open upstream pull request reports 403 with it off.
 - Hapoalim: a full single day, or more than 16 transaction requests for one account, marks the account incomplete and reports a failure. Full pages are split into date ranges.

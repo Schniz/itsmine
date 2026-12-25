@@ -9,8 +9,11 @@ namespace bank;
 /// before the first credential can leave the process and when the institution confirms the login.
 @derive(Copy, std.Eq)
 pub enum LoginStage {
+    /// No credential can have left the process.
     NotSubmitted,
+    /// A credential can have left the process; the login is not confirmed.
     Submitted,
+    /// The institution confirmed the login.
     Confirmed,
 }
 
@@ -20,6 +23,7 @@ pub struct LoginMark {
     priv stage: LoginStage,
 }
 
+/// A mark before any credential can leave the process.
 pub fn LoginMark.none() -> LoginMark {
     LoginMark { stage: LoginStage.NotSubmitted }
 }
@@ -46,7 +50,9 @@ pub fn LoginMark.was_confirmed(mark: LoginMark) -> bool {
     mark.stage == LoginStage.Confirmed
 }
 
+/// One field of a login form.
 pub struct LoginInput {
+    /// The page selector of the field.
     pub selector: str,
     /// The name of the `Company` field to type.
     pub field: str,
@@ -65,8 +71,11 @@ pub enum SignKind {
     Text,
 }
 
+/// One sign of an outcome on the page.
 pub struct Sign {
+    /// The outcome that this sign proves.
     pub outcome: LoginOutcome,
+    /// How the sign matches the page.
     pub kind: SignKind,
     /// The URL, the URL part or the selector.
     pub value: str,
@@ -74,31 +83,44 @@ pub struct Sign {
     pub text: str,
 }
 
+/// What the login page shows after a submit.
 @derive(Copy, std.Eq, std.Show)
 pub enum LoginOutcome {
+    /// The login passed.
     Success,
+    /// The institution refused the password.
     InvalidPassword,
+    /// The institution asks for a new password.
     ChangePassword,
+    /// The institution blocked the account.
     Blocked,
 }
 
+/// The login page, its fields, its submit button and its outcome signs.
 pub struct LoginForm {
+    /// The address of the login page.
     pub url: str,
+    /// The fields to fill.
     pub inputs: Vec<LoginInput>,
     /// The submit button. A button that upstream finds by its words is an XPath.
     pub submit: str,
+    /// The signs that show each outcome.
     pub signs: Vec<Sign>,
 }
 
 /// What the page shows after the submit.
 pub struct PageState {
+    /// The address of the page.
     pub url: str,
     /// The selectors of `LoginForm.signs` that match an element, each with the text of the element.
     pub elements: Vec<PageElement>,
 }
 
+/// One matching element and its text.
 pub struct PageElement {
+    /// The selector of the sign that matched.
     pub selector: str,
+    /// The text of the element.
     pub text: str,
 }
 

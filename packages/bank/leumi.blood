@@ -37,6 +37,7 @@ priv const LEUMI_OPEN_ATTEMPTS: u64 = 3
 
 priv const LEUMI_SAVINGS_URL: str = "https://hb2.bankleumi.co.il/uiapiproxy/v1/digital-retails/mobile/accounts/1/Deposits?operationList=true"
 
+/// The configured fields and lookback limit of Bank Leumi.
 pub fn leumi_company() -> Company {
     company_of("leumi", "Bank Leumi", [secret("username", "The user name of the online account."), password_field()], 1095)
 }
@@ -52,7 +53,9 @@ pub fn leumi_account_id(label: str) -> str fails { BankError } {
 
 /// The snapshot of one current account, and its failure when one list is absent.
 pub struct LeumiRead {
+    /// The snapshot of the account.
     pub snapshot: ledger.Snapshot,
+    /// The failure for an absent list, or `.None`.
     pub failure: Option<BankError>,
 }
 

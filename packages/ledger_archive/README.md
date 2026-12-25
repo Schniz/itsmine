@@ -7,7 +7,7 @@ SQLite store of ledger snapshots. `Writer` implements `ledger.LedgerSink` and re
 `package.blood` depends on `ledger`, `sql` and `sql.sqlite`.
 
 - It implements the services from `ledger`.
-- No package in this workspace depends on `ledger_archive` yet. `app` provides `ledger.LedgerCatalog.Empty`, and no connector writes to `ledger.LedgerSink` yet (see [SPEC.md](../../SPEC.md)).
+- `app` depends on `ledger_archive`. It creates and migrates one database for each `[[bank]]` login, provides `Reader` to MCP, and provides `Writer` to each bank connector.
 - Every database access uses `sql` with bound parameters.
 
 ## Main API

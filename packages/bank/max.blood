@@ -40,6 +40,7 @@ priv const MAX_SINGLE_PLANS: [str; 21] = [
 
 priv const MAX_SPLIT_PLANS: [str; 3] = ["תשלומים", "קרדיט", "קרדיט-מחוץ למסגרת"]
 
+/// The configured fields and lookback limit of Max.
 pub fn max_company() -> Company {
     company_of("max", "Max", [secret("username", "The user name of the online account."), password_field()], 1460)
 }
@@ -64,25 +65,35 @@ pub fn max_login_result(body: [u8]) fails { BankError } {
     fail BankError.LoginUnrecognized
 }
 
+/// One transaction category of Max.
 pub struct MaxCategory {
+    /// The category id.
     pub id: str,
+    /// The category name.
     pub name: str,
 }
 
+/// One card from the home page.
 pub struct MaxCard {
+    /// The last four digits.
     pub number: str,
     /// The used part of the credit frame, negative.
     pub balance: Option<ledger.Money>,
+    /// The date of the balance, when the home page names one.
     pub balance_date: Option<ledger.Date>,
 }
 
 /// One row of a month, with the card it belongs to.
 pub struct MaxRow {
+    /// The last four digits of the card.
     pub card: str,
+    /// The transaction.
     pub transaction: ledger.Transaction,
 }
 
+/// The rows and flags of one month.
 pub struct MaxMonth {
+    /// The rows of the month.
     pub rows: Vec<MaxRow>,
     /// Whether the answer has a transaction list (or `null`). A month without rows can lack it.
     pub listed: bool,
@@ -90,11 +101,13 @@ pub struct MaxMonth {
     pub missing: bool,
 }
 
+/// The URL of the transaction answer for one month.
 pub fn max_month_url(year: u32, month: u32) -> str {
     let filter: str = "{\"userIndex\":-1,\"cardIndex\":-1,\"monthView\":true,\"date\":\"${year}-${month}-01\",\"dates\":{\"startDate\":\"0\",\"endDate\":\"0\"},\"bankAccount\":{\"bankAccountIndex\":-1,\"cards\":null}}"
     "${MAX_URL}/api/registered/transactionDetails/getTransactionsAndGraphs?filterData=${url_encode(filter)}&firstCallCardIndex=-1"
 }
 
+/// Reads all accounts, cards and months. A missing part goes into `Scraped.failures`.
 pub fn max_scrape(window: Window) -> Scraped needs { Transport, std.sys.Clock } fails { BankError } {
     let failures: Vec<BankError> = []
     let categories: Vec<MaxCategory> = []
@@ -159,6 +172,7 @@ priv fn max_read_month(year: u32, month: u32, categories: [MaxCategory], future:
     }
 }
 
+/// The categories in the answer of `getCategories`. Empty when `result` is absent.
 pub fn max_categories(body: [u8]) -> Vec<MaxCategory> fails { BankError } {
     let out: Vec<MaxCategory> = []
     let root: std.json.Cursor = json_document(body)?

@@ -11,6 +11,7 @@ pub const DEFAULT_INTERVAL_S: u64 = 21600
 /// Shortest permitted time between scrapes.
 pub const MIN_INTERVAL_S: u64 = 3600
 
+/// Days a later scrape looks back when the configuration says nothing.
 pub const DEFAULT_LOOKBACK_DAYS: u32 = 45
 
 /// Days added to the time since the last success, for rows that the institution books late.
@@ -18,16 +19,21 @@ priv const LATE_ROW_DAYS: i64 = 14
 
 priv const SLEEP_SLICE_MS: u64 = 1000
 
+/// Time between scrapes and the default lookback.
 @derive(Copy, std.Eq)
 pub struct Schedule {
+    /// Time between scrapes, in seconds.
     pub interval_s: u64,
+    /// Days a later scrape looks back.
     pub lookback_days: u32,
 }
 
+/// The default schedule: 6 hours and 45 days.
 pub fn Schedule.default() -> Schedule {
     Schedule { interval_s: DEFAULT_INTERVAL_S, lookback_days: DEFAULT_LOOKBACK_DAYS }
 }
 
+/// A checked schedule. The interval is 1 hour to 30 days, and the lookback is 1 to 3650 days.
 pub fn Schedule.new(interval_s: u64, lookback_days: u32) -> Schedule fails { BankError } {
     if interval_s < MIN_INTERVAL_S || interval_s > 2592000 {
         fail BankError.Setup { field: "interval" }
@@ -92,6 +98,7 @@ pub fn Window.after(company: Company, schedule: Schedule, last_success_s: Option
 
 /// One stored scrape.
 pub struct Stored {
+    /// What the ledger sink recorded for this scrape.
     pub recorded: ledger.Recorded,
     /// `Scraped.failures` stored with this scrape.
     pub failures: Vec<BankError>,
@@ -144,20 +151,35 @@ pub fn run_once(source: str, company: Company, schedule: Schedule, mut guard: Lo
         },
     }
     let written: Result<ledger.Recorded, ledger.SinkError> = try ledger.LedgerSink.record(scraped.snapshots.view_of())
-    let complete_at_s: Option<i64> = if written.is_ok() && scraped.failures.len() == 0 { .Some(now_s) } else { .None }
-    let partial_at_s: Option<i64> = if written.is_ok() && all_changed_page(scraped.failures.clone()) { .Some(now_s) } else { .None }
+    let gap_before: bool = start.last_partial_s is .Some(_)
+    let clean: bool = written.is_ok() && scraped.failures.len() == 0
+    let changed_only: bool = written.is_ok() && all_changed_page(scraped.failures.clone())
+    let closes_gap: bool = clean && long_window
+    // A short scrape keeps an open gap. Only a long scrape without a failure closes it.
+    let complete_at_s: Option<i64> = if clean && (long_window || !gap_before) { .Some(now_s) } else { .None }
+    let partial_at_s: Option<i64> = if changed_only || (clean && gap_before && !long_window) { .Some(now_s) } else { .None }
     // A result that was not stored must not permit an early retry.
     let failure: Option<BankError> = if written.is_ok() { .None } else { .Some(BankError.Storage) }
     LoginGuard.finish_result(mut guard, failure, complete_at_s, mark, partial_at_s, long_window)
-    let next_long_s: Option<i64> = match partial_at_s {
-        .Some(at) => {
-            if long_window {
-                .Some(at + LONG_GAP_S)
-            } else {
-                .Some((start.last_long_s ?? at) + LONG_GAP_S)
-            }
-        },
-        .None => .None,
+    let gap_after: bool = if closes_gap {
+        false
+    } else if partial_at_s is .Some(_) {
+        true
+    } else {
+        gap_before
+    }
+    let next_long_s: Option<i64> = if gap_after {
+        let long_at: Option<i64> = if partial_at_s is .Some(at) && long_window {
+            .Some(at)
+        } else {
+            start.last_long_s
+        }
+        match long_at {
+            .Some(at) => .Some(at + LONG_GAP_S),
+            .None => .None,
+        }
+    } else {
+        .None
     }
     match written {
         .Ok(recorded) => Turn.Done(Stored { recorded: recorded, failures: scraped.failures.clone(), next_long_s }),

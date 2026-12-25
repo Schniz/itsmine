@@ -15,14 +15,19 @@ priv const ISRACARD_DELAY_MS: i64 = 2750
 
 priv const ISRACARD_FORM: str = "application/x-www-form-urlencoded; charset=UTF-8"
 
+/// The address and request settings of an Isracard or American Express site.
 pub struct IsracardSite {
+    /// The institution id, `isracard` or another one with the same requests.
     pub institution: str,
+    /// The site origin.
     pub url: str,
+    /// The company code in the login form.
     pub company_code: str,
     /// The pause before each request for a month. Upstream uses it to stay under the rate limit.
     pub pause_ms: i64,
 }
 
+/// The configured fields and lookback limit of Isracard.
 pub fn isracard_company() -> Company {
     company_of(
         "isracard",
@@ -36,6 +41,7 @@ pub fn isracard_company() -> Company {
     )
 }
 
+/// The default Isracard site.
 pub fn isracard_site() -> IsracardSite {
     IsracardSite { institution: "isracard", url: "https://digital.isracard.co.il", company_code: "11", pause_ms: ISRACARD_DELAY_MS }
 }
@@ -95,6 +101,7 @@ priv fn isracard_validation_read(body: [u8]) -> str fails { BankError } {
     fail BankError.InvalidPassword
 }
 
+/// Judges the second login answer. `1` passes; `3` asks for a new password; other answers fail.
 pub fn isracard_logon_result(body: [u8]) fails { BankError } {
     let outcome: Result<str, BankError> = try isracard_status(body)
     let status: str = match move outcome {
@@ -118,18 +125,23 @@ priv fn isracard_status(body: [u8]) -> str fails { BankError } {
     status
 }
 
+/// One card in the answer of one month.
 pub struct IsracardCard {
     /// The number of the card in the answers of one month.
     pub index: str,
+    /// The last four digits of the card.
     pub number: str,
+    /// The billing date of the card.
     pub billing_date: ledger.Date,
 }
 
+/// The URL of the card list answer for one month.
 pub fn isracard_cards_url(site: IsracardSite, year: u32, month: u32) -> str {
     let date: str = ledger.Date.to_text(ledger.Date { year, month, day: 1 })
     isracard_service(site, "reqName=DashboardMonth&actionCode=0&billingDate=${date}&format=Json")
 }
 
+/// The URL of the transaction answer for one month.
 pub fn isracard_month_url(site: IsracardSite, year: u32, month: u32) -> str {
     let two: str = if month < 10 { "0${month}" } else { "${month}" }
     isracard_service(site, "reqName=CardsTransactionsList&month=${two}&year=${year}&requiredDate=N")
@@ -378,11 +390,13 @@ priv fn isracard_row(row: std.json.Cursor, billing_date: ledger.Date, mut rows: 
     rows.push(move line)
 }
 
+/// One balance from the card list page.
 pub struct CardBalance {
     /// The last four digits.
     pub card: str,
     /// The used part of the credit frame, negative.
     pub amount: ledger.Money,
+    /// The date of the balance, when the page names one.
     pub date: Option<ledger.Date>,
 }
 

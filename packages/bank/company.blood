@@ -8,13 +8,17 @@ pub struct Field {
     pub name: str,
     /// Whether the value must never be shown.
     pub secret: bool,
+    /// What the value is for.
     pub doc: str,
 }
 
+/// One institution and the credential fields it asks for.
 pub struct Company {
     /// The configuration key and the `ledger` institution name.
     pub id: str,
+    /// The name shown to the user.
     pub name: str,
+    /// The credential fields of this institution.
     pub fields: Vec<Field>,
     /// How far back the institution lets a scrape go, in days.
     pub max_lookback_days: u32,
@@ -53,10 +57,12 @@ pub struct Credentials {
     priv values: Vec<str>,
 }
 
+/// No credential values yet.
 pub fn Credentials.empty() -> Credentials {
     Credentials { names: [], values: [] }
 }
 
+/// The credentials with `name` set to `value`.
 pub fn Credentials.with(move c: Credentials, name: str, value: str) -> Credentials {
     let out = move c
     out.names.push(name.clone())

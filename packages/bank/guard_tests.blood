@@ -12,6 +12,7 @@ priv enum Says {
     Reads,
     Partly,
     Partial,
+    PartialThenReads,
     Http,
     Recovered,
     /// Fails after the login page can have received a credential.
@@ -25,6 +26,7 @@ priv enum Says {
 /// `log` gets the days of the window of each login.
 priv layer ScriptedScraper(says: Says, log: std.sync.Channel<i64>): Scraper {
     fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+        let first: bool = std.sync.Channel.len(log) == 0
         let _ = std.sync.Channel.send(log, days_between(window.from_date, window.today))
         match says {
             .Reads => {
@@ -38,6 +40,14 @@ priv layer ScriptedScraper(says: Says, log: std.sync.Channel<i64>): Scraper {
             .Partial => {
                 mark.confirmed()
                 Scraped { snapshots: [], failures: [changed("transactions")] }
+            },
+            .PartialThenReads => {
+                mark.confirmed()
+                if first {
+                    Scraped { snapshots: [], failures: [changed("transactions")] }
+                } else {
+                    Scraped { snapshots: [], failures: [] }
+                }
             },
             .Http => {
                 mark.confirmed()
@@ -345,17 +355,54 @@ test "a partial scrape is short until seven days after the long read, then a suc
             assert s1.last_partial_s == .Some(now_s())
             assert s1.last_long_s == .Some(test_now())
             pass_s(7 * DAY_S)
-            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 1460"
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
             let s2: LoginState = read_state(path)?
-            assert s2.last_long_s == .Some(now_s())
+            assert s2.last_success_s == .Some(now_s())
+            assert s2.last_partial_s is .None
+            assert s2.last_long_s is .None
             pass_s(DEFAULT_INTERVAL_S.to_i64())
             assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
             let s3: LoginState = read_state(path)?
-            assert s3.last_success_s is .Some(_)
+            assert s3.last_success_s == .Some(now_s())
             assert s3.last_partial_s is .None
             assert s3.last_long_s is .None
+        }
+    }
+}
+
+test "clean short scrapes keep the gap until a clean long scrape finds the old rows" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-partial-clean-short")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let rows: std.sync.Channel<i64> = std.sync.Channel.new<i64>(4)
+            defer std.sync.Channel.release<i64>(move rows)
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.Partial, true)? == "tried 1460"
+            let start: LoginState = read_state(path)?
+            assert start.last_success_s is .None
+            assert start.last_partial_s == .Some(now_s())
+            assert start.last_long_s == .Some(now_s())
+            for _i in 0..3 {
+                pass_s(DEFAULT_INTERVAL_S.to_i64())
+                assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
+                let state: LoginState = read_state(path)?
+                assert state.last_success_s is .None
+                assert state.last_partial_s == .Some(now_s())
+                assert state.last_long_s == .Some(test_now())
+            }
+            pass_s(7 * DAY_S)
+            assert restart_rows(path, PASSWORD, Says.Recovered, rows)? == "tried 1460"
+            let stored: i64 = try { std.sync.Channel.recv(rows)? } catch { std.sync.ChannelClosed { .. } => 0 }
+            assert stored == 1
+            let closed: LoginState = read_state(path)?
+            assert closed.last_success_s == .Some(now_s())
+            assert closed.last_partial_s is .None
+            assert closed.last_long_s is .None
             pass_s(DEFAULT_INTERVAL_S.to_i64())
             assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
+            assert read_state(path)?.last_success_s == .Some(now_s())
         }
     }
 }
@@ -398,6 +445,12 @@ test "an older state file without the partial fields stays valid" {
             assert state.last_long_s == .Some(now_s())
             pass_s(DEFAULT_INTERVAL_S.to_i64())
             assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
+            let short: LoginState = read_state(path)?
+            assert short.last_success_s is .None
+            assert short.last_partial_s == .Some(now_s())
+            assert short.last_long_s == .Some(test_now())
+            pass_s(7 * DAY_S)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
             assert read_state(path)?.last_success_s is .Some(_)
         }
     }
@@ -954,7 +1007,7 @@ priv layer StoppingCatalog(turns: std.sync.Channel<u8>, stop: std.tasks.CancelSo
         if std.sync.Channel.len(turns) >= limit {
             stop.cancel()
         }
-        []
+        [ledger.Account { id: "1111", institution: "max", currency: "ILS", balance: .None }]
     }
     fn transactions(source: str, query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> fails { ledger.CatalogError } {
         []
@@ -1000,6 +1053,26 @@ test "run waits out a refused password without failing, and says it once" {
             assert logged.contains("bank max: waits: the institution refused the credentials")
             assert !logged.contains(PASSWORD)
             assert !logged.contains("test-user")
+        }
+    }
+}
+
+test "run says the next long read once across clean short scrapes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-guard")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            set_clock(test_now())
+            let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let (logins, passed, logged): (u64, i64, str) = run_for(Says.PartialThenReads, 4, state_path)?
+            assert logins == 4
+            assert passed >= 18 * HOUR
+            assert count_of(logged, "the next long read is due at") == 1
+            assert count_of(logged, "the next long read is due at 2024-03-22T10:00:00Z") == 1
+            let state: LoginState = read_state(state_path)?
+            assert state.last_success_s is .None
+            assert state.last_partial_s == .Some(now_s())
+            assert state.last_long_s == .Some(test_now())
         }
     }
 }

@@ -22,14 +22,21 @@ namespace bank;
 /// A failure that limits the next login, not only this scrape.
 @derive(Copy, std.Eq, std.Show, std.Json)
 pub enum LoginHold {
+    /// The institution refused the password.
     InvalidPassword,
+    /// The institution asks for a new password.
     ChangePassword,
+    /// The institution blocked the account.
     Blocked,
+    /// The site refused the browser or network.
     ClientRefused,
+    /// The login asks for a one-time code.
     CodeRequired,
+    /// The login ended in a way that is not known.
     LoginUnrecognized,
 }
 
+/// The login hold that `e` causes, when it causes one.
 pub fn BankError.login_hold(e: BankError) -> Option<LoginHold> {
     match e {
         BankError.InvalidPassword => .Some(LoginHold.InvalidPassword),
@@ -69,6 +76,7 @@ priv fn LoginHold.reason(hold: LoginHold) -> str {
 pub struct Pause {
     /// Unix seconds when a login is permitted. `.None`: no time ends this wait.
     pub until_s: Option<i64>,
+    /// The reason, as text for the log.
     pub why: str,
 }
 
@@ -298,8 +306,11 @@ pub fn LoginGuard.pause(mut guard: LoginGuard, now_s: i64, interval_s: i64 = 216
 /// The window marks of an attempt start.
 @derive(Copy)
 pub struct LoginStart {
+    /// The last long scrape with no failure, or `.None`.
     pub last_success_s: Option<i64>,
+    /// The last partial scrape while a gap is open, or `.None`.
     pub last_partial_s: Option<i64>,
+    /// The start of the last long read that left a gap, or `.None`.
     pub last_long_s: Option<i64>,
 }
 
@@ -397,7 +408,8 @@ fn LoginGuard.finish_result(mut guard: LoginGuard, failure: Option<BankError>, c
         },
     }
     if failure is .None {
-        if complete_at_s is .Some(at) {
+        // A short scrape cannot close an open gap, even when it has no failure.
+        if complete_at_s is .Some(at) && (used_long_window || state.last_partial_s is .None) {
             state.last_success_s = .Some(at)
             state.last_partial_s = .None
             state.last_long_s = .None
