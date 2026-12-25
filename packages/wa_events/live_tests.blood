@@ -1,3 +1,4 @@
+/// Live message decoding tests, using `wa_proto` vectors and fixed expectations.
 namespace wa_events;
 
 // Expected values are the sources in packages/wa_proto/vectors/gen_vectors.mjs, decoded by protobufjs.

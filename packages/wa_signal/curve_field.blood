@@ -21,16 +21,19 @@ priv fn curve_fe_carry(mut o: [i64; 16]) {
     }
 }
 
+/// Zero, as 16 limbs.
 pub fn curve_fe_zero() -> [i64; 16] {
     [0; 16]
 }
 
+/// One, as 16 limbs.
 pub fn curve_fe_one() -> [i64; 16] {
     let o: [i64; 16] = [0; 16]
     o[0] = 1
     o
 }
 
+/// Field addition, limb by limb. The result is not carried.
 pub fn curve_fe_add(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
     let o: [i64; 16] = [0; 16]
     for i in 0..16 {
@@ -39,6 +42,7 @@ pub fn curve_fe_add(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
     o
 }
 
+/// Field subtraction, limb by limb. The result is not carried.
 pub fn curve_fe_sub(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
     let o: [i64; 16] = [0; 16]
     for i in 0..16 {
@@ -47,6 +51,7 @@ pub fn curve_fe_sub(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
     o
 }
 
+/// Field multiplication with carry reduction.
 pub fn curve_fe_mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
     let t: [i64; 31] = [0; 31]
     for i in 0..16 {
@@ -66,6 +71,7 @@ pub fn curve_fe_mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
     o
 }
 
+/// Field square, through `curve_fe_mul`.
 pub fn curve_fe_sq(a: [i64; 16]) -> [i64; 16] {
     curve_fe_mul(a, a)
 }

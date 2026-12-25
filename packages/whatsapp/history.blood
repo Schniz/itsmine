@@ -1,6 +1,5 @@
 /// The limits of a history bundle. The import itself runs on a history worker, in `workers`, one batch at a
-/// time. Sender-key distributions are not processed yet. They are counted and dropped, and the report lists
-/// that as a gap.
+/// time. Sender-key distributions in a history bundle are not processed yet. They are ignored.
 namespace whatsapp;
 
 /// The largest history bundle accepted, in bytes, after download and before it is inflated.

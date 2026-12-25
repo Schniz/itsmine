@@ -1,3 +1,4 @@
+/// Archive pin tests: persistence, fail-closed unmarked files, and concurrent first claims.
 namespace archive;
 
 test "pin persists and rejects a different identity" {

@@ -66,6 +66,7 @@ bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 | `tg_events` | Telegram API values to events | ✅ |
 | `tg_crypto` | MTProto 2.0 cryptography, SRP proof | ✅ |
 | `tg_mtproto` | MTProto key exchange, transport, encrypted session | ✅ (key exchange and ping are 🟢, test DC) |
+| `tg_live` | Manual check of `tg_mtproto` against a Telegram test server | 🟢 test DC |
 | `tg_store` | Telegram keys, update positions, backfill, media jobs | ✅ |
 | `telegram` | Login, history, updates, media | ✅ against scripted and fake servers only |
 | `cdp` | Chrome DevTools Protocol client, for bank connectors | ✅ local Chrome and Chrome sidecar |

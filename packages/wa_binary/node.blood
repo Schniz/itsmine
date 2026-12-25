@@ -1,6 +1,7 @@
 /// The decoded tree. Strings are text, byte payloads are bytes.
 namespace wa_binary;
 
+/// One attribute: a key and its value.
 @derive(Eq, Show)
 pub struct Attr {
     pub key: str,
@@ -18,6 +19,7 @@ pub enum Content {
     Children(Vec<Node>),
 }
 
+/// A binary XML node: a tag, attributes in wire order, and content.
 @derive(Eq, Show)
 pub struct Node {
     pub tag: str,

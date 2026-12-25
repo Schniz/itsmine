@@ -55,9 +55,55 @@ docker compose logs -f itsmine
 | [docs/mcp.md](docs/mcp.md) | MCP endpoint |
 | [docs/docker.md](docs/docker.md) | Docker |
 
+## Packages
+
+Each package has a README with its contract, main API and limits. The app has one too.
+
+**Contracts**
+
+- [connector](packages/connector/README.md): source-agnostic events, `Sink` and `Catalog`. No I/O.
+- [ledger](packages/ledger/README.md): money, dates, snapshots, `LedgerSink` and `LedgerCatalog`. No I/O.
+
+**Storage**
+
+- [archive](packages/archive/README.md): SQLite `Writer` and `Reader` for connector events and media files.
+- [ledger_archive](packages/ledger_archive/README.md): SQLite `Writer` and `Reader` for one bank login.
+- [wa_store](packages/wa_store/README.md): WhatsApp keys, Signal sessions and the download job queue.
+- [tg_store](packages/tg_store/README.md): Telegram keys, update positions, backfill and media jobs.
+
+**WhatsApp**
+
+- [wa_binary](packages/wa_binary/README.md): binary XML nodes, token tables and JIDs.
+- [wa_proto](packages/wa_proto/README.md): hand-written protobuf codecs for the WAProto subset.
+- [wa_noise](packages/wa_noise/README.md): Noise XX handshake, frames and certificate chains. Sans-I/O.
+- [wa_signal](packages/wa_signal/README.md): Curve25519, XEdDSA, Signal sessions and sender keys. Sans-I/O.
+- [wa_events](packages/wa_events/README.md): decrypted payloads to `connector.Event`. Pure.
+- [wa_inbound](packages/wa_inbound/README.md): `<message>` stanza to events, state changes and replies. Never writes.
+- [wa_media](packages/wa_media/README.md): media URL download and decrypt.
+- [whatsapp](packages/whatsapp/README.md): the WhatsApp connector: socket loop, pairing, login, history and workers.
+
+**Telegram**
+
+- [tg_tl](packages/tg_tl/README.md): Telegram TL codec, schema tables, decoder and request encoders.
+- [tg_crypto](packages/tg_crypto/README.md): MTProto 2.0 cryptography, big numbers and the SRP proof. Sans-I/O.
+- [tg_mtproto](packages/tg_mtproto/README.md): MTProto key exchange, transport and encrypted session. Sans-I/O.
+- [tg_events](packages/tg_events/README.md): Telegram API values to `connector.Event`. Pure.
+- [tg_live](packages/tg_live/README.md): manual check of `tg_mtproto` against a Telegram test server.
+- [telegram](packages/telegram/README.md): the Telegram connector: QR login, history, updates and media.
+
+**Browser**
+
+- [cdp](packages/cdp/README.md): Chrome DevTools Protocol client at the level of a page. Knows nothing about banks.
+
+**Server and support**
+
+- [mcp](packages/mcp/README.md): remote MCP server over Streamable HTTP, `Auth` service and tools.
+- [qr](packages/qr/README.md): QR code encoder and terminal renderer.
+- [app](app/README.md): TOML config, connector wiring and `main`.
+
 ## Security
 
-- **There is no authentication.** `Auth.Open` admits every request. Everyone who can reach the MCP port can read all archived messages and bank data. Only loopback is safe with it. A non-loopback `listen` prints a `WARNING` at start-up.
+- **There is no authentication.** `Auth.Open` admits every request. Any client that can open a connection to the listen address reads every archived message and bank transaction. Only loopback is safe with it. A non-loopback `listen` prints a `WARNING` at start-up.
 - **Loopback is the default**, and it is the boundary. Any process on the machine, under any user account, can reach it.
 - **The `Origin` and `Host` checks are what stop a browser page.** A page on another site cannot read responses from a loopback server, but it can send a request. `Origin` refuses a foreign page, and `Host` refuses DNS rebinding, where a foreign name resolves to 127.0.0.1. Neither check stops a local program.
 - **To require credentials**, write a layer for `mcp.Auth` that reads the `AuthRequest` and fails with `Unauthorized` when the request is not admitted, then provide it in `app/main.blood` in place of `mcp.Auth.Open`. The `Origin` and `Host` checks run before the layer, so it cannot skip them.

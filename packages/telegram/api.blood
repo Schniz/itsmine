@@ -4,6 +4,7 @@ namespace telegram;
 /// Why a call failed. `message` is the server's error name, like `FLOOD_WAIT_30`.
 @derive(Eq, Show)
 pub enum ApiError {
+    /// The server refused the call with `code` and error `message`.
     Rpc { code: i32, message: str }
     /// No connection, or no answer in time. The request may have run.
     Offline
@@ -17,6 +18,7 @@ pub enum Push {
     Missed
 }
 
+/// The network layer of the client. `MtprotoApi` runs MTProto; tests provide a scripted layer.
 pub service Api {
     /// Sends one method to data centre `dc` and waits for the result. The layer makes the
     /// connection and its authorization key when there is none.
@@ -30,8 +32,11 @@ pub service Api {
 
 /// The values of `inputCheckPasswordSRP`.
 pub struct PasswordProof {
+    /// The `srp_id` from `account.password`.
     pub srp_id: i64,
+    /// `A`, 256 bytes.
     pub a: Vec<u8>,
+    /// `M1`, 32 bytes.
     pub m1: Vec<u8>,
 }
 
@@ -41,6 +46,7 @@ pub struct SrpError {
     pub what: str,
 }
 
+/// The two-step password proof. `SrpLive` runs `tg_crypto`; tests provide a scripted layer.
 pub service Srp {
     /// The proof for one `account.password` value.
     fn prove(password: str, account_password: [u8]) -> PasswordProof fails { SrpError }

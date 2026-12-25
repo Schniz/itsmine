@@ -1,3 +1,4 @@
+/// Shared helpers for the `wa_events` tests.
 namespace wa_events;
 
 /// A one-to-one message from a contact named "Ada", at 1700000100. The vector tests use it.

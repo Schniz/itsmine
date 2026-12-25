@@ -19,6 +19,7 @@ pub struct TooLong {
 
 /// Square grid of modules, without quiet zone. `dark(row, col)` is true for a dark module.
 pub struct Matrix {
+    /// Side length in modules.
     pub width: u64,
     priv modules: Vec<bool>,
 }

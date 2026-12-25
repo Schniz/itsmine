@@ -1,3 +1,4 @@
+/// Batch decoding tests for history bundles.
 namespace wa_events;
 
 // ME is this account. The bootstrap bundle (zlib_bootstrap) holds two conversations, a status

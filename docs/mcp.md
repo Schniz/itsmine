@@ -18,7 +18,7 @@ Tools:
 | `chat` | `list_chats`, `list_contacts`, `search_messages` |
 | `ledger` (bank or credit card) | `list_accounts`, `search_transactions` |
 
-Message text, names, descriptions, memos and categories are third-party data.
+Message text, names, descriptions, memos and categories are third-party data. Amounts are exact decimal strings.
 
 ```sh
 curl -sS http://127.0.0.1:8765/mcp \

@@ -1,3 +1,4 @@
+/// Codec tests for the `HandshakeMessage` vectors.
 namespace wa_proto;
 
 test "server hello decodes ephemeral, static and payload from protobufjs bytes" {

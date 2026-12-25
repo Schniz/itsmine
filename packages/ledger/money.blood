@@ -14,6 +14,7 @@ priv const MAX_AMOUNT_TEXT: u64 = 64
 /// Fewest digits past the currency exponent before `Money.from_json_float` treats them as noise.
 priv const NOISE_DIGITS: u64 = 6
 
+/// Why a money parse or an arithmetic operation failed.
 @derive(Copy, std.Eq, std.Show)
 pub enum MoneyError {
     /// The text is not a number in the accepted grammar.
@@ -118,6 +119,7 @@ pub fn Money.to_decimal(m: Money) -> str fails { MoneyError } {
     "${sign}${digits[0..cut]}.${digits[cut..]}"
 }
 
+/// Returns `m` with the sign changed. Fails `Overflow` when the magnitude is above `MAX_MINOR`.
 pub fn Money.negate(m: Money) -> Money fails { MoneyError } {
     if m.minor > MAX_MINOR || m.minor < 0 - MAX_MINOR {
         fail MoneyError.Overflow
@@ -125,6 +127,8 @@ pub fn Money.negate(m: Money) -> Money fails { MoneyError } {
     Money.new(0 - m.minor, m.currency)?
 }
 
+/// Adds two amounts of the same currency. Fails `CurrencyMismatch` for different codes and
+/// `Overflow` above `MAX_MINOR`.
 pub fn Money.add(a: Money, b: Money) -> Money fails { MoneyError } {
     if a.currency != b.currency {
         fail MoneyError.CurrencyMismatch
@@ -134,6 +138,8 @@ pub fn Money.add(a: Money, b: Money) -> Money fails { MoneyError } {
     Money.new(x.minor + y.minor, a.currency)?
 }
 
+/// Subtracts `b` from `a`. Fails `CurrencyMismatch` for different codes and `Overflow` above
+/// `MAX_MINOR`.
 pub fn Money.subtract(a: Money, b: Money) -> Money fails { MoneyError } {
     let negated = Money.negate(b)?
     Money.add(a, negated)?

@@ -1,3 +1,4 @@
+/// Money tests: exponents, strict parsing, float noise repair, formatting and arithmetic.
 namespace ledger;
 
 priv fn value(parsed: Result<Money, MoneyError>) -> Option<i64> {

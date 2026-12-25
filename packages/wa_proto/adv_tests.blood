@@ -1,3 +1,4 @@
+/// Codec tests for ADV device identity, key index list and HMAC envelope vectors.
 namespace wa_proto;
 
 test "ADV device identity decodes and encodes byte-for-byte" {

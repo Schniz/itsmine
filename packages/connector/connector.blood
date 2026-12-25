@@ -2,11 +2,15 @@
 /// Connectors write through `Sink`. Readers (MCP) query through `Catalog`.
 namespace connector;
 
+/// One archived message event.
 pub struct Message {
     /// Connector-native id. Unique together with `chat_id`.
     pub id: str,
+    /// Connector-native id of the chat that holds the message.
     pub chat_id: str,
+    /// Connector-native id of the sender account.
     pub sender_id: str,
+    /// True when the paired account sent the message.
     pub from_me: bool,
     /// Unix seconds. 0 when unknown.
     pub timestamp_s: i64,
@@ -20,15 +24,21 @@ pub struct Message {
     pub raw: Vec<u8>,
 }
 
+/// One chat or group and its latest activity.
 pub struct Chat {
+    /// Connector-native chat id.
     pub id: str,
     /// Empty means "unknown": it must not overwrite a known name.
     pub name: str,
+    /// True when the chat is a group.
     pub is_group: bool,
+    /// Unix seconds of the latest message.
     pub last_message_s: i64,
 }
 
+/// One address book or profile entry.
 pub struct Contact {
+    /// Connector-native contact id.
     pub id: str,
     /// Name from the address book. Empty means unknown.
     pub name: str,
@@ -36,14 +46,21 @@ pub struct Contact {
     pub push_name: str,
 }
 
+/// Media bytes for one message, with the metadata the connector reports.
 pub struct Media {
+    /// Chat that holds the message.
     pub chat_id: str,
+    /// Message id that owns the media.
     pub message_id: str,
+    /// MIME type reported by the connector.
     pub mime: str,
+    /// Sender file name as text.
     pub file_name: str,
+    /// Raw media bytes.
     pub data: Vec<u8>,
 }
 
+/// One change a connector can append in a batch.
 pub enum Event {
     Message(Message),
     Chat(Chat),
@@ -51,6 +68,7 @@ pub enum Event {
     Media(Media),
 }
 
+/// A sink could not write the batch.
 pub struct SinkError {
     pub message: str,
 }
@@ -62,6 +80,7 @@ pub service Sink {
     fn append(events: [Event]) -> u64 fails { SinkError }
 }
 
+/// Filters and page size for `Catalog.messages`.
 pub struct MessageQuery {
     /// Empty matches every chat.
     pub chat_id: str,
@@ -75,11 +94,14 @@ pub struct MessageQuery {
     pub limit: u64,
 }
 
+/// One message as returned by `Catalog.messages`, with resolved chat and sender names.
 pub struct StoredMessage {
     pub id: str,
     pub chat_id: str,
+    /// Chat name, or empty when unknown.
     pub chat_name: str,
     pub sender_id: str,
+    /// Address book name, then push name, or empty when both are unknown.
     pub sender_name: str,
     pub from_me: bool,
     pub timestamp_s: i64,
@@ -95,9 +117,14 @@ pub struct CatalogError {
 
 /// Read side of every configured connector instance. `source` is the instance name.
 pub service Catalog {
+    /// Names of the configured sources.
     fn sources() -> Vec<str> fails { CatalogError }
     /// Most recently active first. `contains` matches the name or id; empty matches everything.
+    /// Readers clamp `limit` to 1..=500.
     fn chats(source: str, contains: str, limit: u64) -> Vec<Chat> fails { CatalogError }
+    /// `contains` matches a name, push name or id; empty matches everything. Readers clamp
+    /// `limit` to 1..=500.
     fn contacts(source: str, contains: str, limit: u64) -> Vec<Contact> fails { CatalogError }
+    /// Newest first. Readers clamp `query.limit` to 1..=500.
     fn messages(source: str, query: MessageQuery) -> Vec<StoredMessage> fails { CatalogError }
 }

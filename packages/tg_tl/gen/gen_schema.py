@@ -218,7 +218,7 @@ def main():
 
     head = HEADER.format(commit=COMMIT, layer=LAYER)
 
-    tables = [head, "namespace tg_tl;\n"]
+    tables = [head, "/// The schema tables of Telegram API layer 236: constructor ids, types, fields and names.\nnamespace tg_tl;\n"]
     tables.append(f"/// The API layer of this schema. Send it in `invokeWithLayer`.\npub const LAYER: i32 = {LAYER}\n")
     tables.append("// One entry for each constructor, sorted by constructor id.")
     tables.append(array("CTOR_IDS", "u32", [f"0x{c[1]:08x}" for c in constructors], 8))

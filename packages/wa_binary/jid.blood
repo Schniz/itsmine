@@ -17,6 +17,7 @@ pub enum Server {
     Call,
 }
 
+/// Text suffix for this server, without `@`.
 pub fn Server.as_str(s: Server) -> str {
     if s == Server.Pn { return "s.whatsapp.net" }
     if s == Server.Lid { return "lid" }
@@ -170,9 +171,12 @@ pub fn Jid.is_group(j: Jid) -> bool { j.server == Server.Group }
 pub fn Jid.is_lid(j: Jid) -> bool { j.server == Server.Lid }
 pub fn Jid.is_pn(j: Jid) -> bool { j.server == Server.Pn }
 pub fn Jid.is_newsletter(j: Jid) -> bool { j.server == Server.Newsletter }
+/// A broadcast list JID, not the status broadcast.
 pub fn Jid.is_broadcast_list(j: Jid) -> bool { j.server == Server.Broadcast && j.user != "status" }
+/// The `status@broadcast` JID.
 pub fn Jid.is_status_broadcast(j: Jid) -> bool { j.server == Server.Broadcast && j.user == "status" }
 pub fn Jid.is_bot(j: Jid) -> bool { j.server == Server.Bot }
+/// Whether this JID is hosted: device 99, or a hosted server.
 pub fn Jid.is_hosted(j: Jid) -> bool { j.device == 99 || j.server == Server.Hosted || j.server == Server.HostedLid }
 
 /// A user account: phone-number or LID namespace, hosted or not.

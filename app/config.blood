@@ -17,6 +17,7 @@ pub struct ConfigError {
 pub struct McpSettings {
     /// IPv4 address to bind, host byte order.
     pub addr: u32,
+    /// TCP port to bind, from 1 to 65535.
     pub port: u16,
     /// Exact `Origin` values a browser page may send.
     pub allowed_origins: Vec<str>,
@@ -28,7 +29,9 @@ pub struct WhatsAppConfig {
     pub section: str,
     /// The source name the MCP tools take. Unique across every connector.
     pub name: str,
+    /// Archive file path, resolved against the config directory.
     pub database: str,
+    /// Login state file path, resolved against the config directory.
     pub session: str,
     /// Directory for downloaded media. Never equal to, or inside, another connector's directory.
     pub media_dir: str,
@@ -40,17 +43,25 @@ pub struct WhatsAppConfig {
 pub struct TelegramConfig {
     /// Table position in the file, such as `telegram[0]`. Only used in messages.
     pub section: str,
+    /// The source name the MCP tools take. Unique across every connector.
     pub name: str,
+    /// Archive file path, resolved against the config directory.
     pub database: str,
+    /// Login state file path, resolved against the config directory.
     pub session: str,
+    /// Media directory path, resolved against the config directory.
     pub media_dir: str,
+    /// The Telegram application API id.
     pub api_id: i32,
     /// A secret.
     pub api_hash: str,
     /// A secret. Empty when the file gives none.
     pub password: str,
+    /// Media downloads that run at once.
     pub media_workers: u64,
+    /// Size limit in MiB. Larger files are recorded, not downloaded.
     pub max_media_mb: u64,
+    /// Whether history files of broadcast channels are also downloaded.
     pub channel_media: bool,
 }
 
@@ -76,6 +87,7 @@ pub enum ConnectorConfig {
 
 /// The whole configuration.
 pub struct Config {
+    /// The checked `[mcp]` settings.
     pub mcp: McpSettings,
     /// At least one, grouped by kind, each kind in document order.
     pub connectors: Vec<ConnectorConfig>,
@@ -87,8 +99,8 @@ priv struct Claim {
     value: str,
 }
 
-/// Reads the config file at `path`, then parses it. A relative `database` or `session` is resolved
-/// against the directory of `path`.
+/// Reads the config file at `path`, then parses it. A relative `database`, `session` or `media_dir`
+/// is resolved against the directory of `path`.
 pub fn load(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
     let text: str = try {
         std.sys.Fs.read_text(path)?

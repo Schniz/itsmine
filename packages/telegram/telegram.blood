@@ -11,10 +11,13 @@ namespace telegram;
 
 /// The archive owner. The implementation must persist the claim and fail closed on storage errors.
 pub service ArchiveIdentity {
+    /// Claims the archive for account `id`. False when another account owns it.
     fn claim(id: i64) -> bool fails { IdentityError }
 }
 
+/// Why an archive identity claim failed.
 pub struct IdentityError {
+    /// The storage error, in words that hold no secret.
     pub message: str,
 }
 
@@ -32,6 +35,7 @@ priv service MediaState {
     fn flood(until: i64) fails { tg_store.StoreError }
 }
 
+/// Settings for one connector run.
 pub struct Options {
     /// The connector's name, for the logs.
     pub name: str,
@@ -39,12 +43,14 @@ pub struct Options {
     pub session_path: str,
     /// From https://my.telegram.org. There is no default.
     pub api_id: i32,
+    /// From https://my.telegram.org. This value is a secret.
     pub api_hash: str,
     /// The two-step verification password of the account. Empty when it has none.
     pub password: str,
     /// Media downloads at once, from 1 to 8.
     pub media_workers: u64,
-    /// Larger files are recorded and not downloaded. A file is held in memory while it downloads.
+    /// Size cap in MiB (1048576 bytes). Larger files are recorded and not downloaded. A file is held
+    /// in memory while it downloads.
     pub max_media_mb: u64,
     /// Also download the files of broadcast channel history.
     pub channel_media: bool,
@@ -52,9 +58,13 @@ pub struct Options {
     pub test_mode: bool,
 }
 
+/// Default number of media workers.
 pub const MEDIA_WORKERS_DEFAULT: u64 = 2
+/// Largest number of media workers.
 pub const MEDIA_WORKERS_MAX: u64 = 8
+/// Default media size cap, in MiB.
 pub const MAX_MEDIA_MB_DEFAULT: u64 = 64
+/// Largest media size cap, in MiB.
 pub const MAX_MEDIA_MB_MAX: u64 = 4096
 
 /// Why a run ended on its own.
@@ -99,7 +109,8 @@ priv fn save_number(move name: str, value: i64) needs { tg_store.Store } fails {
     save(tg_store.Commit { numbers: [(name, value)] })?
 }
 
-/// Refuses options that would not work.
+/// Refuses options that would not work: a missing `api_id` or `api_hash`, `media_workers` outside
+/// 1 to `MEDIA_WORKERS_MAX`, or `max_media_mb` outside 1 to `MAX_MEDIA_MB_MAX`. Fails `Setup`.
 pub fn check_options(options: Options) fails { Error } {
     if options.api_id <= 0 || options.api_hash == "" {
         fail Error.Setup { what: "api_id and api_hash are required; get them from https://my.telegram.org" }

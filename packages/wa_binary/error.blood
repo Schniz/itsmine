@@ -1,3 +1,4 @@
+/// Typed failures of `decode` and `encode`. Untrusted input produces only `DecodeError`.
 namespace wa_binary;
 
 /// Why a frame did not decode. Untrusted input only ever produces one of these.
@@ -27,6 +28,7 @@ pub enum DecodeError {
     Leftover { bytes: u64 },
 }
 
+/// Why a node did not encode.
 @derive(Copy, Eq, Show)
 pub enum EncodeError {
     /// `Node.tag` is empty.

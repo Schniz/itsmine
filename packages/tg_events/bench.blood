@@ -8,6 +8,7 @@ priv fn history_page() -> Vec<u8> {
     std.enc.hex_decode_vec(HISTORY_PAGE) ?? []
 }
 
+/// Decodes the history fixture for each step and returns the sum of input bytes decoded.
 pub fn bench_telegram_decode(mut b: std.perf.Bencher) -> u64 {
     let data = history_page()
     let total: u64 = 0
@@ -18,6 +19,7 @@ pub fn bench_telegram_decode(mut b: std.perf.Bencher) -> u64 {
     total
 }
 
+/// Decodes the history fixture and calls `collect` for each step. Returns the sum of event counts.
 pub fn bench_telegram_collect(mut b: std.perf.Bencher) -> u64 {
     let data = history_page()
     let total: u64 = 0

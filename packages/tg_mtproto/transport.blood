@@ -49,7 +49,8 @@ priv fn header_taken(random: [u8]) -> bool requires random.len >= 8 {
         || std.bytes.load_u32_le(random, 4) == 0
 }
 
-/// A transport for a new connection.
+/// A transport for a new connection. Draws a header that no other protocol can mistake, and fails
+/// `NoRandom` when no such header comes.
 pub fn Transport.new() -> Transport needs { std.sys.Random } fails { MtError } {
     let random: Vec<u8> = []
     for _i in 0..HEADER_DRAWS {
@@ -83,6 +84,9 @@ pub fn Transport.new() -> Transport needs { std.sys.Random } fails { MtError } {
 }
 
 /// The bytes to write for one message. The first call also opens the connection.
+///
+/// Fails `BadFrame` when `payload` is empty, is not a multiple of 4 bytes or is over
+/// `PACKET_MAX_LEN`.
 pub fn Transport.encode(mut t: Transport, payload: [u8]) -> Vec<u8> fails { MtError } {
     if payload.len == 0 || payload.len > PACKET_MAX_LEN || payload.len % 4 != 0 {
         fail MtError.BadFrame

@@ -12,12 +12,16 @@ pub enum InputPeer {
     Channel { channel_id: i64, access_hash: i64 },
 }
 
+/// A user as a request names it.
 @derive(Copy, Eq, Show)
 pub enum InputUser {
+    /// The account itself.
     Myself
+    /// A user with the access hash from a full description.
     User { user_id: i64, access_hash: i64 },
 }
 
+/// A channel or supergroup with the access hash that a channel request needs.
 @derive(Copy, Eq, Show)
 pub struct InputChannel {
     pub channel_id: i64,

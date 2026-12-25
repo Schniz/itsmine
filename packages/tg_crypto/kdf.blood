@@ -9,14 +9,18 @@ pub const AUTH_KEY_LEN: u64 = 256
 /// Who wrote a message. The two directions use different parts of the authorization key.
 @derive(Eq, Show, Copy)
 pub enum Side {
+    /// The client wrote the message.
     Client,
+    /// The server wrote the message.
     Server,
 }
 
 /// An AES-256 key and an IGE initialization vector.
 @derive(Copy)
 pub struct KeyIv {
+    /// 32-byte AES key.
     pub key: [u8; 32],
+    /// 32-byte IGE initialization vector.
     pub iv: [u8; 32],
 }
 

@@ -11,6 +11,7 @@ priv const POLL_NS: u64 = 250000000
 
 /// A fatal error. `message` is printed on stderr.
 pub struct AppError {
+    /// What failed. The process prints it on stderr after the `itsmine: ` prefix.
     pub message: str,
 }
 
