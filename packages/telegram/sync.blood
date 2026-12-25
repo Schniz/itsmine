@@ -205,7 +205,7 @@ priv fn request(mut e: Engine, query: Vec<u8>) -> Reply needs { Api, tg_store.St
                     back_off(mut e)
                 }
                 Reply.Later
-            } else if code >= 500 || code < 0 || code == 420 {
+            } else if code >= 500 || code < 0 || code == 420 || message == "PERSISTENT_TIMESTAMP_OUTDATED" {
                 say(e.name, "the server failed with ${code} ${message}; trying again")
                 back_off(mut e)
                 Reply.Later
@@ -688,6 +688,15 @@ priv fn history_page(mut e: Engine, chat: tg_store.Chat) -> Step needs { Api, co
             let out = tg_events.collect(tg_events.Context { self_id: e.policy.self_id }, d)
             if !out.faults.is_empty() {
                 say(e.name, "a history page has faults: ${out.faults.len()}; archiving the readable messages")
+            }
+            let readable = false
+            for m in out.messages {
+                if m.chat_id == chat_id && m.id > 0 { readable = true }
+            }
+            if !out.faults.is_empty() && !readable {
+                // Nothing says where the next page starts, so the history is not at its end.
+                fail_history(e.name, chat, "no message of a page can be read", false)?
+                return Step.Busy
             }
             let changes = tg_store.Commit {}
             let applied: Option<str> = apply(e.policy, Source.Backfill, out, mut changes)?

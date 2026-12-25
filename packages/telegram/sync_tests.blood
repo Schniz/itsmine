@@ -346,7 +346,7 @@ test "five failed differences take the server state and start over" {
     }
 }
 
-test "persistent timestamp failures start over at once" {
+test "a refused position starts over at once, and an outdated server is asked again" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("tg-persistent-timestamp")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -373,8 +373,13 @@ test "persistent timestamp failures start over at once" {
                         let e = started(options)?
                         let states = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) })
                         let _ = step(mut e)?
-                        assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) }) == states + 1
-                        assert e.diff_failures == 0 && !e.need_difference
+                        let asked = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) }) - states
+                        if mode == 0 {
+                            assert asked == 0 && e.need_difference && e.not_before_ms > now_ms()
+                        } else {
+                            assert asked == 1 && !e.need_difference
+                        }
+                        assert e.diff_failures == 0
                         let _ = drive(mut e, 500)?
                         let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
                         assert got.contains("2/9 after persistent")
@@ -572,5 +577,38 @@ test "access refusal keeps its cursor and waits 24 hours" {
                 }
             }
         }
+    }
+}
+
+test "a history page with no readable message is asked for again, and does not end the chat" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-history-all-faults")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { w.bad_history.push("!${ADA_CHAT}") })
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                provide { FakeApi(world, cancel) } {
+                    synced(options, cancel)?
+                    let .Some(waiting) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    assert !waiting.done && waiting.next_id == 0 && waiting.failures == 1
+                    let now = now_ms()
+                    if waiting.retry_at_ms > now { advance_ms(waiting.retry_at_ms - now) }
+                    let e = started(options)?
+                    let _ = drive(mut e, 500)?
+                }
+            }
+        }
+        let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { world_rows(w) })
+        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+        assert got == want
     }
 }

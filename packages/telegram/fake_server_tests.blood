@@ -77,7 +77,8 @@ priv struct World {
     next_common_id: i32,
     pushes: Vec<Vec<u8>>,
     faults: Vec<Fault>,
-    /// Chats whose next history page also holds one unreadable message.
+    /// Chats whose next history page also holds one unreadable message. With a leading `!`, the page
+    /// holds nothing else.
     bad_history: Vec<str>,
     missed_updates: Vec<(i32, Vec<u8>)>,
     calls: Vec<Call>,
@@ -444,7 +445,9 @@ priv fn history(mut w: World, q: [u8], chat_id: str) -> Answer {
     }
     let poison = false
     for i in 0..w.bad_history.len() {
-        if w.bad_history[i] == chat_id {
+        let alone = w.bad_history[i] == "!${chat_id}"
+        if alone || w.bad_history[i] == chat_id {
+            if alone { page = [] }
             let _ = try w.bad_history.remove(i)
             poison = true
             break

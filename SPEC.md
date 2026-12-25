@@ -174,7 +174,7 @@ The order is mandatory. A crash then causes redelivery, not loss.
 | Text history, newest first, resumes after a restart. A failed page parks only that chat and other chats go on | ✅ subject to access and Telegram retaining the messages |
 | A partly unreadable page, or one with messages outside its range, archives what is readable and advances | ✅ |
 | Updates, gap recovery (common and channel), deletions | 🟡 edits and deletions in a gap that Telegram no longer returns can be missing |
-| A failed common difference retries with backoff; after 5 failures or `PERSISTENT_TIMESTAMP_*` it takes the server state and starts over. `differenceTooLong` starts over at once | ✅ |
+| A failed common difference retries with backoff; after 5 failures or `PERSISTENT_TIMESTAMP_INVALID` it takes the server state and starts over. `differenceTooLong` starts over at once | ✅ |
 | `FLOOD_WAIT` honoured exactly, also after a restart. One history request at a time | ✅ |
 | Media: queue, workers, other data centres, expired references, size cap (`max_media_mb`, default 64) | ✅ |
 | Files of a broadcast channel's history | recorded only, unless `channel_media`. New posts are downloaded |
@@ -194,11 +194,12 @@ Access refusals (`CHANNEL_PRIVATE`, `CHANNEL_INVALID`, `CHAT_ADMIN_REQUIRED`,
 back `text_done` or other chats. A successful page clears the failure count and retry time. A page
 in which some messages cannot be read, or that holds messages outside the requested range,
 archives what is readable, logs the fault count, advances by the lowest message id of that chat,
-and is not retried because a retry returns the same bytes. A page that cannot advance ends that
+and is not retried because a retry returns the same bytes. A page in which no message can be read
+fails like an unreadable one. A page that cannot advance ends that
 chat instead of looping for ever.
 
 A failed common difference does not advance the saved position and retries with the normal
-backoff. After 5 consecutive failures, or at once for `PERSISTENT_TIMESTAMP_*`, it takes the
+backoff. After 5 consecutive failures, or at once when the server refuses the position (`PERSISTENT_TIMESTAMP_INVALID`), it takes the
 server state (`updates.getState`) and starts over: it resynchronizes the chats and starts a new
 listing. `updates.differenceTooLong` is a normal protocol answer: it starts over at once with the
 position the server gives. In both start-over cases, edits and deletions made during the gap can
