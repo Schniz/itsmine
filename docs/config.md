@@ -108,7 +108,11 @@ The attempt is written before the browser starts, with the credential digest. Th
 | One hour | A failure before any credential was sent: login page timeout, network error, changed page or HTTP error. Also the minimum between two logins | Wait one hour, and fix the site, network or page |
 | `interval_minutes` (at least one hour) | A successful scrape, or a login that the institution confirmed followed by a data-page or ledger-write failure (except a refused browser, which keeps its 24-hour wait unless credentials change) | Wait the configured interval |
 
-If a bank leaves out a part of its answer, `itsmine` stores what it got and logs the part that is missing. The next scrapes read only recent weeks. The full period is read again after 7 days, until nothing is missing. A part that fails in another way, such as a timeout, or a scrape that reads nothing, makes the next scrape read the full period again.
+If a bank leaves out part of the transactions, `itsmine` stores what it got and logs the part that is missing. The next scrapes stay short. The full period is read again after 7 days, until nothing is missing.
+
+A scrape that logs in, and then reads nothing because a page changed, also uses this 7-day wait. The next scrapes look back at least to the last scrape that stored data. If no scrape stored data, they look back from the failed scrape. This also applies when the ledger is empty. History is not lost.
+
+A transaction part that fails in another way, such as a timeout, makes the next scrape read the full period again. A missing Max card or category list, Isracard balance or Leumi savings list is logged. It does not change when the full period is read.
 
 - An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays when a later attempt fails before sending any credential.
 - A successful login is saved as finished. After a restart, the next scrape is due at the last login attempt plus `interval_minutes`, and at least one hour later. It does not wait 24 hours.

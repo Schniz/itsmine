@@ -38,7 +38,9 @@ test "leumi: each savings deposit is an account with a balance and no rows" {
     assert found.len() == 2
     assert found[0].account.id == "123-45678_90-d1"
     assert balance_text(found[0]) == "500050ILS"
-    assert leumi_savings("a", "{}", test_window()?)?.len() == 0
+    assert failure_of(try leumi_savings("a", "{}", test_window()?)) == "BankError.ChangedPage { at: savings }"
+    assert failure_of(try leumi_savings("a", "", test_window()?)) == "BankError.ChangedPage { at: savings }"
+    assert leumi_savings("a", "{\"depositsAndSavingsItems\":[]}", test_window()?)?.len() == 0
 }
 
 test "leumi forex: the balance is the running balance of the newest row, in the account currency" {

@@ -1,8 +1,9 @@
 /// When to scrape and how far back. `guard.blood` says when a login is permitted.
 ///
-/// A scrape goes back as far as the institution permits while the ledger holds nothing, or before
-/// the first scrape that read everything. A later one goes back `lookback_days`, or further when
-/// the last success is older than that. The last success is kept across restarts.
+/// A scrape goes back as far as the institution permits until one scrape reads the whole history. A
+/// later one goes back `lookback_days`, or further when the last success is older than that. While a
+/// part of the history is missing, the long window runs again after 7 days, and the scrapes between
+/// are short. The marks are kept across restarts.
 namespace bank;
 
 /// Time between scrapes when the configuration says nothing.
@@ -56,30 +57,40 @@ priv const RECHECK_S: i64 = 3600
 priv const LONG_GAP_S: i64 = 7 * DAY_S
 
 /// The window of the next scrape and whether it is the long window.
-priv fn window_for(company: Company, schedule: Schedule, ledger_empty: bool, last_success_s: Option<i64>, last_partial_s: Option<i64>, last_long_s: Option<i64>, now_s: i64) -> (Window, bool) fails { BankError } {
-    if !ledger_empty {
-        if last_partial_s is .Some(partial) {
-            if last_long_s is .Some(long_at) {
-                if long_at <= now_s && now_s - long_at < LONG_GAP_S {
-                    return (Window.after(company, schedule, .Some(partial), now_s)?, false)
-                }
+priv fn window_for(company: Company, schedule: Schedule, last_success_s: Option<i64>, last_partial_s: Option<i64>, last_long_s: Option<i64>, now_s: i64) -> (Window, bool) fails { BankError } {
+    if last_partial_s is .Some(partial) {
+        if last_long_s is .Some(long_at) {
+            if long_at <= now_s && now_s - long_at < LONG_GAP_S {
+                return (Window.after(company, schedule, .Some(partial), now_s)?, false)
             }
         }
     }
     (Window.after(company, schedule, last_success_s, now_s)?, true)
 }
 
-/// Whether every failure is a changed page.
+/// Whether every history failure is a changed page.
 priv fn all_changed_page(failures: Vec<BankError>) -> bool {
-    if failures.len() == 0 {
-        return false
-    }
+    let history: u64 = 0
     for failure in failures {
+        if !BankError.reads_history(failure) {
+            continue
+        }
+        history += 1
         if !(failure is BankError.ChangedPage { .. }) {
             return false
         }
     }
-    true
+    history > 0
+}
+
+/// Whether `failures` contains a failure that concerns transaction history.
+priv fn has_history_failure(failures: Vec<BankError>) -> bool {
+    for failure in failures {
+        if BankError.reads_history(failure) {
+            return true
+        }
+    }
+    false
 }
 
 /// The window of a scrape at `now_s`.
@@ -134,33 +145,38 @@ pub fn run_once(source: str, company: Company, schedule: Schedule, mut guard: Lo
         .Ok(found) => found,
         .Err(pause) => return Turn.Waiting(pause.clone()),
     }
-    let planned: Result<(Window, bool), BankError> = try window_for(company, schedule, empty, start.last_success_s, start.last_partial_s, start.last_long_s, now_s)
+    let planned: Result<(Window, bool), BankError> = try window_for(company, schedule, start.last_success_s, start.last_partial_s, start.last_long_s, now_s)
+    let mark: LoginMark = LoginMark.none()
     let (window, long_window): (Window, bool) = match move planned {
         Result.Ok(found) => found,
-        Result.Err(error) => fail error,
+        Result.Err(error) => {
+            // Nothing was sent. A failure here must not leave the attempt unfinished.
+            LoginGuard.finish(mut guard, .Some(error.clone()), .None, mark)
+            fail error
+        },
     }
-    let mark: LoginMark = LoginMark.none()
     let outcome: Result<Scraped, BankError> = try {
         Scraper.scrape(window, mut mark)?
     }
     let scraped: Scraped = match move outcome {
         Result.Ok(found) => found,
         Result.Err(error) => {
-            LoginGuard.finish(mut guard, .Some(error.clone()), .None, mark)
+            let failed_gap: Option<i64> = if mark.was_confirmed() && error is BankError.ChangedPage { .. } { .Some(now_s) } else { .None }
+            LoginGuard.finish_result(mut guard, .Some(error.clone()), .None, mark, .None, long_window, failed_gap)
             fail error
         },
     }
     let written: Result<ledger.Recorded, ledger.SinkError> = try ledger.LedgerSink.record(scraped.snapshots.view_of())
     let gap_before: bool = start.last_partial_s is .Some(_)
-    let clean: bool = written.is_ok() && scraped.failures.len() == 0
+    let clean: bool = written.is_ok() && !has_history_failure(scraped.failures.clone())
     let changed_only: bool = written.is_ok() && all_changed_page(scraped.failures.clone())
     let closes_gap: bool = clean && long_window
-    // A short scrape keeps an open gap. Only a long scrape without a failure closes it.
+    // A short scrape keeps an open gap. Only a long scrape without a history failure closes it.
     let complete_at_s: Option<i64> = if clean && (long_window || !gap_before) { .Some(now_s) } else { .None }
     let partial_at_s: Option<i64> = if changed_only || (clean && gap_before && !long_window) { .Some(now_s) } else { .None }
     // A result that was not stored must not permit an early retry.
     let failure: Option<BankError> = if written.is_ok() { .None } else { .Some(BankError.Storage) }
-    LoginGuard.finish_result(mut guard, failure, complete_at_s, mark, partial_at_s, long_window)
+    LoginGuard.finish_result(mut guard, failure, complete_at_s, mark, partial_at_s, long_window, .None)
     let gap_after: bool = if closes_gap {
         false
     } else if partial_at_s is .Some(_) {

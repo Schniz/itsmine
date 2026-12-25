@@ -35,13 +35,13 @@ Here `config` is the app's `BankConfig`. This is the wiring in `app/connectors.b
 
 - Login waits and holds are in [docs/config.md](../../docs/config.md#banks). A refused password waits for new credentials. A block, a refused browser or a code request waits 24 hours, unless the credentials change. An unknown answer waits 24 hours in every case. A failure before the password is sent waits one hour, or five minutes when no browser is available; it does not end an earlier hold.
 - The login state is `<database>.login` and `<database>.login.lock`, mode 0600. It holds times, a refusal reason and a salted argon2id digest, never a credential.
-- If a bank leaves out a part of its answer, the package stores what it got and reports a `ChangedPage` failure. The next scrapes use a short window, and the full window runs again after 7 days, until nothing is missing. Another failure, or a scrape that reads nothing, keeps the full window. See [SPEC.md](../../SPEC.md).
-- The configured interval is 60 to 43200 minutes, default 360. `lookback_days` is 1 to 3650, default 45. The first scrape and a ledger with no account read as far as the institution allows: Hapoalim 364 days, Leumi 1095, Max 1460, Isracard 365.
+- If a bank leaves out part of the transaction history, the package stores what it got and reports a `ChangedPage` failure. The next scrapes use a short window, and the full window runs again after 7 days, until nothing is missing. A scrape that fails completely with `ChangedPage` after the login is confirmed also opens the gap. Its short window starts at the last scrape that stored data, or at the failed scrape when nothing was stored. An empty ledger also uses the short window between long reads. Another history failure, such as `Http` or `Timeout`, keeps the full window. See [SPEC.md](../../SPEC.md).
+- The configured interval is 60 to 43200 minutes, default 360. `lookback_days` is 1 to 3650, default 45. The first scrape reads as far as the institution allows: Hapoalim 364 days, Leumi 1095, Max 1460, Isracard 365.
 - A data answer is at most 16 MiB. A data request is sent at most 3 times when the network fails. A request with a password or a code is sent one time.
 - Hapoalim splits a full transaction page of 1000 rows into date ranges, with at most 16 requests per account in one scrape, not counting network retries. A full single day, or the request limit, marks the account incomplete and reports a failure.
 - Max logs off. Hapoalim, Leumi and Isracard close the page context, because upstream has no logout.
 - No one-time codes, loans, mortgages or investments. Isracard transaction categories are not read. Max does not use the website login from upstream pull request 1274.
-- Every input is untrusted. An unknown shape of a transaction list is `ChangedPage`, not a shorter list. Absent savings, Max categories and Isracard balances are not reported. A failure carries fixed names, never account data or credentials.
+- Every input is untrusted. An unknown shape of a transaction list is `ChangedPage`, not a shorter list. Failures of Max home page cards, Max categories, Isracard balances and Leumi savings are fixed failures. They do not make a snapshot incomplete or change the long window. A failure carries fixed names, never account data or credentials.
 
 ## Tests
 

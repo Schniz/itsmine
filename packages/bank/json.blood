@@ -281,6 +281,18 @@ priv fn json_source(c: std.json.Cursor) -> str {
     }
 }
 
+/// The source text of `c`, empty when it is too long to keep, and the SHA-256 of the full source.
+priv fn json_source_hashed(c: std.json.Cursor) -> (str, str) {
+    let source: Result<[u8], std.json.Bad> = try c.raw()
+    match source {
+        Result.Ok(bytes) => {
+            let digest: str = std.enc.hex_32(std.crypto.sha256(bytes))
+            if bytes.len > 262144 { ("", digest) } else { (utf8_or_empty(bytes), digest) }
+        },
+        Result.Err(_) => ("", ""),
+    }
+}
+
 /// Whether the object `c` has the member `key`, even as `null`.
 priv fn json_has(c: std.json.Cursor, key: str) -> bool fails { BankError } {
     let found: Option<std.json.Cursor> = try {

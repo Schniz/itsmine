@@ -188,6 +188,31 @@ test "bank config holds a secret and has no chat paths" {
     assert ConnectorConfig.media_dir(c).is_none()
 }
 
+test "bank table rules: company, schedule limits, browser choice, headless and credential breaks" {
+    assert error_of(with_bank("nope", "username = 'u'\npassword = 'p'")) == "bank[0].company must name a supported institution"
+    let limits: Vec<str> = [
+        "interval_minutes = 59",
+        "interval_minutes = 43201",
+        "lookback_days = 0",
+        "lookback_days = 3651",
+    ]
+    let messages: Vec<str> = [
+        "bank[0].interval_minutes must be from 60 to 43200",
+        "bank[0].interval_minutes must be from 60 to 43200",
+        "bank[0].lookback_days must be from 1 to 3650",
+        "bank[0].lookback_days must be from 1 to 3650",
+    ]
+    for i in 0..limits.len() {
+        assert error_of(with_bank("max", "username = 'u'\npassword = 'p'").replace("[bank.credentials]", "${limits[i]}\n[bank.credentials]")) == messages[i]
+    }
+    let both: str = with_bank("max", "username = 'u'\npassword = 'p'").replace("[bank.credentials]", "browser_endpoint = 'http://127.0.0.1:9222'\nbrowser_executable = '/usr/bin/chromium'\n[bank.credentials]")
+    assert error_of(both) == "bank[0].browser_executable cannot be set with browser_endpoint"
+    let typed: str = with_bank("max", "username = 'u'\npassword = 'p'").replace("[bank.credentials]", "headless = 'yes'\n[bank.credentials]")
+    assert error_of(typed) == "bank[0].headless must be true or false"
+    let broken: str = with_bank("max", "username = 'u'\npassword = \"first\\nsecond\"")
+    assert error_of(broken) == "bank[0].credentials.password must not contain a line break"
+}
+
 test "connectors must be an array of tables" {
     assert error_of("whatsapp = 1\n") == "whatsapp must be an array of tables, written [[whatsapp]]"
     assert error_of("[whatsapp]\nname = 'personal'\ndatabase = 'a.db'\n") == "whatsapp must be an array of tables, written [[whatsapp]]"

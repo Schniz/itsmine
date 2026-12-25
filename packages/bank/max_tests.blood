@@ -76,6 +76,7 @@ test "max: a month that fails makes the snapshots incomplete, and the rest is re
             let scraped: Scraped = max_scrape(test_window()?)?
             // The categories, January and April did not answer.
             assert scraped.failures.len() == 3
+            assert "${scraped.failures[0]}" == "BankError.ChangedPage { at: categories }"
             assert !scraped.snapshots[0].complete
             assert scraped.snapshots[0].transactions.len() == 3
         }
@@ -137,6 +138,47 @@ test "max: a missing home page card list is a failure but snapshots stay complet
     let routes: Vec<Route> = [
         route("/api/contents/getCategories", "{\"result\":[]}"),
         route("/api/registered/getHomePageData", "{}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-3-01", MAX_MARCH),
+        route("date%22%3A%222024-4-01", "{\"result\":{\"transactions\":[]}}"),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(routes) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 1
+            assert "${scraped.failures[0]}" == "BankError.ChangedPage { at: cards }"
+            assert scraped.snapshots.len() == 1
+            assert scraped.snapshots[0].complete
+        }
+    }
+}
+
+test "max: absent categories and home page are fixed failures without an incomplete snapshot" {
+    let routes: Vec<Route> = [
+        route("/api/contents/getCategories", "{}"),
+        route("/api/registered/getHomePageData", "{}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-3-01", MAX_MARCH),
+        route("date%22%3A%222024-4-01", "{\"result\":{\"transactions\":[]}}"),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(routes) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 2
+            assert "${scraped.failures[0]}" == "BankError.ChangedPage { at: categories }"
+            assert "${scraped.failures[1]}" == "BankError.ChangedPage { at: cards }"
+            assert scraped.snapshots.len() == 1
+            assert scraped.snapshots[0].complete
+        }
+    }
+}
+
+test "max: a home page HTTP failure is a fixed non-history failure" {
+    let routes: Vec<Route> = [
+        route("/api/contents/getCategories", "{\"result\":[]}"),
+        route_status("/api/registered/getHomePageData", 500),
         route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
         route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
         route("date%22%3A%222024-3-01", MAX_MARCH),
