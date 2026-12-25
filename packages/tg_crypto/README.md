@@ -5,7 +5,7 @@ Montgomery modular arithmetic, Diffie-Hellman checks, RSA_PAD and server keys, `
 message key derivation and the two-factor password proof.
 
 It is sans-I/O. No function reads a clock, a socket or a random source. Every random value is an
-input. The package is UNAUDITED.
+input. The code is not audited.
 
 ## Where it fits
 

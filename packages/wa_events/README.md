@@ -24,7 +24,7 @@ let out = History.next(mut h, 100)
 assert out.faults.len() == 0
 ```
 
-This is the first lines of a case in `history_tests.blood`.
+These are the first lines of a case in `history_tests.blood`.
 
 ## Rules and limits
 

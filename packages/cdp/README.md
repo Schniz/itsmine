@@ -6,7 +6,7 @@ Chrome DevTools Protocol client at the level of a page. It starts or connects to
 
 - Uses the `http` package (`http.WsConn`) for the DevTools WebSocket. `package.blood` grants `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`.
 - No package imports it today. `app` does not use it yet; see [SPEC.md](../../SPEC.md).
-- It exists for bank connectors that are not built yet. It is written for ports of the israeli-bank-scrapers scrapers.
+- It exists for the bank connectors, which are not on `main` yet. It is written for ports of the israeli-bank-scrapers scrapers.
 
 ## Main API
 
@@ -59,7 +59,7 @@ Run `blood test packages/cdp` from the repository root.
 
 - `codec_tests.blood`, `model_tests.blood`, `endpoint_tests.blood` and `fake_tests.blood` need no Chrome and no network.
 - `chrome_tests.blood` and most of `lifecycle_tests.blood` need an installed Chrome or Chromium and a loopback test site from `site_tests.blood`. They return early and print a line when `find_chrome()` finds no browser. They need no real account.
-- `sidecar_tests.blood` need Docker and the environment of `sidecar/test.sh`; that script runs them with `docker/compose.browser.yaml`. Without `CDP_SIDECAR` they do nothing.
+- `sidecar_tests.blood` needs Docker and the environment of `sidecar/test.sh`; that script runs them with `docker/compose.browser.yaml`. Without `CDP_SIDECAR` they do nothing.
 - Test vectors are in the test files and the local site in `site_tests.blood`.
 - CI does not run these tests. [.github/workflows/image.yml](../../.github/workflows/image.yml) only builds and smoke-tests the image.
 

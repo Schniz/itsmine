@@ -38,7 +38,7 @@ This agrees with how `app/connectors.blood` starts one connector.
 - The apply order is mandatory: append events, commit state, then send replies. A crash causes redelivery, not loss.
 - Media files are capped at `MEDIA_MAX_BYTES` (64 MiB). Workers are bounded by `media_workers`. Backfill media leaves a worker for live media.
 - Jobs survive a restart. A held claim is requeued without counting a failure. Failed jobs can be requeued in code with `Store.requeue_failed`.
-- `HISTORY_MAX_BYTES` is 256 MiB before inflation. `HISTORY_BATCH` is 100 items. History workers do not apply sender-key distributions from history; the comment in `history.blood` says they are not processed yet.
+- `HISTORY_MAX_BYTES` is 256 MiB before inflation. `HISTORY_BATCH` is 100 items. History workers ignore sender-key distributions.
 - IPv4 only. DNS resolves through `std.sys.Dns` and keeps IPv4 addresses only.
 - Pairing and everything after it are not verified against a real account.
 

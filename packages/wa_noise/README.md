@@ -1,6 +1,6 @@
 # wa_noise
 
-The initiator side of WhatsApp's Noise XX handshake and its transport. It uses `Noise_XX_25519_AESGCM_SHA256`, with WhatsApp's connection header and certificate chain checks. It is sans-I/O: keys, bytes and sockets stay with the caller. It does not verify XEdDSA signatures.
+The initiator side of WhatsApp's Noise XX handshake and its transport. It uses `Noise_XX_25519_AESGCM_SHA256`, with WhatsApp's connection header and certificate chain checks. It is sans-I/O: keys, bytes and sockets stay with the caller. It does not verify XEdDSA signatures. The code is not audited.
 
 ## Where it fits
 

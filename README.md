@@ -52,7 +52,7 @@ docker compose logs -f itsmine
 
 ## Packages
 
-Each package and the app has a README with its contract, main API and limits.
+Each package has a README with its contract, main API and limits. The app has one too.
 
 **Contracts**
 

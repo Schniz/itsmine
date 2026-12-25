@@ -37,7 +37,7 @@ pub service Auth {
 }
 
 /// Admits every request. The endpoint then has no authentication: any client that can reach the listen
-/// address reads every archived message and transaction. Only loopback is safe with this layer; the caller warns otherwise.
+/// address reads every archived message and transaction. Only loopback is safe with this layer; `app` warns otherwise.
 pub layer Auth.Open: Auth {
     fn authenticate(_req: AuthRequest) -> Principal fails { Unauthorized } {
         Principal { subject: "anonymous" }

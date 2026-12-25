@@ -40,8 +40,8 @@ match `tg_mtproto`'s driver order.
   are never printed.
 - It fails on a closed socket (`LiveError.Closed`), a transport error (`LiveError.Transport`), silence
   after `MAX_READS` (`LiveError.Silent`), `tg_mtproto.MtError` or `std.sys.IoError`.
-- It proves only test data centre 2 key exchange, ping and one `help.getNearestDc` call against Telegram test servers. Production
-  data centres and login/SRP are not verified. The Telegram connector has not been verified with a
+- It proves only the key exchange, a ping and one `help.getNearestDc` call against test data centre 2.
+  Production data centres and login/SRP are not verified. The Telegram connector has not been verified with a
   real account.
 
 ## Tests

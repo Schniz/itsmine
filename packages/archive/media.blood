@@ -31,7 +31,8 @@ priv fn store_media(media_dir: str, events: [connector.Event]) -> Vec<StoredMedi
 }
 
 /// Writes the bytes of `media` under `media_dir`, unless a file with the same digest and extension
-/// is already there. The file is owner-only.
+/// is already there. The write is atomic (a sibling temporary file, flushed to disk, then renamed),
+/// and the file is owner-only.
 priv fn store_media_file(media_dir: str, media: connector.Media) -> StoredMedia needs { std.sys.Fs } fails { connector.SinkError } {
     let sha256: str = std.enc.hex_32(std.crypto.sha256(media.data.view_of()))
     let prefix: str = sha256[0..2].clone()

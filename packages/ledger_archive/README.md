@@ -34,7 +34,7 @@ The example matches `sqlite_tests.blood`; `snapshot`, `full_row`, `pending`, `ch
 - Page limits clamp to `1..=500`. `contains` is a case-insensitive substring match on description or memo; `%`, `_` and `\` match themselves.
 - Amount filters compare values in ten-thousandths of the major unit (`amount_e4`) without currency conversion.
 - `balances` returns one entry for each change of the balance, newest first. An older reading is ignored on write.
-- `trusted: true` skips SQLite's admission walk. Never point a source at a file that this package did not write.
+- The package opens its files with SQLite's `trusted: true`, which skips the check of the whole file. Never point a source at a file that this package did not write.
 - Schema migrations are forward-only. Append new versions; never edit an applied one.
 - Known gaps listed in [SPEC.md](../../SPEC.md): a completed row whose date or original amount changes becomes a second row; a change of identifier format makes a second copy; an incomplete scrape can show a transaction as both pending and completed until the next complete scrape.
 

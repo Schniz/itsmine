@@ -27,11 +27,11 @@ The example is from `read_tests.blood`; `msg` and `query` are test helpers that 
 
 - `Writer` creates the file and applies the migrations when the layer is provided. It stores media files first, then writes all events in one transaction. A failed commit can leave an orphan media file with no row; the next append of the same bytes reuses it.
 - `Sink.append` is idempotent on `(chat_id, id)` for messages. A redelivered message adds nothing and changes no text. It returns the number of new messages.
-- Media files are stored at `<2 hex>/<sha256>.<extension>`. The extension comes from an allowlist of MIME types; all other types use `bin`. The sender file name and MIME text are stored as text and never enter the path. Prefix folders use mode `0o700`, and tests check owner-only media files. The archive database file itself is not set owner-only by this package.
+- Media files are stored at `<2 hex>/<sha256>.<extension>`. The extension comes from an allowlist of MIME types; all other types use `bin`. The sender file name and MIME text are stored as text and never enter the path. Prefix folders use mode `0o700`, and media files are owner-only. The write of a file is atomic, so a crash leaves no partial file under its final name. The archive database file itself is not set owner-only by this package.
 - `Reader` opens the file read-only for each call and closes it again. WAL lets reads run while a `Writer` appends. A missing file is an error and is not created.
 - Page limits clamp to `1..=500`. `contains` is a case-insensitive substring match; `%`, `_` and `\` match themselves. User text never becomes SQL text.
 - `initialize_pin` creates a new file exclusively with mode `0o600`, or checks an existing marker. An unmarked or interrupted archive fails closed. `claim_pin` claims an unclaimed archive or checks the identity; it returns `false` for another account and fails for an empty identity. Busy pin writes retry up to 200 times.
-- `trusted: true` skips SQLite's admission walk. Never point a source at a file that this package did not write.
+- The package opens its files with SQLite's `trusted: true`, which skips the check of the whole file. Never point a source at a file that this package did not write.
 - Schema migrations are forward-only. Append new versions; never edit an applied one.
 - Archive history tables hold messages, chats, contacts and media metadata. Media bytes live in files.
 

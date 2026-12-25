@@ -22,13 +22,13 @@ The calls match `render_tests.blood` and the connector callers in `whatsapp/link
 
 ## Rules and limits
 
-- `encode` uses byte mode, the smallest version from 1 to 20 that fits, and the lowest-penalty mask. TooLong reports the payload length and the maximum capacity for the level. Maximum byte payload: 858 bytes at level L and 666 bytes at level M.
+- `encode` uses byte mode, the smallest version from 1 to 20 that fits, and the lowest-penalty mask. `TooLong` reports the payload length and the maximum capacity for the level. Maximum byte payload: 858 bytes at level L and 666 bytes at level M.
 - `Matrix` has no quiet zone. `Matrix.dark(row, col)` returns `false` outside the symbol.
 - `encode_symbol` is private and takes a fixed version and mask; tests use it for reference matrices.
 - The renderer adds a 4-module quiet zone on every side. Each text row holds two module rows with `▀`, `▄`, `█` or space.
 - `Colors.Terminal` uses the terminal's default colours. It scans on light backgrounds only. `Colors.Explicit` sets black and white with 256-colour palette entries 16 and 231 and resets colours at the end of each line.
 - The encoder has no alphanumeric, numeric, kanji or structured-append modes. It has no levels Q or H and no versions above 20.
-- Do not edit the generated constant tables item by item. The block and alignment tables come from ISO/IEC 18004.
+- Do not edit `vectors_tests.blood` by hand; it is generated. The block and alignment tables come from ISO/IEC 18004.
 
 ## Tests
 

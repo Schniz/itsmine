@@ -59,7 +59,7 @@ pub struct TelegramConfig {
     pub password: str,
     /// Media downloads that run at once.
     pub media_workers: u64,
-    /// Size limit in MB. Larger files are recorded, not downloaded.
+    /// Size limit in MiB. Larger files are recorded, not downloaded.
     pub max_media_mb: u64,
     /// Whether history files of broadcast channels are also downloaded.
     pub channel_media: bool,

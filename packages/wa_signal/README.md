@@ -1,6 +1,6 @@
 # wa_signal
 
-Curve25519 keys, XEdDSA signatures, Signal wire messages, pairwise Double Ratchet sessions and sender-key group sessions. It is sans-I/O: every random byte is an argument, and every session operation takes the state by value and returns the new state. It does not store sessions and does not verify certificates.
+Curve25519 keys, XEdDSA signatures, Signal wire messages, pairwise Double Ratchet sessions and sender-key group sessions. It is sans-I/O: every random byte is an argument, and every session operation takes the state by value and returns the new state. It does not store sessions and does not verify certificates. The code is not audited.
 
 ## Where it fits
 

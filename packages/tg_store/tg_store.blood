@@ -112,7 +112,7 @@ pub const LANE_CHANNELS: u32 = 2
 
 /// Why a file was not downloaded. It stays recorded.
 pub const SKIP_TOO_LARGE: str = "larger than max_media_mb"
-/// A history file of a broadcast channel, kept only unless `channel_media` is on.
+/// A history file of a broadcast channel. It is not downloaded unless `channel_media` is on.
 pub const SKIP_CHANNEL: str = "history of a broadcast channel"
 
 /// One file to download. `chat_id`, `message_id` and `file_id` name it: a second job for the same
