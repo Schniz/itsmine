@@ -21,14 +21,18 @@ struct Settled {
     message: str,
 }
 
+/// One DevTools WebSocket and the state built from its messages. Make it with [[Conn.open]] and
+/// close it with [[Conn.close]].
 pub struct Conn {
     /// Holds one socket until the connection is closed.
     priv ws: Vec<http.WsConn>,
     priv rpc: Rpc,
+    /// The pages, frames and exchanges learned from events.
     pub model: Model,
     priv settled: Option<Settled>,
     /// Why the connection is gone, or empty while it works.
     priv lost: str,
+    /// Time limit for setup and page commands, in ms. A page wait uses `PageState.timeout_ms`.
     pub timeout_ms: u64,
 }
 

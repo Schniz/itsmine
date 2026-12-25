@@ -5,6 +5,7 @@ namespace itsmine;
 
 /// Why one connector attempt failed. `supervise` logs `message` and starts the attempt again.
 pub struct ConnectorError {
+    /// What failed. `supervise` logs it and retries.
     pub message: str,
 }
 

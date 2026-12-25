@@ -59,13 +59,16 @@ impl std.Show for Error {
 /// An open page (a tab).
 @derive(std.Eq, Copy)
 pub struct Page {
+    /// The client page id. It is not the browser target id.
     pub id: u64,
 }
 
 /// A frame of a page. An empty `id` is the main frame.
 @derive(std.Eq)
 pub struct Frame {
+    /// The client page id.
     pub page: u64,
+    /// The frame id in the browser. Empty means the main frame.
     pub id: str,
 }
 
@@ -88,6 +91,8 @@ pub struct FrameInfo {
 /// Then an event that arrives before the wait starts is not lost.
 @derive(std.Eq, Copy)
 pub struct Mark {
+    /// The model counter at the moment of the mark. Compare it with `document_seq`, `history_seq`,
+    /// `sent_seq` and `response_seq`.
     pub seq: u64,
 }
 
@@ -127,9 +132,12 @@ pub enum SelectorState {
     Hidden,
 }
 
+/// Which web storage area a page uses.
 @derive(std.Eq, Copy)
 pub enum StorageKind {
+    /// `window.localStorage`.
     Local,
+    /// `window.sessionStorage`.
     Session,
 }
 
@@ -147,6 +155,7 @@ pub enum Key {
     ArrowRight,
 }
 
+/// One HTTP header name and value.
 pub struct Header {
     pub name: str,
     pub value: str,
@@ -188,34 +197,45 @@ pub fn Response.ok(r: Response) -> bool {
     r.status >= 200 && r.status <= 299
 }
 
+/// A browser cookie. `expires` is in seconds since the Unix epoch.
 pub struct Cookie {
     pub name: str,
     pub value: str,
+    /// The domain the cookie applies to.
     pub domain: str,
+    /// The path the cookie applies to.
     pub path: str = "/",
     /// Seconds since the Unix epoch. `.None` is a session cookie.
     pub expires: Option<f64> = Option.None,
+    /// Not readable by page scripts.
     pub http_only: bool = false,
+    /// Sent only over HTTPS.
     pub secure: bool = false,
     /// `Strict`, `Lax`, `None`, or empty for the default.
     pub same_site: str = "",
 }
 
+/// The CSS pixel size of the page view.
 @derive(std.Eq, Copy)
 pub struct Viewport {
+    /// Width in CSS pixels.
     pub width: u64 = 1024,
+    /// Height in CSS pixels.
     pub height: u64 = 768,
 }
 
+/// Options for a new page, applied before its session starts.
 @derive(Copy)
 pub struct PageOptions {
     /// A fresh browser context: no cookies and no storage from other pages. Set it to false to use the
     /// cookies of a persistent profile. Such a page stays open in a browser that runs on after this
     /// program is killed.
     pub isolated: bool = true,
+    /// The initial viewport size.
     pub viewport: Viewport = Viewport {},
     /// The limit of a wait that names no timeout of its own, in ms.
     pub timeout_ms: u64 = 30000,
+    /// Whether the browser cache is off.
     pub cache_disabled: bool = true,
 }
 
@@ -227,8 +247,9 @@ pub struct LaunchOptions {
     pub profile_dir: Option<str> = Option.None,
     /// Where private profiles are made. `.None` is `/tmp`. Each profile is readable by this user only.
     pub temp_root: Option<str> = Option.None,
+    /// Start without a window.
     pub headless: bool = true,
-    /// More command line switches.
+    /// More command line switches, after the default ones.
     pub args: Vec<str> = [],
 }
 
@@ -242,6 +263,7 @@ pub enum Source {
     Launch { options: LaunchOptions },
 }
 
+/// How [[Browser.Live]] gets its browser, and its time limit.
 pub struct Config {
     pub source: Source,
     /// The limit for the start of the browser and for one protocol command, in ms.

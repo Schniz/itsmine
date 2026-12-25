@@ -6,10 +6,13 @@ namespace cdp;
 /// The most bytes of the answer of `/json/version`.
 priv const MAX_VERSION_BYTES: u64 = 65536
 
+/// Parts of a browser endpoint URL. It holds an IPv4 address or a host name only.
 pub struct Endpoint {
     /// `http`, `ws` or `wss`.
     pub scheme: str,
+    /// Host name or IPv4 address.
     pub host: str,
+    /// TCP port, from 1 to 65535.
     pub port: u16,
     /// Empty, or starts with `/`.
     pub path: str,
