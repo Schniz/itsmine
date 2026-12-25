@@ -60,12 +60,19 @@ priv struct Mtp {
     sent: u64,
     /// Say `new_session_created` before each answer, as a server that forgot the session does.
     forgets: bool,
+    /// Answer `upload.getFile` with a small file, then revoke the login after the sink took it.
+    run_file: bool,
+    /// The sink took the file.
+    file_done: bool,
+    /// Non-upload requests seen during a `run_file` run.
+    other_requests: u64,
 }
 
 priv fn new_mtp() -> Mtp {
     Mtp {
         port: 0, stop: false, slam: false, silent: false, mute: false, hang_up: 0, drop_all: false,
         not_inited: 0, new_salt: 0, garble: 0, unknown: [], accepts: 0, pings: 0, requests: [], sent: 0, forgets: false,
+        run_file: false, file_done: false, other_requests: 0,
     }
 }
 
@@ -180,6 +187,30 @@ priv enum Act {
     NotInited
     Garble(u64)
     Answer
+    AnswerFile
+    Revoked
+}
+
+/// Whether `body` holds `ctor` on a 4-byte boundary. Wrappers keep the method constructor inside.
+priv fn has_ctor(body: [u8], ctor: u32) -> bool {
+    if body.len < 4 { return false }
+    let at: u64 = 0
+    while at + 4 <= body.len {
+        if std.bytes.load_u32_le(body, at) == ctor { return true }
+        at += 1
+    }
+    false
+}
+
+/// A ten-byte `upload.File` for `upload.getFile`.
+priv fn upload_file_body() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    w_u32(mut b, 0x096a18d5)
+    w_u32(mut b, 0xaa963b05)
+    w_int(mut b, 1000000)
+    let part: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    w_bytes(mut b, part)
+    b.into_vec()
 }
 
 /// One message of the client. False ends the connection.
@@ -202,6 +233,7 @@ priv fn take_one(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, skip: std.sync.Share
         reply(mtp, mut c, dc, false, pong.view_of())
         return true
     }
+    let upload = has_ctor(body, tg_tl.method.UPLOAD_GET_FILE)
     let act: Act = std.sync.Shared.with_mutex<Mtp, Act>(mtp, |mut m: Mtp| {
         m.requests.push(Seen { dc: dc, ctor: ctor, msg_id: msg_id, salt: salt })
         if m.silent || m.mute { return Act.Ignore }
@@ -223,12 +255,25 @@ priv fn take_one(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, skip: std.sync.Share
             m.garble = 0
             return Act.Garble(how)
         }
+        if m.run_file {
+            if upload { return Act.AnswerFile }
+            m.other_requests += 1
+            if m.file_done || m.other_requests >= 2 { return Act.Revoked }
+        }
         Act.Answer
     })
+    let payload: Vec<u8> = match act {
+        .AnswerFile => upload_file_body(),
+        _ => {
+            let out: Vec<u8> = []
+            for byte in ANSWER { out.push(byte) }
+            out
+        },
+    }
     let result = std.bytes.Bytes.new()
     result.push_u32_le(RPC_RESULT)
     result.push_u64_le(msg_id)
-    result.push_bytes(ANSWER)
+    result.push_bytes(payload.view_of())
     match act {
         .Ignore => {},
         .HangUp => return false,
@@ -273,7 +318,7 @@ priv fn take_one(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, skip: std.sync.Share
                 return false
             }
         },
-        .Answer => {
+        .Answer | .AnswerFile => {
             let (forgets, unique) = std.sync.Shared.with_mutex<Mtp, (bool, u64)>(mtp, |mut m: Mtp| { (m.forgets, m.sent + 1) })
             if forgets {
                 let notice = std.bytes.Bytes.new()
@@ -284,6 +329,19 @@ priv fn take_one(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, skip: std.sync.Share
                 reply(mtp, mut c, dc, true, notice.view_of())
             }
             reply(mtp, mut c, dc, true, result.view_of())
+        },
+        .Revoked => {
+            let out = std.bytes.Bytes.new()
+            out.push_u32_le(RPC_RESULT)
+            out.push_u64_le(msg_id)
+            out.push_u32_le(RPC_ERROR)
+            out.push_u32_le(401)
+            let name: str = "SESSION_REVOKED"
+            out.push_byte(name.len().to_u8())
+            let letters: Vec<u8> = std.bytes.of_str(name)
+            out.push_bytes(letters.view_of())
+            while out.len() % 4 != 0 { out.push_byte(0) }
+            reply(mtp, mut c, dc, true, out.view_of())
         },
     }
     true

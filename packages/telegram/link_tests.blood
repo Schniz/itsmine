@@ -319,6 +319,26 @@ priv layer NullSink: connector.Sink {
     }
 }
 
+priv layer MarkSink(rows: std.sync.Shared<std.sync.Mutex<Rows>>, mtp: std.sync.Shared<std.sync.Mutex<Mtp>>): connector.Sink {
+    fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        let ok: bool = std.sync.Shared.with_mutex<Rows, bool>(rows, |mut r: Rows| {
+            take_events(mut r, events)
+        })
+        if !ok { fail connector.SinkError { message: "crashed" } }
+        let media: bool = false
+        for e in events {
+            match e {
+                .Media(_) => media = true,
+                _ => {},
+            }
+        }
+        if media {
+            std.sync.Shared.with_mutex<Mtp, ()>(mtp, |mut m: Mtp| { m.file_done = true })
+        }
+        events.len
+    }
+}
+
 test "link: a broken connection is replaced, the request is answered, and one Missed is told each time" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("tg-link")?
@@ -429,6 +449,70 @@ test "run: a media worker that fails ends the run with its error" {
             // Nothing listens on port 1: the sync task stays offline.
             let ended: Result<(), Error> = try run_with(test_options(path.clone()), link_to(1, 1000))
             assert ended is .Err(.Store { .. })
+        }
+    }
+}
+
+test "run: a new run clears the media setup stop and downloads the queued file" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-run-setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.path.join(std.r#test.TempDir.path(dir), "session.db")
+        provide { tg_store.Store.Sqlite(path.clone()) } {
+            put_keys()
+            let media = tg_store.MediaSpec {
+                media: a_file(),
+                lane: tg_store.LANE_LIVE,
+                sort_s: 1,
+                skip: "",
+            }
+            tg_store.Store.commit(tg_store.Commit {
+                numbers: [("authorized", 1), ("home_dc", 2), ("self_id", 1), ("media_setup", 1)],
+                media: [media],
+            })?
+        }
+        let mtp = std.sync.Shared.new_mutex<Mtp>(new_mtp())
+        defer std.sync.Shared.release_mutex(move mtp)
+        let skip = std.sync.Shared.new_mutex<i64>(0)
+        defer std.sync.Shared.release_mutex(move skip)
+        tune(mtp, |mut m: Mtp| { m.run_file = true })
+        let server_mtp = std.sync.Shared.share(mtp)
+        defer std.sync.Shared.release_mutex(move server_mtp)
+        let server_skip = std.sync.Shared.share(skip)
+        defer std.sync.Shared.release_mutex(move server_skip)
+        let clock_skip = std.sync.Shared.share(skip)
+        defer std.sync.Shared.release_mutex(move clock_skip)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        let sink_rows = std.sync.Shared.share(rows)
+        defer std.sync.Shared.release_mutex(move sink_rows)
+        let sink_mtp = std.sync.Shared.share(mtp)
+        defer std.sync.Shared.release_mutex(move sink_mtp)
+        provide { SkipClock(clock_skip) } {
+            scope {
+                let server: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let done: Result<(), std.sys.IoError> = try serve_mtproto(server_mtp, server_skip)
+                    assert done is .Ok(_)
+                }
+                let port: u16 = 0
+                while port == 0 {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    port = std.sync.Shared.with_mutex<Mtp, u16>(mtp, |mut m: Mtp| { m.port })
+                }
+                provide { MarkSink(sink_rows, sink_mtp), TestIdentity } {
+                    let ended: Result<(), Error> = try run_with(test_options(path.clone()), link_to(port, REQUEST_TIMEOUT_MS))
+                    assert ended is .Ok(_)
+                }
+                tune(mtp, |mut m: Mtp| { m.stop = true })
+                std.tasks.Task.join_ok(move server)
+                let files = std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.files.len() })
+                let size = std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.files.lookup("2/1") ?? 0 })
+                assert files == 1 && size == 10
+            }
+        }
+        provide { tg_store.Store.Sqlite(path) } {
+            let flag: i64 = number("media_setup")?
+            assert flag == 0
         }
     }
 }

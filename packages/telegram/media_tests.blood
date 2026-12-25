@@ -133,11 +133,6 @@ test "a wrong api_id stops the media workers for this run" {
                     download_all(options, cancel)?
                     assert std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { files_of(r) }).is_empty()
                     assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPLOAD_GET_FILE) }) == 1
-                    // A new run asks again and finishes the job.
-                    save_number("media_setup", 0)?
-                    download_all(options, cancel)?
-                    assert std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { files_of(r) }) == ["2/9 10"]
-                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPLOAD_GET_FILE) }) == 3
                 }
             }
         }
