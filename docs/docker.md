@@ -4,19 +4,19 @@ An Ubuntu image, configured like the linuxserver.io images: `PUID`, `PGID`, `UMA
 
 ## Published image
 
-`ghcr.io/schniz/itsmine` holds `linux/amd64` and `linux/arm64`. A git tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and `latest`. A prerelease tag, such as `vX.Y.Z-rc1`, publishes only `X.Y.Z-rc1`. A push to `main` publishes `main`, `edge` and `sha-<commit>`.
+`ghcr.io/schniz/itsmine` holds `linux/amd64` and `linux/arm64`. A git tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and `latest`. A prerelease tag, such as `vX.Y.Z-rc1`, publishes only `X.Y.Z-rc1`. A push to `main` publishes `main`, `edge` and `sha-<commit>`. The `main` tag follows the `main` branch; version tags come with releases.
 
 To run the published image, set `image:` and drop `build:` in the compose file:
 
 ```yaml
 services:
   itsmine:
-    image: ghcr.io/schniz/itsmine:latest
+    image: ghcr.io/schniz/itsmine:main
     # the rest as below
 ```
 
 ```sh
-docker pull ghcr.io/schniz/itsmine:latest
+docker pull ghcr.io/schniz/itsmine:main
 ```
 
 | Volume | Holds |

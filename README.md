@@ -34,7 +34,7 @@ Scan the QR code on your phone, in WhatsApp: **Linked devices → Link a device*
 
 See [docs/config.md](docs/config.md#telegram). Telegram has **not been verified with a real account**.
 
-With Docker (see [docs/docker.md](docs/docker.md)). The published image is `ghcr.io/schniz/itsmine`: `docker pull ghcr.io/schniz/itsmine:latest`.
+With Docker (see [docs/docker.md](docs/docker.md)). The published image is `ghcr.io/schniz/itsmine`: `docker pull ghcr.io/schniz/itsmine:main`. The `main` tag follows the `main` branch; version tags come with releases.
 
 ```sh
 docker compose up -d --build

@@ -319,12 +319,18 @@ test "five failed differences take the server state and start over" {
                         }
                     })
                     let e = started(options)?
+                    let saved = number("pts")?
                     for _k in 0..4 {
                         let _ = step(mut e)?
                         let now = now_ms()
                         if e.not_before_ms > now { advance_ms(e.not_before_ms - now) }
                     }
                     let states = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) })
+                    let _ = step(mut e)?
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) }) == states
+                    assert e.not_before_ms > now_ms()
+                    assert number("pts")? == saved
+                    advance_ms(e.not_before_ms - now_ms())
                     let _ = step(mut e)?
                     assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) }) == states + 1
                     assert e.diff_failures == 0 && !e.need_difference
@@ -371,15 +377,21 @@ test "a refused position starts over at once, and an outdated server is asked ag
                             w.faults.push(Fault { method: tg_tl.method.UPDATES_GET_DIFFERENCE, code: 400, message: message })
                         })
                         let e = started(options)?
+                        let saved = number("pts")?
                         let states = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) })
                         let _ = step(mut e)?
                         let asked = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) }) - states
-                        if mode == 0 {
-                            assert asked == 0 && e.need_difference && e.not_before_ms > now_ms()
-                        } else {
-                            assert asked == 1 && !e.need_difference
-                        }
+                        assert asked == 0 && e.need_difference && e.not_before_ms > now_ms()
+                        assert number("pts")? == saved
                         assert e.diff_failures == 0
+                        advance_ms(e.not_before_ms - now_ms())
+                        let _ = step(mut e)?
+                        let next_asked = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) }) - states
+                        if mode == 0 {
+                            assert next_asked == 0 && !e.need_difference
+                        } else {
+                            assert next_asked == 1 && !e.need_difference
+                        }
                         let _ = drive(mut e, 500)?
                         let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
                         assert got.contains("2/9 after persistent")
