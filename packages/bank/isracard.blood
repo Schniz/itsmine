@@ -82,11 +82,14 @@ priv fn isracard_validation_read(body: [u8]) -> str fails { BankError } {
         fail BankError.LoginUnrecognized
     }
     let bean: std.json.Cursor = json_need(root, "ValidateIdDataBean")?
-    let code: str = json_required_text(bean, "returnCode")?
-    if code == "1" {
+    let code: str = json_code(bean, "returnCode")?
+    if code.len() == 0 {
+        fail changed("returnCode")
+    }
+    if code_is(code, "1") {
         return json_text(bean, "userName")?
     }
-    if code == "4" {
+    if code_is(code, "4") {
         fail BankError.ChangePassword
     }
     fail BankError.InvalidPassword
@@ -98,17 +101,21 @@ pub fn isracard_logon_result(body: [u8]) fails { BankError } {
         Result.Ok(found) => found,
         Result.Err(_) => fail BankError.LoginUnrecognized,
     }
-    if status == "1" {
+    if code_is(status, "1") {
         return
     }
-    if status == "3" {
+    if code_is(status, "3") {
         fail BankError.ChangePassword
     }
     fail BankError.InvalidPassword
 }
 
 priv fn isracard_status(body: [u8]) -> str fails { BankError } {
-    json_required_text(json_document(body)?, "status")?
+    let status: str = json_code(json_document(body)?, "status")?
+    if status.len() == 0 {
+        fail changed("status")
+    }
+    status
 }
 
 pub struct IsracardCard {
@@ -134,12 +141,22 @@ pub fn isracard_month_url(site: IsracardSite, year: u32, month: u32) -> str {
 pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) -> Scraped needs { Transport, std.sys.Clock } fails { BankError } {
     let buckets: Vec<Bucket> = []
     let failures: Vec<BankError> = []
+    let incomplete: Vec<str> = []
+    let had_cards: bool = false
+    let any_list: bool = false
     let months: Vec<Month> = months_of(window.from_date, window.today, 1)
     for month in months {
-        let outcome: Result<Vec<Bucket>, BankError> = try isracard_read_month(site, month.year, month.month)
+        let outcome: Result<IsracardMonth, BankError> = try isracard_read_month(site, month.year, month.month)
         match move outcome {
             Result.Ok(found) => {
-                for bucket in found {
+                had_cards = had_cards || found.had_cards
+                any_list = any_list || found.any_list
+                for card in found.incomplete {
+                    if !incomplete.contains(card.clone()) {
+                        incomplete.push(card.clone())
+                    }
+                }
+                for bucket in found.buckets {
                     let at: u64 = bucket_at(mut buckets, bucket.id)?
                     Vec.append_move(mut buckets[at].rows, bucket.rows.clone())
                 }
@@ -150,6 +167,12 @@ pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) 
     if failures.len() == months.len() {
         fail failures[failures.len() - 1].clone()
     }
+    if !had_cards {
+        fail changed("cardsCharges")
+    }
+    if !any_list {
+        fail changed("month answer")
+    }
     let balances: Vec<CardBalance> = isracard_balances(card_list_text, window.today)
     let snapshots: Vec<ledger.Snapshot> = []
     for bucket in buckets {
@@ -159,31 +182,54 @@ pub fn isracard_scrape(site: IsracardSite, card_list_text: str, window: Window) 
                 balance = .Some(balance_of(window, found.amount.clone(), found.date))
             }
         }
+        let complete: bool = failures.len() == 0 && !incomplete.contains(bucket.id.clone())
         let account: ledger.Account = account_of(site.institution, bucket.id, "ILS", move balance)?
-        snapshots.push(snapshot_of(move account, window, failures.len() == 0, in_window(bucket.rows.clone(), window.from_date)))
+        snapshots.push(snapshot_of(move account, window, complete, in_window(bucket.rows.clone(), window.from_date)))
     }
     Scraped { snapshots: move snapshots, failures: move failures }
 }
 
+priv struct IsracardMonth {
+    buckets: Vec<Bucket>,
+    /// Whether the cards answer named `cardsCharges`, even as `null` or `[]`.
+    had_cards: bool,
+    /// Whether any listed card had a transaction list in this month.
+    any_list: bool,
+    /// Cards that were listed but had no `Index<n>` or no `CurrentCardTransactions`.
+    incomplete: Vec<str>,
+}
+
 /// The rows of one month, by card.
-priv fn isracard_read_month(site: IsracardSite, year: u32, month: u32) -> Vec<Bucket> needs { Transport, std.sys.Clock } fails { BankError } {
+priv fn isracard_read_month(site: IsracardSite, year: u32, month: u32) -> IsracardMonth needs { Transport, std.sys.Clock } fails { BankError } {
     std.sys.Clock.sleep(std.time.millis(site.pause_ms))
     let listed: Vec<u8> = send_data(Request.get(isracard_cards_url(site, year, month)))?
-    let cards: Vec<IsracardCard> = match isracard_cards(listed.view_of())? {
-        .Some(found) => found.clone(),
+    let read: Option<(Vec<IsracardCard>, bool)> = isracard_cards_read(listed.view_of())?
+    let (cards, had_cards): (Vec<IsracardCard>, bool) = match read {
+        .Some(found) => (found.0.clone(), found.1),
         .None => fail changed("cards answer"),
     }
     std.sys.Clock.sleep(std.time.millis(site.pause_ms))
     let body: Vec<u8> = send_data(Request.get(isracard_month_url(site, year, month)))?
     let buckets: Vec<Bucket> = []
-    if !isracard_month(body.view_of(), cards.view_of(), mut buckets)? {
-        fail changed("month answer")
+    let incomplete: Vec<str> = []
+    let any_list: bool = match isracard_month(body.view_of(), cards.view_of(), mut buckets, mut incomplete)? {
+        .Some(found) => found,
+        .None => fail changed("month answer"),
     }
-    buckets
+    IsracardMonth { buckets, had_cards, any_list, incomplete }
 }
 
 /// The cards billed in one month. `.None` when the answer is not a success.
 pub fn isracard_cards(body: [u8]) -> Option<Vec<IsracardCard>> fails { BankError } {
+    match isracard_cards_read(body)? {
+        .Some(found) => .Some(found.0.clone()),
+        .None => .None,
+    }
+}
+
+/// The cards billed in one month, and whether the bean named `cardsCharges`. `.None` when the
+/// answer is not a success.
+priv fn isracard_cards_read(body: [u8]) -> Option<(Vec<IsracardCard>, bool)> fails { BankError } {
     let root: std.json.Cursor = json_document(body)?
     if !isracard_ok(root)? {
         return .None
@@ -193,8 +239,9 @@ pub fn isracard_cards(body: [u8]) -> Option<Vec<IsracardCard>> fails { BankError
         .None => return .None,
     }
     let cards: Vec<IsracardCard> = []
+    let had_cards: bool = json_has(bean, "cardsCharges")?
     if json_get(bean, "cardsCharges")? is .None {
-        return .Some(move cards)
+        return .Some((move cards, had_cards))
     }
     let list: std.json.Cursor = json_array(bean, "cardsCharges")?
     let count: u64 = 0
@@ -205,7 +252,7 @@ pub fn isracard_cards(body: [u8]) -> Option<Vec<IsracardCard>> fails { BankError
             billing_date: day_first_date(json_required_text(item, "billingDate")?, "/", "billingDate")?,
         })
     }
-    .Some(move cards)
+    .Some((move cards, true))
 }
 
 priv fn isracard_ok(root: std.json.Cursor) -> bool fails { BankError } {
@@ -215,26 +262,33 @@ priv fn isracard_ok(root: std.json.Cursor) -> bool fails { BankError } {
     }
 }
 
-/// Adds the rows of one month to the card buckets. False when the answer is not a success.
-priv fn isracard_month(body: [u8], cards: [IsracardCard], mut buckets: Vec<Bucket>) -> bool fails { BankError } {
+/// Adds the rows of one month to the card buckets. `.None` when the answer is not a success. Some
+/// holds whether any listed card had a transaction list.
+priv fn isracard_month(body: [u8], cards: [IsracardCard], mut buckets: Vec<Bucket>, mut incomplete: Vec<str>) -> Option<bool> fails { BankError } {
     let root: std.json.Cursor = json_document(body)?
     if !isracard_ok(root)? {
-        return false
+        return .None
     }
     let lists: std.json.Cursor = match json_get(root, "CardsTransactionsListBean")? {
         .Some(value) => value,
-        .None => return false,
+        .None => return .None,
     }
+    let any_list: bool = false
     for card in cards {
         let at: u64 = bucket_at(mut buckets, card.number)?
         let key: str = "Index${card.index}"
         let own: std.json.Cursor = match json_get(lists, key)? {
             .Some(value) => value,
-            .None => continue,
+            .None => {
+                incomplete.push(card.number.clone())
+                continue
+            },
         }
         if json_get(own, "CurrentCardTransactions")? is .None {
+            incomplete.push(card.number.clone())
             continue
         }
+        any_list = true
         let groups: std.json.Cursor = json_array(own, "CurrentCardTransactions")?
         let count: u64 = 0
         while json_next(mut groups, mut count)? is .Some(group) {
@@ -242,7 +296,7 @@ priv fn isracard_month(body: [u8], cards: [IsracardCard], mut buckets: Vec<Bucke
             isracard_rows(group, "txnAbroad", card.billing_date, mut buckets[at].rows)?
         }
     }
-    true
+    .Some(any_list)
 }
 
 priv fn isracard_rows(group: std.json.Cursor, key: str, billing_date: ledger.Date, mut rows: Vec<ledger.Transaction>) fails { BankError } {
@@ -270,8 +324,8 @@ priv fn either(row: std.json.Cursor, outbound: bool, abroad: str, local: str) ->
 }
 
 priv fn isracard_row(row: std.json.Cursor, billing_date: ledger.Date, mut rows: Vec<ledger.Transaction>) fails { BankError } {
-    let abroad_sum: str = json_text(row, "dealSumOutbound")?
-    let outbound: bool = abroad_sum.len() > 0 && abroad_sum != "0" && abroad_sum != "false"
+    let abroad_sum: str = json_code(row, "dealSumOutbound")?
+    let outbound: bool = abroad_sum.len() > 0 && !code_is(abroad_sum, "0") && abroad_sum != "false"
     // A row without the date or the name of its own side uses the other one.
     let date_text: str = either(row, outbound, "fullPurchaseDateOutbound", "fullPurchaseDate")?
     let account_currency: str = currency_of(json_required_text(row, "currencyId")?)?
@@ -543,6 +597,11 @@ priv fn isracard_card_list(web: Site, page: cdp.Page, site: IsracardSite) -> str
             if BankError.ends_scrape(error) {
                 fail error.clone()
             }
+            if error is BankError.ChangedPage { at } {
+                if at == site_step(web, "card list size") {
+                    fail error.clone()
+                }
+            }
             ""
         },
     }
@@ -553,5 +612,9 @@ priv fn isracard_read_card_list(web: Site, page: cdp.Page, site: IsracardSite) -
     let _: std.json.Value = on(web, "card list", try page.main_frame().wait_for_function(
         "function () { const text = document.body.innerText; return text.includes('עבור כרטיס שמסתיים ב') || text.includes('נותר לניצול:'); }",
     ))?
-    page_text(web, page, "function () { return document.body.innerText; }", [], "card list")?
+    let text: str = page_text(web, page, "function () { const text = document.body.innerText; if (new TextEncoder().encode(text).length > 262144) return '#itsmine-text-too-large#'; return text; }", [], "card list")?
+    if text == "#itsmine-text-too-large#" {
+        fail BankError.ChangedPage { at: site_step(web, "card list size") }
+    }
+    text
 }

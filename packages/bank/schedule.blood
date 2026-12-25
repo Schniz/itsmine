@@ -175,10 +175,15 @@ pub fn run(name: str, company: Company, credentials: Credentials, schedule: Sche
 }
 
 priv fn wait_for(seconds: i64, cancel: std.tasks.CancelToken) -> () needs { std.sys.Clock, std.tasks.Tasks } {
-    let left_ms: i64 = seconds * 1000
-    while left_ms > 0 && !cancel.is_cancelled() {
-        let step: i64 = if left_ms < SLEEP_SLICE_MS.to_i64() { left_ms } else { SLEEP_SLICE_MS.to_i64() }
+    let span_ms: u64 = if seconds <= 0 { 0 } else { seconds.to_u64() * 1000 }
+    let deadline_ns: u64 = std.sys.Clock.now() + span_ms * 1000000
+    while !cancel.is_cancelled() {
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return
+        }
+        let left_ms: u64 = (deadline_ns - now_ns + 999999) / 1000000
+        let step: i64 = if left_ms < SLEEP_SLICE_MS { left_ms.to_i64() } else { SLEEP_SLICE_MS.to_i64() }
         std.sys.Clock.sleep(std.time.millis(step))
-        left_ms -= step
     }
 }

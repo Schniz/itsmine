@@ -315,7 +315,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 
 - Each scrape has its own isolated page context. It is closed on every way out. ✅
 - A credential is typed or sent only on the https origin of the institution. ✅
-- No screenshot, page or answer of a bank is saved or logged. A failure names the institution and the step. ✅
+- No screenshot or full page of a bank is saved or logged. The source JSON of each transaction is kept in the ledger (`raw`), and MCP does not serve it. A failure names the institution and the step. ✅
 - Max logs off. The other three have no logout upstream; closing the context ends the session in the browser. ✅
 
 **Login safety.** Each login has a state file, `<database>.login`, mode 0600. It holds times, the last refusal and a salted argon2id digest of the credentials, never the credentials. MCP does not read it.
@@ -324,9 +324,9 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - The login step records when a credential can first leave the process and when the institution confirmed the login. ✅
 - A refused or expired password: no login until the configured credentials change. ✅
 - A blocked account, a refused browser (403 or 429), or a code request: one login in 24 hours, unless the credentials change. ✅
-- An unknown answer, or a failure after a credential can have left the process and before the login is confirmed: `LoginUnrecognized`, one login in 24 hours, even if the credentials change. ✅
+- An unknown answer, or a failure after a credential can have left the process and before the login is confirmed: `LoginUnrecognized`, one login in 24 hours, even if the credentials change. A failed Max logoff before login is this failure and waits 24 hours. ✅
 - A failure before any credential can leave the process (browser unavailable, login page timeout, network error, changed page, HTTP error): no hold and not unfinished. The next try is after 5 minutes for `BrowserUnavailable`, and after one hour for other failures. An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays. ✅
-- A failure after the institution confirmed the login (for example a data page timeout or a ledger write error): no 24-hour hold; the configured interval applies, at least one hour. ✅
+- A failure after the institution confirmed the login (for example a data page timeout or a ledger write error): no 24-hour hold; the configured interval applies, at least one hour. A `ClientRefused` after a confirmed login keeps its 24-hour wait unless the credentials change. ✅
 - A successful login is saved as finished. After a restart the next scrape is due at last success plus the configured interval, at least one hour, not at once. ✅
 - When the result cannot be saved, memory keeps it and the file still says unfinished, so a restart waits 24 hours. ✅
 - In every case, one hour or more between two logins, also across restarts. ✅

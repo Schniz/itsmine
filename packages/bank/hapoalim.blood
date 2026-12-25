@@ -125,11 +125,11 @@ pub fn hapoalim_accounts(body: [u8]) -> Vec<str> fails { BankError } {
     let known: u64 = 0
     let ids: Vec<str> = []
     while json_next(mut list, mut count)? is .Some(account) {
-        let closing: str = json_text(account, "accountClosingReasonCode")?
+        let closing: str = json_code(account, "accountClosingReasonCode")?
         if closing.len() > 0 {
             known += 1
         }
-        if closing != "0" {
+        if !code_is(closing, "0") {
             continue
         }
         let bank: str = url_token(json_text(account, "bankNumber")?, "bankNumber")?
@@ -177,7 +177,11 @@ pub fn hapoalim_snapshot(id: str, move balance: Option<ledger.Money>, body: [u8]
 
 priv fn hapoalim_row(row: std.json.Cursor) -> ledger.Transaction fails { BankError } {
     let magnitude: ledger.Money = json_amount(row, "eventAmount", "ILS")?
-    let outbound: bool = json_required_text(row, "eventActivityTypeCode")? == "2"
+    let activity: str = json_code(row, "eventActivityTypeCode")?
+    if activity.len() == 0 {
+        fail changed("eventActivityTypeCode")
+    }
+    let outbound: bool = code_is(activity, "2")
     let amount: ledger.Money = if outbound { negated(magnitude) } else { magnitude }
     // A row with one of the two dates uses it for both.
     let event_date: str = json_text(row, "eventDate")?

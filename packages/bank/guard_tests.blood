@@ -435,6 +435,40 @@ test "a failure before submit keeps an earlier block hold" {
     }
 }
 
+test "a confirmed login that the site refused still waits a day" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-confirmed-refused")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.Confirmed(BankError.ClientRefused), true)? == "tried 1460"
+            assert read_state(path)?.hold is .Some(LoginHold.ClientRefused)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DAY_S}"
+            pass_s(DAY_S)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+        }
+    }
+}
+
+test "a failed Max logoff before login keeps the day wait" {
+    let site: Site = Site { institution: "max", home: MAX_URL.clone(), origin: MAX_URL.clone(), settle_ms: 0, login_wait_ms: 0, route_wait_ms: 0, pause_ms: 0 }
+    let answer: str = "{\"outcome\":\"logoff\",\"status\":500}"
+    assert failure_of(try max_login_answer(site, answer)) == "BankError.Http { status: 500 }"
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-max-logoff")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.After(BankError.Http { status: 500 }), true)? == "tried 1460"
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DAY_S}"
+            pass_s(DAY_S)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+        }
+    }
+}
+
 test "a failure after a confirmed login uses the normal interval across restart" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {

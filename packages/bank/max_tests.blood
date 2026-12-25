@@ -14,10 +14,10 @@ test "max: installments move to their month, a null payment date is pending, idl
     let routes: Vec<Route> = [
         route("/api/contents/getCategories", "{\"result\":[{\"id\":7,\"name\":\"Test Category\"}]}"),
         route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\",\"CreditLimit\":10000,\"OpenToBuy\":8765.43,\"CycleSummary\":[{\"Date\":\"2024-04-02T00:00:00\",\"CurrencySymbol\":\"₪\"}]},{\"Last4Digits\":\"2222\",\"CreditLimit\":null,\"OpenToBuy\":null}]}}}"),
-        route("date%22%3A%222024-01-01", "{\"result\":{\"transactions\":[]}}"),
-        route("date%22%3A%222024-02-01", "{\"result\":{\"transactions\":[]}}"),
-        route("date%22%3A%222024-03-01", MAX_MARCH),
-        route("date%22%3A%222024-04-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-3-01", MAX_MARCH),
+        route("date%22%3A%222024-4-01", "{\"result\":{\"transactions\":[]}}"),
     ]
     provide { std.sys.Clock.Test } {
         provide { FakeBank(routes) } {
@@ -59,17 +59,17 @@ test "max: a row without a payment date is pending, however the date is absent" 
     }
 }
 
-test "max: the month in the address has two digits" {
-    assert max_month_url(2024, 3).contains("date%22%3A%222024-03-01")
+test "max: the month in the address matches upstream's date format" {
+    assert max_month_url(2024, 3).contains("date%22%3A%222024-3-01")
     assert max_month_url(2024, 11).contains("date%22%3A%222024-11-01")
 }
 
 test "max: a month that fails makes the snapshots incomplete, and the rest is read" {
     let routes: Vec<Route> = [
         route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\"}]}}}"),
-        route("date%22%3A%222024-03-01", MAX_MARCH),
-        route("date%22%3A%222024-02-01", "{\"result\":{}}"),
-        route("date%22%3A%222024-04-01", "{}"),
+        route("date%22%3A%222024-3-01", MAX_MARCH),
+        route("date%22%3A%222024-2-01", "{\"result\":{}}"),
+        route("date%22%3A%222024-4-01", "{}"),
     ]
     provide { std.sys.Clock.Test } {
         provide { FakeBank(routes) } {
@@ -85,6 +85,63 @@ test "max: a month that fails makes the snapshots incomplete, and the rest is re
         provide { FakeBank([route("getTransactionsAndGraphs", "{\"result\":{\"items\":[]}}")]) } {
             assert failure_of(try max_scrape(test_window()?)) == "BankError.ChangedPage { at: transactions }"
         }
+    }
+}
+
+test "max: a missing current month is incomplete, an empty future month is not" {
+    let missing_current: Vec<Route> = [
+        route("/api/contents/getCategories", "{\"result\":[]}"),
+        route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\"}]}}}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":null}}"),
+        route("date%22%3A%222024-3-01", "{\"result\":{}}"),
+        route("date%22%3A%222024-4-01", "{}"),
+    ]
+    let empty: Vec<Route> = [
+        route("/api/contents/getCategories", "{\"result\":[]}"),
+        route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\"}]}}}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":null}}"),
+        route("date%22%3A%222024-3-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-4-01", "{}"),
+    ]
+    let missing_result: Vec<Route> = [
+        route("/api/contents/getCategories", "{\"result\":[]}"),
+        route("/api/registered/getHomePageData", "{\"Result\":{\"UserCards\":{\"Cards\":[{\"Last4Digits\":\"1111\"}]}}}"),
+        route("date%22%3A%222024-1-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-2-01", "{\"result\":{\"transactions\":[]}}"),
+        route("date%22%3A%222024-3-01", "{}"),
+        route("date%22%3A%222024-4-01", "{\"result\":{}}"),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(missing_current) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 1
+            assert !scraped.snapshots[0].complete
+        }
+        provide { FakeBank(empty) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 0
+            assert scraped.snapshots[0].complete
+            assert scraped.snapshots[0].transactions.len() == 0
+        }
+        provide { FakeBank(missing_result) } {
+            let scraped: Scraped = max_scrape(test_window()?)?
+            assert scraped.failures.len() == 1
+            assert !scraped.snapshots[0].complete
+        }
+    }
+}
+
+test "max: numeric codes compare by value" {
+    assert failure_of(try max_login_result("{\"ReturnCode\":0.0,\"Result\":{\"LoginStatus\":0.0}}")) == "ok"
+    assert max_kind("new plan", "2.0") == ledger.Kind.Installments
+    let body: str = "{\"result\":{\"transactions\":[{\"shortCardNumber\":\"1\",\"planName\":\"new plan\",\"planTypeId\":2.0,\"purchaseDate\":\"2024-03-14T00:00:00\",\"originalAmount\":10,\"originalCurrency\":\"USD\",\"actualPaymentAmount\":\"37.55\",\"paymentCurrency\":840.0,\"merchantName\":\"Test\"}]}}"
+    let month: Option<MaxMonth> = max_month(body, [])?
+    assert month is .Some(_)
+    if month is .Some(found) {
+        assert found.rows[0].transaction.kind == ledger.Kind.Installments
+        assert found.rows[0].transaction.charged.currency == "USD"
     }
 }
 

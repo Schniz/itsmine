@@ -70,7 +70,7 @@ pub fn leumi_snapshot(label: str, body: [u8], window: Window) -> ledger.Snapshot
         .None => .None,
     }
     let account: ledger.Account = account_of("leumi", id, "ILS", move balance)?
-    snapshot_of(move account, window, true, in_window(move rows, window.from_date))
+    snapshot_of(move account, window, has_today && has_history, in_window(move rows, window.from_date))
 }
 
 priv fn leumi_rows(root: std.json.Cursor, key: str, status: ledger.Status, mut rows: Vec<ledger.Transaction>) fails { BankError } {
@@ -144,7 +144,7 @@ pub struct LeumiForexPage {
 
 /// The ISO code for the Hebrew currency name that Leumi shows. Empty when the name is not known.
 priv fn leumi_currency(label: str) -> str {
-    let name: str = clean(label).replace("\"", "").replace("'", "").replace("`", "").replace("׳", "").replace("״", "")
+    let name: str = single_spaced(label).replace("\"", "").replace("'", "").replace("`", "").replace("׳", "").replace("״", "")
     // Longer names first, because `דולר קנדי` contains `דולר`.
     let names: [(str, str); 16] = [
         ("לירה שטרלינג", "GBP"),
@@ -172,12 +172,15 @@ priv fn leumi_currency(label: str) -> str {
     ""
 }
 
-/// The snapshot of one foreign currency account. `.None` for an account that upstream skips: an
-/// unknown currency, no account number, or no money and no rows.
+/// The snapshot of one foreign currency account. `.None` for an account that upstream skips: no
+/// account number, or no money and no rows. An unknown currency is a failure of the account.
 pub fn leumi_forex_snapshot(page: LeumiForexPage, window: Window) -> Option<ledger.Snapshot> fails { BankError } {
     let currency: str = leumi_currency(page.currency_label)
+    if currency.len() == 0 {
+        fail changed("currency")
+    }
     let number: str = keep_bytes(page.account_label, "0123456789/-")
-    if currency.len() == 0 || number.len() == 0 {
+    if number.len() == 0 {
         return .None
     }
     let opening: Option<ledger.Money> = printed_amount(page.opening_balance, currency, "opening balance")?
@@ -313,7 +316,7 @@ priv fn leumi_accounts(web: Site, page: cdp.Page) -> Vec<str> needs { cdp.Browse
     let answer: str = page_text(
         web,
         page,
-        "function (selector) { return JSON.stringify(Array.from(document.querySelectorAll(selector), e => e.textContent.trim())); }",
+        "function (selector) { const answer = JSON.stringify(Array.from(document.querySelectorAll(selector), e => e.textContent.trim())); if (new TextEncoder().encode(answer).length > 262144) throw new Error('answer too large'); return answer; }",
         [LEUMI_ACCOUNT_LIST.clone()],
         "account list",
     )?
@@ -405,7 +408,7 @@ priv fn leumi_forex_accounts(web: Site, page: cdp.Page) -> Vec<(str, str)> needs
     let answer: str = page_text(
         web,
         page,
-        "function (selector) { return JSON.stringify(Array.from(document.querySelectorAll(selector + ' option')).filter(o => o.value).flatMap(o => [o.value, o.text])); }",
+        "function (selector) { const answer = JSON.stringify(Array.from(document.querySelectorAll(selector + ' option')).filter(o => o.value).flatMap(o => [o.value, o.text])); if (new TextEncoder().encode(answer).length > 262144) throw new Error('answer too large'); return answer; }",
         [LEUMI_FOREX_ACCOUNTS.clone()],
         "foreign currency accounts",
     )?
@@ -456,7 +459,7 @@ priv const LEUMI_FOREX_READ_JS: str = """
 function (list) {
   const text = (selector) => { const e = document.querySelector(selector); return e ? e.innerText.trim() : ''; };
   const table = document.querySelector('#ctlActivityTable:not([data-old])');
-  return JSON.stringify({
+  const answer = JSON.stringify({
     account: document.querySelector(list).value,
     currency: text('#lblCurrencyVal'),
     opening: text('#lblOpeningBalanceVal'),
@@ -464,6 +467,8 @@ function (list) {
     table: table ? 'yes' : 'no',
     rows: table ? Array.from(table.querySelectorAll('tr:not(.header)'), tr => Array.from(tr.querySelectorAll('td'), td => td.innerText.trim())) : [],
   });
+  if (new TextEncoder().encode(answer).length > 262144) throw new Error('answer too large');
+  return answer;
 }
 """
 

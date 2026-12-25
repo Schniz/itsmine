@@ -10,7 +10,8 @@
 ///   browser was not available, and `MIN_INTERVAL_S` later for other failures. An earlier password,
 ///   change-password or blocked hold stays.
 /// - A failure after the institution confirmed the login, or a successful login: the configured
-///   interval applies, at least `MIN_INTERVAL_S`.
+///   interval applies, at least `MIN_INTERVAL_S`. A `ClientRefused` keeps its 24-hour wait unless
+///   the credentials change, including after confirmation.
 /// - In every case, at least `MIN_INTERVAL_S` between two logins.
 ///
 /// The file has mode 0600. It holds times, the reason of the last refusal and a salted argon2id

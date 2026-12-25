@@ -30,6 +30,8 @@ priv const SETTLE_MS: u64 = 4000
 priv const LOGIN_WAIT_MS: u64 = 60000
 priv const ROUTE_WAIT_MS: u64 = 20000
 priv const POLL_MS: u64 = 250
+priv const NS_PER_MS: u64 = 1000000
+priv const MAX_WAIT_MS: u64 = 86400000
 
 priv fn site_of(institution: str, home: str) -> Site {
     Site { institution: institution.clone(), home: home.clone(), origin: home.clone(), settle_ms: SETTLE_MS, login_wait_ms: LOGIN_WAIT_MS, route_wait_ms: ROUTE_WAIT_MS, pause_ms: ISRACARD_DELAY_MS }
@@ -114,6 +116,28 @@ priv fn page_text(web: Site, page: cdp.Page, function: str, args: [str], step: s
     }
 }
 
+/// Milliseconds left before `deadline_ns`, at least one when it is not past.
+priv fn remaining_ms(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return 0
+    }
+    (deadline_ns - now + NS_PER_MS - 1) / NS_PER_MS
+}
+
+/// Runs `function(...args)` with at most `timeout_ms` for the call.
+priv fn page_text_within(web: Site, page: cdp.Page, function: str, args: [str], step: str, timeout_ms: u64) -> str needs { cdp.Browser } fails { BankError } {
+    let values: Vec<std.json.Value> = []
+    for arg in args {
+        values.push(cdp.arg(arg))
+    }
+    let result: std.json.Value = on(web, step, try page.main_frame().wait_for_function(function, values, timeout_ms))?
+    match result.as_str() {
+        .Some(text) => text.clone(),
+        .None => fail BankError.ChangedPage { at: site_step(web, step) },
+    }
+}
+
 /// Fails unless the page is on the origin of the institution.
 priv fn expect_origin(web: Site, page: cdp.Page) -> () needs { cdp.Browser } fails { BankError } {
     if page_text(web, page, "function () { return location.origin; }", [], "read the address")? != web.origin {
@@ -142,7 +166,7 @@ priv fn settle(web: Site, ms: u64, step: str) -> () needs { cdp.Browser } fails 
 }
 
 /// Fills the login form of the institution, submits it one time and reads the outcome.
-priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Credentials, until: cdp.WaitUntil, mut mark: LoginMark) -> () needs { cdp.Browser } fails { BankError } {
+priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Credentials, until: cdp.WaitUntil, mut mark: LoginMark) -> () needs { cdp.Browser, std.sys.Clock } fails { BankError } {
     let values: Vec<str> = []
     for field in form.inputs {
         let value: str = Credentials.get(credentials, field.field)?
@@ -178,10 +202,14 @@ priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Cred
 }
 
 /// Waits for a sign of the form. No known sign in time is `LoginUnrecognized`.
-priv fn login_outcome(web: Site, page: cdp.Page, form: LoginForm) -> () needs { cdp.Browser } fails { BankError } {
-    let waited: u64 = 0
+priv fn login_outcome(web: Site, page: cdp.Page, form: LoginForm) -> () needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+    let deadline_ns: u64 = std.sys.Clock.now() + std.num.min(web.login_wait_ms, MAX_WAIT_MS) * NS_PER_MS
     loop {
-        let state: Result<PageState, BankError> = try page_state(web, page, form)
+        let left: u64 = remaining_ms(deadline_ns)
+        if left == 0 {
+            fail BankError.LoginUnrecognized
+        }
+        let state: Result<PageState, BankError> = try page_state(web, page, form, deadline_ns)
         // A page that is moving cannot be read: look again.
         if state is Result.Ok(found) {
             let judged: Result<(), BankError> = try login_judge(form, found)
@@ -190,35 +218,44 @@ priv fn login_outcome(web: Site, page: cdp.Page, form: LoginForm) -> () needs { 
                 Result.Err(BankError.LoginUnrecognized) => (),
                 Result.Err(error) => fail error,
             }
-            if asks_for_code(web, page) {
+            if asks_for_code(web, page, deadline_ns) {
                 fail BankError.CodeRequired
             }
         }
-        if waited >= web.login_wait_ms {
+        let left: u64 = remaining_ms(deadline_ns)
+        if left == 0 {
             fail BankError.LoginUnrecognized
         }
-        let slept: Result<(), cdp.Error> = try cdp.idle(POLL_MS)
+        let slept: Result<(), cdp.Error> = try cdp.idle(std.num.min(POLL_MS, left))
         if slept is Result.Err(_) {
             fail BankError.LoginUnrecognized
         }
-        waited += POLL_MS
     }
 }
 
 /// The address and the elements that the signs of the form name.
-priv fn page_state(web: Site, page: cdp.Page, form: LoginForm) -> PageState needs { cdp.Browser } fails { BankError } {
-    let here: str = page_text(web, page, "function () { return location.href; }", [], "read the address")?
+priv fn page_state(web: Site, page: cdp.Page, form: LoginForm, deadline_ns: u64) -> PageState needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+    let left: u64 = remaining_ms(deadline_ns)
+    if left == 0 {
+        fail BankError.Timeout
+    }
+    let here: str = page_text_within(web, page, "function () { return location.href; }", [], "read the address", left)?
     // The signs name addresses of `home`.
     let url: str = if here.starts_with("${web.origin}/") { "${web.home}${here[web.origin.len()..here.len()]}" } else { here.clone() }
     let elements: Vec<PageElement> = []
     for sign in form.signs {
         if sign.kind == SignKind.Element || sign.kind == SignKind.Text {
-            let found: str = page_text(
+            let left: u64 = remaining_ms(deadline_ns)
+            if left == 0 {
+                fail BankError.Timeout
+            }
+            let found: str = page_text_within(
                 web,
                 page,
-                "function (selector) { const e = document.querySelector(selector); return e ? 'y' + (e.innerText || '').slice(0, 100000) : 'n'; }",
+                "function (selector) { const e = document.querySelector(selector); if (!e) return 'n'; const text = e.innerText || ''; if (text.length > 100000) throw new Error('text too large'); return 'y' + text; }",
                 [sign.value.clone()],
                 "read the outcome",
+                left,
             )?
             if found.starts_with("y") {
                 elements.push(PageElement { selector: sign.value.clone(), text: found[1..found.len()].clone() })
@@ -230,13 +267,18 @@ priv fn page_state(web: Site, page: cdp.Page, form: LoginForm) -> PageState need
 
 /// Whether the page shows a field for a one-time code. It is the standard attribute of such a field;
 /// upstream names no code page for these institutions.
-priv fn asks_for_code(web: Site, page: cdp.Page) -> bool needs { cdp.Browser } {
-    let found: Result<str, BankError> = try page_text(
+priv fn asks_for_code(web: Site, page: cdp.Page, deadline_ns: u64) -> bool needs { cdp.Browser, std.sys.Clock } {
+    let left: u64 = remaining_ms(deadline_ns)
+    if left == 0 {
+        return false
+    }
+    let found: Result<str, BankError> = try page_text_within(
         web,
         page,
         "function () { const e = document.querySelector('input[autocomplete=\"one-time-code\"]'); return e && e.getClientRects().length ? 'y' : 'n'; }",
         [],
         "read the outcome",
+        left,
     )
     match found {
         Result.Ok(answer) => answer == "y",

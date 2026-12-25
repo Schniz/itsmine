@@ -17,7 +17,7 @@ priv const ISRA_MARCH: str = """
 """
 
 priv fn isra_routes(april: str) -> Vec<Route> {
-    let none: str = "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{}}"
+    let none: str = "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{\"Index0\":{\"CurrentCardTransactions\":[]}}}"
     [
         route("reqName=DashboardMonth&actionCode=0&billingDate=2024-04-01", april),
         route("reqName=DashboardMonth", ISRA_CARDS),
@@ -66,6 +66,82 @@ test "isracard: a month that does not answer makes the snapshot incomplete" {
         }
         provide { FakeBank([route_status("reqName=", 429)]) } {
             assert failure_of(try isracard_scrape(isracard_site(), "", test_window()?)) == "BankError.ClientRefused"
+        }
+    }
+}
+
+test "isracard: missing cardsCharges is empty in one month and a failure in every month" {
+    let absent: str = "{\"Header\":{\"Status\":\"1\"},\"DashboardMonthBean\":{}}"
+    let list: str = "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{\"Index0\":{\"CurrentCardTransactions\":[]}}}"
+    let one_missing: Vec<Route> = [
+        route("reqName=DashboardMonth&actionCode=0&billingDate=2024-04-01", absent),
+        route("reqName=DashboardMonth", ISRA_CARDS),
+        route("reqName=CardsTransactionsList&month=03&year=2024", ISRA_MARCH),
+        route("reqName=CardsTransactionsList", list),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(one_missing) } {
+            let scraped: Scraped = isracard_scrape(isracard_site(), ISRA_PAGE, test_window()?)?
+            assert scraped.failures.len() == 0
+            assert scraped.snapshots.len() == 1
+            assert scraped.snapshots[0].complete
+        }
+        provide { FakeBank([route("reqName=DashboardMonth", absent), route("reqName=CardsTransactionsList", list)]) } {
+            assert failure_of(try isracard_scrape(isracard_site(), "", test_window()?)) == "BankError.ChangedPage { at: cardsCharges }"
+        }
+    }
+}
+
+test "isracard: a listed card without its list is incomplete, and no list in any month is a failure" {
+    let list: str = "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{\"Index0\":{\"CurrentCardTransactions\":[]}}}"
+    let no_index: Vec<Route> = [
+        route("reqName=DashboardMonth", ISRA_CARDS),
+        route("reqName=CardsTransactionsList&month=03&year=2024", ISRA_MARCH),
+        route("reqName=CardsTransactionsList&month=04&year=2024", "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{}}"),
+        route("reqName=CardsTransactionsList", list),
+    ]
+    let no_current: Vec<Route> = [
+        route("reqName=DashboardMonth", ISRA_CARDS),
+        route("reqName=CardsTransactionsList&month=03&year=2024", ISRA_MARCH),
+        route("reqName=CardsTransactionsList&month=01&year=2024", "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{\"Index0\":{}}}"),
+        route("reqName=CardsTransactionsList", list),
+    ]
+    let no_lists: Vec<Route> = [
+        route("reqName=DashboardMonth", ISRA_CARDS),
+        route("reqName=CardsTransactionsList", "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{}}"),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(no_index) } {
+            let scraped: Scraped = isracard_scrape(isracard_site(), "", test_window()?)?
+            assert scraped.failures.len() == 0
+            assert !scraped.snapshots[0].complete
+        }
+        provide { FakeBank(no_current) } {
+            let scraped: Scraped = isracard_scrape(isracard_site(), "", test_window()?)?
+            assert scraped.failures.len() == 0
+            assert !scraped.snapshots[0].complete
+        }
+        provide { FakeBank(no_lists) } {
+            assert failure_of(try isracard_scrape(isracard_site(), "", test_window()?)) == "BankError.ChangedPage { at: month answer }"
+        }
+    }
+}
+
+test "isracard: numeric codes compare by value" {
+    assert failure_of(try isracard_logon_result("{\"status\":1.0}")) == "ok"
+    let list: str = "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{\"Index0\":{\"CurrentCardTransactions\":[]}}}"
+    let march: str = "{\"Header\":{\"Status\":\"1\"},\"CardsTransactionsListBean\":{\"Index0\":{\"CurrentCardTransactions\":[{\"txnIsrael\":[{\"dealSumType\":\"0\",\"voucherNumberRatz\":\"000012\",\"dealSumOutbound\":0.0,\"currencyId\":\"NIS\",\"dealSum\":600,\"paymentSum\":200,\"fullPurchaseDate\":\"10/03/2024\",\"fullSupplierNameHeb\":\"Test Fridge\"}]}]}}}"
+    let routes: Vec<Route> = [
+        route("reqName=DashboardMonth", ISRA_CARDS),
+        route("reqName=CardsTransactionsList&month=03&year=2024", march),
+        route("reqName=CardsTransactionsList", list),
+    ]
+    provide { std.sys.Clock.Test } {
+        provide { FakeBank(routes) } {
+            let scraped: Scraped = isracard_scrape(isracard_site(), "", test_window()?)?
+            assert scraped.snapshots.len() == 1
+            assert scraped.snapshots[0].transactions.len() == 1
+            assert line_of(scraped.snapshots[0].transactions[0]).contains("Test Fridge")
         }
     }
 }

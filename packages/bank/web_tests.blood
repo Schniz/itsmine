@@ -120,6 +120,51 @@ priv fn seen(outcome: Result<Scraped, BankError>, events: str) -> str {
     "${text} | ${events}"
 }
 
+/// A page that takes 800 ms for every outcome evaluation and advances the test clock.
+priv layer TimedBrowser(home: str, slow: std.sync.Channel<u64>): cdp.Browser needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn perform(action: cdp.Action) -> cdp.Reply fails { cdp.Error } {
+        match action {
+            cdp.Action.NewPage { .. } => cdp.Reply.Opened(cdp.Page { id: 1 }),
+            cdp.Action.ClosePage { .. } => cdp.Reply.Done,
+            cdp.Action.Goto { url, .. } => cdp.Reply.Navigated(.Some(cdp.Response { id: 1, url: url.clone(), method: "GET", status: 200, headers: [] })),
+            cdp.Action.WaitForSelector { .. } => cdp.Reply.Done,
+            cdp.Action.TypeText { .. } => cdp.Reply.Done,
+            cdp.Action.EvaluateOn { .. } => cdp.Reply.Value(cdp.arg("")),
+            cdp.Action.Evaluate { function, .. } => timed_eval(function, 0, home, slow)?,
+            cdp.Action.WaitForFunction { function, timeout_ms, .. } => timed_eval(function, timeout_ms, home, slow)?,
+            cdp.Action.Idle { duration_ms } => {
+                std.sys.Clock.Test.advance(std.time.millis(duration_ms.to_i64()))
+                cdp.Reply.Done
+            },
+            _ => cdp.Reply.Done,
+        }
+    }
+}
+
+priv fn timed_eval(function: str, timeout_ms: u64, home: str, slow: std.sync.Channel<u64>) -> cdp.Reply needs { std.sys.Clock.TestControl } fails { cdp.Error } {
+    if function.contains("location.origin;") {
+        return cdp.Reply.Value(cdp.arg(home))
+    }
+    if function.contains("click()") {
+        return cdp.Reply.Value(cdp.arg(""))
+    }
+    let outcome: bool = function.contains("location.href") || function.contains("one-time-code")
+    if !outcome {
+        return cdp.Reply.Value(cdp.arg("n"))
+    }
+    let delay_ms: u64 = 800
+    if timeout_ms > 0 && timeout_ms < delay_ms {
+        std.sys.Clock.Test.advance(std.time.millis(timeout_ms.to_i64()))
+        fail cdp.Error.Timeout { step: "wait for a function" }
+    }
+    std.sys.Clock.Test.advance(std.time.millis(delay_ms.to_i64()))
+    let _ = std.sync.Channel.send(slow, 1u64)
+    if function.contains("location.href") {
+        return cdp.Reply.Value(cdp.arg("${home}/wait"))
+    }
+    cdp.Reply.Value(cdp.arg("n"))
+}
+
 test "a failure before the password is not final, and the page is closed" {
     provide { std.sys.Host } {
         assert failed_scrape("hapoalim", Broken.Redirected)? == "BankError.WrongHost { at: hapoalim } | open,close"
@@ -150,6 +195,27 @@ test "a browser that does not start is a typed failure" {
             let outcome: Result<Scraped, BankError> = try Scraper.scrape(test_window()?, mut mark)
             assert summary(outcome) == "BankError.BrowserUnavailable { at: max: start the browser }"
             assert !mark.was_submitted()
+        }
+    }
+}
+
+test "an outcome wait uses one monotonic deadline and bounds every evaluation" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let home: str = HAPOALIM_URL.clone()
+            let site: Site = Site { institution: "hapoalim", home: home.clone(), origin: home.clone(), settle_ms: 0, login_wait_ms: 1000, route_wait_ms: 0, pause_ms: 0 }
+            let credentials: Credentials = fake_credentials("hapoalim", GOOD_PASSWORD)?
+            let slow: std.sync.Channel<u64> = std.sync.Channel.new<u64>(64)
+            defer std.sync.Channel.release<u64>(move slow)
+            let mark: LoginMark = LoginMark.none()
+            let started: u64 = std.sys.Clock.now()
+            provide { TimedBrowser(home, slow) } {
+                let outcome: Result<Scraped, BankError> = try bank_scrape_at(site, credentials, test_window()?, mut mark)
+                assert summary(outcome) == "BankError.LoginUnrecognized"
+            }
+            let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1000000
+            assert elapsed_ms <= 1200
+            assert std.sync.Channel.len(slow) <= 2
         }
     }
 }

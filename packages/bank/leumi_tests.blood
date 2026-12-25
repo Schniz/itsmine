@@ -15,6 +15,22 @@ test "leumi: pending and completed rows of the captured search, and the balance 
     assert failure_of(try leumi_snapshot("1", "{\"jsonResp\":\"{}\"}", test_window()?)) == "BankError.ChangedPage { at: HistoryTransactionsItems }"
 }
 
+test "leumi: a missing transaction list keeps readable rows and is incomplete" {
+    let only_today: str = "{\"jsonResp\":${json_quoted("{\"BalanceDisplay\":\"10\",\"TodayTransactionsItems\":[{\"DateUTC\":\"2024-03-14T22:00:00Z\",\"Amount\":-30,\"Description\":\"Test Kiosk\"}]}")}}"
+    let today: ledger.Snapshot = leumi_snapshot("1", only_today, test_window()?)?
+    assert !today.complete
+    assert today.transactions.len() == 1
+    let only_history: str = "{\"jsonResp\":${json_quoted("{\"BalanceDisplay\":\"10\",\"HistoryTransactionsItems\":[{\"DateUTC\":\"2024-03-01T00:00:00\",\"Amount\":-99.9,\"Description\":\"Test Power\"}]}")}}"
+    let history: ledger.Snapshot = leumi_snapshot("1", only_history, test_window()?)?
+    assert !history.complete
+    assert history.transactions.len() == 1
+    let present_empty: str = "{\"jsonResp\":${json_quoted("{\"BalanceDisplay\":\"0\",\"TodayTransactionsItems\":null,\"HistoryTransactionsItems\":[]}")}}"
+    let empty: ledger.Snapshot = leumi_snapshot("1", present_empty, test_window()?)?
+    assert empty.complete
+    assert empty.transactions.len() == 0
+    assert failure_of(try leumi_snapshot("1", "{\"jsonResp\":\"{}\"}", test_window()?)) == "BankError.ChangedPage { at: HistoryTransactionsItems }"
+}
+
 test "leumi: each savings deposit is an account with a balance and no rows" {
     let body: str = "{\"depositsAndSavingsItems\":[{\"depositId\":\"d1\",\"currentBalance\":5000.5},{\"depositId\":\"d2\",\"currentBalance\":1}]}"
     let found: Vec<ledger.Snapshot> = leumi_savings("123-45678_90", body, test_window()?)?
@@ -49,6 +65,13 @@ test "leumi forex: the balance is the running balance of the newest row, in the 
     assert leumi_currency("unknown") == ""
     let idle: LeumiForexPage = LeumiForexPage { account_label: "1", currency_label: "אירו", opening_balance: "0.00", rows: .None }
     assert leumi_forex_snapshot(idle, test_window()?)?.is_none()
+}
+
+test "leumi forex: whitespace collapses and an unknown currency is a failure" {
+    assert leumi_currency("  לירה   שטרלינג \n") == "GBP"
+    assert leumi_currency("ש   ח") == "ILS"
+    let unknown: LeumiForexPage = LeumiForexPage { account_label: "1", currency_label: "מטבע לא ידוע", opening_balance: "10", rows: .None }
+    assert failure_of(try leumi_forex_snapshot(unknown, test_window()?)) == "BankError.ChangedPage { at: currency }"
 }
 
 test "leumi: the bad password words are found in the page, and only their start counts" {

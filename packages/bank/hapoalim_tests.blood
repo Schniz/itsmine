@@ -82,6 +82,14 @@ test "hapoalim: an account that fails does not stop the other one" {
     }
 }
 
+test "hapoalim: numeric codes compare by value" {
+    let accounts: Vec<str> = hapoalim_accounts("[{\"bankNumber\":1,\"branchNumber\":2,\"accountNumber\":3,\"accountClosingReasonCode\":0.0},{\"bankNumber\":1,\"branchNumber\":2,\"accountNumber\":4,\"accountClosingReasonCode\":\"0\"}]")?
+    assert joined(accounts.view_of(), ",") == "1-2-3,1-2-4"
+    let body: str = "{\"transactions\":[{\"valueDate\":20240310,\"eventAmount\":1,\"eventActivityTypeCode\":2.0,\"serialNumber\":1}]}"
+    let snapshot: ledger.Snapshot = hapoalim_snapshot("1-2-3", .None, body, test_window()?)?
+    assert snapshot.transactions[0].original.minor == -100
+}
+
 test "hapoalim: a row with one of the two dates uses it for both" {
     let body: str = "{\"transactions\":[{\"valueDate\":20240310,\"eventAmount\":1,\"eventActivityTypeCode\":2,\"serialNumber\":1}]}"
     let s: ledger.Snapshot = hapoalim_snapshot("1-2-3", .None, body, test_window()?)?

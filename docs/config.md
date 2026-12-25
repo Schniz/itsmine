@@ -102,11 +102,11 @@ The attempt is written before the browser starts, with the credential digest. Th
 | Wait | When it applies | How to end it |
 |---|---|---|
 | No time ends it | The institution refused the password or asks for a new one (`InvalidPassword`, `ChangePassword`) | Change the credentials in the config |
-| 24 hours, even with new credentials | An unknown answer, a failure after a credential could have left the process and before the institution confirmed the login, or an unfinished attempt after a crash | Wait 24 hours |
-| 24 hours, unless credentials change | A blocked account, a refused browser (403/429), or a one-time-code request. No code can be entered by this connector | Wait 24 hours, or change the credentials. New credentials still wait one hour after the last attempt |
+| 24 hours, even with new credentials | An unknown answer, a failure after a credential could have left the process and before the institution confirmed the login (including a failed Max logoff before login), or an unfinished attempt after a crash | Wait 24 hours |
+| 24 hours, unless credentials change | A blocked account, a refused browser (403/429), including after a confirmed login, or a one-time-code request. No code can be entered by this connector | Wait 24 hours, or change the credentials. New credentials still wait one hour after the last attempt |
 | 5 minutes | No browser was available, before any credential was sent | Wait 5 minutes, or configure `browser_endpoint` or install Chrome |
 | One hour | A failure before any credential was sent: login page timeout, network error, changed page or HTTP error. Also the minimum between two logins | Wait one hour, and fix the site, network or page |
-| `interval_minutes` (at least one hour) | A successful scrape, or a login that the institution confirmed followed by a data-page or ledger-write failure | Wait the configured interval |
+| `interval_minutes` (at least one hour) | A successful scrape, or a login that the institution confirmed followed by a data-page or ledger-write failure (except a refused browser, which keeps its 24-hour wait unless credentials change) | Wait the configured interval |
 
 - An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays when a later attempt fails before sending any credential.
 - A successful login is saved as finished. After a restart, the next scrape is due at the last success plus `interval_minutes`, and at least one hour later. It does not wait 24 hours.
@@ -114,6 +114,7 @@ The attempt is written before the browser starts, with the credential digest. Th
 - An unreadable or unwritable state file stops logins; the connector checks again hourly. Fix its permissions or storage.
 - Changing `headless` or the network does **not** end a ClientRefused wait. Wait for the stated time or change the credentials.
 - Removing the state file forgets all holds and waits, including a refused password hold.
+- The source JSON of each transaction is kept in the ledger (`raw`); MCP does not serve it.
 
 ## Secrets
 
