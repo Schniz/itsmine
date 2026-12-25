@@ -42,6 +42,7 @@ pub enum Fault {
     Inflate,
 }
 
+/// The kind of media a message carries or a history notification points at.
 @derive(Copy, Eq, Show)
 pub enum MediaKind {
     Image

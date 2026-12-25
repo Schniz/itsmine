@@ -1,3 +1,4 @@
+/// Rejection tests for malformed protobuf input.
 namespace wa_proto;
 
 fn push_all(mut out: Vec<u8>, src: [u8]) {

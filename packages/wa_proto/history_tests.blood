@@ -1,3 +1,4 @@
+/// Codec tests for the `HistorySync` vectors.
 namespace wa_proto;
 
 test "push-name history bundle decodes the sync type and every push name" {

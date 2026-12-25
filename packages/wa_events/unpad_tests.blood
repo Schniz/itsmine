@@ -1,3 +1,4 @@
+/// Tests for padding removal, timestamp conversion and small helpers.
 namespace wa_events;
 
 test "unpad drops the count of bytes named by the last byte" {

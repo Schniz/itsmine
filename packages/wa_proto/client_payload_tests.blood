@@ -1,3 +1,4 @@
+/// Codec tests for the `ClientPayload` and `DeviceProps` vectors.
 namespace wa_proto;
 
 fn baileys_user_agent() -> UserAgent {

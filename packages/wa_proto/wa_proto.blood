@@ -1,1 +1,2 @@
+/// Hand-written protobuf codecs for the WAProto subset used by the WhatsApp receive path and login.
 namespace wa_proto;

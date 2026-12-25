@@ -1,1 +1,2 @@
+/// Binary XML nodes, JIDs, token tables and frame codecs for WhatsApp. No I/O.
 namespace wa_binary;

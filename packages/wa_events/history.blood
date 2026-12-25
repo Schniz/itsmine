@@ -5,6 +5,7 @@
 /// rows, and then dropped.
 namespace wa_events;
 
+/// A history bundle being read in batches. Owns the inflated bytes and the top-level reader.
 pub struct History {
     priv data: Vec<u8>,
     /// Top-level `HistorySync` fields.

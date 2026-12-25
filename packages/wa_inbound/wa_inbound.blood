@@ -8,16 +8,21 @@
 /// If step 1 or 2 fails, the replies are not sent.
 namespace wa_inbound;
 
+/// What one stanza produced. The caller appends `events`, commits `changes`, then sends `replies`.
 pub struct Outcome {
     pub events: Vec<connector.Event>,
     pub changes: wa_store.Commit,
     /// Acks and receipts (including retry receipts) to send, in order.
     pub replies: Vec<wa_binary.Node>,
+    /// Media downloads the caller queues as jobs.
     pub media: Vec<wa_events.MediaRequest>,
+    /// History bundles the caller queues as jobs.
     pub history: Vec<wa_events.HistoryNotification>,
 }
 
+/// Why no outcome could be built. The stanza is not acknowledged.
 pub struct InboundError {
+    /// Operator text. It holds no key material or message content.
     pub message: str,
 }
 

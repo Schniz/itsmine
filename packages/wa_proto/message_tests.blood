@@ -1,3 +1,4 @@
+/// Codec tests for `Message` and its nested messages, using the pinned vectors.
 namespace wa_proto;
 
 fn decode_message(hex: str) -> Message fails { proto.Error } {
