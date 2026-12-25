@@ -111,8 +111,8 @@ priv fn hapoalim_account(api: str, id: str, xsrf_token: str, window: Window, pag
                 continue
             },
         }
-        let parsed: Result<Vec<ledger.Transaction>, BankError> = try hapoalim_rows(body.view_of())
-        let answer: Vec<ledger.Transaction> = match move parsed {
+        let parsed: Result<Vec<HapoalimRow>, BankError> = try hapoalim_rows(body.view_of())
+        let answer: Vec<HapoalimRow> = match move parsed {
             Result.Ok(found) => found,
             Result.Err(error) => {
                 keep_going(error, mut failures)?
@@ -136,19 +136,19 @@ priv fn hapoalim_account(api: str, id: str, xsrf_token: str, window: Window, pag
             }
             continue
         }
-        let answer_raws: Vec<str> = []
+        let answer_digests: Vec<str> = []
         for row in answer {
-            let raw: str = row.raw.clone()
-            let duplicate: bool = raw.len() > 0 && seen.contains_str(raw)
-            if raw.len() > 0 {
-                answer_raws.push(raw)
+            let digest: str = row.digest.clone()
+            let duplicate: bool = digest.len() > 0 && seen.contains_str(digest)
+            if digest.len() > 0 {
+                answer_digests.push(digest)
             }
             if !duplicate {
-                rows.push(row.clone())
+                rows.push(row.transaction.clone())
             }
         }
-        for raw in answer_raws {
-            seen.insert(raw.clone(), ())
+        for digest in answer_digests {
+            seen.insert(digest.clone(), ())
         }
         if full && single_day {
             incomplete = true
@@ -199,8 +199,14 @@ priv fn hapoalim_split_range(range: HapoalimRange) -> (HapoalimRange, HapoalimRa
     )
 }
 
-priv fn hapoalim_rows(body: [u8]) -> Vec<ledger.Transaction> fails { BankError } {
-    let rows: Vec<ledger.Transaction> = []
+/// One parsed Hapoalim row and the SHA-256 of its full source text.
+priv struct HapoalimRow {
+    transaction: ledger.Transaction,
+    digest: str,
+}
+
+priv fn hapoalim_rows(body: [u8]) -> Vec<HapoalimRow> fails { BankError } {
+    let rows: Vec<HapoalimRow> = []
     if body.len == 0 {
         return rows
     }
@@ -312,7 +318,11 @@ pub fn hapoalim_balance(body: [u8]) -> Option<ledger.Money> fails { BankError } 
 /// The snapshot of one account from the answer of the transaction request. An empty body is an
 /// account without rows. A full page is incomplete.
 pub fn hapoalim_snapshot(id: str, move balance: Option<ledger.Money>, body: [u8], window: Window) -> ledger.Snapshot fails { BankError } {
-    let rows: Vec<ledger.Transaction> = hapoalim_rows(body)?
+    let parsed: Vec<HapoalimRow> = hapoalim_rows(body)?
+    let rows: Vec<ledger.Transaction> = []
+    for item in parsed {
+        rows.push(item.transaction.clone())
+    }
     let complete: bool = rows.len() < HAPOALIM_PAGE
     let held: Option<ledger.Balance> = match move balance {
         .Some(amount) => .Some(balance_of(window, move amount, .None)),
@@ -322,7 +332,7 @@ pub fn hapoalim_snapshot(id: str, move balance: Option<ledger.Money>, body: [u8]
     snapshot_of(move account, window, complete, move rows)
 }
 
-priv fn hapoalim_row(row: std.json.Cursor) -> ledger.Transaction fails { BankError } {
+priv fn hapoalim_row(row: std.json.Cursor) -> HapoalimRow fails { BankError } {
     let magnitude: ledger.Money = json_amount(row, "eventAmount", "ILS")?
     let activity: str = json_code(row, "eventActivityTypeCode")?
     if activity.len() == 0 {
@@ -343,8 +353,9 @@ priv fn hapoalim_row(row: std.json.Cursor) -> ledger.Transaction fails { BankErr
     }
     line.identifier = identifier_of(json_text(row, "referenceNumber")?)?
     line.memo = hapoalim_memo(row)?
-    line.raw = json_source(row)
-    line
+    let (raw, digest): (str, str) = json_source_hashed(row)
+    line.raw = move raw
+    HapoalimRow { transaction: line, digest: move digest }
 }
 
 priv fn hapoalim_memo(row: std.json.Cursor) -> str fails { BankError } {

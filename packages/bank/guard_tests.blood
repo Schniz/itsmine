@@ -13,6 +13,8 @@ priv enum Says {
     Partly,
     Partial,
     PartialThenReads,
+    PartialNotice,
+    Notice(BankError),
     Http,
     Recovered,
     /// Fails after the login page can have received a credential.
@@ -48,6 +50,14 @@ priv layer ScriptedScraper(says: Says, log: std.sync.Channel<i64>): Scraper {
                 } else {
                     Scraped { snapshots: [], failures: [] }
                 }
+            },
+            .PartialNotice => {
+                mark.confirmed()
+                Scraped { snapshots: [], failures: [changed("transactions"), changed("isracard: card list")] }
+            },
+            .Notice(error) => {
+                mark.confirmed()
+                Scraped { snapshots: [], failures: [error.clone()] }
             },
             .Http => {
                 mark.confirmed()
@@ -407,6 +417,137 @@ test "clean short scrapes keep the gap until a clean long scrape finds the old r
     }
 }
 
+test "a complete ChangedPage failure after the login saves the long read and keeps the stored anchor" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-complete-changed")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            let rows: std.sync.Channel<i64> = std.sync.Channel.new<i64>(4)
+            defer std.sync.Channel.release<i64>(move rows)
+            set_clock(test_now())
+            assert restart_rows(path, PASSWORD, Says.Recovered, rows)? == "tried 1460"
+            let stored: i64 = try { std.sync.Channel.recv(rows)? } catch { std.sync.ChannelClosed { .. } => 0 }
+            assert stored == 1
+            pass_s(100 * DAY_S)
+            assert restart(path, PASSWORD, Says.Confirmed(changed("transactions")), true)? == "tried 114"
+            let failed: LoginState = read_state(path)?
+            assert failed.last_success_s == .Some(test_now())
+            assert failed.last_partial_s == .Some(test_now())
+            assert failed.last_long_s == .Some(now_s())
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DEFAULT_INTERVAL_S.to_i64()}"
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 114"
+            let short: LoginState = read_state(path)?
+            assert short.last_success_s == .Some(test_now())
+            assert short.last_partial_s == .Some(now_s())
+            assert short.last_long_s == .Some(test_now() + 100 * DAY_S)
+            pass_s(7 * DAY_S)
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 121"
+            let closed: LoginState = read_state(path)?
+            assert closed.last_success_s == .Some(now_s())
+            assert closed.last_partial_s is .None
+            assert closed.last_long_s is .None
+        }
+    }
+}
+
+test "a complete ChangedPage failure with no stored scrape keeps the seven day long limit" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-complete-changed-empty")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.Confirmed(changed("transactions")), false)? == "tried 1460"
+            let failed: LoginState = read_state(path)?
+            assert failed.last_success_s is .None
+            assert failed.last_partial_s == .Some(now_s())
+            assert failed.last_long_s == .Some(now_s())
+            assert restart(path, PASSWORD, Says.Reads, false)? == "waits ${DEFAULT_INTERVAL_S.to_i64()}"
+            pass_s(DEFAULT_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Reads, false)? == "tried 45"
+            let short: LoginState = read_state(path)?
+            assert short.last_success_s is .None
+            assert short.last_partial_s == .Some(now_s())
+            assert short.last_long_s == .Some(test_now())
+            pass_s(7 * DAY_S)
+            assert restart(path, PASSWORD, Says.Reads, false)? == "tried 1460"
+            let closed: LoginState = read_state(path)?
+            assert closed.last_success_s == .Some(now_s())
+            assert closed.last_partial_s is .None
+            assert closed.last_long_s is .None
+        }
+    }
+}
+
+test "failures of parts without history do not open a gap" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-no-history-failure")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let i: u64 = 0
+            for failure in [changed("isracard: card list"), changed("cards"), changed("categories"), changed("savings")] {
+                let path: str = std.path.join(std.r#test.TempDir.path(dir), "case-${i}")
+                i += 1
+                set_clock(test_now())
+                assert restart(path, PASSWORD, Says.Notice(failure.clone()), true)? == "tried 1460"
+                let state: LoginState = read_state(path)?
+                assert state.last_success_s == .Some(now_s())
+                assert state.last_partial_s is .None
+                assert state.last_long_s is .None
+                pass_s(DEFAULT_INTERVAL_S.to_i64())
+                assert restart(path, PASSWORD, Says.Reads, true)? == "tried 45"
+            }
+        }
+    }
+}
+
+test "a history ChangedPage failure still opens the gap beside a no history failure" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-history-notice")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.PartialNotice, true)? == "tried 1460"
+            let state: LoginState = read_state(path)?
+            assert state.last_success_s is .None
+            assert state.last_partial_s == .Some(now_s())
+            assert state.last_long_s == .Some(now_s())
+        }
+    }
+}
+
+test "a window error finishes the attempt without a sent credential" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-window-error")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            let company: Company = listed("max")?
+            let bad: Company = Company { id: "max", name: "Max", fields: [], max_lookback_days: 100000 }
+            let guard: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            let log: std.sync.Channel<i64> = std.sync.Channel.new<i64>(4)
+            defer std.sync.Channel.release<i64>(move log)
+            provide { ScriptedScraper(Says.Reads, log), EmptyLedger, FakeCatalog(true) } {
+                let outcome: Result<Turn, BankError> = try run_once("max", bad, Schedule.default(), mut guard)
+                match outcome {
+                    Result.Err(error) => assert "${error}" == "BankError.ChangedPage { at: date range }",
+                    _ => assert false,
+                }
+            }
+            let state: LoginState = read_state(path)?
+            assert state.unfinished == 0
+            assert state.last_attempt_s == .Some(now_s())
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${MIN_INTERVAL_S.to_i64()}"
+            pass_s(MIN_INTERVAL_S.to_i64())
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+        }
+    }
+}
+
 test "an Http failure in a stored scrape does not count as partial" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
@@ -749,7 +890,8 @@ test "a failure after a confirmed login uses the normal interval across restart"
                 pass_s(5 * HOUR)
                 assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${HOUR}"
                 pass_s(HOUR)
-                assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+                let days: str = if error is BankError.ChangedPage { .. } { "tried 45" } else { "tried 1460" }
+                assert restart(path, PASSWORD, Says.Reads, true)? == days
             }
         }
     }

@@ -365,10 +365,10 @@ priv fn LoginHold.survives_early_failure(hold: LoginHold) -> bool {
 /// Records the result of the attempt. When the file cannot take it, memory keeps it and the file
 /// keeps the unfinished attempt.
 fn LoginGuard.finish(mut guard: LoginGuard, failure: Option<BankError>, complete_at_s: Option<i64>, mark: LoginMark) -> () needs { std.sys.Fs } {
-    LoginGuard.finish_result(mut guard, failure, complete_at_s, mark, .None, false)
+    LoginGuard.finish_result(mut guard, failure, complete_at_s, mark, .None, false, .None)
 }
 
-fn LoginGuard.finish_result(mut guard: LoginGuard, failure: Option<BankError>, complete_at_s: Option<i64>, mark: LoginMark, partial_at_s: Option<i64>, used_long_window: bool) -> () needs { std.sys.Fs } {
+fn LoginGuard.finish_result(mut guard: LoginGuard, failure: Option<BankError>, complete_at_s: Option<i64>, mark: LoginMark, partial_at_s: Option<i64>, used_long_window: bool, failed_gap_at_s: Option<i64>) -> () needs { std.sys.Fs } {
     let state: LoginState = match guard.attempt {
         .Some(found) => found.clone(),
         .None => return,
@@ -407,7 +407,19 @@ fn LoginGuard.finish_result(mut guard: LoginGuard, failure: Option<BankError>, c
             }
         },
     }
-    if failure is .None {
+    if failed_gap_at_s is .Some(at) {
+        // A scrape that read no history opens or keeps the gap. Its short window starts at the last
+        // scrape that stored data, or at this attempt when there is no stored scrape.
+        if state.last_partial_s is .None {
+            state.last_partial_s = match state.last_success_s {
+                .Some(last) => .Some(last),
+                .None => .Some(at),
+            }
+        }
+        if used_long_window {
+            state.last_long_s = .Some(at)
+        }
+    } else if failure is .None {
         // A short scrape cannot close an open gap, even when it has no failure.
         if complete_at_s is .Some(at) && (used_long_window || state.last_partial_s is .None) {
             state.last_success_s = .Some(at)

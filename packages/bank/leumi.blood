@@ -121,11 +121,11 @@ priv fn leumi_rows(root: std.json.Cursor, key: str, status: ledger.Status, mut r
 pub fn leumi_savings(account_id: str, body: [u8], window: Window) -> Vec<ledger.Snapshot> fails { BankError } {
     let snapshots: Vec<ledger.Snapshot> = []
     if body.len == 0 {
-        return snapshots
+        fail changed("savings")
     }
     let root: std.json.Cursor = json_document(body)?
     if json_get(root, "depositsAndSavingsItems")? is .None {
-        return snapshots
+        fail changed("savings")
     }
     let list: std.json.Cursor = json_array(root, "depositsAndSavingsItems")?
     let count: u64 = 0
@@ -299,7 +299,7 @@ priv fn leumi_browse(web: Site, credentials: Credentials, window: Window, mut ma
     let savings: Result<Vec<ledger.Snapshot>, BankError> = try leumi_read_savings(web, page, labels[0], window)
     match move savings {
         Result.Ok(found) => Vec.append_move(mut snapshots, found.clone()),
-        Result.Err(error) => keep_going(error, mut failures)?,
+        Result.Err(error) => keep_optional(error, "savings", mut failures)?,
     }
     let listed: Result<Vec<(str, str)>, BankError> = try leumi_forex_accounts(web, page)
     match move listed {

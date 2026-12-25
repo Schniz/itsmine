@@ -114,6 +114,8 @@ priv enum HugePage {
     LeumiForexTable,
     LeumiMissingHistory,
     IsracardCardList,
+    IsracardCardListError,
+    LeumiNoSavings,
     RefusedLong,
 }
 
@@ -184,6 +186,9 @@ priv layer FakeSite(log: std.sync.Channel<str>, bad_login: bool, huge: HugePage)
             }
             if huge == HugePage.IsracardCardList && path == "/personalarea/cardlist/" {
                 return page(200, "<!doctype html><meta charset=\"utf-8\"><p>${big}7777\n₪1,200.00 לחיוב ב-02.04\nמסגרת: ₪15,000\nנותר לניצול: ₪13,800.00</p>", HTML)
+            }
+            if huge == HugePage.IsracardCardListError && path == "/personalarea/cardlist/" {
+                return page(500, "error", HTML)
             }
             if huge == HugePage.RefusedLong && path == "/authenticate/logon" {
                 let words: str = "אחד או יותר מפרטי ההזדהות שהוקלדו שגויים"
@@ -310,6 +315,9 @@ priv layer FakeSite(log: std.sync.Channel<str>, bad_login: bool, huge: HugePage)
             return page(200, "{\"jsonResp\":${json_quoted(inner)}}", JSON)
         }
         if path == "/uiapiproxy/v1/digital-retails/mobile/accounts/1/Deposits" {
+            if huge == HugePage.LeumiNoSavings {
+                return page(200, "{}", JSON)
+            }
             return page(200, "{\"depositsAndSavingsItems\":[{\"depositId\":\"d1\",\"currentBalance\":5000.5}]}", JSON)
         }
         if path == "/api/contents/getCategories" {
@@ -525,6 +533,22 @@ test "isracard in Chrome: the detector script is blocked, and the card list give
         let (refused, again): (Result<Scraped, BankError>, str) = run_fake("isracard", "wrong")?
         assert summary(refused) == "BankError.InvalidPassword"
         assert again == "password"
+    }
+}
+
+test "isracard balance page failure is fixed and transactions stay complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        let (outcome, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("isracard", GOOD_PASSWORD, false, HugePage.IsracardCardListError)?
+        assert summary(outcome) == "7777 none 1 complete; BankError.ChangedPage { at: isracard: card list }"
+    }
+}
+
+test "leumi absent savings is a fixed failure and transactions stay complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !chrome_here() { return }
+        let (outcome, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiNoSavings)?
+        assert summary(outcome) == "111-11111_11 100050ILS 1 complete; 222-22222_22 200000ILS 1 complete; 300-555/1-USD 15000USD 1 complete; 300-555/2-EUR 2500EUR 0 complete; BankError.ChangedPage { at: savings }"
     }
 }
 

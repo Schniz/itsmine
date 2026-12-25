@@ -73,6 +73,19 @@ priv fn changed(at: str) -> BankError {
     BankError.ChangedPage { at: at.clone() }
 }
 
+/// Whether `e` means that some transaction history was not read. Balance, card, category and
+/// savings parts hold no transaction history.
+pub fn BankError.reads_history(e: BankError) -> bool {
+    match e {
+        BankError.ChangedPage { at } => !no_history(at),
+        _ => true,
+    }
+}
+
+priv fn no_history(at: str) -> bool {
+    at == "cards" || at == "categories" || at == "isracard: card list" || at == "savings"
+}
+
 /// What a scrape got.
 pub struct Scraped {
     /// The snapshots that the scrape built.
@@ -89,4 +102,13 @@ priv fn keep_going(error: BankError, mut failures: Vec<BankError>) fails { BankE
         fail error.clone()
     }
     failures.push(error.clone())
+}
+
+/// Keeps a fixed failure for a part that holds no transaction history. A failure that ends the
+/// scrape is raised.
+priv fn keep_optional(error: BankError, at: str, mut failures: Vec<BankError>) fails { BankError } {
+    if BankError.ends_scrape(error) {
+        fail error.clone()
+    }
+    failures.push(changed(at))
 }
