@@ -1,0 +1,73 @@
+/// Account pinning for explicitly initialized archives.
+namespace archive;
+
+/// Initialization or pin storage failed. A missing marker is never treated as a new archive.
+pub struct PinError {
+    pub message: str,
+}
+
+/// Create a new archive exclusively, or validate a previously initialized archive. A crash after
+/// file creation but before the marker commit leaves an unmarked file that must be handled manually.
+pub fn initialize_pin(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { PinError } {
+    let created = try { create_pin_file(path)? } catch { e => fail PinError { message: "${e}" } }
+    let valid = try {
+        provide { sql.sqlite.Open(path, pin_options()) } {
+            if created {
+                let _ = sql.exec_script("CREATE TABLE archive_pin (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), account_kind TEXT, account_id TEXT, CHECK ((account_kind IS NULL AND account_id IS NULL) OR (account_kind IS NOT NULL AND account_id IS NOT NULL))); INSERT INTO archive_pin (singleton) VALUES (1);")?
+            }
+            sql.scalar<i64>("SELECT COUNT(*) FROM archive_pin WHERE singleton = 1", [])? == 1i64
+        }
+    } catch { e => fail PinError { message: "${e}" } }
+    if !valid { fail PinError { message: "archive pin marker missing" } }
+}
+
+priv fn pin_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions { trusted: true, busy_ms: 5000 }
+}
+
+priv fn create_pin_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)?
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        e => {
+            if e.kind == .Exists { false } else { fail e.clone() }
+        },
+    }
+}
+
+/// Claim an unclaimed archive, or check its existing account. Returns false for another account.
+/// Errors (including absent or incomplete initialization) must not be interpreted as a match.
+pub fn claim_pin(path: str, kind: str, account_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { PinError } {
+    if kind.is_empty() || account_id.is_empty() {
+        fail PinError { message: "empty account identity" }
+    }
+    for attempt in 0u64..200 {
+        let result: Result<bool, sql.Error> = try claim_pin_once(path, kind, account_id)
+        match result {
+            .Ok(matches) => return matches,
+            .Err(sql.Error.Busy) => {
+                // Close the connection before waiting so it cannot retain a conflicting lock.
+                let jitter = account_id.byte(account_id.len() - 1).to_u64()
+                let delay: i64 = 1 + ((attempt * 5 + jitter) % 17).to_i64()
+                std.sys.Clock.sleep(std.time.millis(delay))
+            },
+            .Err(e) => fail PinError { message: "${e}" },
+        }
+    }
+    fail PinError { message: "archive pin remained busy" }
+}
+
+priv fn claim_pin_once(path: str, kind: str, account_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    try {
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 0 }) } {
+            sql.tx_write({ mut tx: sql.Tx =>
+                let marker = tx.scalar<i64>(sql"SELECT singleton FROM archive_pin WHERE singleton = 1")?
+                let _ = tx.exec(sql"UPDATE archive_pin SET account_kind = ${kind}, account_id = ${account_id} WHERE singleton = 1 AND account_kind IS NULL AND account_id IS NULL")?
+                let matches = tx.scalar<i64>(sql"SELECT COUNT(*) FROM archive_pin WHERE singleton = 1 AND account_kind = ${kind} AND account_id = ${account_id}")?
+                marker == 1i64 && matches == 1i64
+            })?
+        }
+    } catch { e => fail e }
+}

@@ -4,26 +4,28 @@ namespace telegram;
 /// Runs the connector until the scope it runs in is cancelled, then returns without an error. It
 /// fails only for the conditions in `Error`. A login that cannot go on (no password, a wrong one)
 /// does not end the run: it says what to change and waits.
-pub fn run(options: Options) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+pub fn run(options: Options) needs { ArchiveIdentity, connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     run_with(options, LinkConfig { api_id: options.api_id, test_mode: options.test_mode, updates: true, address: .None, request_timeout_ms: REQUEST_TIMEOUT_MS })?
 }
 
 /// `run` over `link`. Tests give it another server.
-priv fn run_with(options: Options, link: LinkConfig) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn run_with(options: Options, link: LinkConfig) needs { ArchiveIdentity, connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     check_options(options)?
-    // One append at a time: the archive opens a connection for each.
-    let gate: std.sync.Shared<std.sync.Mutex<()>> = std.sync.Shared.new_mutex<()>(())
+    // The gate covers short queue mutations and archive appends, not network downloads.
+    let gate: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
     defer std.sync.Shared.release_mutex(move gate)
     try {
-        provide { GatedSink(gate) } {
-            provide { tg_store.Store.Sqlite(options.session_path) } {
-                prepare(options)?
-                let result: Result<(), Error> = Result.Ok(())
+        provide { tg_store.Store.Sqlite(options.session_path) } {
+            provide { Gate(gate, options) } {
+                let result: Result<bool, Error> = Result.Ok(false)
                 scope {
                     let cancel: std.tasks.CancelToken = std.tasks.scope_token()
-                    start_tasks(0, options, link, cancel, mut result)
+                    start_tasks(0, options, link, gate, cancel, mut result)
                 }
-                result?
+                if result? {
+                    let forgot: Result<(), tg_store.StoreError> = try tg_store.Store.forget_login()
+                    if forgot is .Err(err) { fail store_error(err) }
+                }
             }
         }
     } catch {
@@ -33,47 +35,104 @@ priv fn run_with(options: Options, link: LinkConfig) needs { connector.Sink, std
     }
 }
 
+/// Revoked jobs remain claimed and are requeued on the next authorized attempt.
+priv layer GuardedMedia(gate: std.sync.Shared<std.sync.Mutex<bool>>): MediaState needs { tg_store.Store } {
+    fn claim(now: i64, lane: u32) -> Option<tg_store.MediaJob> fails { tg_store.StoreError } {
+        std.sync.Shared.with_mutex<bool, Result<Option<tg_store.MediaJob>, tg_store.StoreError>>(gate, |mut allowed: bool| {
+            if !allowed { return .Ok(.None) }
+            try tg_store.Store.claim_media(now, lane)
+        })?
+    }
+    fn settle(id: u64, move outcome: tg_store.Settle) fails { tg_store.StoreError } {
+        std.sync.Shared.with_mutex<bool, Result<(), tg_store.StoreError>>(gate, |mut allowed: bool| {
+            if !allowed { return .Ok(()) }
+            try tg_store.Store.settle_media(id, move outcome)
+        })?
+    }
+    fn relocate(id: u64, dc: i32, hash: i64, reference: Vec<u8>) fails { tg_store.StoreError } {
+        std.sync.Shared.with_mutex<bool, Result<(), tg_store.StoreError>>(gate, |mut allowed: bool| {
+            if !allowed { return .Ok(()) }
+            try tg_store.Store.relocate_media(id, dc, hash, reference)
+        })?
+    }
+    fn flood(until: i64) fails { tg_store.StoreError } {
+        std.sync.Shared.with_mutex<bool, Result<(), tg_store.StoreError>>(gate, |mut allowed: bool| {
+            if !allowed { return .Ok(()) }
+            try tg_store.Store.commit(tg_store.Commit { numbers: [("flood_media", until)] })
+        })?
+    }
+}
+
 /// Forks the media workers, one per nested scope, and runs the sync task inside the innermost one.
 /// When it ends, the workers are cancelled and joined. A worker that fails cancels `cancel`, so the
 /// run ends with the worker's error and no task is left out.
-priv fn start_tasks(i: u64, options: Options, link: LinkConfig, cancel: std.tasks.CancelToken, mut result: Result<(), Error>) needs { connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn start_tasks(i: u64, options: Options, link: LinkConfig, gate: std.sync.Shared<std.sync.Mutex<bool>>, cancel: std.tasks.CancelToken, mut result: Result<bool, Error>) needs { WriteGate, connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     if i >= options.media_workers {
-        result = try sync_task(options, link, cancel)
+        result = try sync_task(options, link, gate, cancel)
         return
     }
     scope {
         let stop: std.tasks.CancelToken = std.tasks.scope_token()
-        let job: std.tasks.Task<Result<(), Error>, std.tasks.NoError> = fork { media_task(options, link, stop, cancel) }
-        start_tasks(i + 1, options, link, cancel, mut result)
+        let job: std.tasks.Task<Result<(), Error>, std.tasks.NoError> = fork { media_task(options, link, gate, stop, cancel) }
+        start_tasks(i + 1, options, link, gate, cancel, mut result)
         std.tasks.CancelToken.cancel(stop)
         let worked: Result<(), Error> = std.tasks.Task.join_ok(move job)
-        if worked is .Err(_) { result = worked }
+        if worked is .Err(e) {
+            if !(result is .Ok(true)) { result = .Err(e.clone()) }
+        }
     }
 }
 
-priv fn sync_task(options: Options, link: LinkConfig, cancel: std.tasks.CancelToken) needs { connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
-    provide { SrpLive } {
+priv fn sync_task(options: Options, link: LinkConfig, gate: std.sync.Shared<std.sync.Mutex<bool>>, cancel: std.tasks.CancelToken) -> bool needs { WriteGate, connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    provide { SrpLive, GatedSink(gate) } {
         provide { MtprotoApi(link, cancel) } {
             sync_loop(options, cancel)?
         }
     }
 }
 
-priv fn media_task(options: Options, link: LinkConfig, stop: std.tasks.CancelToken, run: std.tasks.CancelToken) -> Result<(), Error> needs { connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn media_task(options: Options, link: LinkConfig, gate: std.sync.Shared<std.sync.Mutex<bool>>, stop: std.tasks.CancelToken, run: std.tasks.CancelToken) -> Result<(), Error> needs { connector.Sink, tg_store.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let own = link
     own.updates = false
     provide { MtprotoApi(own, stop) } {
-        let done: Result<(), Error> = try media_loop(options, stop)
+        let done: Result<(), Error> = try media_loop(options, gate, stop)
         if done is .Err(_) { std.tasks.CancelToken.cancel(run) }
         done
     }
 }
 
 /// The sink the tasks share, one append at a time.
-priv layer GatedSink(gate: std.sync.Shared<std.sync.Mutex<()>>): connector.Sink needs { connector.Sink } {
+priv layer GatedSink(gate: std.sync.Shared<std.sync.Mutex<bool>>): connector.Sink needs { connector.Sink } {
     fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
-        std.sync.Shared.with_mutex<(), Result<u64, connector.SinkError>>(gate, |mut _g: ()| {
+        std.sync.Shared.with_mutex<bool, Result<u64, connector.SinkError>>(gate, |mut allowed: bool| {
+            if !allowed { return .Err(connector.SinkError { message: "archive identity is not authorized" }) }
             try connector.Sink.append(events)
         })?
+    }
+}
+
+priv layer Gate(gate: std.sync.Shared<std.sync.Mutex<bool>>, options: Options): WriteGate needs { ArchiveIdentity, tg_store.Store } {
+    fn authorize(id: i64) -> () fails { Error } {
+        std.sync.Shared.with_mutex<bool, Result<(), Error>>(gate, |mut allowed: bool| {
+            let was_allowed = allowed
+            allowed = false
+            if id <= 0 { return .Err(Error.AccountMismatch) }
+            let claimed: Result<bool, IdentityError> = try ArchiveIdentity.claim(id)
+            match claimed {
+                .Ok(true) => {
+                    if !was_allowed {
+                        let prepared: Result<(), Error> = try prepare(options)
+                        if prepared is .Err(e) { return .Err(e.clone()) }
+                    }
+                    allowed = true
+                }
+                .Ok(false) => return .Err(Error.AccountMismatch),
+                .Err(e) => return .Err(Error.Store { step: e.message.clone() }),
+            }
+            .Ok(())
+        })?
+    }
+    fn revoke() {
+        std.sync.Shared.with_mutex<bool, ()>(gate, |mut allowed: bool| { allowed = false })
     }
 }

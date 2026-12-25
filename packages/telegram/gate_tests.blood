@@ -1,0 +1,413 @@
+namespace telegram;
+
+priv layer SelectiveIdentity: ArchiveIdentity {
+    fn claim(id: i64) -> bool fails { IdentityError } {
+        if id == 3 { fail IdentityError { message: "storage failed" } }
+        id == 1
+    }
+}
+
+test "archive gate fails closed on rejection errors and revocation" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("tg-gate")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+    let gate = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move gate)
+    let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+    defer std.sync.Shared.release_mutex(move rows)
+    provide { RecordingSink(rows), SelectiveIdentity, tg_store.Store.Sqlite(options.session_path) } {
+        provide { Gate(gate, options), GatedSink(gate) } {
+            assert (try connector.Sink.append([])) is .Err(_)
+            WriteGate.authorize(1)?
+            let _ = connector.Sink.append([])?
+            assert (try WriteGate.authorize(2)) is .Err(Error.AccountMismatch)
+            assert (try connector.Sink.append([])) is .Err(_)
+            WriteGate.authorize(1)?
+            assert (try WriteGate.authorize(3)) is .Err(_)
+            assert (try connector.Sink.append([])) is .Err(_)
+            WriteGate.authorize(1)?
+            WriteGate.revoke()
+            assert (try connector.Sink.append([])) is .Err(_)
+        }
+    }
+    let count = std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.appends })
+    assert count == 1
+    }
+}
+
+priv layer RejectGate: WriteGate {
+    fn authorize(_id: i64) -> () fails { Error } { fail Error.AccountMismatch }
+    fn revoke() {}
+}
+
+@derive(Copy)
+priv struct GateRace {
+    entered: bool,
+    release: bool,
+    revoking: bool,
+    revoked: bool,
+    writes: u64,
+}
+
+priv layer BlockingSink(state: std.sync.Shared<std.sync.Mutex<GateRace>>): connector.Sink needs { std.sys.Clock } {
+    fn append(_events: [connector.Event]) -> u64 fails { connector.SinkError } {
+        std.sync.Shared.with_mutex<GateRace, ()>(state, |mut s: GateRace| { s.entered = true })
+        loop {
+            let released = std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.release })
+            if released { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        std.sync.Shared.with_mutex<GateRace, ()>(state, |mut s: GateRace| { s.writes += 1 })
+        0
+    }
+}
+
+priv fn append_in_flight() -> bool needs { connector.Sink } {
+    (try connector.Sink.append([])).is_ok()
+}
+
+priv fn revoke_in_flight(state: std.sync.Shared<std.sync.Mutex<GateRace>>) needs { WriteGate } {
+    std.sync.Shared.with_mutex<GateRace, ()>(state, |mut s: GateRace| { s.revoking = true })
+    WriteGate.revoke()
+    std.sync.Shared.with_mutex<GateRace, ()>(state, |mut s: GateRace| { s.revoked = true })
+}
+
+@derive(Copy)
+priv struct Downloads {
+    entered: u64,
+    release: bool,
+}
+
+priv layer BlockingDownloads(state: std.sync.Shared<std.sync.Mutex<Downloads>>, cancel: std.tasks.CancelToken): Api needs { Api, std.sys.Clock, std.tasks.Tasks } {
+    fn call(dc: i32, query: [u8]) -> Vec<u8> fails { ApiError } {
+        if query.len >= 4 && std.bytes.load_u32_le(query, 0) == tg_tl.method.UPLOAD_GET_FILE {
+            std.sync.Shared.with_mutex<Downloads, ()>(state, |mut s: Downloads| { s.entered += 1 })
+            loop {
+                let released = std.sync.Shared.with_mutex<Downloads, bool>(state, |mut s: Downloads| { s.release })
+                if released { break }
+                if cancel.is_cancelled() { fail ApiError.Offline }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        Api.call(dc, query)?
+    }
+    fn listen(dc: i32, timeout_ms: u64) -> Vec<Push> { Api.listen(dc, timeout_ms) }
+    fn reset() { Api.reset() }
+}
+
+priv fn gated_download(options: Options, gate: std.sync.Shared<std.sync.Mutex<bool>>, world: std.sync.Shared<std.sync.Mutex<World>>, state: std.sync.Shared<std.sync.Mutex<Downloads>>, cancel: std.tasks.CancelToken) -> bool needs { connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    provide { FakeApi(world, cancel) } {
+        provide { BlockingDownloads(state, cancel) } {
+            (try gated_media_step(options, gate, cancel)).is_ok()
+        }
+    }
+}
+
+test "downloads overlap with sync append and stop safely on revocation" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-parallel-gate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        let gate = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move gate)
+        let state = std.sync.Shared.new_mutex<Downloads>(Downloads { entered: 0, release: false })
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            live(mut w, ADA_CHAT.clone(), "file one", 111, false)
+            live(mut w, ADA_CHAT.clone(), "file two", 222, false)
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(rows), FakeSrp, SelectiveIdentity } {
+                provide { FakeApi(world, cancel), TestGate } {
+                    synced(options, cancel)?
+                }
+                provide { Gate(gate, options) } {
+                    WriteGate.authorize(1)?
+                    {
+                            let first: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, cancel) }
+                            let second: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, cancel) }
+                            for _i in 0..5000 {
+                                if (std.sync.Shared.with_mutex<Downloads, u64>(state, |mut s: Downloads| { s.entered })) >= 2 { break }
+                                std.sys.Clock.sleep(std.time.millis(1))
+                            }
+                            let entered = std.sync.Shared.with_mutex<Downloads, u64>(state, |mut s: Downloads| { s.entered })
+                            let sync_ok = provide { GatedSink(gate) } {
+                                (try connector.Sink.append([])).is_ok()
+                            }
+                            let before = std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.appends })
+                            let stopped_at = now_ms()
+                            WriteGate.revoke()
+                            std.sync.Shared.with_mutex<Downloads, ()>(state, |mut s: Downloads| { s.release = true })
+                            let a = std.tasks.Task.join_ok(move first)
+                            let b = std.tasks.Task.join_ok(move second)
+                            assert entered == 2 && sync_ok && a && b
+                            assert now_ms() - stopped_at < 2000
+                            assert std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.appends }) == before
+                            provide { FakeApi(world, cancel) } {
+                                assert !gated_media_step(options, gate, cancel)?
+                            }
+                    }
+                }
+                assert tg_store.Store.claim_media(now_ms(), tg_store.LANE_CHANNELS)?.is_none()
+                prepare(options)?
+                assert tg_store.Store.claim_media(now_ms(), tg_store.LANE_CHANNELS)?.is_some()
+                assert tg_store.Store.claim_media(now_ms(), tg_store.LANE_CHANNELS)?.is_some()
+            }
+        }
+    }
+}
+
+test "revocation cancels in-flight downloads without waiting for their response" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-parallel-gate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        let gate = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move gate)
+        let state = std.sync.Shared.new_mutex<Downloads>(Downloads { entered: 0, release: false })
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            live(mut w, ADA_CHAT.clone(), "file one", 111, false)
+            live(mut w, ADA_CHAT.clone(), "file two", 222, false)
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(rows), FakeSrp, SelectiveIdentity } {
+                provide { FakeApi(world, cancel), TestGate } {
+                    synced(options, cancel)?
+                }
+                provide { Gate(gate, options) } {
+                    WriteGate.authorize(1)?
+                    {
+                            let first: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, cancel) }
+                            let second: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, cancel) }
+                            for _i in 0..5000 {
+                                if (std.sync.Shared.with_mutex<Downloads, u64>(state, |mut s: Downloads| { s.entered })) >= 2 { break }
+                                std.sys.Clock.sleep(std.time.millis(1))
+                            }
+                            let entered = std.sync.Shared.with_mutex<Downloads, u64>(state, |mut s: Downloads| { s.entered })
+                            let sync_ok = provide { GatedSink(gate) } {
+                                (try connector.Sink.append([])).is_ok()
+                            }
+                            let before = std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.appends })
+                            let stopped_at = now_ms()
+                            WriteGate.revoke()
+                            std.tasks.CancelToken.cancel(cancel)
+                            let a = std.tasks.Task.join_ok(move first)
+                            let b = std.tasks.Task.join_ok(move second)
+                            assert entered == 2 && sync_ok && a && b
+                            assert now_ms() - stopped_at < 2000
+                            assert std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.appends }) == before
+                            provide { FakeApi(world, cancel) } {
+                                assert !gated_media_step(options, gate, cancel)?
+                            }
+                    }
+                }
+                assert tg_store.Store.claim_media(now_ms(), tg_store.LANE_CHANNELS)?.is_none()
+                prepare(options)?
+                assert tg_store.Store.claim_media(now_ms(), tg_store.LANE_CHANNELS)?.is_some()
+                assert tg_store.Store.claim_media(now_ms(), tg_store.LANE_CHANNELS)?.is_some()
+            }
+        }
+    }
+}
+
+test "revocation waits for an in-flight append and rejects later appends" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-gate-race")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let gate = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move gate)
+        let state = std.sync.Shared.new_mutex<GateRace>(GateRace { entered: false, release: false, revoking: false, revoked: false, writes: 0 })
+        defer std.sync.Shared.release_mutex(move state)
+        provide { BlockingSink(state), SelectiveIdentity, tg_store.Store.Sqlite(options.session_path) } {
+            provide { Gate(gate, options), GatedSink(gate) } {
+                WriteGate.authorize(1)?
+                scope {
+                    let writer: std.tasks.Task<bool, std.tasks.NoError> = fork { append_in_flight() }
+                    for _i in 0..5000 {
+                        if (std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.entered })) { break }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    }
+                    let entered = std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.entered })
+                    let revoker: std.tasks.Task<(), std.tasks.NoError> = fork { revoke_in_flight(state) }
+                    for _i in 0..5000 {
+                        if (std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.revoking })) { break }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    }
+                    std.sys.Clock.sleep(std.time.millis(25))
+                    let started = std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.revoking })
+                    let before = std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.revoked })
+                    std.sync.Shared.with_mutex<GateRace, ()>(state, |mut s: GateRace| { s.release = true })
+                    let written = std.tasks.Task.join_ok(move writer)
+                    std.tasks.Task.join_ok(move revoker)
+                    assert entered && started && !before && written
+                    assert (try connector.Sink.append([])) is .Err(_)
+                    let count = std.sync.Shared.with_mutex<GateRace, u64>(state, |mut s: GateRace| { s.writes })
+                    assert count == 1
+                }
+            }
+        }
+    }
+}
+
+test "fresh login rejects archive identity before append" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-gate-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(rows), FakeSrp, RejectGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(world, cancel) } {
+                    assert (try login(options, cancel)) is .Err(Error.AccountMismatch)
+                    assert number("authorized")? == 0
+                }
+            }
+        }
+        let count = std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.appends })
+        assert count == 0
+    }
+}
+
+test "resumed session rejects archive identity before append" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-gate-resume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(rows), FakeSrp, RejectGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(world, cancel) } {
+                    save_number("authorized", 1)?
+                    save_number("self_id", 1)?
+                    assert (try sync_loop(options, cancel)) is .Err(Error.AccountMismatch)
+                }
+            }
+        }
+        let count = std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.appends })
+        assert count == 0
+    }
+}
+
+test "media does not claim or download before authorization or after revocation" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-media-gate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        let gate = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move gate)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            live(mut w, ADA_CHAT.clone(), "first file", 111, false)
+            live(mut w, ADA_CHAT.clone(), "second file", 222, false)
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(world, cancel) } {
+                    synced(options, cancel)?
+                    assert !gated_media_step(options, gate, cancel)?
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPLOAD_GET_FILE) }) == 0
+                    std.sync.Shared.with_mutex<bool, ()>(gate, |mut allowed: bool| { allowed = true })
+                    assert gated_media_step(options, gate, cancel)?
+                    let calls = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPLOAD_GET_FILE) })
+                    assert calls > 0
+                    std.sync.Shared.with_mutex<bool, ()>(gate, |mut allowed: bool| { allowed = false })
+                    assert !gated_media_step(options, gate, cancel)?
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPLOAD_GET_FILE) }) == calls
+                    std.sync.Shared.with_mutex<bool, ()>(gate, |mut allowed: bool| { allowed = true })
+                    assert gated_media_step(options, gate, cancel)?
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPLOAD_GET_FILE) }) > calls
+                }
+            }
+        }
+    }
+}
+
+test "same account session resumes media but a replacement account cannot touch its jobs" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-session-replacement")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.r#test.TempDir.path(dir)
+        let first = test_options(std.path.join(base, "first.db"))
+        let replacement = test_options(std.path.join(base, "replacement.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        let other_rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move other_rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            live(mut w, ADA_CHAT.clone(), "queued file", 111, false)
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(first.session_path), RecordingSink(rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(world, cancel) } {
+                    synced(first, cancel)?
+                }
+            }
+        }
+        let gate = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move gate)
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(first.session_path), RecordingSink(rows), FakeSrp, SelectiveIdentity, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(world, cancel), Gate(gate, first) } {
+                    WriteGate.authorize(number("self_id")?)?
+                    assert gated_media_step(first, gate, cancel)?
+                    WriteGate.revoke()
+                }
+            }
+        }
+        let previous = std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.appends })
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.self_id = 2
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(replacement.session_path), RecordingSink(other_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(world, cancel) } {
+                    synced(replacement, cancel)?
+                }
+            }
+        }
+        let before = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPLOAD_GET_FILE) })
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(replacement.session_path), RecordingSink(rows), FakeSrp, SelectiveIdentity, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(world, cancel), Gate(gate, replacement) } {
+                    assert (try sync_loop(replacement, cancel)) is .Err(Error.AccountMismatch)
+                    assert !gated_media_step(replacement, gate, cancel)?
+                    let job = tg_store.Store.claim_media(now_ms(), tg_store.LANE_CHANNELS)?
+                    assert job.is_some()
+                }
+            }
+        }
+        assert std.sync.Shared.with_mutex<Rows, u64>(rows, |mut r: Rows| { r.appends }) == previous
+        assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPLOAD_GET_FILE) }) == before
+    }
+}

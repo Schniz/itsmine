@@ -50,6 +50,17 @@ pub struct Chat {
     pub pts: i32,
     /// The channel has updates that were not received.
     pub gap: bool,
+    /// Failed history pages in a row.
+    pub failures: u32,
+    /// No history page before this time, in ms of the wall clock.
+    pub retry_at_ms: i64,
+}
+
+/// A failed history page of one chat.
+pub struct ChatRetry {
+    pub chat_id: str,
+    pub failures: u32,
+    pub retry_at_ms: i64,
 }
 
 /// A chat that was seen. It adds the chat when it is new and moves its newest message forward.
@@ -159,6 +170,8 @@ pub struct Commit {
     pub resync: Vec<str> = [],
     /// Fetch every chat without an update position of its own again.
     pub resync_common: bool = false,
+    /// Chat history failures and their retry times.
+    pub retries: Vec<ChatRetry> = [],
 }
 
 pub service Store {
@@ -177,8 +190,9 @@ pub service Store {
     fn chat(chat_id: str) -> Option<Chat> fails { StoreError }
     /// The chats of these message ids. Ids that are not known are left out.
     fn chats_of(message_ids: [i32]) -> Vec<MessageChat> fails { StoreError }
-    /// The next chat with history to fetch: lowest priority number, then newest.
-    fn next_backfill() -> Option<Chat> fails { StoreError }
+    /// The next chat with history to fetch: lowest priority number, then newest. Chats whose
+    /// retry time is after `now_ms` are skipped.
+    fn next_backfill(now_ms: i64) -> Option<Chat> fails { StoreError }
     /// A channel with missed updates.
     fn next_gap() -> Option<Chat> fails { StoreError }
     fn dialog_cursor(folder: i32) -> Option<DialogCursor> fails { StoreError }

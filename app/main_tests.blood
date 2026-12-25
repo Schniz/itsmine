@@ -164,3 +164,117 @@ test "a bank ledger that cannot be created does not stop startup" {
         }
     }
 }
+test "telegram startup creates missing parents before archive initialization" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("itsmine-tg-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.r#test.TempDir.path(dir)
+        let config = parse("[[telegram]]\nname='tg'\ndatabase='new/deep/archive.db'\nsession='other/session.db'\nmedia_dir='files/media'\napi_id=1\napi_hash='test'\n", base)?
+        let c = config.connectors[0]
+        prepare_archive(c)?
+        let database = ConnectorConfig.database(c)
+        assert std.sys.Fs.exists(database)?
+        let .Some(media) = ConnectorConfig.media_dir(c) else {
+            assert false
+            return
+        }
+        assert std.sys.Fs.exists(media)?
+        let .Some(session) = ConnectorConfig.session(c) else {
+            assert false
+            return
+        }
+        assert std.sys.Fs.exists(parent_dir(session))?
+        provide { TelegramIdentity(database) } {
+            assert telegram.ArchiveIdentity.claim(123)?
+            assert telegram.ArchiveIdentity.claim(123)?
+            assert !telegram.ArchiveIdentity.claim(456)?
+        }
+        prepare_archive(c)?
+    }
+}
+
+test "telegram startup refuses an existing unmarked archive without migrating it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("itsmine-tg-legacy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.r#test.TempDir.path(dir)
+        let config = parse("[[telegram]]\nname='tg'\ndatabase='legacy.db'\napi_id=1\napi_hash='test'\n", base)?
+        let c = config.connectors[0]
+        let database = ConnectorConfig.database(c)
+        file_with_mode(database, 384)?
+        assert (try prepare_archive(c)) is .Err(_)
+        assert (try archive.claim_pin(database, "telegram", "123")) is .Err(_)
+    }
+}
+
+priv fn integration_media_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    for folder in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, folder.name)
+        for file in std.sys.Fs.list(path)? { files.push("${folder.name}/${file.name}") }
+    }
+    files.sort()
+    files
+}
+
+test "real archive pin gates fake telegram sessions and media" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("itsmine-tg-integration")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.r#test.TempDir.path(dir)
+        let config = parse("[[telegram]]\nname='tg'\ndatabase='archive/db.sqlite'\napi_id=1\napi_hash='test'\n", base)?
+        let c = config.connectors[0]
+        prepare_archive(c)?
+        let database = ConnectorConfig.database(c)
+        let .Some(media) = ConnectorConfig.media_dir(c) else {
+            assert false
+            return
+        }
+        let first = std.path.join(base, "first.session")
+        let replacement = std.path.join(base, "replacement.session")
+        let different = std.path.join(base, "different.session")
+        provide { archive.Writer(database, media), TelegramIdentity(database), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            telegram.fake_archive_session(first, 123, 1)?
+            telegram.fake_archive_session(first, 123, 2)?
+            telegram.fake_archive_session(replacement, 123, 3)?
+        }
+        let before = integration_media_files(media)?
+        assert before.len() == 3
+        let query = connector.MessageQuery { chat_id: "", contains: "fake account", since_s: 0, until_s: 0, limit: 100 }
+        provide { archive.Reader([archive.Source { name: "tg", path: database.clone() }]) } {
+            let messages = connector.Catalog.messages("tg", query)?
+            assert messages.len() == 3
+        }
+        provide { archive.Writer(database, media), TelegramIdentity(database), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            assert (try telegram.fake_archive_session(different, 456, 4)) is .Err(telegram.Error.AccountMismatch)
+        }
+        assert integration_media_files(media)? == before
+        provide { archive.Reader([archive.Source { name: "tg", path: database.clone() }]) } {
+            let messages = connector.Catalog.messages("tg", query)?
+            assert messages.len() == 3
+            for m in messages { assert !m.text.contains("456") }
+        }
+    }
+}
+
+test "a WhatsApp, a Telegram and a bank config prepares all three stores and lists them in MCP" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("itsmine-all-kinds")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let cfg: Config = parse("[[whatsapp]]\nname = 'wa'\ndatabase = 'data/wa.db'\n[[telegram]]\nname = 'tg'\ndatabase = 'data/tg.db'\napi_id = 1\napi_hash = 'test'\n[[bank]]\nname = 'card'\ndatabase = 'data/card.db'\ncompany = 'max'\n[bank.credentials]\nusername = 'u'\npassword = 'p'\n", base)?
+        prepare_connectors(cfg.connectors)?
+        assert std.sys.Fs.exists(ConnectorConfig.database(cfg.connectors[0].clone()))?
+        assert std.sys.Fs.exists(ConnectorConfig.database(cfg.connectors[1].clone()))?
+        assert std.sys.Fs.exists(ConnectorConfig.database(cfg.connectors[2].clone()))?
+        let sources: Vec<archive.Source> = sources_of(cfg.connectors)
+        let ledgers: Vec<ledger_archive.Source> = ledgers_of(cfg.connectors)
+        assert sources.len() == 2
+        assert ledgers.len() == 1
+        provide { archive.Reader(sources), ledger_archive.Reader(ledgers) } {
+            let text: str = mcp.call_tool(.Some(r#"{"name":"list_sources","arguments":{}}"#))?
+            assert text.contains("\"structuredContent\":{\"sources\":[\"wa\",\"tg\",\"card\"],\"details\":[{\"name\":\"wa\",\"kind\":\"chat\"},{\"name\":\"tg\",\"kind\":\"chat\"},{\"name\":\"card\",\"kind\":\"ledger\"}]}")
+            assert text.contains("\"isError\":false")
+        }
+    }
+}

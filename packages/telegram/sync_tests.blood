@@ -5,6 +5,18 @@ priv fn started(options: Options) -> Engine needs { tg_store.Store, std.sys.Cloc
     engine_start(options, number("self_id")?, number("home_dc")?.to_i32())?
 }
 
+priv fn advance_ms(ms: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.millis(ms))
+}
+
+priv fn backfill_at(now: i64) -> Option<tg_store.Chat> needs { tg_store.Store } fails { Error } {
+    let got: Result<Option<tg_store.Chat>, tg_store.StoreError> = try tg_store.Store.next_backfill(now)
+    match move got {
+        .Ok(found) => found,
+        .Err(e) => fail store_error(e),
+    }
+}
+
 priv fn history_chats(w: World) -> Vec<str> {
     let order: Vec<str> = []
     for c in w.calls {
@@ -36,7 +48,7 @@ test "a QR login, then the whole history, private chats first and channels last"
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeApi(server, cancel), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeApi(server, cancel), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
                 login(options, cancel)?
                 assert number("authorized")? == 1
                 assert tg_store.Store.account()? == Option.Some(SELF_ID)
@@ -81,7 +93,7 @@ test "a restart at any step, and a crash after any append, end with the same arc
                 defer std.sync.Shared.release_mutex(move sink_rows)
                 let server = std.sync.Shared.share(world)
                 defer std.sync.Shared.release_mutex(move server)
-                provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeApi(server, cancel), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeApi(server, cancel), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
                     login(options, cancel)?
                     let first = started(options)?
                     let _ = drive(mut first, if append { 500 } else { n })?
@@ -116,7 +128,7 @@ test "live updates, deletions, gaps and a flood wait" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Null } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
                 provide { FakeApi(server, cancel) } {
                     login(options, cancel)?
                     let e = started(options)?
@@ -186,7 +198,7 @@ test "live updates, deletions, gaps and a flood wait" {
     }
 }
 
-test "too long a difference reads the chats again" {
+test "too long a difference reads the chats again and goes on" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("tg-toolong")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -201,7 +213,7 @@ test "too long a difference reads the chats again" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Null } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
                 provide { FakeApi(server, cancel) } {
                     login(options, cancel)?
                     let e = started(options)?
@@ -213,6 +225,385 @@ test "too long a difference reads the chats again" {
                     })
                     let again = started(options)?
                     let _ = drive(mut again, 500)?
+                    assert again.not_before_ms != NEVER_MS
+                    // The connector still follows new updates.
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        live(mut w, ADA_CHAT.clone(), "after the restart", 0, true)
+                    })
+                    let _ = drive(mut again, 500)?
+                }
+            }
+        }
+        let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { world_rows(w) })
+        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+        assert got == want
+    }
+}
+
+test "a failed difference retries without advancing and keeps missed edits and deletions" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-difference-retry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for failures in 1u64..5 {
+            let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session-$failures.db"))
+            let world = std.sync.Shared.new_mutex<World>(new_world())
+            defer std.sync.Shared.release_mutex(move world)
+            let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+            defer std.sync.Shared.release_mutex(move rows)
+            scope {
+                let cancel = std.tasks.scope_token()
+                let sink_rows = std.sync.Shared.share(rows)
+                defer std.sync.Shared.release_mutex(move sink_rows)
+                let server = std.sync.Shared.share(world)
+                defer std.sync.Shared.release_mutex(move server)
+                provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                    provide { FakeApi(server, cancel) } {
+                        synced(options, cancel)?
+                        let before = number("pts")?
+                        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                            miss_edit_delete(mut w)
+                            for k in 0..failures {
+                                let pick = (failures + k) % 3
+                                let message = if pick == 0 { "TEST_UNREADABLE" } else if pick == 1 { "TEMPORARY_REFUSAL" } else { "TEST_WRONG_TYPE" }
+                                w.faults.push(Fault { method: tg_tl.method.UPDATES_GET_DIFFERENCE, code: 400, message: message })
+                            }
+                        })
+                        let e = started(options)?
+                        for _k in 0..failures {
+                            let _ = step(mut e)?
+                            assert number("pts")? == before && e.need_difference
+                            let now = now_ms()
+                            if e.not_before_ms > now { advance_ms(e.not_before_ms - now) }
+                        }
+                        let _ = drive(mut e, 500)?
+                        assert number("pts")? > before
+                        assert e.diff_failures == 0
+                        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+                        let edit = false
+                        for row in got {
+                            if row.starts_with("2/2:edit:") && row.contains("edited while away") { edit = true }
+                        }
+                        assert edit
+                        assert got.contains("2/3:del ")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "five failed differences take the server state and start over" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-difference-five")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                provide { FakeApi(server, cancel) } {
+                    synced(options, cancel)?
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        live(mut w, ADA_CHAT.clone(), "new while away", 0, false)
+                        for k in 0..5 {
+                            let pick = k % 3
+                            let message = if pick == 0 { "TEST_UNREADABLE" } else if pick == 1 { "TEMPORARY_REFUSAL" } else { "TEST_WRONG_TYPE" }
+                            w.faults.push(Fault { method: tg_tl.method.UPDATES_GET_DIFFERENCE, code: 400, message: message })
+                        }
+                    })
+                    let e = started(options)?
+                    for _k in 0..4 {
+                        let _ = step(mut e)?
+                        let now = now_ms()
+                        if e.not_before_ms > now { advance_ms(e.not_before_ms - now) }
+                    }
+                    let states = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) })
+                    let _ = step(mut e)?
+                    assert std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) }) == states + 1
+                    assert e.diff_failures == 0 && !e.need_difference
+                    let server_pts = std.sync.Shared.with_mutex<World, i64>(world, |mut w: World| { w.pts.to_i64() })
+                    assert number("pts")? == server_pts
+                    let _ = drive(mut e, 500)?
+                    let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+                    assert got.contains("2/9 new while away")
+                    // The connector still follows new updates.
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        live(mut w, ADA_CHAT.clone(), "still syncing", 0, true)
+                    })
+                    let _ = drive(mut e, 500)?
+                    let after = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+                    assert after.contains("2/10 still syncing")
+                }
+            }
+        }
+    }
+}
+
+test "a refused position starts over at once, and an outdated server is asked again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-persistent-timestamp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for mode in 0u64..2 {
+            let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session-$mode.db"))
+            let world = std.sync.Shared.new_mutex<World>(new_world())
+            defer std.sync.Shared.release_mutex(move world)
+            let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+            defer std.sync.Shared.release_mutex(move rows)
+            scope {
+                let cancel = std.tasks.scope_token()
+                let sink_rows = std.sync.Shared.share(rows)
+                defer std.sync.Shared.release_mutex(move sink_rows)
+                let server = std.sync.Shared.share(world)
+                defer std.sync.Shared.release_mutex(move server)
+                provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                    provide { FakeApi(server, cancel) } {
+                        synced(options, cancel)?
+                        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                            live(mut w, ADA_CHAT.clone(), "after persistent", 0, false)
+                            let message = if mode == 0 { "PERSISTENT_TIMESTAMP_OUTDATED" } else { "PERSISTENT_TIMESTAMP_INVALID" }
+                            w.faults.push(Fault { method: tg_tl.method.UPDATES_GET_DIFFERENCE, code: 400, message: message })
+                        })
+                        let e = started(options)?
+                        let states = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) })
+                        let _ = step(mut e)?
+                        let asked = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { count_calls(w, tg_tl.method.UPDATES_GET_STATE) }) - states
+                        if mode == 0 {
+                            assert asked == 0 && e.need_difference && e.not_before_ms > now_ms()
+                        } else {
+                            assert asked == 1 && !e.need_difference
+                        }
+                        assert e.diff_failures == 0
+                        let _ = drive(mut e, 500)?
+                        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+                        assert got.contains("2/9 after persistent")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "history failures stay in one chat and retry after their time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-history-failures")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.faults.push(Fault { method: tg_tl.method.MESSAGES_GET_HISTORY, code: 400, message: "CHANNEL_PRIVATE", chat_id: ADA_CHAT.clone() })
+            w.faults.push(Fault { method: tg_tl.method.MESSAGES_GET_HISTORY, code: 400, message: "TEST_UNREADABLE", chat_id: GROUP_CHAT.clone() })
+        })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                provide { FakeApi(server, cancel) } {
+                    synced(options, cancel)?
+                    assert number("text_done")? == 1
+                    let .Some(ada) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    let .Some(group) = stored_chat(GROUP_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    let now = now_ms()
+                    assert !ada.done && ada.next_id == 0 && ada.failures == 1
+                    assert ada.retry_at_ms > now + 20 * 3600000
+                    assert !group.done && group.next_id == 0 && group.failures == 1
+                    assert group.retry_at_ms > now && group.retry_at_ms <= now + 3600000
+                    let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+                    for i in 1i32..5 { assert got.contains("${NEWS_CHAT}/$i news $i") }
+                    for i in 1i32..3 { assert got.contains("${BUILDERS_CHAT}/$i build $i") }
+                    let .Some(news) = stored_chat(NEWS_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    let .Some(builders) = stored_chat(BUILDERS_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    assert news.done && builders.done
+                    assert backfill_at(now)? is .None
+                    // The retry times survive a restart.
+                    let again = started(options)?
+                    let .Some(ada_again) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    let .Some(group_again) = stored_chat(GROUP_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    assert ada_again.retry_at_ms == ada.retry_at_ms && ada_again.failures == 1
+                    assert group_again.retry_at_ms == group.retry_at_ms && group_again.failures == 1
+                    assert backfill_at(now)? is .None
+                    // After the group retry time its older pages arrive, while the refused chat waits.
+                    let at = now_ms()
+                    if group.retry_at_ms > at { advance_ms(group.retry_at_ms - at) }
+                    let _ = drive(mut again, 500)?
+                    let .Some(group_done) = stored_chat(GROUP_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    assert group_done.done && group_done.failures == 0 && group_done.retry_at_ms == 0
+                    let .Some(ada_waiting) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    assert !ada_waiting.done && ada_waiting.retry_at_ms == ada.retry_at_ms
+                    let got_group = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+                    assert got_group.contains("-10/7 hike 7") && got_group.contains("-10/6 hike 6")
+                    // After the refused chat retry time its older pages arrive too.
+                    let at2 = now_ms()
+                    if ada_waiting.retry_at_ms > at2 { advance_ms(ada_waiting.retry_at_ms - at2) }
+                    let _ = drive(mut again, 500)?
+                    let .Some(ada_done) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    assert ada_done.done && ada_done.failures == 0 && ada_done.retry_at_ms == 0
+                }
+            }
+        }
+        let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { world_rows(w) })
+        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+        assert got == want
+    }
+}
+
+test "a history page with one unreadable message goes on to older pages" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-history-fault")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { w.bad_history.push(ADA_CHAT.clone()) })
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel) } {
+                    synced(options, cancel)?
+                    let err = std.sys.Stdio.Capture.stderr_text()?
+                    assert err.contains("faults: 1")
+                    let .Some(ada) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    assert ada.done && ada.failures == 0 && ada.retry_at_ms == 0
+                    let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+                    for i in 1i32..6 { assert got.contains("${ADA_CHAT}/$i ada $i") }
+                }
+            }
+        }
+        let want = std.sync.Shared.with_mutex<World, Vec<str>>(world, |mut w: World| { world_rows(w) })
+        let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+        assert got == want
+    }
+}
+
+test "access refusal keeps its cursor and waits 24 hours" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-terminal-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let sink_rows = std.sync.Shared.share(rows)
+            defer std.sync.Shared.release_mutex(move sink_rows)
+            let server = std.sync.Shared.share(world)
+            defer std.sync.Shared.release_mutex(move server)
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                provide { FakeApi(server, cancel) } {
+                    synced(options, cancel)?
+                    save(tg_store.Commit { progress: [tg_store.Progress { chat_id: ADA_CHAT.clone(), next_id: 5, done: false }] })?
+                    std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                        w.faults.push(Fault { method: tg_tl.method.MESSAGES_GET_HISTORY, code: 400, message: "PEER_ID_INVALID", chat_id: ADA_CHAT.clone() })
+                    })
+                    let e = started(options)?
+                    let .Some(chat) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    let _ = history_page(mut e, chat)?
+                    let .Some(unchanged) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    let now = now_ms()
+                    assert !unchanged.done && unchanged.next_id == 5 && unchanged.failures == 1
+                    assert unchanged.retry_at_ms >= now + CHAT_RETRY_MAX_MS - 1000
+                    let retry = started(options)?
+                    let .Some(stored) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    assert stored.retry_at_ms == unchanged.retry_at_ms
+                    let at = now_ms()
+                    if stored.retry_at_ms > at { advance_ms(stored.retry_at_ms - at) }
+                    let _ = drive(mut retry, 500)?
+                    let .Some(progress) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    assert progress.done && progress.failures == 0
+                    let got = std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { rows_of(r) })
+                    assert got.contains("2/4 ada 4") && got.contains("2/1 ada 1")
+                }
+            }
+        }
+    }
+}
+
+test "a history page with no readable message is asked for again, and does not end the chat" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tg-history-all-faults")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = test_options(std.path.join(std.r#test.TempDir.path(dir), "session.db"))
+        let world = std.sync.Shared.new_mutex<World>(new_world())
+        defer std.sync.Shared.release_mutex(move world)
+        let rows = std.sync.Shared.new_mutex<Rows>(new_rows())
+        defer std.sync.Shared.release_mutex(move rows)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { w.bad_history.push("!${ADA_CHAT}") })
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                provide { FakeApi(world, cancel) } {
+                    synced(options, cancel)?
+                    let .Some(waiting) = stored_chat(ADA_CHAT)? else {
+                        assert false
+                        return
+                    }
+                    assert !waiting.done && waiting.next_id == 0 && waiting.failures == 1
+                    let now = now_ms()
+                    if waiting.retry_at_ms > now { advance_ms(waiting.retry_at_ms - now) }
+                    let e = started(options)?
+                    let _ = drive(mut e, 500)?
                 }
             }
         }
