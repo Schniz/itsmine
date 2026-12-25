@@ -21,7 +21,7 @@ test "the login follows the account to its data centre" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
                 provide { FakeApi(server, cancel) } {
                     login(options, cancel)?
                     assert number("authorized")? == 1
@@ -50,7 +50,7 @@ test "the two-step password logs in and is never printed" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
                 provide { FakeApi(server, cancel) } {
                     let asking = test_options(options.session_path.clone())
                     asking.password = PASSWORD.clone()
@@ -84,7 +84,7 @@ test "a missing two-step password says what to add, and waits" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
                 provide { FakeApi(server, cancel) } {
                     login(options, cancel)?
                     assert number("authorized")? == 0
@@ -115,7 +115,7 @@ test "a wrong two-step password is tried once" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
                 provide { FakeApi(server, cancel) } {
                     let asking = test_options(options.session_path.clone())
                     asking.password = "wrong-guess-test"
@@ -148,7 +148,7 @@ test "a wrong api_id stops the login with one request" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
                 provide { FakeApi(server, cancel) } {
                     login(options, cancel)?
                     assert number("authorized")? == 0
@@ -175,7 +175,7 @@ test "another account is refused and nothing of it is archived" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
                 provide { FakeApi(server, cancel) } {
                     tg_store.Store.pin(99)?
                     let got: Result<(), Error> = try login(options, cancel)
@@ -202,14 +202,23 @@ test "a revoked session shows a new code and keeps the archive" {
             w.listens_left = 400
         })
         scope {
-            let cancel = std.tasks.scope_token()
             let sink_rows = std.sync.Shared.share(rows)
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
-                provide { FakeApi(server, cancel) } {
-                    sync_loop(options, cancel)?
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                scope {
+                    let cancel = std.tasks.scope_token()
+                    provide { FakeApi(server, cancel) } {
+                        assert sync_loop(options, cancel)?
+                    }
+                }
+                tg_store.Store.forget_login()?
+                scope {
+                    let cancel = std.tasks.scope_token()
+                    provide { FakeApi(server, cancel) } {
+                        let _ = sync_loop(options, cancel)?
+                    }
                     assert number("authorized")? == 1
                     let shown = std.sys.Stdio.Capture.stdout_text()?
                     assert shown.split("scan this code").len() == 3
@@ -237,7 +246,7 @@ test "a wrong api_id after the login is said once, and nothing is skipped" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
                 provide { FakeApi(server, cancel) } {
                     login(options, cancel)?
                     let e = engine_start(options, number("self_id")?, number("home_dc")?.to_i32())?

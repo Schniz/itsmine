@@ -91,3 +91,38 @@ test "the warning is only for a config that holds a secret, and names the fix" {
         }
     }
 }
+
+test "telegram startup creates missing parents before archive initialization" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("itsmine-tg-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.r#test.TempDir.path(dir)
+        let config = parse("[[telegram]]\nname='tg'\ndatabase='new/deep/archive.db'\nsession='other/session.db'\nmedia_dir='files/media'\napi_id=1\napi_hash='test'\n", base)?
+        let c = config.connectors[0]
+        prepare_archive(c)?
+        let database = ConnectorConfig.database(c)
+        assert std.sys.Fs.exists(database)?
+        assert std.sys.Fs.exists(ConnectorConfig.media_dir(c))?
+        assert std.sys.Fs.exists(parent_dir(ConnectorConfig.session(c)))?
+        provide { TelegramIdentity(database) } {
+            assert telegram.ArchiveIdentity.claim(123)?
+            assert telegram.ArchiveIdentity.claim(123)?
+            assert !telegram.ArchiveIdentity.claim(456)?
+        }
+        prepare_archive(c)?
+    }
+}
+
+test "telegram startup refuses an existing unmarked archive without migrating it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("itsmine-tg-legacy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.r#test.TempDir.path(dir)
+        let config = parse("[[telegram]]\nname='tg'\ndatabase='legacy.db'\napi_id=1\napi_hash='test'\n", base)?
+        let c = config.connectors[0]
+        let database = ConnectorConfig.database(c)
+        file_with_mode(database, 384)?
+        assert (try prepare_archive(c)) is .Err(_)
+        assert (try archive.claim_pin(database, "telegram", "123")) is .Err(_)
+    }
+}

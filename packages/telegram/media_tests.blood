@@ -4,14 +4,14 @@ namespace telegram;
 priv const PART_AND_A_HALF: u64 = 700000
 
 /// Logs in and reads the whole history.
-priv fn synced(options: Options, cancel: std.tasks.CancelToken) needs { Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn synced(options: Options, cancel: std.tasks.CancelToken) needs { WriteGate, Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     login(options, cancel)?
     let e = engine_start(options, number("self_id")?, number("home_dc")?.to_i32())?
     let _ = drive(mut e, 500)?
 }
 
 /// Runs jobs until none is due.
-priv fn download_all(options: Options, cancel: std.tasks.CancelToken) needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn download_all(options: Options, cancel: std.tasks.CancelToken) needs { MediaState, Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     for _i in 0..50 {
         if !media_step(options, cancel)? { return }
     }
@@ -46,8 +46,8 @@ test "a file comes from another data centre, also with an expired reference" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
-                provide { FakeApi(server, cancel) } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel), TestMedia } {
                     synced(options, cancel)?
                     // The reference in the job is now too old.
                     std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { w.reference = 2 })
@@ -82,8 +82,8 @@ test "a file over the cap waits until the cap allows it" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
-                provide { FakeApi(server, cancel) } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel), TestMedia } {
                     synced(options, cancel)?
                     download_all(options, cancel)?
                     assert std.sync.Shared.with_mutex<Rows, Vec<str>>(rows, |mut r: Rows| { files_of(r) }).is_empty()
@@ -117,8 +117,8 @@ test "a flood wait stops every download until it is over" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
-                provide { FakeApi(server, cancel) } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                provide { FakeApi(server, cancel), TestMedia } {
                     synced(options, cancel)?
                     std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
                         w.faults.push(Fault { method: tg_tl.method.UPLOAD_GET_FILE, code: 420, message: "FLOOD_WAIT_90" })

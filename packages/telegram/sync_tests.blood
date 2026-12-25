@@ -36,7 +36,7 @@ test "a QR login, then the whole history, private chats first and channels last"
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeApi(server, cancel), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeApi(server, cancel), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Capture } {
                 login(options, cancel)?
                 assert number("authorized")? == 1
                 assert tg_store.Store.account()? == Option.Some(SELF_ID)
@@ -81,7 +81,7 @@ test "a restart at any step, and a crash after any append, end with the same arc
                 defer std.sync.Shared.release_mutex(move sink_rows)
                 let server = std.sync.Shared.share(world)
                 defer std.sync.Shared.release_mutex(move server)
-                provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeApi(server, cancel), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Null } {
+                provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeApi(server, cancel), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
                     login(options, cancel)?
                     let first = started(options)?
                     let _ = drive(mut first, if append { 500 } else { n })?
@@ -116,7 +116,7 @@ test "live updates, deletions, gaps and a flood wait" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Null } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
                 provide { FakeApi(server, cancel) } {
                     login(options, cancel)?
                     let e = started(options)?
@@ -201,7 +201,7 @@ test "too long a difference reads the chats again" {
             defer std.sync.Shared.release_mutex(move sink_rows)
             let server = std.sync.Shared.share(world)
             defer std.sync.Shared.release_mutex(move server)
-            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, std.sys.Clock.Test, std.sys.Stdio.Null } {
+            provide { tg_store.Store.Sqlite(options.session_path), RecordingSink(sink_rows), FakeSrp, TestGate, std.sys.Clock.Test, std.sys.Stdio.Null } {
                 provide { FakeApi(server, cancel) } {
                     login(options, cancel)?
                     let e = started(options)?

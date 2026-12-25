@@ -48,6 +48,18 @@ Keys of both kinds:
 
 If the account has two-step verification, set `password` too. A missing or wrong password is reported once and waits for a restart. A wrong `api_id` or `api_hash` does the same.
 
+Each new Telegram archive is pinned to the first account that uses it. A replacement session for
+the same account can resume; a different account is refused. Back up the archive, session and media
+directory together.
+
+An existing archive without the identity marker is refused at startup, before migration. This
+includes archives made before account pinning and files left by interrupted initialization.
+There is no automatic adoption or migration for them. Keep the original files and use a new
+database path for a new archive; do not delete or edit the old archive to bypass the check.
+
+Telegram media downloads run concurrently. After logout, in-flight workers are cancelled and joined
+before another login. Jobs interrupted by logout are retried after the account check succeeds.
+
 ## Secrets
 
 `api_hash` and `password` are plain text in the config file. There is no other way to give them: no environment variable, no separate file.

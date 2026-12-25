@@ -37,7 +37,7 @@ pub fn run_whatsapp(name: str, session: str, media_workers: u64) -> () needs { c
 
 /// The Telegram connector: runs the client until its scope is cancelled. The client keeps itself
 /// running through a login it cannot finish; it returns only when a new start may help.
-priv fn run_telegram(config: TelegramConfig) -> () needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+priv fn run_telegram(config: TelegramConfig) -> () needs { telegram.ArchiveIdentity, connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
     let options = telegram.Options {
         name: config.name.clone(),
         session_path: config.session.clone(),
@@ -58,12 +58,30 @@ priv fn run_telegram(config: TelegramConfig) -> () needs { connector.Sink, std.s
     }
 }
 
+priv layer TelegramIdentity(path: str): telegram.ArchiveIdentity needs { std.sys.Fs, std.sys.Clock } {
+    fn claim(id: i64) -> bool fails { telegram.IdentityError } {
+        try {
+            archive.claim_pin(path, "telegram", "${id}")?
+        } catch {
+            archive.PinError { message } => fail telegram.IdentityError { message },
+        }
+    }
+}
+
 /// Creates the archive of connector `c` if needed and applies its migrations. Used at start-up,
 /// before the MCP server opens the archives. Kinds are matched here and in `run_once`; a new kind is
 /// a new arm in both.
 pub fn open_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock } fails { ConnectorError } {
     match c {
-        .WhatsApp { .. } | .Telegram { .. } => open_chat_archive(ConnectorConfig.database(c), ConnectorConfig.media_dir(c))?,
+        .WhatsApp { .. } => open_chat_archive(ConnectorConfig.database(c), ConnectorConfig.media_dir(c))?,
+        .Telegram { .. } => {
+            try {
+                archive.initialize_pin(ConnectorConfig.database(c))?
+            } catch {
+                archive.PinError { message } => fail ConnectorError { message },
+            }
+            open_chat_archive(ConnectorConfig.database(c), ConnectorConfig.media_dir(c))?
+        },
     }
 }
 
@@ -89,7 +107,7 @@ priv fn run_once(c: ConnectorConfig) -> () needs { std.sys.Net, std.sys.Poll, st
             _ => ?,
         },
         .Telegram { config } => try {
-            provide { archive.Writer(config.database, config.media_dir) } {
+            provide { archive.Writer(config.database, config.media_dir), TelegramIdentity(config.database) } {
                 run_telegram(config)?
             }
         } catch {

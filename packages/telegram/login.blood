@@ -106,7 +106,7 @@ priv fn give_up(name: str, dc: i32, why: str, cancel: std.tasks.CancelToken) nee
 }
 
 /// Pins the session file to the account that logged in and remembers that the login is done.
-priv fn finish(options: Options, dc: i32, d: tg_tl.Doc, user: tg_tl.Ref) needs { Api, connector.Sink, tg_store.Store, std.sys.Stdio } fails { Error } {
+priv fn finish(options: Options, dc: i32, d: tg_tl.Doc, user: tg_tl.Ref) needs { WriteGate, Api, connector.Sink, tg_store.Store, std.sys.Stdio } fails { Error } {
     let id = d.long(user, tg_tl.field.ID)
     let pinned: Result<(), tg_store.StoreError> = try tg_store.Store.pin(id)
     if pinned is .Err(err) {
@@ -118,6 +118,7 @@ priv fn finish(options: Options, dc: i32, d: tg_tl.Doc, user: tg_tl.Ref) needs {
         }
         fail store_error(err)
     }
+    WriteGate.authorize(id)?
     let out = tg_events.collect(tg_events.Context { self_id: id }, d)
     let changes = tg_store.Commit { numbers: [("self_id", id), ("home_dc", dc.to_i64()), ("authorized", 1)] }
     let applied: Option<str> = apply(policy_of(options, id), Source.Backfill, out, mut changes)?
@@ -136,7 +137,7 @@ priv fn user_in(d: tg_tl.Doc, r: tg_tl.Ref) -> Option<tg_tl.Ref> {
 }
 
 /// Asks for the account itself. It succeeds when the key is already logged in.
-priv fn finish_if_in(options: Options, dc: i32, cancel: std.tasks.CancelToken) -> bool needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn finish_if_in(options: Options, dc: i32, cancel: std.tasks.CancelToken) -> bool needs { WriteGate, Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     match ask(options.name, dc, tg_tl.users_get_users([tg_tl.InputUser.Myself]), cancel)? {
         .Value(d) => {
             let .Some(user) = user_in(d, d.root()) else { return false }
@@ -148,7 +149,7 @@ priv fn finish_if_in(options: Options, dc: i32, cancel: std.tasks.CancelToken) -
 }
 
 /// The two-step password. Returns when logged in or cancelled; otherwise waits for the end of the run.
-priv fn password_login(options: Options, dc: i32, cancel: std.tasks.CancelToken) needs { Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn password_login(options: Options, dc: i32, cancel: std.tasks.CancelToken) needs { WriteGate, Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let name = options.name.clone()
     if options.password == "" {
         give_up(name, dc, "this account has two-step verification. Add `password = \"...\"` to the telegram connector `${name}` in the config, then restart", cancel)
@@ -202,7 +203,7 @@ priv fn password_login(options: Options, dc: i32, cancel: std.tasks.CancelToken)
 }
 
 /// Logs in. Returns when the account is logged in, or when the run is cancelled.
-priv fn login(options: Options, cancel: std.tasks.CancelToken) needs { Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn login(options: Options, cancel: std.tasks.CancelToken) needs { WriteGate, Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let name = options.name.clone()
     let home = number("home_dc")?.to_i32()
     let dc = if home > 0 { home } else { FIRST_DC }
@@ -263,7 +264,7 @@ priv fn login(options: Options, cancel: std.tasks.CancelToken) needs { Api, Srp,
 }
 
 /// Handles `auth.loginTokenSuccess`. False for any other value.
-priv fn accept_success(options: Options, dc: i32, d: tg_tl.Doc) -> bool needs { Api, connector.Sink, tg_store.Store, std.sys.Stdio } fails { Error } {
+priv fn accept_success(options: Options, dc: i32, d: tg_tl.Doc) -> bool needs { WriteGate, Api, connector.Sink, tg_store.Store, std.sys.Stdio } fails { Error } {
     let root = d.root()
     if d.id(root) != tg_tl.ctor.AUTH_LOGIN_TOKEN_SUCCESS { return false }
     let .Some(authorization) = d.get(root, tg_tl.field.AUTHORIZATION) else { return false }

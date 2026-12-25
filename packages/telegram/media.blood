@@ -9,9 +9,10 @@ priv const CHUNK_GAP_MS: i64 = 100
 priv const MEDIA_ATTEMPTS: u64 = 8
 
 /// Waits out a flood wait that a worker was told about, and saves it for the other workers.
-priv fn hold_media(seconds: i64) -> i64 needs { tg_store.Store, std.sys.Clock } fails { Error } {
+priv fn hold_media(seconds: i64) -> i64 needs { MediaState, std.sys.Clock } fails { Error } {
     let until = now_ms() + seconds * MS_PER_S
-    save_number("flood_media", until)?
+    let saved: Result<(), tg_store.StoreError> = try MediaState.flood(until)
+    if saved is .Err(e) { fail store_error(e) }
     until
 }
 
@@ -85,19 +86,19 @@ priv fn try_refetch(home: i32, self_id: i64, media: tg_store.Media) -> Refetch n
 }
 
 /// Saves the new place of the file, and returns its data centre and reference.
-priv fn relocate(job: tg_store.MediaJob, fresh: tg_events.MediaRef) -> Option<(i32, Vec<u8>)> needs { tg_store.Store } fails { Error } {
+priv fn relocate(job: tg_store.MediaJob, fresh: tg_events.MediaRef) -> Option<(i32, Vec<u8>)> needs { MediaState } fails { Error } {
     let (access_hash, reference) = match fresh.location {
         tg_tl.FileLocation.Photo { access_hash, file_reference, .. } => (access_hash, file_reference.clone()),
         tg_tl.FileLocation.Document { access_hash, file_reference, .. } => (access_hash, file_reference.clone()),
         _ => return .None,
     }
-    let saved: Result<(), tg_store.StoreError> = try tg_store.Store.relocate_media(job.id, fresh.dc_id, access_hash, reference)
+    let saved: Result<(), tg_store.StoreError> = try MediaState.relocate(job.id, fresh.dc_id, access_hash, reference)
     if saved is .Err(e) { fail store_error(e) }
     .Some((fresh.dc_id, reference))
 }
 
 /// Downloads the file of `job`, or says how the job ends.
-priv fn download(policy: Policy, home: i32, job: tg_store.MediaJob, cancel: std.tasks.CancelToken) -> Result<Vec<u8>, Stop> needs { Api, tg_store.Store, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+priv fn download(policy: Policy, home: i32, job: tg_store.MediaJob, cancel: std.tasks.CancelToken) -> Result<Vec<u8>, Stop> needs { MediaState, Api, tg_store.Store, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let dc = job.media.dc_id
     let reference: Vec<u8> = job.media.file_reference.clone()
     let data: Vec<u8> = []
@@ -108,6 +109,7 @@ priv fn download(policy: Policy, home: i32, job: tg_store.MediaJob, cancel: std.
         if cancel.is_cancelled() { return .Err(Stop.Cancelled) }
         let query = tg_tl.upload_get_file(location(job.media, reference.clone()), data.len().to_i64(), CHUNK.to_i32(), false)
         let got: Result<Vec<u8>, ApiError> = try Api.call(dc, query.view_of())
+        if cancel.is_cancelled() { return .Err(Stop.Cancelled) }
         match move got {
             .Ok(bytes) => {
                 let doc: Result<tg_tl.Doc, tg_tl.TlError> = try tg_tl.decode(bytes.clone())
@@ -122,7 +124,7 @@ priv fn download(policy: Policy, home: i32, job: tg_store.MediaJob, cancel: std.
                 }
                 for i in 0..part.len() { data.push(part[i]) }
                 if part.len() < CHUNK { return .Ok(data) }
-                std.sys.Clock.sleep(std.time.millis(CHUNK_GAP_MS))
+                if cancel.wait_timeout(CHUNK_GAP_MS.to_u64() * 1000000) { return .Err(Stop.Cancelled) }
             },
             .Err(ApiError.Offline) => return .Err(Stop.Settle(retry(job, "no connection"))),
             .Err(ApiError.Rpc { code, message }) => {
@@ -170,13 +172,14 @@ priv fn download(policy: Policy, home: i32, job: tg_store.MediaJob, cancel: std.
     }
 }
 
-priv fn settle(job: tg_store.MediaJob, move outcome: tg_store.Settle) needs { tg_store.Store } fails { Error } {
-    let done: Result<(), tg_store.StoreError> = try tg_store.Store.settle_media(job.id, move outcome)
+priv fn settle(job: tg_store.MediaJob, move outcome: tg_store.Settle) needs { MediaState } fails { Error } {
+    let done: Result<(), tg_store.StoreError> = try MediaState.settle(job.id, move outcome)
     if done is .Err(e) { fail store_error(e) }
 }
 
 /// Runs one claimed job.
-priv fn run_job(name: str, policy: Policy, home: i32, job: tg_store.MediaJob, cancel: std.tasks.CancelToken) needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn run_job(name: str, policy: Policy, home: i32, job: tg_store.MediaJob, cancel: std.tasks.CancelToken) needs { MediaState, Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    if cancel.is_cancelled() { return }
     if job.attempts >= MEDIA_ATTEMPTS {
         settle(job, tg_store.Settle.Failed { error: "gave up after ${job.attempts} attempts" })?
         return
@@ -209,10 +212,10 @@ priv fn run_job(name: str, policy: Policy, home: i32, job: tg_store.MediaJob, ca
 }
 
 /// Claims the next media job and runs it. False when there is nothing to do now.
-priv fn media_step(options: Options, cancel: std.tasks.CancelToken) -> bool needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn media_step(options: Options, cancel: std.tasks.CancelToken) -> bool needs { MediaState, Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     if number("authorized")? != 1 || now_ms() < number("flood_media")? { return false }
     let max_lane: u32 = if number("text_done")? == 1 { tg_store.LANE_CHANNELS } else { tg_store.LANE_LIVE }
-    let claimed: Result<Option<tg_store.MediaJob>, tg_store.StoreError> = try tg_store.Store.claim_media(now_ms(), max_lane)
+    let claimed: Result<Option<tg_store.MediaJob>, tg_store.StoreError> = try MediaState.claim(now_ms(), max_lane)
     match move claimed {
         .Err(e) => fail store_error(e),
         .Ok(found) => {

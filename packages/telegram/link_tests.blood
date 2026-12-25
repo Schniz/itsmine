@@ -280,7 +280,7 @@ priv fn check_cancel(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, cancel: std.task
     }
 }
 
-priv fn run_to_the_end(options: Options, link: LinkConfig) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_to_the_end(options: Options, link: LinkConfig) needs { ArchiveIdentity, connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let ended: Result<(), Error> = try run_with(options, link)
     assert ended is .Ok(_)
 }
@@ -290,7 +290,7 @@ priv fn check_cancel_run(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, port: u16, p
     tune(mtp, |mut m: Mtp| { m.mute = true })
     let options = test_options(path.clone())
     let link = link_to(port, REQUEST_TIMEOUT_MS)
-    provide { NullSink } {
+    provide { NullSink, TestIdentity } {
         let before = now_ms()
         scope {
             let outer: std.tasks.CancelToken = std.tasks.scope_token()
@@ -425,7 +425,7 @@ test "run: a media worker that fails ends the run with its error" {
         provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
             sql.exec_script("UPDATE media SET dc_id = 'broken'")?
         }
-        provide { NullSink } {
+        provide { NullSink, TestIdentity } {
             // Nothing listens on port 1: the sync task stays offline.
             let ended: Result<(), Error> = try run_with(test_options(path.clone()), link_to(1, 1000))
             assert ended is .Err(.Store { .. })

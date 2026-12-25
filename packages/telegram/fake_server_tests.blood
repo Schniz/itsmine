@@ -2,6 +2,32 @@
 /// and a sink that records rows. Time is `std.sys.Clock.Test`, so waits cost nothing.
 namespace telegram;
 
+priv layer TestGate: WriteGate {
+    fn authorize(id: i64) -> () fails { Error } {
+        if id <= 0 { fail Error.AccountMismatch }
+    }
+    fn revoke() {}
+}
+
+priv layer TestIdentity: ArchiveIdentity {
+    fn claim(id: i64) -> bool fails { IdentityError } { id > 0 }
+}
+
+priv layer TestMedia: MediaState needs { tg_store.Store } {
+    fn claim(now: i64, lane: u32) -> Option<tg_store.MediaJob> fails { tg_store.StoreError } {
+        tg_store.Store.claim_media(now, lane)?
+    }
+    fn settle(id: u64, move outcome: tg_store.Settle) fails { tg_store.StoreError } {
+        tg_store.Store.settle_media(id, move outcome)?
+    }
+    fn relocate(id: u64, dc: i32, hash: i64, reference: Vec<u8>) fails { tg_store.StoreError } {
+        tg_store.Store.relocate_media(id, dc, hash, reference)?
+    }
+    fn flood(until: i64) fails { tg_store.StoreError } {
+        tg_store.Store.commit(tg_store.Commit { numbers: [("flood_media", until)] })?
+    }
+}
+
 priv const SELF_ID: i64 = 1
 priv const ADA: i64 = 2
 priv const GROUP: i64 = 10

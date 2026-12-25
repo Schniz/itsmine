@@ -168,6 +168,8 @@ The order is mandatory. A crash then causes redelivery, not loss.
 | QR login on stdout, new code before expiry, move to the account's data centre | ✅ |
 | Two-step password. A missing or wrong password waits for a restart. A wrong one is tried once | ✅ |
 | Revoked login: new keys and a new code. The archive stays. The session file stays pinned to the first account | ✅ |
+| Archive identity pin: first Telegram account claims a newly initialized archive; resumed and replacement sessions must match before archive or media job activity | ✅ |
+| Existing archives without a pin marker are refused before migration; no automatic adoption | ✅ |
 | All chats of the main list and the archive. Private chats first, then groups, then broadcast channels | ✅ |
 | Full text history, newest first, resumes after a restart | ✅ |
 | Updates, gap recovery (common and channel), deletions | ✅ |
@@ -181,6 +183,14 @@ The order is mandatory. A crash then causes redelivery, not loss.
 | Reconnect, request time limit, silent server, 404, salt change, bad frames, cancellation | ✅ against a fake server on loopback |
 
 The parts below it are built and tested offline.
+
+Telegram media downloads run concurrently. The identity gate serializes only queue mutations and
+archive appends with revocation. On logout, the connector closes the gate, cancels and joins the
+workers, then removes login keys before a new attempt. A job claimed before logout but not settled
+is made due again after the next successful identity check. An append completed just before
+revocation can be repeated; archive writes are idempotent. A worker's in-flight transport may
+still save or remove a data-centre key while cancellation completes; joining the workers before
+the logout key cleanup prevents that state from surviving into the next attempt.
 
 | Part | Status |
 |---|---|

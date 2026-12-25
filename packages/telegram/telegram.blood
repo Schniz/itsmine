@@ -9,6 +9,29 @@
 /// channel's history are only recorded unless `channel_media` is on; its new posts are downloaded.
 namespace telegram;
 
+/// The archive owner. The implementation must persist the claim and fail closed on storage errors.
+pub service ArchiveIdentity {
+    fn claim(id: i64) -> bool fails { IdentityError }
+}
+
+pub struct IdentityError {
+    pub message: str,
+}
+
+/// Controls appends during one connector attempt.
+priv service WriteGate {
+    fn authorize(id: i64) -> () fails { Error }
+    fn revoke()
+}
+
+/// Short media queue mutations. A closed gate leaves claimed work for the next attempt.
+priv service MediaState {
+    fn claim(now: i64, lane: u32) -> Option<tg_store.MediaJob> fails { tg_store.StoreError }
+    fn settle(id: u64, move outcome: tg_store.Settle) fails { tg_store.StoreError }
+    fn relocate(id: u64, dc: i32, hash: i64, reference: Vec<u8>) fails { tg_store.StoreError }
+    fn flood(until: i64) fails { tg_store.StoreError }
+}
+
 pub struct Options {
     /// The connector's name, for the logs.
     pub name: str,
@@ -37,7 +60,7 @@ pub const MAX_MEDIA_MB_MAX: u64 = 4096
 /// Why a run ended on its own.
 @derive(Eq, Show)
 pub enum Error {
-    /// The session file belongs to another account. Nothing was archived.
+    /// The session or archive belongs to another account.
     AccountMismatch
     /// The session file failed. `step` names the call.
     Store { step: str }

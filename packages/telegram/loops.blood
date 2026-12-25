@@ -5,13 +5,14 @@ namespace telegram;
 priv const IDLE_MS: i64 = 1000
 
 /// The sync task: the login, the history and the updates, until the run is cancelled. After a
-/// revoked login it forgets the keys, keeps the archive and shows a new code.
-priv fn sync_loop(options: Options, cancel: std.tasks.CancelToken) needs { Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+/// A revoked login closes the gate and returns true. The caller joins workers before forgetting keys.
+priv fn sync_loop(options: Options, cancel: std.tasks.CancelToken) -> bool needs { WriteGate, Api, Srp, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     while !cancel.is_cancelled() {
         if number("authorized")? != 1 {
             login(options, cancel)?
             continue
         }
+        WriteGate.authorize(number("self_id")?)?
         let home = number("home_dc")?.to_i32()
         let e = engine_start(options, number("self_id")?, home)?
         while !cancel.is_cancelled() {
@@ -23,22 +24,32 @@ priv fn sync_loop(options: Options, cancel: std.tasks.CancelToken) needs { Api, 
                     on_pushes(mut e, Api.listen(home, slice.to_u64()))?
                 },
                 .LoggedOut => {
-                    let forgot: Result<(), tg_store.StoreError> = try tg_store.Store.forget_login()
-                    if forgot is .Err(err) { fail store_error(err) }
+                    WriteGate.revoke()
+                    std.tasks.CancelToken.cancel(cancel)
                     Api.reset()
-                    break
+                    return true
                 },
             }
         }
     }
+    false
 }
 
 /// One media worker, until the run is cancelled.
-priv fn media_loop(options: Options, cancel: std.tasks.CancelToken) needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn media_loop(options: Options, gate: std.sync.Shared<std.sync.Mutex<bool>>, cancel: std.tasks.CancelToken) needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     while !cancel.is_cancelled() {
-        if !media_step(options, cancel)? {
-            std.sys.Clock.sleep(std.time.millis(IDLE_MS))
+        let worked: Result<bool, Error> = try gated_media_step(options, gate, cancel)
+        if !worked? {
+            if cancel.wait_timeout(IDLE_MS.to_u64() * 1000000) { return }
         }
+    }
+}
+
+/// Only queue mutations and archive appends take the gate; network downloads can overlap.
+priv fn gated_media_step(options: Options, gate: std.sync.Shared<std.sync.Mutex<bool>>, cancel: std.tasks.CancelToken) -> bool needs { Api, connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    if cancel.is_cancelled() { return false }
+    provide { GuardedMedia(gate), GatedSink(gate) } {
+        media_step(options, cancel)?
     }
 }
 
