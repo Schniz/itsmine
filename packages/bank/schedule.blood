@@ -1,8 +1,9 @@
 /// When to scrape and how far back. `guard.blood` says when a login is permitted.
 ///
-/// A scrape goes back as far as the institution permits while the ledger holds nothing, or before
-/// the first scrape that read everything. A later one goes back `lookback_days`, or further when
-/// the last success is older than that. The last success is kept across restarts.
+/// A scrape goes back as far as the institution permits until one scrape reads the whole history. A
+/// later one goes back `lookback_days`, or further when the last success is older than that. While a
+/// part of the history is missing, the long window runs again after 7 days, and the scrapes between
+/// are short. The marks are kept across restarts.
 namespace bank;
 
 /// Time between scrapes when the configuration says nothing.
