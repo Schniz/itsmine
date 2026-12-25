@@ -273,6 +273,7 @@ test "a saved success permits the next hour in process but is conservative after
             let pause: Option<Pause> = LoginGuard.pause(mut restarted, now_s())
             assert pause is .Some(_)
             if pause is .Some(found) { assert found.until_s == .Some(now_s() + 23 * HOUR) }
+            assert (try LoginGuard.begin(mut guard, now_s(), false)) is .Ok(_)
         }
     }
 }
