@@ -64,6 +64,21 @@ test "listen parses an explicit IPv4 address and port" {
     assert other.mcp.addr == ten
 }
 
+test "the configured listen hostname wires through to the MCP config" {
+    let cfg: Config = parse(with_mcp("listen = '0.0.0.0:8765'"), "/cfg")?
+    let any: u32 = 0
+    let port: u16 = 8765
+    let wired: mcp.Config = mcp_config(cfg.mcp.clone())
+    assert wired.addr == any
+    assert wired.port == port
+    assert !mcp.Config.binds_loopback(wired)
+    let local: Config = parse(minimal(), "/cfg")?
+    let loopback: mcp.Config = mcp_config(local.mcp.clone())
+    assert loopback.addr == LOOPBACK
+    assert loopback.port == port
+    assert mcp.Config.binds_loopback(loopback)
+}
+
 test "listen refuses anything that is not IPv4 host:port with a port from 1 to 65535" {
     let bad: Vec<str> = [
         "localhost:8765",

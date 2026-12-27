@@ -26,6 +26,15 @@ blood build app -o build/itsmine
 
 Scan the QR code on your phone, in WhatsApp: **Linked devices → Link a device**.
 
+MCP listens on `127.0.0.1:8765` by default. Change the listen hostname and port in `itsmine.toml`:
+
+```toml
+[mcp]
+listen = "127.0.0.1:8765" # or "0.0.0.0:8765" to accept connections from other machines
+```
+
+The endpoint has no authentication. A non-loopback `listen` prints a warning at start-up, and any client that can reach it can read every archived message and bank transaction.
+
 ### Telegram
 
 1. Get your own `api_id` and `api_hash` at <https://my.telegram.org>, under **API development tools**.
