@@ -70,7 +70,7 @@ pub fn respond(config: Config, req: Request, body: [u8]) -> http.Response needs 
 /// The status that refuses a `Host` header, or `.None` when the request may proceed. Checked only when
 /// the server binds loopback. A page on another site that resolves to 127.0.0.1 (DNS rebinding) sends
 /// its own name here. A request with no `Host` is not valid HTTP/1.1 and gets `400`.
-priv fn host_refusal(config: Config, host: Option<str>) -> Option<u16> {
+pub fn host_refusal(config: Config, host: Option<str>) -> Option<u16> {
     if !Config.binds_loopback(config) {
         return .None
     }

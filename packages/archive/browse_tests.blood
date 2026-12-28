@@ -1,0 +1,382 @@
+/// Browser tests: keyset pagination, filters, previews, raw detail, media safety and revisions.
+namespace archive;
+
+priv fn bmsg(move id: str, move chat_id: str, move sender_id: str, timestamp_s: i64, from_me: bool, move kind: str, move text: str, move target_id: str, move raw: Vec<u8>) -> connector.Event {
+    connector.Event.Message(connector.Message {
+        id,
+        chat_id,
+        sender_id,
+        from_me,
+        timestamp_s,
+        kind,
+        text,
+        target_id,
+        raw,
+    })
+}
+
+priv fn filter(chat_id: str, contains: str, kind: str, sender_id: str, since_s: Option<i64>, until_s: Option<i64>, before: Option<str>, after: Option<str>, around: Option<str>, limit: u64) -> connector.MessageFilter {
+    connector.MessageFilter { chat_id: chat_id.clone(), contains: contains.clone(), kind: kind.clone(), sender_id: sender_id.clone(), since_s, until_s, before: before.clone(), after: after.clone(), around: around.clone(), limit }
+}
+
+priv fn any_filter(limit: u64) -> connector.MessageFilter {
+    filter("", "", "", "", .None, .None, .None, .None, .None, limit)
+}
+
+priv fn web_of(path: str, media: str) -> WebSource {
+    WebSource { name: "db", path: path.clone(), media_dir: media.clone() }
+}
+
+/// Two chats with messages (one media message, one reaction), one empty chat and three contacts.
+priv fn seed_browse(path: str, media: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+    let long: str = ""
+    for _i in 0..250 {
+        long.push("x")
+    }
+    provide { archive.Writer(path, media) } {
+        let _ = connector.Sink.append([
+            connector.Event.Chat(connector.Chat { id: "c2", name: "Work", is_group: true, last_message_s: 300 }),
+            connector.Event.Chat(connector.Chat { id: "c1", name: "Family", is_group: true, last_message_s: 300 }),
+            connector.Event.Chat(connector.Chat { id: "c3", name: "Empty", is_group: false, last_message_s: 50 }),
+            connector.Event.Contact(connector.Contact { id: "u1", name: "Ada", push_name: "ada-push" }),
+            connector.Event.Contact(connector.Contact { id: "u2", name: "", push_name: "bob-push" }),
+            connector.Event.Contact(connector.Contact { id: "u3", name: "ada", push_name: "" }),
+            bmsg("m1", "c1", "u1", 100, false, "text", "first hello", "", [1u8, 2u8, 3u8]),
+            bmsg("m2", "c1", "u2", 200, false, "image", long, "", [4u8]),
+            bmsg("m3", "c1", "u1", 200, false, "text", "second HELLO", "", []),
+            bmsg("m4", "c1", "me", 300, true, "reaction", "👍", "m1", []),
+            bmsg("m5", "c2", "u2", 300, false, "text", "other chat", "", []),
+            connector.Event.Media(connector.Media { chat_id: "c1", message_id: "m2", mime: "image/png", file_name: "pic.png", data: std.bytes.of_str("PNG-BYTES") }),
+        ])?
+    }
+}
+
+test "chats page newest first with count, preview and keyset cursor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-chats")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_browse(path, media)?
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            let page = connector.Browser.chats("db", .None, 2)?
+            assert page.chats.len() == 2u64
+            assert page.chats[0].id == "c1"
+            assert page.chats[0].name == "Family"
+            assert page.chats[0].message_count == 4u64
+            assert page.chats[0].preview is .Some(_)
+            let p1: connector.ChatPreview = page.chats[0].preview ?? connector.ChatPreview { text: "", kind: "", sender_name: "", from_me: false }
+            assert p1.text == "👍"
+            assert p1.kind == "reaction"
+            assert p1.from_me
+            assert p1.sender_name == ""
+            assert page.chats[1].id == "c2"
+            assert page.chats[1].message_count == 1u64
+            assert page.next is .Some(_)
+            let second = connector.Browser.chats("db", page.next, 2)?
+            assert second.chats.len() == 1u64
+            assert second.chats[0].id == "c3"
+            assert second.chats[0].message_count == 0u64
+            assert second.chats[0].preview is .None
+            assert second.next is .None
+        }
+    }
+}
+
+test "chats preview text is truncated to 200 characters and keeps sender name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-preview")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_browse(path, media)?
+        let long: str = ""
+        for _i in 0..250 {
+            long.push("x")
+        }
+        provide { archive.Writer(path.clone(), media.clone()) } {
+            let _ = connector.Sink.append([
+                connector.Event.Chat(connector.Chat { id: "c4", name: "Long", is_group: false, last_message_s: 400 }),
+                bmsg("m9", "c4", "u1", 400, false, "text", long, "", []),
+            ])?
+        }
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            let page = connector.Browser.chats("db", .None, 10)?
+            assert page.chats[0].id == "c4"
+            let p: connector.ChatPreview = page.chats[0].preview ?? connector.ChatPreview { text: "", kind: "", sender_name: "", from_me: false }
+            assert p.text.len() == 200
+            assert p.sender_name == "Ada"
+        }
+    }
+}
+
+test "chats and contacts refuse a bad cursor and clamp the limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-limits")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_browse(path, media)?
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            assert (try connector.Browser.chats("db", .Some("%%%not-base64%%%"), 10)).is_err()
+            assert connector.Browser.chats("db", .None, 0)?.chats.len() == 1u64
+            assert (try connector.Browser.contacts("db", .Some("garbage"), 10)).is_err()
+            let err: str = try {
+                let _ = connector.Browser.chats("db", .Some("garbage"), 10)?
+                "ok"
+            } catch {
+                connector.CatalogError { message } => message.clone(),
+            }
+            assert err.starts_with("invalid cursor")
+            assert (try connector.Browser.chats("nope", .None, 10)).is_err()
+        }
+    }
+}
+
+test "contacts page by name then id with keyset cursor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-contacts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_browse(path, media)?
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            let page = connector.Browser.contacts("db", .None, 2)?
+            assert page.contacts.len() == 2u64
+            assert page.contacts[0].id == "u2"
+            assert page.contacts[1].id == "u1"
+            assert page.next is .Some(_)
+            let second = connector.Browser.contacts("db", page.next, 2)?
+            assert second.contacts.len() == 1u64
+            assert second.contacts[0].id == "u3"
+            assert second.next is .None
+        }
+    }
+}
+
+test "messages newest first with filters, ties broken by rowid" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-messages")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_browse(path, media)?
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            let all = connector.Browser.messages("db", any_filter(10))?
+            assert all.messages.len() == 5u64
+            assert all.messages[0].id == "m4"
+            assert all.messages[1].id == "m5"
+            assert all.messages[2].id == "m2"
+            assert all.messages[3].id == "m3"
+            assert all.messages[4].id == "m1"
+            assert all.messages[2].media is .Some(_)
+            assert all.messages[2].sender_name == "bob-push"
+            assert all.messages[4].media is .None
+            assert all.next is .None
+            assert all.prev is .None
+
+            let in_c1 = connector.Browser.messages("db", filter("c1", "", "", "", .None, .None, .None, .None, .None, 10))?
+            assert in_c1.messages.len() == 4u64
+            assert in_c1.messages[0].id == "m4"
+
+            let hello = connector.Browser.messages("db", filter("", "hello", "", "", .None, .None, .None, .None, .None, 10))?
+            assert hello.messages.len() == 2u64
+            assert hello.messages[0].id == "m3"
+            assert hello.messages[1].id == "m1"
+
+            let reactions = connector.Browser.messages("db", filter("", "", "reaction", "", .None, .None, .None, .None, .None, 10))?
+            assert reactions.messages.len() == 1u64
+            assert reactions.messages[0].id == "m4"
+
+            let by_sender = connector.Browser.messages("db", filter("", "", "", "u1", .None, .None, .None, .None, .None, 10))?
+            assert by_sender.messages.len() == 2u64
+
+            let window = connector.Browser.messages("db", filter("", "", "", "", .Some(200), .Some(300), .None, .None, .None, 10))?
+            assert window.messages.len() == 2u64
+            assert window.messages[0].id == "m2"
+            assert window.messages[1].id == "m3"
+        }
+    }
+}
+
+test "messages page older with next and newer with prev" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-page")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_browse(path, media)?
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            let p1 = connector.Browser.messages("db", any_filter(2))?
+            assert p1.messages[0].id == "m4"
+            assert p1.messages[1].id == "m5"
+            assert p1.next is .Some(_)
+            assert p1.prev is .None
+
+            let p2 = connector.Browser.messages("db", filter("", "", "", "", .None, .None, p1.next, .None, .None, 2))?
+            assert p2.messages[0].id == "m2"
+            assert p2.messages[1].id == "m3"
+            assert p2.next is .Some(_)
+            assert p2.prev is .Some(_)
+
+            let back = connector.Browser.messages("db", filter("", "", "", "", .None, .None, .None, p2.prev, .None, 2))?
+            assert back.messages.len() == 2u64
+            assert back.messages[0].id == "m4"
+            assert back.messages[1].id == "m5"
+            assert back.prev is .None
+            assert back.next is .Some(_)
+
+            let one = connector.Browser.messages("db", filter("", "", "", "", .None, .None, .None, p2.prev, .None, 1))?
+            assert one.messages.len() == 1u64
+            assert one.messages[0].id == "m5"
+            assert one.prev is .Some(_)
+            assert one.next is .Some(_)
+            let newer = connector.Browser.messages("db", filter("", "", "", "", .None, .None, .None, one.prev, .None, 1))?
+            assert newer.messages[0].id == "m4"
+        }
+    }
+}
+
+test "messages around a message centre a window and report both bounds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-around")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_browse(path, media)?
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            let middle = connector.Browser.messages("db", filter("c1", "", "", "", .None, .None, .None, .None, .Some("m3"), 3))?
+            assert middle.messages.len() == 3u64
+            assert middle.messages[0].id == "m2"
+            assert middle.messages[1].id == "m3"
+            assert middle.messages[2].id == "m1"
+            assert middle.next is .None
+            assert middle.prev is .Some(_)
+
+            let small = connector.Browser.messages("db", filter("c1", "", "", "", .None, .None, .None, .None, .Some("m3"), 2))?
+            assert small.messages.len() == 2u64
+            assert small.messages[0].id == "m2"
+            assert small.messages[1].id == "m3"
+            assert small.next is .Some(_)
+            assert small.prev is .Some(_)
+
+            let missing = connector.Browser.messages("db", filter("c1", "", "", "", .None, .None, .None, .None, .Some("nope"), 5))?
+            assert missing.messages.len() == 0u64
+            assert missing.next is .None
+            assert missing.prev is .None
+
+            assert (try connector.Browser.messages("db", filter("", "", "", "", .None, .None, .None, .None, .Some("m3"), 5))).is_err()
+            let err: str = try {
+                let _ = connector.Browser.messages("db", filter("c1", "", "", "", .None, .None, .Some("%%%"), .None, .None, 5))?
+                "ok"
+            } catch {
+                connector.CatalogError { message } => message.clone(),
+            }
+            assert err.starts_with("invalid cursor")
+        }
+    }
+}
+
+test "message detail carries the raw payload and media metadata" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-detail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_browse(path, media)?
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            let detail: Option<connector.MessageDetail> = connector.Browser.message("db", "c1", "m1")?
+            assert detail is .Some(_)
+            let d: connector.MessageDetail = detail ?? connector.MessageDetail { message: connector.BrowserMessage { id: "", chat_id: "", chat_name: "", sender_id: "", sender_name: "", from_me: false, timestamp_s: 0, kind: "", text: "", target_id: "", media: .None }, raw: [] }
+            assert d.raw == [1u8, 2u8, 3u8]
+            let with_media: Option<connector.MessageDetail> = connector.Browser.message("db", "c1", "m2")?
+            assert with_media is .Some(_)
+            assert connector.Browser.message("db", "c1", "nope")? is .None
+            assert connector.Browser.message("db", "nope", "m1")? is .None
+        }
+    }
+}
+
+test "media is served from the media directory and traversal or symlink escapes are refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-media")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let path = std.path.join(root, "archive.db")
+        let media = std.path.join(root, "media")
+        seed_browse(path, media)?
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            let file: Option<connector.MediaFile> = connector.Browser.media("db", "c1", "m2")?
+            assert file is .Some(_)
+            let f: connector.MediaFile = file ?? connector.MediaFile { mime: "", file_name: "", size: 0, data: [] }
+            assert f.mime == "image/png"
+            assert f.file_name == "pic.png"
+            assert std.bytes.of_str("PNG-BYTES") == f.data
+            assert connector.Browser.media("db", "c1", "m1")? is .None
+        }
+        // A tampered stored path is refused.
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let _ = sql.exec("UPDATE media SET path = '../outside.png' WHERE chat_id = 'c1' AND message_id = 'm2'", [])?
+        }
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            assert connector.Browser.media("db", "c1", "m2")? is .None
+        }
+        // A symlink that leaves the media directory is refused even with a well-shaped name.
+        let outside = std.path.join(root, "outside.png")
+        std.sys.Fs.write(outside.clone(), std.bytes.of_str("SECRET"))?
+        let folder = std.path.join(media, "aa")
+        std.sys.Fs.make_dir_all(folder.clone())?
+        let sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let link_name: str = std.path.join(folder, "${sha}.png")
+        std.sys.Fs.symlink(outside.clone(), link_name)?
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let _ = sql.exec("INSERT INTO media (chat_id, message_id, mime, file_name, size, sha256, path) VALUES ('c1', 'mX', 'image/png', 'x.png', 6, '${sha}', 'aa/${sha}.png')", [])?
+        }
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            assert connector.Browser.media("db", "c1", "mX")? is .None
+        }
+    }
+}
+
+test "an old un-migrated archive still reads through the browser" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-old")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_browse(path, media)?
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            sql.exec_script("DROP INDEX chats_recent_id; DROP INDEX contacts_name_id; DROP INDEX messages_sender_time; DROP INDEX messages_kind_time; DROP TABLE changes; DROP TABLE revision; DELETE FROM schema_migrations WHERE version IN (2, 3);")?
+        }
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            assert connector.Browser.chats("db", .None, 5)?.chats.len() == 3u64
+            assert connector.Browser.messages("db", any_filter(10))?.messages.len() == 5u64
+            let page = connector.Browser.changes("db", .None, 10)?
+            assert page.messages.len() == 0u64
+            assert !page.reset
+            let again = connector.Browser.changes("db", .Some(page.cursor.clone()), 10)?
+            assert again.messages.len() == 0u64
+            assert !again.reset
+            assert connector.Browser.revision("db")?.len() > 0u64
+        }
+    }
+}
+
+test "revision changes when the writer appends" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("browse-rev")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        seed_browse(path, media)?
+        provide { Browser([web_of(path.clone(), media.clone())]) } {
+            let before = connector.Browser.revision("db")?
+            provide { archive.Writer(path.clone(), media.clone()) } {
+                let _ = connector.Sink.append([bmsg("m6", "c2", "u2", 400, false, "text", "new", "", [])])?
+            }
+            let after = connector.Browser.revision("db")?
+            assert before != after
+            assert (try connector.Browser.revision("nope")).is_err()
+        }
+    }
+}

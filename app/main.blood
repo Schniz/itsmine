@@ -4,7 +4,7 @@
 namespace itsmine;
 
 /// Usage line, printed on `--help` and after a bad argument.
-priv const USAGE: str = "usage: itsmine [--config PATH] | itsmine schema"
+priv const USAGE: str = "usage: itsmine [--config PATH] [--no-connect] | itsmine schema"
 
 /// Nanoseconds between two checks of the shutdown wait for cancellation.
 priv const POLL_NS: u64 = 250000000
@@ -17,7 +17,7 @@ pub struct AppError {
 
 /// What the command line asked for.
 priv enum Command {
-    Run { path: str },
+    Run { path: str, no_connect: bool },
     Schema,
     Help,
 }
@@ -46,24 +46,29 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Std
             0
         },
         .Schema => print_schema(),
-        .Run { path } => run_config(path),
+        .Run { path, no_connect } => run_config(path, no_connect),
     }
 }
 
-/// `--config PATH` (or `--config=PATH`), `-h`, `--help`, or the single word `schema`. The config
-/// defaults to `./itsmine.toml`.
+/// `--config PATH` (or `--config=PATH`), `--no-connect`, `-h`, `--help`, or the single word
+/// `schema`. The config defaults to `./itsmine.toml`. `--no-connect` serves the archives and the
+/// web UI without starting any connector, so no network connection is made.
 priv fn parse_args(args: Vec<str>) -> Result<Command, str> {
     if args.len() == 1 && args[0] == "schema" {
         return .Ok(Command.Schema)
     }
     let path: str = DEFAULT_CONFIG_PATH
+    let no_connect: bool = false
     let i: u64 = 0
     while i < args.len() {
         let arg: str = args[i].clone()
         if arg == "-h" || arg == "--help" {
             return .Ok(Command.Help)
         }
-        if arg == "--config" {
+        if arg == "--no-connect" {
+            no_connect = true
+            i += 1
+        } else if arg == "--config" {
             if i + 1 >= args.len() {
                 return .Err("--config needs a path")
             }
@@ -76,7 +81,7 @@ priv fn parse_args(args: Vec<str>) -> Result<Command, str> {
             return .Err("unknown argument '${arg}'")
         }
     }
-    .Ok(Command.Run { path })
+    .Ok(Command.Run { path, no_connect })
 }
 
 /// Prints the JSON Schema of the config file on stdout. Returns 0, or 1 when it cannot be written.
@@ -102,9 +107,9 @@ priv fn print_schema() -> u8 needs { std.sys.Stdio } {
 }
 
 /// Runs the config at `path` and returns the exit status: 0 after a clean shutdown, 1 on an error.
-priv fn run_config(path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } {
+priv fn run_config(path: str, no_connect: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } {
     try {
-        serve_config(path)?
+        serve_config(path, no_connect)?
         0
     } catch {
         AppError { message } => {
@@ -115,7 +120,7 @@ priv fn run_config(path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.S
 }
 
 /// Loads the config, creates and migrates every archive, then serves until shutdown.
-priv fn serve_config(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } fails { AppError } {
+priv fn serve_config(path: str, no_connect: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } fails { AppError } {
     let config: Config = try {
         load(path)?
     } catch {
@@ -124,9 +129,11 @@ priv fn serve_config(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys
     warn_open_config(path, config.connectors)
     prepare_connectors(config.connectors)?
     let sources: Vec<archive.Source> = sources_of(config.connectors)
+    let web_sources: Vec<archive.WebSource> = web_sources_of(config.connectors)
     let ledgers: Vec<ledger_archive.Source> = ledgers_of(config.connectors)
+    let ledger_browsers: Vec<ledger_archive.Source> = ledgers_of(config.connectors)
     let watcher: std.sys.SignalWatcher = open_watcher()?
-    let served: Result<(), AppError> = try serve_catalog(move sources, move ledgers, move config, watcher)
+    let served: Result<(), AppError> = try serve_catalog(move sources, move web_sources, move ledgers, move ledger_browsers, move config, watcher, no_connect)
     close_watcher(move watcher)?
     served?
 }
@@ -180,6 +187,18 @@ priv fn sources_of(connectors: Vec<ConnectorConfig>) -> Vec<archive.Source> {
     for c in connectors {
         if !(c is .Bank { .. }) {
             out.push(archive.Source { name: ConnectorConfig.name(c), path: ConnectorConfig.database(c) })
+        }
+    }
+    out
+}
+
+/// The web browser source for every chat connector: its name, database file and media directory.
+priv fn web_sources_of(connectors: Vec<ConnectorConfig>) -> Vec<archive.WebSource> {
+    let out: Vec<archive.WebSource> = []
+    for c in connectors {
+        if !(c is .Bank { .. }) {
+            let media_dir: str = ConnectorConfig.media_dir(c) ?? ""
+            out.push(archive.WebSource { name: ConnectorConfig.name(c), path: ConnectorConfig.database(c), media_dir })
         }
     }
     out
@@ -245,12 +264,12 @@ priv fn close_watcher(move watcher: std.sys.SignalWatcher) -> () needs { std.sys
 /// The services run in a forked task of one scope. The calling task waits for a signal in that
 /// scope. A failing service cancels the scope, which wakes the wait and stops the other services.
 /// The watcher stays with the calling task: it is linear, so a fork cannot hold it.
-priv fn serve_catalog(move sources: Vec<archive.Source>, move ledgers: Vec<ledger_archive.Source>, move config: Config, watcher: std.sys.SignalWatcher) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } fails { AppError } {
-    let outcome: Result<(), AppError> = provide { archive.Reader(move sources), ledger_archive.Reader(move ledgers) } {
+priv fn serve_catalog(move sources: Vec<archive.Source>, move web_sources: Vec<archive.WebSource>, move ledgers: Vec<ledger_archive.Source>, move ledger_browsers: Vec<ledger_archive.Source>, move config: Config, watcher: std.sys.SignalWatcher, no_connect: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } fails { AppError } {
+    let outcome: Result<(), AppError> = provide { archive.Reader(move sources), archive.Browser(move web_sources), ledger_archive.Reader(move ledgers), ledger_archive.Browser(move ledger_browsers) } {
         scope {
             let tok: std.tasks.CancelToken = std.tasks.scope_token()
             let services: std.tasks.Task<Result<(), AppError>, std.tasks.NoError> = fork {
-                let result: Result<(), AppError> = try run_services(config.mcp.clone(), config.connectors.clone(), tok)
+                let result: Result<(), AppError> = try run_services(config.mcp.clone(), config.connectors.clone(), tok, no_connect)
                 if result is .Err(_) {
                     tok.cancel()
                 }
@@ -265,28 +284,41 @@ priv fn serve_catalog(move sources: Vec<archive.Source>, move ledgers: Vec<ledge
     outcome?
 }
 
-/// The MCP server and the connector supervisors. The first to fail cancels the other, and the
-/// failure is returned. Connectors never fail here: `supervise` absorbs their errors.
-priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, ledger.LedgerCatalog, mcp.Auth, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process } fails { AppError } {
+/// The MCP server, web UI and connector supervisors. The first to fail cancels the others, and
+/// the failure is returned. Connectors never fail here: `supervise` absorbs their errors. With
+/// `no_connect`, no connector task starts, so nothing dials out.
+priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken, no_connect: bool) -> () needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process } fails { AppError } {
     let _ = all {
         serve_mcp(mcp_settings, shutdown)?,
-        supervise_all(connectors, 0),
+        connectors_task(connectors, no_connect),
     }
 }
 
-/// Serves the MCP endpoint until `shutdown` is cancelled. Fails when it cannot start or stops with
-/// an error. A listen address that is not loopback gets a warning first: the endpoint has no
-/// authentication, so every client that can reach it reads every archived message.
-priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, ledger.LedgerCatalog, mcp.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
+/// Runs the connector supervisors, or returns at once when `no_connect` is set.
+priv fn connectors_task(connectors: Vec<ConnectorConfig>, no_connect: bool) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if no_connect {
+        return
+    }
+    supervise_all(connectors, 0)
+}
+
+/// Serves the MCP endpoint, the JSON API and the web UI until `shutdown` is cancelled. Fails when
+/// it cannot start or stops with an error. A listen address that is not loopback gets a warning
+/// first: the endpoint has no authentication, so every client that can reach it reads every
+/// archived message.
+priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
     let addr: str = format_addr(settings.addr)
     let port: u16 = settings.port
     let config: mcp.Config = mcp_config(settings)
     if !mcp.Config.binds_loopback(config) {
-        std.sys.Stdio.eprintln("itsmine: WARNING: MCP listens on ${addr}:${port}, which is not loopback. It has no authentication, so any client that can reach that address can read every archived message and bank transaction.")
+        std.sys.Stdio.eprintln("itsmine: WARNING: MCP and the web UI listen on ${addr}:${port}, which is not loopback. It has no authentication, so any client that can reach that address can read every archived message and bank transaction.")
     }
     std.sys.Stdio.eprintln("itsmine: MCP on http://${addr}:${port}/mcp")
+    std.sys.Stdio.eprintln("itsmine: web UI on http://${addr}:${port}/")
+    let gzip: Vec<u8> = web.index_gzip()
+    let etag: str = web.ETAG
     try {
-        mcp.serve(move config, shutdown)?
+        web.serve(move config, move gzip, move etag, shutdown)?
     } catch {
         mcp.ConfigError.ZeroLimit { field } => fail AppError { message: "mcp: ${field} must be above zero" },
         std.sys.IoError { .. } => fail AppError { message: "mcp: cannot serve on ${addr}:${port} (is the port already in use?)" },

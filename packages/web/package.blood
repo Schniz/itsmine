@@ -1,0 +1,9 @@
+Package {
+    name: "web"
+    deps: [
+        Dep { name: "connector" }
+        Dep { name: "ledger" }
+        Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

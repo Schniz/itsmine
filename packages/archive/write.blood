@@ -28,35 +28,55 @@ priv fn write_for_sink(path: str, events: [connector.Event], stored: [StoredMedi
 }
 
 /// Writes `events` and the media rows in one `Immediate` transaction and returns how many messages
-/// were new.
+/// were new. Each new message and each inserted or replaced media row appends a row to `changes`;
+/// any event that can change stored data (a message, chat, contact or media row) advances the
+/// revision counter, so readers notice WAL writes even when file size and mtime match.
 priv fn write_batch(events: [connector.Event], stored: [StoredMedia]) -> u64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut tx: sql.Tx =>
         let added: u64 = 0
+        let touched: bool = false
+        let track_new: bool = stored.len() > 0
+        let new_keys: Vec<str> = []
         for event in events {
-            added += write_event(tx, event)?
+            match event {
+                .Message(m) => {
+                    let n: u64 = write_message(tx, m)?
+                    added += n
+                    if n > 0 {
+                        touched = true
+                        if track_new {
+                            new_keys.push(message_key(m.chat_id, m.id))
+                        }
+                    }
+                },
+                .Chat(c) => {
+                    write_chat(tx, c)?
+                    touched = true
+                },
+                .Contact(c) => {
+                    write_contact(tx, c)?
+                    touched = true
+                },
+                .Media(_) => (),
+            }
         }
         for item in stored {
-            write_media_row(tx, item)?
+            // Media stored with its new message in the same batch needs no extra change row:
+            // the message change already returns the message with its current media.
+            let already_logged: bool = track_new && new_keys.contains(message_key(item.chat_id, item.message_id))
+            if write_media_row(tx, item, !already_logged)? {
+                touched = true
+            }
+        }
+        if touched {
+            bump_revision(tx)?
         }
         added
     })?
 }
 
-/// Writes one event and returns 1 when it added a message, 0 otherwise. Media rows come from
-/// `write_batch`, because their files are stored before the transaction starts.
-priv fn write_event(tx: sql.Tx, event: connector.Event) -> u64 needs { sql.Db } fails { sql.Error } {
-    match event {
-        .Message(m) => write_message(tx, m)?,
-        .Chat(c) => {
-            write_chat(tx, c)?
-            0
-        },
-        .Contact(c) => {
-            write_contact(tx, c)?
-            0
-        },
-        .Media(_) => 0,
-    }
+priv fn message_key(chat_id: str, message_id: str) -> str {
+    "${chat_id.len()}:${chat_id}${message_id}"
 }
 
 /// Inserts a message unless `(chat_id, id)` is already stored. A redelivered message changes
@@ -64,7 +84,27 @@ priv fn write_event(tx: sql.Tx, event: connector.Event) -> u64 needs { sql.Db } 
 priv fn write_message(tx: sql.Tx, m: connector.Message) -> u64 needs { sql.Db } fails { sql.Error } {
     let inserted: i64 = tx.exec(sql"INSERT OR IGNORE INTO messages (chat_id, id, sender_id, from_me, timestamp_s, kind, text, target_id, raw) VALUES (${m.chat_id}, ${m.id}, ${m.sender_id}, ${m.from_me}, ${m.timestamp_s}, ${m.kind}, ${m.text}, ${m.target_id}, ${m.raw})")?
     touch_chat(tx, m.chat_id, m.timestamp_s)?
+    if inserted > 0 {
+        bump_chat_stats(tx, m.chat_id)?
+        append_change(tx, m.chat_id, m.id)?
+    }
     inserted.to_u64()
+}
+
+/// Appends one message to the incremental change stream, in insertion order.
+priv fn append_change(tx: sql.Tx, chat_id: str, message_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO changes (chat_id, message_id) VALUES (${chat_id}, ${message_id})")?
+}
+
+/// Advances the archive's revision counter. A missing table (an old unmigrated file opened
+/// read-only) never reaches this writer path.
+priv fn bump_revision(tx: sql.Tx) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE revision SET counter = counter + 1 WHERE id = 1")?
+}
+
+/// Keeps `chat_stats` equal to the number of stored messages of one chat.
+priv fn bump_chat_stats(tx: sql.Tx, chat_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO chat_stats (chat_id, message_count) VALUES (${chat_id}, 1) ON CONFLICT (chat_id) DO UPDATE SET message_count = chat_stats.message_count + 1")?
 }
 
 /// Creates the chat when it is unknown, and moves its `last_message_s` forward.
@@ -83,7 +123,23 @@ priv fn write_contact(tx: sql.Tx, c: connector.Contact) -> () needs { sql.Db } f
     let _ = tx.exec(sql"INSERT INTO contacts (contact_id, name, push_name) VALUES (${c.id}, ${c.name}, ${c.push_name}) ON CONFLICT (contact_id) DO UPDATE SET name = CASE WHEN excluded.name = '' THEN contacts.name ELSE excluded.name END, push_name = CASE WHEN excluded.push_name = '' THEN contacts.push_name ELSE excluded.push_name END")?
 }
 
-/// Records one stored media file. A repeated `(chat_id, message_id)` changes nothing.
-priv fn write_media_row(tx: sql.Tx, item: StoredMedia) -> () needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"INSERT OR IGNORE INTO media (chat_id, message_id, mime, file_name, size, sha256, path) VALUES (${item.chat_id}, ${item.message_id}, ${item.mime}, ${item.file_name}, ${item.size}, ${item.sha256}, ${item.path})")?
+/// Records one stored media file. A repeated `(chat_id, message_id)` with the same fields changes
+/// nothing; different metadata replaces the row. Appends a change row when `log_change` is true
+/// and the row was inserted or replaced. Returns true when the row was inserted or replaced.
+priv fn write_media_row(tx: sql.Tx, item: StoredMedia, log_change: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    let inserted: i64 = tx.exec(sql"INSERT OR IGNORE INTO media (chat_id, message_id, mime, file_name, size, sha256, path) VALUES (${item.chat_id}, ${item.message_id}, ${item.mime}, ${item.file_name}, ${item.size}, ${item.sha256}, ${item.path})")?
+    if inserted > 0 {
+        if log_change {
+            append_change(tx, item.chat_id, item.message_id)?
+        }
+        return true
+    }
+    let changed: i64 = tx.exec(sql"UPDATE media SET mime = ${item.mime}, file_name = ${item.file_name}, size = ${item.size}, sha256 = ${item.sha256}, path = ${item.path} WHERE chat_id = ${item.chat_id} AND message_id = ${item.message_id} AND (mime != ${item.mime} OR file_name != ${item.file_name} OR size != ${item.size} OR sha256 != ${item.sha256} OR path != ${item.path})")?
+    if changed > 0 {
+        if log_change {
+            append_change(tx, item.chat_id, item.message_id)?
+        }
+        return true
+    }
+    false
 }

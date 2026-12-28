@@ -1,19 +1,19 @@
 # connector
 
-Source-agnostic contract between chat connectors, storage and readers. It defines `Event` values, the `Sink` write service and the `Catalog` read service. It does not open sockets, write files, run SQL or implement storage.
+Source-agnostic contract between chat connectors, storage and readers. It defines `Event` values, the `Sink` write service, the `Catalog` read service and the paged `Browser` read service for the web UI. It does not open sockets, write files, run SQL or implement storage.
 
 ## Where it fits
 
 `package.blood` lists no dependencies.
 
-- `archive` implements `Sink` and `Catalog`.
-- `mcp` reads `Catalog`.
+- `archive` implements `Sink`, `Catalog` and `Browser`.
+- `mcp` reads `Catalog`; `web` reads `Catalog` and `Browser`.
 - `wa_events`, `tg_events`, `wa_inbound`, `whatsapp`, `telegram`, `archive`, `mcp` and `app` list `connector` as a dependency.
 - Connectors produce `Event` values. `app` wires a connector sink to `archive.Writer` and a `Catalog` reader to `mcp`.
 
 ## Main API
 
-`Sink.append` writes one batch in one transaction. `Catalog` reads one source by name.
+`Sink.append` writes one batch in one transaction. `Catalog` reads one source by name. `Browser` returns keyset-paginated pages with counts, previews, media metadata and message detail for the web UI, plus `changes` for incremental sync. Cursors are opaque strings and invalid cursors fail `CatalogError` with a message starting with `invalid cursor`.
 
 ```blood
 let batch = [
@@ -39,7 +39,7 @@ The example follows the append tests in `archive` and the reader tests in `mcp`.
 - `Sink.append` is idempotent: a redelivered message with the same `chat_id` and `id` is ignored. It returns the number of new messages.
 - An empty `Chat.name`, `Contact.name` or `Contact.push_name` means unknown. It must not overwrite a known value.
 - `timestamp_s`, `last_message_s`, `since_s` and `until_s` use Unix seconds. The time bounds in `MessageQuery` use inclusive `since_s` and exclusive `until_s`; `0` means no bound.
-- Readers clamp `limit` and `MessageQuery.limit` to `1..=500`.
+- Readers clamp `Catalog` and `MessageQuery` limits to `1..=500`, and `Browser` limits to `1..=1000`. `Browser` message order is newest first (`timestamp_s DESC, rowid ASC`).
 - An unknown source returns `CatalogError`.
 - Change this contract only with the principal engineer (see [AGENTS.md](../../AGENTS.md)).
 

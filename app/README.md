@@ -1,19 +1,20 @@
 # app
 
-Entry point of `itsmine`. It reads the TOML config, creates and migrates the archives, serves MCP, and runs one supervised task for each connector until SIGINT or SIGTERM. `itsmine schema` prints the JSON Schema. It does not implement connectors, storage or MCP; it wires those packages together.
+Entry point of `itsmine`. It reads the TOML config, creates and migrates the archives, serves MCP, the JSON API and the embedded web UI on one listener, and runs one supervised task for each connector until SIGINT or SIGTERM. `--no-connect` skips the connectors and makes no network connection. `itsmine schema` prints the JSON Schema. It does not implement connectors, storage, MCP or the HTTP app; it wires those packages together.
 
 ## Where it fits
 
-- `package.blood` uses `connector`, `ledger`, `ledger_archive`, `bank`, `cdp`, `archive`, `mcp`, `whatsapp`, `telegram` and `toml`. The entry is `itsmine.main`.
+- `package.blood` uses `connector`, `ledger`, `ledger_archive`, `bank`, `cdp`, `archive`, `mcp`, `web`, `whatsapp`, `telegram` and `toml`. The entry is `itsmine.main`.
 - No package imports `app`. It is the binary that [README.md](../README.md) builds and that the container starts.
 - The config keys and rules are in [docs/config.md](../docs/config.md). The schema lives in [itsmine.schema.json](../itsmine.schema.json).
 
 ## Main API
 
-- `main() -> u8` is the process entry point. It provides `std.sys.Host`, `std.tasks.PoolTasks` and `mcp.Auth.Open`.
+- `main() -> u8` is the process entry point. It provides `std.sys.Host`, `std.tasks.PoolTasks` and `mcp.Auth.Open`. `--config PATH` and `--no-connect` are parsed by `parse_args`.
 - `load(path)` and `parse(text, dir)` return a `Config` or fail `ConfigError`. `load` reads the file and resolves relative paths against its directory.
 - `sections()`, `parse_listen` and `Rule.accepts` in `spec.blood` define the config shape and rules. `schema_text()` in `schema.blood` builds the JSON Schema from them.
-- `open_archive(c)` creates and migrates one archive. `supervise(c)` runs one connector with backoff from 1 s to 60 s. `supervise_all(connectors, i)` starts one task for each connector.
+- `open_archive(c)` creates and migrates one archive. `supervise(c)` runs one connector with backoff from 1 s to 60 s. `supervise_all(connectors, i)` starts one task for each connector; `connectors_task` skips them with `--no-connect`.
+- `sources_of` and `web_sources_of` build `archive.Source` and `archive.WebSource` lists; `ledgers_of` builds `ledger_archive.Source` lists for both Reader and Browser. `serve_catalog` provides `archive.Reader`, `archive.Browser`, `ledger_archive.Reader`, `ledger_archive.Browser` and calls `web.serve`.
 - `ConnectorConfig.name`, `ConnectorConfig.database`, `ConnectorConfig.session`, `ConnectorConfig.media_dir` and `ConnectorConfig.holds_secret` read a connector instance.
 
 Example, as in `config_tests.blood`:
@@ -32,7 +33,7 @@ let cfg: Config = parse(
 - Relative paths resolve against the config directory and are normalized. Connector names are unique across kinds. Database, session, media and bank login state paths are unique across connectors. Media directories do not nest. A session may not equal its own database. Two bank tables may not use the same company and credentials.
 - `api_hash`, Telegram `password` and bank credentials are plain text in the config. Start prints one warning when the file holds a secret and group or others can read it. A listen address that is not loopback gets a warning because `mcp.Auth.Open` admits every request.
 - `spec.blood` is the only definition of the schema. `schema_tests.blood` fails when `itsmine.schema.json` is stale. Regenerate it with `blood build app -o build/itsmine && build/itsmine schema > itsmine.schema.json`.
-- Startup order: load config, warn on secrets, create parent directories, create and migrate each archive, open the signal watcher, then serve. A Telegram archive without its identity pin is refused before migration. A bank ledger that cannot be created prints a warning and does not stop startup.
+- Startup order: load config, warn on secrets, create parent directories, create and migrate each archive, open the signal watcher, then serve. A Telegram archive without its identity pin is refused before migration. A bank ledger that cannot be created prints a warning and does not stop startup. `--no-connect` skips the connector tasks only; archives are still prepared and served.
 - The MCP server and connector supervisors run in one forked scope. A failure cancels the scope and stops the others. A connector error is logged and retried; a WhatsApp refusal is final and waits for shutdown.
 - Exit status: 0 after a clean shutdown or `--help`, 1 on an error, 2 for a bad command line. `itsmine schema` prints the schema on stdout.
 
@@ -41,7 +42,8 @@ let cfg: Config = parse(
 Run `blood test app` from the repository root. The tests need no network, no real account and no Chrome.
 
 - `config_tests.blood` checks the config keys, the rules and the error text.
-- `main_tests.blood` checks argument parsing, address formatting, the secret warning, startup archive paths and pins, and bank ledger startup and MCP listing.
+- `main_tests.blood` checks argument parsing (including `--no-connect`), address formatting, the secret warning, startup archive paths and pins, and bank ledger startup and MCP listing.
+- The HTTP app, web UI and JSON API are tested in `packages/web`; paged archive and ledger reads in `packages/archive/browse_tests.blood` and `packages/ledger_archive/browse_tests.blood`. The demo data is `.tmp.dontcommit/web-ui/seed.ts`.
 - `schema_tests.blood` reads `itsmine.schema.json` at the repository root, so run the tests from the root.
 - CI does not run these tests. [.github/workflows/image.yml](../.github/workflows/image.yml) only builds and smoke-tests the image.
 

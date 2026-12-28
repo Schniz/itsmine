@@ -208,6 +208,33 @@ pub service LedgerCatalog {
     fn balances(source: str, account_id: str, limit: u64) -> Vec<Balance> fails { CatalogError }
 }
 
+/// One transaction with its account's identity and a source-unique key.
+pub struct KeyedTransaction {
+    /// Opaque key, unique within one source. Changes when the row identity changes.
+    pub key: str,
+    pub account_id: str,
+    pub institution: str,
+    pub transaction: Transaction,
+}
+
+/// One page of transactions, newest date first. `next` is an opaque cursor for the next page.
+pub struct TransactionPage {
+    pub transactions: Vec<KeyedTransaction>,
+    pub next: Option<str>,
+}
+
+/// Page-shaped read side of every ledger source for the web UI. `revision` changes when the
+/// source's files change.
+pub service LedgerBrowser {
+    /// An opaque value that changes when the source's database files change.
+    fn revision(source: str) -> str fails { CatalogError }
+    /// Newest date first. Readers clamp `limit` to 1..=1000. An invalid cursor fails `CatalogError`
+    /// with a message that starts with `invalid cursor`.
+    fn transactions(source: str, cursor: Option<str>, limit: u64) -> TransactionPage fails { CatalogError }
+    /// One transaction with its raw source JSON, or `.None` for an unknown key or source entry.
+    fn transaction(source: str, key: str) -> Option<KeyedTransaction> fails { CatalogError }
+}
+
 /// A catalog with no ledger source.
 pub layer LedgerCatalog.Empty: LedgerCatalog {
     fn sources() -> Vec<str> fails { CatalogError } {

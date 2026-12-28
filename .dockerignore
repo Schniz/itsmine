@@ -29,6 +29,7 @@ itsmine.toml
 # Not needed to build the binary
 fixtures
 tools
+web/**
 .agents
 Dockerfile
 compose.yaml

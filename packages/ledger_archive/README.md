@@ -1,13 +1,13 @@
 # ledger_archive
 
-SQLite store of ledger snapshots. `Writer` implements `ledger.LedgerSink` and reconciles snapshots into one file; `Reader` implements `ledger.LedgerCatalog`. It does not scrape banks, download data or serve MCP.
+SQLite store of ledger snapshots. `Writer` implements `ledger.LedgerSink` and reconciles snapshots into one file; `Reader` implements `ledger.LedgerCatalog` and `Browser` implements the paged `ledger.LedgerBrowser` for the web UI. It does not scrape banks, download data or serve HTTP.
 
 ## Where it fits
 
 `package.blood` depends on `ledger`, `sql` and `sql.sqlite`.
 
 - It implements the services from `ledger`.
-- `app` depends on `ledger_archive`. It creates and migrates one database for each `[[bank]]` login, provides `Reader` to MCP, and provides `Writer` to each bank connector.
+- `app` depends on `ledger_archive`. It creates and migrates one database for each `[[bank]]` login, provides `Reader` and `Browser` to `web`/MCP, and provides `Writer` to each bank connector.
 - Every database access uses `sql` with bound parameters.
 
 ## Main API
@@ -31,6 +31,8 @@ The example matches `sqlite_tests.blood`; `snapshot`, `full_row`, `pending`, `ch
 - The reconciliation rule is in the package doc of `ledger`. `reconcile.blood` is pure and decides inserts, updates and deletes. Completed rows are never deleted. A complete snapshot replaces pending rows. An incomplete snapshot deletes and rewrites nothing.
 - Error messages carry no database text, account number, amount or transaction text. `SinkError` is generic; a validation error names the field only.
 - `Reader` opens the file read-only for each call. A missing file is an error and is not created. Unknown sources return `ledger.CatalogError`.
+- `Browser` pages transactions newest date first with an opaque keyset cursor and a source-unique `key` (the row primary key as decimal text), and looks one transaction up by key. Bad cursors fail with `invalid cursor`.
+- Ledger migration 2 creates the `revision` table; `Writer.record` advances its counter when snapshots are written. `Browser.revision` combines that counter with DB/WAL file stamps, so WAL writes show up even when size and mtime match; an old ledger without the table falls back to stamps.
 - Page limits clamp to `1..=500`. `contains` is a case-insensitive substring match on description or memo; `%`, `_` and `\` match themselves.
 - Amount filters compare values in ten-thousandths of the major unit (`amount_e4`) without currency conversion.
 - `balances` returns one entry for each change of the balance, newest first. An older reading is ignored on write.
@@ -42,7 +44,7 @@ The example matches `sqlite_tests.blood`; `snapshot`, `full_row`, `pending`, `ch
 
 Run `blood test packages/ledger_archive`.
 
-`reconcile_tests.blood` covers the identity cases. `property_tests.blood` runs generated histories. `sqlite_tests.blood` tests the writer, reader, permissions, balance history and queries over temporary files. `support_tests.blood` holds made-up fixtures. No test uses upstream vectors, network, a real account or Chrome.
+`reconcile_tests.blood` covers the identity cases. `property_tests.blood` runs generated histories. `sqlite_tests.blood` tests the writer, reader, permissions, balance history and queries over temporary files. `browse_tests.blood` covers the paged browser. `support_tests.blood` holds made-up fixtures. No test uses upstream vectors, network, a real account or Chrome.
 
 ## Origin
 

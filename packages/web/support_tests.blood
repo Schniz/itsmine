@@ -1,0 +1,303 @@
+/// Shared fixtures for the web tests: fake catalogs and browsers, request builders and auth layers.
+namespace web;
+
+priv layer FakeCatalog: connector.Catalog {
+    fn sources() -> Vec<str> fails { connector.CatalogError } {
+        ["wa-main", "wa-work"]
+    }
+
+    fn chats(_source: str, _contains: str, _limit: u64) -> Vec<connector.Chat> fails { connector.CatalogError } {
+        []
+    }
+
+    fn contacts(_source: str, _contains: str, _limit: u64) -> Vec<connector.Contact> fails { connector.CatalogError } {
+        []
+    }
+
+    fn messages(_source: str, _query: connector.MessageQuery) -> Vec<connector.StoredMessage> fails { connector.CatalogError } {
+        []
+    }
+}
+
+priv layer FakeLedger: ledger.LedgerCatalog {
+    fn sources() -> Vec<str> fails { ledger.CatalogError } {
+        ["bank"]
+    }
+
+    fn accounts(source: str) -> Vec<ledger.Account> fails { ledger.CatalogError } {
+        if source != "bank" {
+            fail ledger.CatalogError { message: "unknown source: ${source}" }
+        }
+        [
+            ledger.Account {
+                id: "12-345",
+                institution: "testbank",
+                currency: "ILS",
+                balance: .Some(ledger.Balance {
+                    amount: ledger.Money { minor: -5, currency: "ILS" },
+                    read_at_s: 1700000000,
+                    stated_date: .Some(ledger.Date { year: 2026, month: 4, day: 2 }),
+                }),
+            },
+            ledger.Account { id: "yen", institution: "testbank", currency: "JPY", balance: .None },
+        ]
+    }
+
+    fn transactions(_source: str, _query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> fails { ledger.CatalogError } {
+        []
+    }
+
+    fn balances(source: str, account_id: str, limit: u64) -> Vec<ledger.Balance> fails { ledger.CatalogError } {
+        if source != "bank" {
+            fail ledger.CatalogError { message: "unknown source: ${source}" }
+        }
+        if account_id != "12-345" {
+            return []
+        }
+        [
+            ledger.Balance { amount: ledger.Money { minor: -5, currency: "ILS" }, read_at_s: 1700000000, stated_date: .Some(ledger.Date { year: 2026, month: 4, day: 2 }) },
+            ledger.Balance { amount: ledger.Money { minor: 100, currency: "ILS" }, read_at_s: 1600000000, stated_date: .None },
+        ]
+    }
+}
+
+priv fn sample_message(move id: str) -> connector.BrowserMessage {
+    connector.BrowserMessage {
+        id,
+        chat_id: "c1",
+        chat_name: "Family",
+        sender_id: "u1",
+        sender_name: "Ada",
+        from_me: false,
+        timestamp_s: 1700000200,
+        kind: "text",
+        text: "hello",
+        target_id: "",
+        media: .None,
+    }
+}
+
+priv layer FakeBrowser: connector.Browser {
+    fn revision(source: str) -> str fails { connector.CatalogError } {
+        if source == "wa-main" || source == "wa-work" {
+            "rev-${source}"
+        } else {
+            fail connector.CatalogError { message: "unknown source: ${source}" }
+        }
+    }
+
+    fn chats(source: str, cursor: Option<str>, limit: u64) -> connector.ChatPage fails { connector.CatalogError } {
+        if source == "broken" {
+            fail connector.CatalogError { message: "secret internal detail" }
+        }
+        if source != "wa-main" {
+            fail connector.CatalogError { message: "unknown source: ${source}" }
+        }
+        let next: Option<str> = if cursor is .None { .Some("chat-next") } else { .None }
+        let chats: Vec<connector.ChatSummary> = [
+            connector.ChatSummary {
+                id: "c1",
+                name: "limit ${limit} cursor ${cursor ?? "-"}",
+                is_group: true,
+                last_message_s: 1700000100,
+                message_count: 3,
+                preview: .Some(connector.ChatPreview { text: "last text", kind: "text", sender_name: "Ada", from_me: false }),
+            },
+            connector.ChatSummary {
+                id: "c2",
+                name: "Empty",
+                is_group: false,
+                last_message_s: 1700000000,
+                message_count: 0,
+                preview: .None,
+            },
+        ]
+        connector.ChatPage { chats, next }
+    }
+
+    fn contacts(source: str, cursor: Option<str>, limit: u64) -> connector.ContactPage fails { connector.CatalogError } {
+        if source != "wa-main" {
+            fail connector.CatalogError { message: "unknown source: ${source}" }
+        }
+        let contacts: Vec<connector.Contact> = [
+            connector.Contact { id: "u1", name: "Ada ${limit}", push_name: "${cursor ?? "-"}" },
+        ]
+        connector.ContactPage { contacts, next: .Some("contact-next") }
+    }
+
+    fn messages(source: str, filter: connector.MessageFilter) -> connector.MessagePage fails { connector.CatalogError } {
+        if source != "wa-main" {
+            fail connector.CatalogError { message: "unknown source: ${source}" }
+        }
+        if filter.before is .Some("bad") {
+            fail connector.CatalogError { message: "invalid cursor" }
+        }
+        let note: str = "chat=${filter.chat_id} q=${filter.contains} kind=${filter.kind} sender=${filter.sender_id} since=${filter.since_s ?? 0} until=${filter.until_s ?? 0} before=${filter.before ?? "-"} after=${filter.after ?? "-"} around=${filter.around ?? "-"} limit=${filter.limit}"
+        let with_media: connector.BrowserMessage = sample_message("m1")
+        with_media.text = note
+        with_media.media = .Some(connector.MessageMedia { mime: "image/png", file_name: "pic.png", size: 42 })
+        let plain: connector.BrowserMessage = sample_message("m2")
+        plain.text = "no media"
+        connector.MessagePage { messages: [with_media, plain], next: .Some("msg-next"), prev: .Some("msg-prev") }
+    }
+
+    fn message(source: str, chat_id: str, id: str) -> Option<connector.MessageDetail> fails { connector.CatalogError } {
+        if source != "wa-main" {
+            fail connector.CatalogError { message: "unknown source: ${source}" }
+        }
+        if chat_id != "c1" {
+            return .None
+        }
+        if id == "m1" {
+            let m = sample_message("m1")
+            m.media = .Some(connector.MessageMedia { mime: "image/png", file_name: "pic.png", size: 42 })
+            return .Some(connector.MessageDetail { message: m, raw: [1u8, 2u8, 3u8] })
+        }
+        .None
+    }
+
+    fn changes(source: str, cursor: Option<str>, limit: u64) -> connector.ChangePage fails { connector.CatalogError } {
+        if source != "wa-main" {
+            fail connector.CatalogError { message: "unknown source: ${source}" }
+        }
+        match cursor {
+            .None => {
+                let empty: Vec<connector.BrowserMessage> = []
+                connector.ChangePage { messages: empty, cursor: "head", more: false, reset: false }
+            },
+            .Some(c) => {
+                if c == "stale" {
+                    let empty: Vec<connector.BrowserMessage> = []
+                    return connector.ChangePage { messages: empty, cursor: "head", more: false, reset: true }
+                }
+                if c == "head" {
+                    let m = sample_message("m1")
+                    m.text = "change limit ${limit} cursor ${c}"
+                    m.media = .Some(connector.MessageMedia { mime: "image/png", file_name: "pic.png", size: 42 })
+                    connector.ChangePage { messages: [m], cursor: "next", more: true, reset: false }
+                } else {
+                    let empty: Vec<connector.BrowserMessage> = []
+                    connector.ChangePage { messages: empty, cursor: c.clone(), more: false, reset: false }
+                }
+            },
+        }
+    }
+
+    fn media(source: str, chat_id: str, message_id: str) -> Option<connector.MediaFile> fails { connector.CatalogError } {
+        if source != "wa-main" {
+            fail connector.CatalogError { message: "unknown source: ${source}" }
+        }
+        if chat_id != "c1" {
+            return .None
+        }
+        match message_id {
+            "m-img" => .Some(connector.MediaFile { mime: "image/png", file_name: "pic.png", size: 3, data: [137u8, 80u8, 78u8] }),
+            "m-svg" => .Some(connector.MediaFile { mime: "image/svg+xml", file_name: "x\".svg\n", size: 4, data: std.bytes.of_str("<svg") }),
+            "m-html" => .Some(connector.MediaFile { mime: "text/html", file_name: "page.html", size: 2, data: std.bytes.of_str("<h") }),
+            "m-evil" => .Some(connector.MediaFile { mime: "text/html", file_name: "a\r\nX-Evil: 1\".html", size: 2, data: std.bytes.of_str("<h") }),
+            _ => .None,
+        }
+    }
+}
+
+priv fn sample_txn() -> ledger.KeyedTransaction {
+    ledger.KeyedTransaction {
+        key: "7",
+        account_id: "12-345",
+        institution: "testbank",
+        transaction: ledger.Transaction {
+            date: ledger.Date { year: 2026, month: 3, day: 7 },
+            processed_date: ledger.Date { year: 2026, month: 4, day: 2 },
+            original: ledger.Money { minor: -3000, currency: "JPY" },
+            charged: ledger.Money { minor: -7321, currency: "ILS" },
+            description: "echo description",
+            memo: "say \"pay me\"",
+            status: ledger.Status.Pending,
+            kind: ledger.Kind.Installments,
+            installment: .Some(ledger.Installment { number: 2, total: 3 }),
+            identifier: "77",
+            category: "food",
+            raw: "{\"raw\":1}",
+        },
+    }
+}
+
+priv layer FakeLedgerBrowser: ledger.LedgerBrowser {
+    fn revision(source: str) -> str fails { ledger.CatalogError } {
+        if source == "bank" {
+            "lrev-${source}"
+        } else {
+            fail ledger.CatalogError { message: "unknown source: ${source}" }
+        }
+    }
+
+    fn transactions(source: str, cursor: Option<str>, limit: u64) -> ledger.TransactionPage fails { ledger.CatalogError } {
+        if source != "bank" {
+            fail ledger.CatalogError { message: "unknown source: ${source}" }
+        }
+        if cursor is .Some("bad") {
+            fail ledger.CatalogError { message: "invalid cursor: bad" }
+        }
+        let item = sample_txn()
+        item.transaction.description = "cursor ${cursor ?? "-"} limit ${limit}"
+        let next: Option<str> = if cursor is .None { .Some("txn-next") } else { .None }
+        ledger.TransactionPage { transactions: [item], next }
+    }
+
+    fn transaction(source: str, key: str) -> Option<ledger.KeyedTransaction> fails { ledger.CatalogError } {
+        if source != "bank" {
+            fail ledger.CatalogError { message: "unknown source: ${source}" }
+        }
+        if key == "7" {
+            .Some(sample_txn())
+        } else {
+            .None
+        }
+    }
+}
+
+priv layer DenyAll: mcp.Auth {
+    fn authenticate(_req: mcp.AuthRequest) -> mcp.Principal fails { mcp.Unauthorized } {
+        fail mcp.Unauthorized { challenge: "Bearer realm=\"itsmine\"" }
+    }
+}
+
+priv layer HeaderGate: mcp.Auth {
+    fn authenticate(req: mcp.AuthRequest) -> mcp.Principal fails { mcp.Unauthorized } {
+        if req.authorization is .Some(v) {
+            if v == "Bearer good" {
+                return mcp.Principal { subject: "tester" }
+            }
+        }
+        fail mcp.Unauthorized { challenge: "Bearer" }
+    }
+}
+
+priv fn test_config() -> mcp.Config {
+    mcp.Config.new()
+}
+
+priv fn config_with_origin(move origin: str) -> mcp.Config {
+    let base: mcp.Config = test_config()
+    let origins: Vec<str> = [origin]
+    mcp.Config { allowed_origins: origins, ..base }
+}
+
+priv fn app_headers(extra: str) -> str {
+    "Host: 127.0.0.1:8765\r\n${extra}"
+}
+
+priv fn body_text(move res: http.Response) -> str {
+    match move res.body {
+        http.Body.Text(s) => s,
+        _ => "",
+    }
+}
+
+priv fn body_bytes(move res: http.Response) -> Vec<u8> {
+    match move res.body {
+        http.Body.Bytes(b) => b,
+        _ => [],
+    }
+}
+

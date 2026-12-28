@@ -1,0 +1,271 @@
+/// API tests: JSON shapes, query forwarding, pagination cursors, media safety and the SPA fallback.
+namespace web;
+
+priv fn get(target: str) -> http.Response needs { http.App } {
+    http.call(.Get, target, app_headers(""))
+}
+
+test "sources lists chat and ledger sources with revisions" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let res = get("/api/sources")
+        assert res.status == 200
+        assert res.content_type == "application/json"
+        assert res.headers.contains("Cache-Control: no-store")
+        let text = body_text(move res)
+        assert text == "{\"sources\":[{\"name\":\"wa-main\",\"kind\":\"chat\",\"revision\":\"rev-wa-main\"},{\"name\":\"wa-work\",\"kind\":\"chat\",\"revision\":\"rev-wa-work\"},{\"name\":\"bank\",\"kind\":\"ledger\",\"revision\":\"lrev-bank\"}]}"
+    }
+}
+
+test "chats forwards the cursor, clamps the limit and keeps every field" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let res = get("/api/chats?source=wa-main&limit=5000")
+        assert res.status == 200
+        let text = body_text(move res)
+        assert text.contains("\"chats\":[{\"id\":\"c1\",\"name\":\"limit 1000 cursor -\",\"is_group\":true,\"last_message_s\":1700000100,\"message_count\":3,\"preview\":{\"text\":\"last text\",\"kind\":\"text\",\"sender_name\":\"Ada\",\"from_me\":false}},")
+        assert text.contains("\"id\":\"c2\",\"name\":\"Empty\",\"is_group\":false,\"last_message_s\":1700000000,\"message_count\":0,\"preview\":null")
+        assert text.contains("\"next\":\"chat-next\"")
+
+        let second = get("/api/chats?source=wa-main&cursor=chat-next&limit=0")
+        assert second.status == 200
+        let text2 = body_text(move second)
+        assert text2.contains("limit 1 cursor chat-next")
+        assert text2.contains("\"next\":null")
+    }
+}
+
+test "contacts decode the query and carry next" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let res = get("/api/contacts?source=wa-main&cursor=c%201&limit=5")
+        assert res.status == 200
+        let text = body_text(move res)
+        assert text == "{\"contacts\":[{\"id\":\"u1\",\"name\":\"Ada 5\",\"push_name\":\"c 1\"}],\"next\":\"contact-next\"}"
+    }
+}
+
+test "messages forward every filter and return media metadata" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let res = get("/api/messages?source=wa-main&chat_id=c1&q=hello%20world&kind=text&sender_id=u1&since=10&until=20&before=b1&after=a1&limit=5")
+        assert res.status == 200
+        let text = body_text(move res)
+        assert text.contains("chat=c1 q=hello world kind=text sender=u1 since=10 until=20 before=b1 after=a1 around=- limit=5")
+        assert text.contains("\"media\":{\"mime\":\"image/png\",\"file_name\":\"pic.png\",\"size\":42}")
+        assert text.contains("\"id\":\"m2\",\"chat_id\":\"c1\",\"chat_name\":\"Family\",\"sender_id\":\"u1\",\"sender_name\":\"Ada\",\"from_me\":false,\"timestamp_s\":1700000200,\"kind\":\"text\",\"text\":\"no media\",\"target_id\":\"\",\"media\":null")
+        assert text.contains("\"next\":\"msg-next\",\"prev\":\"msg-prev\"")
+    }
+}
+
+test "changes returns the incremental page, reset flag and clamps the limit" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let head = get("/api/changes?source=wa-main")
+        assert head.status == 200
+        assert head.headers.contains("Cache-Control: no-store")
+        assert body_text(move head) == "{\"messages\":[],\"cursor\":\"head\",\"more\":false,\"reset\":false}"
+
+        let page = get("/api/changes?source=wa-main&cursor=head&limit=5000")
+        assert page.status == 200
+        let text = body_text(move page)
+        assert text.contains("change limit 1000 cursor head")
+        assert text.contains("\"media\":{\"mime\":\"image/png\",\"file_name\":\"pic.png\",\"size\":42}")
+        assert text.contains("\"cursor\":\"next\",\"more\":true,\"reset\":false")
+
+        let stale = get("/api/changes?source=wa-main&cursor=stale")
+        assert stale.status == 200
+        assert body_text(move stale) == "{\"messages\":[],\"cursor\":\"head\",\"more\":false,\"reset\":true}"
+
+        let missing = get("/api/changes?source=nope")
+        assert missing.status == 404
+        assert body_text(move missing).contains("unknown source: nope")
+
+        let ledger = get("/api/changes?source=bank")
+        assert ledger.status == 404
+
+        assert get("/api/changes").status == 400
+        assert get("/api/changes?source=wa-main&limit=abc").status == 400
+    }
+}
+
+test "message detail returns raw base64 and 404 for an unknown message" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let res = get("/api/message?source=wa-main&chat_id=c1&id=m1")
+        assert res.status == 200
+        let text = body_text(move res)
+        assert text.contains("\"raw_base64\":\"AQID\"")
+        assert text.contains("\"media\":{\"mime\":\"image/png\",\"file_name\":\"pic.png\",\"size\":42}")
+
+        let missing = get("/api/message?source=wa-main&chat_id=c1&id=nope")
+        assert missing.status == 404
+        assert body_text(move missing) == "{\"error\":{\"code\":\"not_found\",\"message\":\"message not found\"}}"
+    }
+}
+
+test "media serves safe types inline and everything else as an attachment" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let png = get("/api/media?source=wa-main&chat_id=c1&message_id=m-img")
+        assert png.status == 200
+        assert png.content_type == "image/png"
+        assert png.headers.contains("X-Content-Type-Options: nosniff")
+        assert !png.headers.contains("Content-Disposition: attachment")
+        assert body_bytes(move png) == [137u8, 80u8, 78u8]
+
+        let svg = get("/api/media?source=wa-main&chat_id=c1&message_id=m-svg")
+        assert svg.status == 200
+        assert svg.content_type == "application/octet-stream"
+        assert svg.headers.contains("X-Content-Type-Options: nosniff")
+        assert svg.headers.contains("Content-Disposition: attachment; filename=\"x_.svg_\"")
+        assert !svg.headers.contains("svg+xml")
+
+        let html = get("/api/media?source=wa-main&chat_id=c1&message_id=m-html")
+        assert html.status == 200
+        assert html.content_type == "application/octet-stream"
+        assert html.headers.contains("Content-Disposition: attachment; filename=\"page.html\"")
+
+        let missing = get("/api/media?source=wa-main&chat_id=c1&message_id=nope")
+        assert missing.status == 404
+        assert body_text(move missing) == "{\"error\":{\"code\":\"not_found\",\"message\":\"media not found\"}}"
+    }
+}
+
+test "media download filename cannot inject headers" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let res = get("/api/media?source=wa-main&chat_id=c1&message_id=m-evil")
+        assert res.status == 200
+        assert res.content_type == "application/octet-stream"
+        assert res.headers.contains("Content-Disposition: attachment; filename=\"a__X-Evil: 1_.html\"")
+        assert !res.headers.contains("\r\nX-Evil:")
+        assert !res.headers.contains("\nX-Evil:")
+        assert res.headers.split("Content-Disposition:").len() == 2u64
+        assert res.headers.contains("X-Content-Type-Options: nosniff")
+    }
+}
+
+test "ledger endpoints return decimal strings and all fields" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let accounts = get("/api/accounts?source=bank")
+        assert accounts.status == 200
+        let text = body_text(move accounts)
+        assert text == "{\"accounts\":[{\"id\":\"12-345\",\"institution\":\"testbank\",\"currency\":\"ILS\",\"balance\":{\"amount\":\"-0.05\",\"currency\":\"ILS\",\"read_at_s\":1700000000,\"stated_date\":\"2026-04-02\"}},{\"id\":\"yen\",\"institution\":\"testbank\",\"currency\":\"JPY\",\"balance\":null}]}"
+
+        let balances = get("/api/balances?source=bank&account_id=12-345")
+        assert balances.status == 200
+        let btext = body_text(move balances)
+        assert btext == "{\"balances\":[{\"amount\":\"-0.05\",\"currency\":\"ILS\",\"read_at_s\":1700000000,\"stated_date\":\"2026-04-02\"},{\"amount\":\"1.00\",\"currency\":\"ILS\",\"read_at_s\":1600000000,\"stated_date\":null}]}"
+
+        let txns = get("/api/transactions?source=bank&cursor=t1&limit=3")
+        assert txns.status == 200
+        let ttext = body_text(move txns)
+        assert ttext.contains("\"key\":\"7\",\"account_id\":\"12-345\",\"institution\":\"testbank\",\"date\":\"2026-03-07\",\"processed_date\":\"2026-04-02\",\"original_amount\":\"-3000\",\"original_currency\":\"JPY\",\"amount\":\"-73.21\",\"currency\":\"ILS\"")
+        assert ttext.contains("cursor t1 limit 3")
+        assert ttext.contains("\"status\":\"pending\",\"kind\":\"installments\",\"installment\":{\"number\":2,\"total\":3},\"identifier\":\"77\",\"category\":\"food\"")
+        assert ttext.contains("\"memo\":\"say \\\"pay me\\\"\"")
+        assert ttext.contains("\"next\":null")
+
+        let first = get("/api/transactions?source=bank&limit=3")
+        assert body_text(move first).contains("\"next\":\"txn-next\"")
+
+        let detail = get("/api/transaction?source=bank&key=7")
+        assert detail.status == 200
+        let dtext = body_text(move detail)
+        assert dtext.contains("\"raw\":\"{\\\"raw\\\":1}\"")
+        assert dtext.contains("\"installment\":{\"number\":2,\"total\":3}")
+
+        let missing = get("/api/transaction?source=bank&key=nope")
+        assert missing.status == 404
+        assert body_text(move missing) == "{\"error\":{\"code\":\"not_found\",\"message\":\"transaction not found\"}}"
+    }
+}
+
+test "bad parameters are 400 JSON and unknown or failing sources never leak internals" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        for target in [
+            "/api/chats",
+            "/api/chats?source=wa-main&limit=abc",
+            "/api/chats?source=wa-main&limit=-1",
+            "/api/messages?source=wa-main&since=abc",
+            "/api/messages?source=wa-main&until=1.5",
+            "/api/messages?source=wa-main&q=%ff",
+        ] {
+            let res = get(target)
+            assert res.status == 400
+            assert res.content_type == "application/json"
+            assert body_text(move res).starts_with("{\"error\":{\"code\":\"bad_request\"")
+        }
+        // A malformed percent escape is refused by the shared HTTP router before the handler.
+        let malformed = get("/api/messages?source=wa-main&q=%zz")
+        assert malformed.status == 400
+
+        let around = get("/api/messages?source=wa-main&around=m1")
+        assert around.status == 400
+        assert body_text(move around).contains("around needs chat_id")
+
+        let bad_cursor = get("/api/messages?source=wa-main&before=bad")
+        assert bad_cursor.status == 400
+        assert body_text(move bad_cursor).contains("invalid cursor")
+
+        let bad_txn_cursor = get("/api/transactions?source=bank&cursor=bad")
+        assert bad_txn_cursor.status == 400
+        assert body_text(move bad_txn_cursor).contains("invalid cursor")
+
+        let unknown = get("/api/messages?source=nope")
+        assert unknown.status == 404
+        assert body_text(move unknown).contains("unknown source: nope")
+
+        let broken = get("/api/chats?source=broken")
+        assert broken.status == 500
+        let btext = body_text(move broken)
+        assert btext == "{\"error\":{\"code\":\"internal\",\"message\":\"cannot read the source\"}}"
+        assert !btext.contains("secret")
+
+        let no_account = get("/api/accounts?source=wa-main")
+        assert no_account.status == 404
+
+        let no_ledger = get("/api/balances?source=bank")
+        assert no_ledger.status == 400
+    }
+}
+
+test "SPA fallback serves the gzipped bundle with etag and keeps /api and /mcp reserved" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let root = get("/")
+        assert root.status == 200
+        assert root.content_type == "text/html; charset=utf-8"
+        assert root.headers.contains("Content-Encoding: gzip")
+        assert root.headers.contains("ETag: ${ETAG}")
+        assert root.headers.contains("X-Content-Type-Options: nosniff")
+        let bytes = body_bytes(move root)
+        assert bytes.len() == GZIP_BYTES
+        assert bytes[0] == 31u8 && bytes[1] == 139u8
+
+        let route = get("/chat/123/thread?x=1")
+        assert route.status == 200
+        assert route.content_type == "text/html; charset=utf-8"
+
+        let cached = http.call(.Get, "/", app_headers("If-None-Match: ${ETAG}\r\n"))
+        assert cached.status == 304
+        assert body_bytes(move cached).len() == 0
+
+        let unknown_api = get("/api/unknown")
+        assert unknown_api.status == 404
+        assert body_text(move unknown_api) == "{\"error\":{\"code\":\"not_found\",\"message\":\"not found\"}}"
+
+        let wrong_method = http.call(.Post, "/api/chats?source=wa-main", app_headers(""), "")
+        assert wrong_method.status == 405
+        assert wrong_method.headers.contains("Allow: GET")
+
+        let mcp_get = get("/mcp")
+        assert mcp_get.status == 405
+        assert mcp_get.headers.contains("Allow: POST")
+
+        let ping = http.call(.Post, "/mcp", app_headers("Content-Type: application/json\r\n"), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        assert ping.status == 200
+        assert body_text(move ping).contains("\"result\":{}")
+    }
+}
+
+test "the embedded bundle decodes to gzip and has a quoted etag" {
+    let gz = index_gzip()
+    assert gz.len() == GZIP_BYTES
+    assert gz.len() >= 2u64
+    assert gz[0] == 31u8 && gz[1] == 139u8
+    assert ETAG.starts_with("\"") && ETAG.ends_with("\"")
+    assert HTML_BYTES > 0u64
+}

@@ -23,7 +23,7 @@ priv fn contact_event(move id: str, move name: str, move push_name: str) -> conn
     connector.Event.Contact(connector.Contact { id: id, name: name, push_name: push_name })
 }
 
-test "Writer creates the file and records schema version 1" {
+test "Writer creates the file and records the current schema version" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("archive-schema")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -33,7 +33,7 @@ test "Writer creates the file and records schema version 1" {
             assert connector.Sink.append([])? == 0u64
         }
         provide { sql.sqlite.Open(path, .{}) } {
-            assert sql.scalar<i64>("SELECT MAX(version) FROM schema_migrations", [])? == 1i64
+            assert sql.scalar<i64>("SELECT MAX(version) FROM schema_migrations", [])? == 3i64
             assert sql.scalar<str>("PRAGMA integrity_check", [])? == "ok"
             assert sql.scalar<str>("PRAGMA journal_mode", [])? == "wal"
         }

@@ -1,0 +1,109 @@
+/// Browser tests: keyset pagination, keys, raw detail and revisions over a real ledger file.
+namespace ledger_archive;
+
+priv fn browse_sources(move path: str) -> Vec<Source> {
+    [Source { name: "bank", path }]
+}
+
+priv fn seeded() -> ledger.Snapshot {
+    let first = charge(2, -100, "coffee")
+    first.raw = "{\"raw\":1}"
+    let second = charge(2, -200, "books")
+    let third = charge(3, -300, "rent")
+    let fourth = charge(5, -400, "hotel")
+    let fifth = charge(1, -500, "bus")
+    snapshot(true, [first, pending(4, -50, "taxi"), second, third, fourth, fifth])
+}
+
+test "transactions page newest date first with unique keys and cursor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-browse")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "bank.db")
+        provide { Writer(path.clone()), Browser(browse_sources(path.clone())) } {
+            let _ = ledger.LedgerSink.record([seeded()])?
+            let keys: Vec<str> = []
+            let dates: Vec<str> = []
+            let cursor: Option<str> = .None
+            let pages: u64 = 0
+            loop {
+                let page = ledger.LedgerBrowser.transactions("bank", cursor, 2)?
+                for item in page.transactions {
+                    keys.push(item.key.clone())
+                    dates.push(ledger.Date.to_text(item.transaction.date))
+                }
+                pages += 1
+                match page.next {
+                    .Some(next) => cursor = .Some(next),
+                    .None => break,
+                }
+            }
+            assert pages == 3u64
+            assert keys.len() == 6u64
+            assert dates[0] == "2026-03-05"
+            assert dates[1] == "2026-03-04"
+            assert dates[2] == "2026-03-03"
+            assert dates[4] == "2026-03-02"
+            assert dates[5] == "2026-03-01"
+            for i in 1..dates.len() {
+                assert dates[i - 1] >= dates[i]
+            }
+            for i in 0..keys.len() {
+                for j in 0..i {
+                    assert keys[i] != keys[j]
+                }
+            }
+            let detail: Option<ledger.KeyedTransaction> = ledger.LedgerBrowser.transaction("bank", keys[0].clone())?
+            assert detail is .Some(_)
+            let d: ledger.KeyedTransaction = detail ?? ledger.KeyedTransaction { key: "", account_id: "", institution: "", transaction: seeded().transactions[0].clone() }
+            assert d.account_id == "acc-1"
+            assert d.institution == "testbank"
+            assert ledger.LedgerBrowser.transaction("bank", "not-a-number")? is .None
+            assert ledger.LedgerBrowser.transaction("bank", "999999")? is .None
+            assert (try ledger.LedgerBrowser.transactions("bank", .Some("%%%"), 2)).is_err()
+            assert (try ledger.LedgerBrowser.transactions("nope", .None, 2)).is_err()
+            let before = ledger.LedgerBrowser.revision("bank")?
+            let _ = ledger.LedgerSink.record([snapshot(true, [charge(6, -600, "later")])])?
+            let after = ledger.LedgerBrowser.revision("bank")?
+            assert before != after
+        }
+    }
+}
+
+test "transaction keys are stable for the same row and raw survives" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-browse-key")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "bank.db")
+        provide { Writer(path.clone()), Browser(browse_sources(path.clone())) } {
+            let _ = ledger.LedgerSink.record([seeded()])?
+            let page = ledger.LedgerBrowser.transactions("bank", .None, 100)?
+            let found: bool = false
+            for item in page.transactions {
+                if item.transaction.description == "coffee" {
+                    let again = ledger.LedgerBrowser.transaction("bank", item.key.clone())?
+                    assert again is .Some(_)
+                    let t: ledger.KeyedTransaction = again ?? ledger.KeyedTransaction { key: "", account_id: "", institution: "", transaction: seeded().transactions[0].clone() }
+                    assert t.transaction.raw == "{\"raw\":1}"
+                    found = true
+                }
+            }
+            assert found
+        }
+    }
+}
+
+test "revision advances when the writer records a snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger-revision")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "bank.db")
+        provide { Writer(path.clone()), Browser(browse_sources(path.clone())) } {
+            let _ = ledger.LedgerSink.record([seeded()])?
+            let r1 = ledger.LedgerBrowser.revision("bank")?
+            let _ = ledger.LedgerSink.record([snapshot(true, [charge(7, -700, "later")])])?
+            let r2 = ledger.LedgerBrowser.revision("bank")?
+            assert r1 != r2
+        }
+    }
+}
