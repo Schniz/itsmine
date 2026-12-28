@@ -39,8 +39,11 @@ WhatsApp ──WebSocket──▶ socket actor ──▶ connector.Sink ──�
                           ▼                                   │
              history worker + media workers ──HTTPS──▶ media files
 
-MCP client ──HTTP──▶ mcp ──▶ Auth ──▶ connector.Catalog ──▶ archive (read)
-                                  └──▶ ledger.LedgerCatalog ──▶ ledger_archive (read)
+MCP client ──HTTP──▶ web ──▶ Auth ──▶ connector.Catalog ──▶ archive (read)
+browser ────HTTP──▶  │             ├──▶ connector.Browser ──▶ archive (read)
+                     │             ├──▶ ledger.LedgerCatalog ──▶ ledger_archive (read)
+                     │             └──▶ ledger.LedgerBrowser ──▶ ledger_archive (read)
+                     └──▶ mcp (protocol, tools, Auth)
 
 bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 ```
@@ -48,10 +51,11 @@ bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 | Package | Responsibility | Status |
 |---|---|---|
 | `connector` | Contract: events, `Sink`, `Catalog` | ✅ |
-| `archive` | SQLite store and media files | ✅ |
-| `ledger` | Contract for bank and card data | ✅ |
-| `ledger_archive` | SQLite store of one bank login | ✅ |
-| `mcp` | MCP Streamable HTTP server, `Auth` service | ✅ |
+| `archive` | SQLite store, media files, paged `Browser` reads | ✅ |
+| `ledger` | Contract for bank and card data, paged `LedgerBrowser` | ✅ |
+| `ledger_archive` | SQLite store of one bank login, paged `LedgerBrowser` | ✅ |
+| `mcp` | MCP protocol, tools, `Auth` service | ✅ |
+| `web` | Combined HTTP app: embedded web UI, JSON API, `/mcp` routing | ✅ |
 | `wa_noise` | Noise XX handshake and framing | 🟢 |
 | `wa_binary` | Binary XML nodes and JIDs | 🟢 handshake path only |
 | `wa_signal` | Curve25519, XEdDSA, sessions, sender keys | ✅ (certificate check is 🟢) |
@@ -95,7 +99,7 @@ TOML. `itsmine.schema.json` is generated from the same definitions as the parser
 
 | Key | Default |
 |---|---|
-| `[mcp] listen` | `127.0.0.1:8765` |
+| `[mcp] listen` | `127.0.0.1:8765` (MCP and web UI) |
 | `[mcp] allowed_origins` | `[]` |
 | `[[whatsapp]]`, `[[telegram]]`: `name` | required, `[a-z0-9_-]+`, unique across kinds |
 | `database` | required |
@@ -115,6 +119,7 @@ TOML. `itsmine.schema.json` is generated from the same definitions as the parser
 | `[[bank]] headless` | `true` |
 
 - At least one connector table, of any kind. ✅
+- `--no-connect` starts the server with no connector task, so no network connection is made. ✅
 - Secrets are plain text in the file. No environment, secret file or password manager support. A start warns when the file holds one and the group or others can read it. ✅
 - The container creates its default config with mode `600`. ✅
 
@@ -258,8 +263,14 @@ Not verified:
 | `chats` | `chat_id` | name, group flag, last message time |
 | `contacts` | `contact_id` | address book name, push name |
 | `media` | `chat_id, message_id` | mime, file name, size, SHA-256, relative path |
+| `chat_stats` | `chat_id` | message count for the chat list (derived, updated by `Writer`) |
+| `changes` | `seq` | message insert / media insert-or-replace stream for `/api/changes` |
+| `revision` | `id = 1` | counter advanced by `Writer` on data changes, read by `revision` |
 
-Media files are `media_dir/<2 hex>/<sha256>.<ext>`.
+Media files are `media_dir/<2 hex>/<sha256>.<ext>`. A repeated media row with the same metadata
+is ignored; different metadata replaces the row and appends a change. Message rows never update:
+edits, reactions and revokes are new rows. `Writer` appends to `changes` and advances `revision`
+in the same transaction. Ledger files keep their own `revision` counter (migration 2).
 
 **Session** (one for each account): device keys, pre-keys, Signal sessions, sender keys, account pin, job queue. MCP never reads it.
 
@@ -357,7 +368,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 
 ## 6. MCP
 
-- `POST /mcp`, protocol `2025-06-18`. ✅
+- `POST /mcp`, protocol `2025-06-18`, on the listener shared with the web UI. ✅
 - Tools: `list_sources`, `list_chats`, `list_contacts`, `search_messages`. ✅
 - Ledger tools: `list_accounts`, `search_transactions`. Amounts are decimal strings. The raw source JSON is not served. ✅
 - `list_sources` gives the kind of each source, `chat` or `ledger`. A tool on the wrong kind returns an error. ✅
@@ -366,6 +377,30 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - `Auth` service decides each request. The only layer allows all. ✅
 - `Origin` and loopback `Host` checks stay. ✅
 - A real authentication layer. ❌ (not designed yet)
+
+### 6.1 Web UI and JSON API
+
+- `GET /` and any non-API path serve the embedded single-file UI (gzip, ETag, SPA fallback). ✅
+- Read-only JSON API under `/api/`: sources, chats, contacts, messages, message detail, media,
+  accounts, balances, transactions, transaction detail. Keyset pagination with opaque cursors. ✅
+- Same `Host`, `Origin` and `mcp.Auth` checks as `/mcp`; the API also accepts the request's own
+  `Host` as `Origin`, so the bundled page works without an `allowed_origins` entry. ✅
+- Media bytes come only from the source's media directory after path and symlink checks; safe
+  image/video/audio types are inline, everything else (including SVG and HTML) is an
+  `application/octet-stream` attachment with `nosniff`. ✅
+- UI source in `web/`; `just web` builds and embeds it into `packages/web/embedded_html.blood`
+  (committed). `blood build app` needs no bun. ✅
+- `--no-connect` serves the archives, MCP and UI without starting connectors. ✅
+- `GET /api/changes?source=&cursor=&limit=` streams newly inserted messages and messages whose
+  media was inserted/replaced, in insertion order, with opaque cursors; `reset:true` when the
+  cursor's change-row identity, `schema_version` or file identity no longer match (replaced,
+  restored, `VACUUM`). Old/unmigrated files without the change tables still answer empty change
+  pages. ✅
+- `revision` combines a Writer-maintained counter with DB/WAL file stamps, so it changes on WAL
+  writes even when size and mtime match; old files fall back to stamps. ✅
+- The API is fast on 500k messages: single-table ordered index scans for message pages and
+  previews, `chat_stats` counts, page-only lookups for names and media. Substring search over all
+  messages still scans (no full-text index). ✅ (search is O(n))
 
 ## 7. Deployment
 
@@ -381,6 +416,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - Protocol code has no I/O and is verified against upstream vectors. ✅
 - Session files are owner-only. ✅ Media files are owner-only. ✅ Ledger files are owner-only. ✅
 - Archive database is owner-only. ❌
+- Web API and media follow the Host/Origin/Auth gates; no session, login or config data is exposed. ✅
 - Constant-time secret handling: source review only. No timing test. 🟡
 - Blood cryptography and TLS are pre-alpha and not audited. Accepted risk.
 - IPv4 only.

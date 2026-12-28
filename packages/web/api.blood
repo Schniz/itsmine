@@ -1,0 +1,825 @@
+/// The HTTP JSON API and the embedded web bundle: read-only handlers over `connector.Catalog`,
+/// `connector.Browser`, `ledger.LedgerCatalog` and `ledger.LedgerBrowser`. Every answer is JSON
+/// with errors shaped `{"error":{"code","message"}}`, except media bytes and the SPA document.
+namespace web;
+
+/// Largest `limit` any API call accepts; smaller and larger values clamp to 1..=1000.
+pub const MAX_LIMIT: u64 = 1000
+
+/// Default page size when a listing omits `limit`.
+pub const DEFAULT_LIMIT: u64 = 50
+
+/// Longest balance history returned when `limit` is omitted (the ledger clamps to 500).
+priv const BALANCE_LIMIT: u64 = 500
+
+/// A bad query parameter. The message never quotes secrets.
+priv struct BadInput {
+    message: str,
+}
+
+priv struct Pair {
+    key: str,
+    value: str,
+}
+
+priv fn bad_input(message: str) -> http.Response {
+    json_error(400, "bad_request", message)
+}
+
+/// Parses and percent-decodes the raw query string. Malformed escapes and invalid UTF-8 fail
+/// `BadInput`. Duplicate keys keep the first value.
+priv fn parse_query(raw: [u8]) -> Vec<Pair> fails { BadInput } {
+    let out: Vec<Pair> = []
+    if raw.len() == 0 {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == 38u8 {
+            if i > start {
+                let piece: [u8] = raw[start..i]
+                let eq: u64 = piece.len()
+                let j: u64 = 0
+                while j < piece.len() {
+                    if piece[j] == 61u8 {
+                        eq = j
+                        break
+                    }
+                    j += 1
+                }
+                let key_bytes: [u8] = piece[0..eq]
+                let value_bytes: [u8] = if eq < piece.len() { piece[eq + 1..piece.len()] } else { piece[0..0] }
+                let key: str = decode_form(key_bytes)?
+                let value: str = decode_form(value_bytes)?
+                out.push(Pair { key, value })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn decode_form(bytes: [u8]) -> str fails { BadInput } {
+    let decoded: Vec<u8> = try {
+        std.enc.percent_decode_form_bytes(bytes)?
+    } catch {
+        _ => fail BadInput { message: "malformed percent-encoding in query" },
+    }
+    try {
+        std.text.from_utf8(decoded)?
+    } catch {
+        _ => fail BadInput { message: "query is not valid UTF-8" },
+    }
+}
+
+priv fn param(pairs: [Pair], name: str) -> Option<str> {
+    for p in pairs {
+        if p.key == name {
+            return .Some(p.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn require(pairs: [Pair], name: str) -> str fails { BadInput } {
+    match param(pairs, name) {
+        .Some(v) => if v.len() == 0 { fail BadInput { message: "${name} is required" } } else { v },
+        .None => fail BadInput { message: "${name} is required" },
+    }
+}
+
+priv fn opt_text(pairs: [Pair], name: str) -> Option<str> {
+    match param(pairs, name) {
+        .Some(v) => if v.len() == 0 { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn parse_limit(pairs: [Pair], fallback: u64) -> u64 fails { BadInput } {
+    match param(pairs, "limit") {
+        .None => fallback,
+        .Some(text) => {
+            if text.len() == 0 {
+                return fallback
+            }
+            let n: u64 = try { std.num.parse_u64(text)? } catch { _ => fail BadInput { message: "limit must be a number" } }
+            if n < 1 { 1 } else if n > MAX_LIMIT { MAX_LIMIT } else { n }
+        },
+    }
+}
+
+priv fn parse_i64_opt(pairs: [Pair], name: str) -> Option<i64> fails { BadInput } {
+    match param(pairs, name) {
+        .None => .None,
+        .Some(text) => {
+            if text.len() == 0 {
+                return .None
+            }
+            let n: i64 = try { std.num.parse_i64(text)? } catch { _ => fail BadInput { message: "${name} must be an integer" } }
+            .Some(n)
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct ErrorDetail {
+    code: str,
+    message: str,
+}
+
+@derive(std.Json)
+priv struct ErrorEnvelope {
+    error: ErrorDetail,
+}
+
+/// A JSON answer with `Cache-Control: no-store`.
+priv fn json_response<T: std.Json>(status: u16, value: T) -> http.Response {
+    let body: str = std.json.encode<T>(value)
+    http.Response {
+        status,
+        content_type: "application/json",
+        headers: "Cache-Control: no-store\r\n",
+        body: http.Body.Text(body),
+    }
+}
+
+priv fn json_error(status: u16, code: str, message: str) -> http.Response {
+    json_response<ErrorEnvelope>(status, ErrorEnvelope { error: ErrorDetail { code: code.clone(), message: message.clone() } })
+}
+
+/// A `401` with the authentication layer's challenge and an empty body, same as `/mcp`.
+priv fn unauthorized_response(challenge: str) -> http.Response {
+    http.Response { status: 401, content_type: "", headers: "WWW-Authenticate: ${challenge}\r\n", body: http.Body.Empty }
+}
+
+/// Maps a chat catalog failure to an HTTP answer. Internal paths never leave the server.
+priv fn chat_failure(message: str) -> http.Response {
+    if message.starts_with("invalid cursor") {
+        json_error(400, "bad_request", message)
+    } else if message.starts_with("unknown source") {
+        json_error(404, "not_found", message)
+    } else if message.starts_with("archive file not found") {
+        json_error(404, "not_found", "source is not available")
+    } else {
+        json_error(500, "internal", "cannot read the source")
+    }
+}
+
+priv fn money_failure() -> http.Response {
+    json_error(500, "internal", "a stored amount is invalid")
+}
+
+priv fn ledger_failure(message: str) -> http.Response {
+    if message.starts_with("invalid cursor") {
+        json_error(400, "bad_request", message)
+    } else if message.starts_with("unknown source") {
+        json_error(404, "not_found", message)
+    } else if message.starts_with("ledger file not found") {
+        json_error(404, "not_found", "source is not available")
+    } else {
+        json_error(500, "internal", "cannot read the source")
+    }
+}
+
+@derive(std.Json)
+priv struct SourceOut {
+    name: str,
+    kind: str,
+    revision: str,
+}
+
+@derive(std.Json)
+priv struct SourcesOut {
+    sources: Vec<SourceOut>,
+}
+
+@derive(std.Json)
+priv struct PreviewOut {
+    text: str,
+    kind: str,
+    sender_name: str,
+    from_me: bool,
+}
+
+@derive(std.Json)
+priv struct ChatOut {
+    id: str,
+    name: str,
+    is_group: bool,
+    last_message_s: i64,
+    message_count: u64,
+    preview: Option<PreviewOut>,
+}
+
+@derive(std.Json)
+priv struct ChatsOut {
+    chats: Vec<ChatOut>,
+    next: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ContactOut {
+    id: str,
+    name: str,
+    push_name: str,
+}
+
+@derive(std.Json)
+priv struct ContactsOut {
+    contacts: Vec<ContactOut>,
+    next: Option<str>,
+}
+
+@derive(std.Json)
+priv struct MediaOut {
+    mime: str,
+    file_name: str,
+    size: i64,
+}
+
+@derive(std.Json)
+priv struct MessageOut {
+    id: str,
+    chat_id: str,
+    chat_name: str,
+    sender_id: str,
+    sender_name: str,
+    from_me: bool,
+    timestamp_s: i64,
+    kind: str,
+    text: str,
+    target_id: str,
+    media: Option<MediaOut>,
+}
+
+@derive(std.Json)
+priv struct MessagesOut {
+    messages: Vec<MessageOut>,
+    next: Option<str>,
+    prev: Option<str>,
+}
+
+@derive(std.Json)
+priv struct MessageDetailOut {
+    id: str,
+    chat_id: str,
+    chat_name: str,
+    sender_id: str,
+    sender_name: str,
+    from_me: bool,
+    timestamp_s: i64,
+    kind: str,
+    text: str,
+    target_id: str,
+    media: Option<MediaOut>,
+    raw_base64: str,
+}
+
+@derive(std.Json)
+priv struct BalanceOut {
+    amount: str,
+    currency: str,
+    read_at_s: i64,
+    stated_date: Option<str>,
+}
+
+@derive(std.Json)
+priv struct AccountOut {
+    id: str,
+    institution: str,
+    currency: str,
+    balance: Option<BalanceOut>,
+}
+
+@derive(std.Json)
+priv struct AccountsOut {
+    accounts: Vec<AccountOut>,
+}
+
+@derive(std.Json)
+priv struct BalancesOut {
+    balances: Vec<BalanceOut>,
+}
+
+@derive(std.Json, Copy)
+priv struct InstallmentOut {
+    number: u32,
+    total: u32,
+}
+
+@derive(std.Json)
+priv struct TxnOut {
+    key: str,
+    account_id: str,
+    institution: str,
+    date: str,
+    processed_date: str,
+    original_amount: str,
+    original_currency: str,
+    amount: str,
+    currency: str,
+    description: str,
+    memo: str,
+    status: str,
+    kind: str,
+    installment: Option<InstallmentOut>,
+    identifier: str,
+    category: str,
+}
+
+@derive(std.Json)
+priv struct TransactionsOut {
+    transactions: Vec<TxnOut>,
+    next: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ChangesOut {
+    messages: Vec<MessageOut>,
+    cursor: str,
+    more: bool,
+    reset: bool,
+}
+
+@derive(std.Json)
+priv struct TransactionDetailOut {
+    key: str,
+    account_id: str,
+    institution: str,
+    date: str,
+    processed_date: str,
+    original_amount: str,
+    original_currency: str,
+    amount: str,
+    currency: str,
+    description: str,
+    memo: str,
+    status: str,
+    kind: str,
+    installment: Option<InstallmentOut>,
+    identifier: str,
+    category: str,
+    raw: str,
+}
+
+priv fn preview_out(move p: connector.ChatPreview) -> PreviewOut {
+    PreviewOut { text: p.text, kind: p.kind, sender_name: p.sender_name, from_me: p.from_me }
+}
+
+priv fn chat_out(move c: connector.ChatSummary) -> ChatOut {
+    let preview: Option<PreviewOut> = .None
+    if c.preview is .Some(p) {
+        preview = .Some(preview_out(p.clone()))
+    }
+    ChatOut {
+        id: c.id,
+        name: c.name,
+        is_group: c.is_group,
+        last_message_s: c.last_message_s,
+        message_count: c.message_count,
+        preview: move preview,
+    }
+}
+
+priv fn media_out(move m: connector.MessageMedia) -> MediaOut {
+    MediaOut { mime: m.mime, file_name: m.file_name, size: m.size }
+}
+
+priv fn message_out(move m: connector.BrowserMessage) -> MessageOut {
+    let media: Option<MediaOut> = .None
+    if m.media is .Some(inner) {
+        media = .Some(MediaOut { mime: inner.mime.clone(), file_name: inner.file_name.clone(), size: inner.size })
+    }
+    MessageOut {
+        id: m.id,
+        chat_id: m.chat_id,
+        chat_name: m.chat_name,
+        sender_id: m.sender_id,
+        sender_name: m.sender_name,
+        from_me: m.from_me,
+        timestamp_s: m.timestamp_s,
+        kind: m.kind,
+        text: m.text,
+        target_id: m.target_id,
+        media: move media,
+    }
+}
+
+priv fn date_text(date: Option<ledger.Date>) -> Option<str> {
+    match date {
+        .Some(d) => .Some(ledger.Date.to_text(d)),
+        .None => .None,
+    }
+}
+
+priv fn money_text(m: ledger.Money) -> str fails { ledger.MoneyError } {
+    ledger.Money.to_decimal(m)?
+}
+
+priv fn txn_out(move t: ledger.KeyedTransaction) -> TxnOut fails { ledger.MoneyError } {
+    let installment: Option<InstallmentOut> = .None
+    if t.transaction.installment is .Some(i) {
+        installment = .Some(InstallmentOut { number: i.number, total: i.total })
+    }
+    let status: str = if t.transaction.status == ledger.Status.Pending { "pending" } else { "completed" }
+    let kind: str = if t.transaction.kind == ledger.Kind.Installments { "installments" } else { "normal" }
+    let original_amount: str = money_text(t.transaction.original)?
+    let amount: str = money_text(t.transaction.charged)?
+    TxnOut {
+        key: t.key,
+        account_id: t.account_id,
+        institution: t.institution,
+        date: ledger.Date.to_text(t.transaction.date),
+        processed_date: ledger.Date.to_text(t.transaction.processed_date),
+        original_amount,
+        original_currency: t.transaction.original.currency,
+        amount,
+        currency: t.transaction.charged.currency,
+        description: t.transaction.description,
+        memo: t.transaction.memo,
+        status,
+        kind,
+        installment: move installment,
+        identifier: t.transaction.identifier,
+        category: t.transaction.category,
+    }
+}
+
+priv fn transaction_detail_out(move t: ledger.KeyedTransaction) -> TransactionDetailOut fails { ledger.MoneyError } {
+    let raw: str = t.transaction.raw.clone()
+    let base: TxnOut = txn_out(move t)?
+    TransactionDetailOut {
+        key: base.key,
+        account_id: base.account_id,
+        institution: base.institution,
+        date: base.date,
+        processed_date: base.processed_date,
+        original_amount: base.original_amount,
+        original_currency: base.original_currency,
+        amount: base.amount,
+        currency: base.currency,
+        description: base.description,
+        memo: base.memo,
+        status: base.status,
+        kind: base.kind,
+        installment: base.installment,
+        identifier: base.identifier,
+        category: base.category,
+        raw,
+    }
+}
+
+priv fn handle_sources() -> http.Response needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser } {
+    let out: Vec<SourceOut> = []
+    try {
+        for name in connector.Catalog.sources()? {
+            let revision: str = connector.Browser.revision(name.clone())?
+            out.push(SourceOut { name: name.clone(), kind: "chat", revision })
+        }
+        for name in ledger.LedgerCatalog.sources()? {
+            let revision: str = ledger.LedgerBrowser.revision(name.clone())?
+            out.push(SourceOut { name: name.clone(), kind: "ledger", revision })
+        }
+        json_response<SourcesOut>(200, SourcesOut { sources: out })
+    } catch {
+        connector.CatalogError { message } => chat_failure(message),
+        ledger.CatalogError { message } => ledger_failure(message),
+    }
+}
+
+priv fn handle_chats(req: http.Request) -> http.Response needs { connector.Browser } {
+    let pairs: Vec<Pair> = try {
+        parse_query(req.query())?
+    } catch {
+        BadInput { message } => return bad_input(message),
+    }
+    let source: str = try { require(pairs.view_of(), "source")? } catch { BadInput { message } => return bad_input(message) }
+    let cursor: Option<str> = opt_text(pairs.view_of(), "cursor")
+    let limit: u64 = try { parse_limit(pairs.view_of(), DEFAULT_LIMIT)? } catch { BadInput { message } => return bad_input(message) }
+    let page: connector.ChatPage = try {
+        connector.Browser.chats(source, cursor, limit)?
+    } catch {
+        connector.CatalogError { message } => return chat_failure(message),
+    }
+    let items: Vec<ChatOut> = []
+    for chat in move page.chats {
+        items.push(chat_out(move chat))
+    }
+    json_response<ChatsOut>(200, ChatsOut { chats: items, next: page.next })
+}
+
+priv fn handle_contacts(req: http.Request) -> http.Response needs { connector.Browser } {
+    let pairs: Vec<Pair> = try {
+        parse_query(req.query())?
+    } catch {
+        BadInput { message } => return bad_input(message),
+    }
+    let source: str = try { require(pairs.view_of(), "source")? } catch { BadInput { message } => return bad_input(message) }
+    let cursor: Option<str> = opt_text(pairs.view_of(), "cursor")
+    let limit: u64 = try { parse_limit(pairs.view_of(), DEFAULT_LIMIT)? } catch { BadInput { message } => return bad_input(message) }
+    let page: connector.ContactPage = try {
+        connector.Browser.contacts(source, cursor, limit)?
+    } catch {
+        connector.CatalogError { message } => return chat_failure(message),
+    }
+    let items: Vec<ContactOut> = []
+    for contact in move page.contacts {
+        items.push(ContactOut { id: contact.id, name: contact.name, push_name: contact.push_name })
+    }
+    json_response<ContactsOut>(200, ContactsOut { contacts: items, next: page.next })
+}
+
+priv fn handle_messages(req: http.Request) -> http.Response needs { connector.Browser } {
+    let pairs: Vec<Pair> = try {
+        parse_query(req.query())?
+    } catch {
+        BadInput { message } => return bad_input(message),
+    }
+    let source: str = try { require(pairs.view_of(), "source")? } catch { BadInput { message } => return bad_input(message) }
+    let limit: u64 = try { parse_limit(pairs.view_of(), DEFAULT_LIMIT)? } catch { BadInput { message } => return bad_input(message) }
+    let since_s: Option<i64> = try { parse_i64_opt(pairs.view_of(), "since")? } catch { BadInput { message } => return bad_input(message) }
+    let until_s: Option<i64> = try { parse_i64_opt(pairs.view_of(), "until")? } catch { BadInput { message } => return bad_input(message) }
+    let chat_id: str = opt_text(pairs.view_of(), "chat_id") ?? ""
+    let around: Option<str> = opt_text(pairs.view_of(), "around")
+    if around is .Some(_) && chat_id.len() == 0 {
+        return bad_input("around needs chat_id")
+    }
+    let filter: connector.MessageFilter = connector.MessageFilter {
+        chat_id,
+        contains: opt_text(pairs.view_of(), "q") ?? "",
+        kind: opt_text(pairs.view_of(), "kind") ?? "",
+        sender_id: opt_text(pairs.view_of(), "sender_id") ?? "",
+        since_s,
+        until_s,
+        before: opt_text(pairs.view_of(), "before"),
+        after: opt_text(pairs.view_of(), "after"),
+        around,
+        limit,
+    }
+    let page: connector.MessagePage = try {
+        connector.Browser.messages(source, filter)?
+    } catch {
+        connector.CatalogError { message } => return chat_failure(message),
+    }
+    let items: Vec<MessageOut> = []
+    for message in move page.messages {
+        items.push(message_out(move message))
+    }
+    json_response<MessagesOut>(200, MessagesOut { messages: items, next: page.next, prev: page.prev })
+}
+
+priv fn handle_changes(req: http.Request) -> http.Response needs { connector.Browser } {
+    let pairs: Vec<Pair> = try {
+        parse_query(req.query())?
+    } catch {
+        BadInput { message } => return bad_input(message),
+    }
+    let source: str = try { require(pairs.view_of(), "source")? } catch { BadInput { message } => return bad_input(message) }
+    let cursor: Option<str> = opt_text(pairs.view_of(), "cursor")
+    let limit: u64 = try { parse_limit(pairs.view_of(), DEFAULT_LIMIT)? } catch { BadInput { message } => return bad_input(message) }
+    let page: connector.ChangePage = try {
+        connector.Browser.changes(source, cursor, limit)?
+    } catch {
+        connector.CatalogError { message } => return chat_failure(message),
+    }
+    let items: Vec<MessageOut> = []
+    for message in move page.messages {
+        items.push(message_out(move message))
+    }
+    json_response<ChangesOut>(200, ChangesOut { messages: items, cursor: page.cursor, more: page.more, reset: page.reset })
+}
+
+priv fn handle_message(req: http.Request) -> http.Response needs { connector.Browser } {
+    let pairs: Vec<Pair> = try {
+        parse_query(req.query())?
+    } catch {
+        BadInput { message } => return bad_input(message),
+    }
+    let source: str = try { require(pairs.view_of(), "source")? } catch { BadInput { message } => return bad_input(message) }
+    let chat_id: str = try { require(pairs.view_of(), "chat_id")? } catch { BadInput { message } => return bad_input(message) }
+    let id: str = try { require(pairs.view_of(), "id")? } catch { BadInput { message } => return bad_input(message) }
+    let detail: Option<connector.MessageDetail> = try {
+        connector.Browser.message(source, chat_id, id)?
+    } catch {
+        connector.CatalogError { message } => return chat_failure(message),
+    }
+    match move detail {
+        .None => json_error(404, "not_found", "message not found"),
+        .Some(d) => {
+            let media: Option<MediaOut> = .None
+            if d.message.media is .Some(inner) {
+                media = .Some(MediaOut { mime: inner.mime.clone(), file_name: inner.file_name.clone(), size: inner.size })
+            }
+            let raw_base64: str = std.enc.base64_str(d.raw.view_of(), std.enc.Base64.Standard)
+            json_response<MessageDetailOut>(200, MessageDetailOut {
+                id: d.message.id,
+                chat_id: d.message.chat_id,
+                chat_name: d.message.chat_name,
+                sender_id: d.message.sender_id,
+                sender_name: d.message.sender_name,
+                from_me: d.message.from_me,
+                timestamp_s: d.message.timestamp_s,
+                kind: d.message.kind,
+                text: d.message.text,
+                target_id: d.message.target_id,
+                media: move media,
+                raw_base64,
+            })
+        },
+    }
+}
+
+/// Whether `mime` is a type a browser may render inline on our origin. Everything else, including
+/// `image/svg+xml` and HTML, is served as an `application/octet-stream` attachment.
+fn safe_mime(mime: str) -> bool {
+    mime == "image/jpeg"
+        || mime == "image/png"
+        || mime == "image/gif"
+        || mime == "image/webp"
+        || mime == "video/mp4"
+        || mime == "video/webm"
+        || mime == "video/ogg"
+        || mime == "video/quicktime"
+        || mime == "audio/ogg"
+        || mime == "audio/mpeg"
+        || mime == "audio/mp4"
+        || mime == "audio/wav"
+        || mime == "audio/webm"
+        || mime == "audio/aac"
+        || mime == "audio/flac"
+}
+
+/// A header-safe ASCII file name for `Content-Disposition`, at most 80 characters.
+priv fn download_name(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        if out.len() >= 80 {
+            break
+        }
+        let b: u8 = name.byte(i)
+        if b >= 32 && b <= 126 && b != 34 && b != 92 && b != 59 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95)
+        }
+    }
+    if out.len() == 0 { "download" } else { out }
+}
+
+priv fn media_response(move file: connector.MediaFile) -> http.Response {
+    if safe_mime(file.mime) {
+        http.Response {
+            status: 200,
+            content_type: file.mime,
+            headers: "X-Content-Type-Options: nosniff\r\nContent-Disposition: inline\r\nCache-Control: private, max-age=31536000, immutable\r\n",
+            body: http.Body.Bytes(file.data),
+        }
+    } else {
+        let name: str = download_name(file.file_name)
+        http.Response {
+            status: 200,
+            content_type: "application/octet-stream",
+            headers: "X-Content-Type-Options: nosniff\r\nContent-Disposition: attachment; filename=\"${name}\"\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nCache-Control: private, max-age=31536000, immutable\r\n",
+            body: http.Body.Bytes(file.data),
+        }
+    }
+}
+
+priv fn handle_media(req: http.Request) -> http.Response needs { connector.Browser } {
+    let pairs: Vec<Pair> = try {
+        parse_query(req.query())?
+    } catch {
+        BadInput { message } => return bad_input(message),
+    }
+    let source: str = try { require(pairs.view_of(), "source")? } catch { BadInput { message } => return bad_input(message) }
+    let chat_id: str = try { require(pairs.view_of(), "chat_id")? } catch { BadInput { message } => return bad_input(message) }
+    let message_id: str = try { require(pairs.view_of(), "message_id")? } catch { BadInput { message } => return bad_input(message) }
+    let file: Option<connector.MediaFile> = try {
+        connector.Browser.media(source, chat_id, message_id)?
+    } catch {
+        connector.CatalogError { message } => return chat_failure(message),
+    }
+    match move file {
+        .None => json_error(404, "not_found", "media not found"),
+        .Some(f) => media_response(move f),
+    }
+}
+
+priv fn handle_accounts(req: http.Request) -> http.Response needs { ledger.LedgerCatalog } {
+    let pairs: Vec<Pair> = try {
+        parse_query(req.query())?
+    } catch {
+        BadInput { message } => return bad_input(message),
+    }
+    let source: str = try { require(pairs.view_of(), "source")? } catch { BadInput { message } => return bad_input(message) }
+    let accounts: Vec<ledger.Account> = try {
+        ledger.LedgerCatalog.accounts(source)?
+    } catch {
+        ledger.CatalogError { message } => return ledger_failure(message),
+    }
+    let out: Vec<AccountOut> = []
+    for account in move accounts {
+        let balance: Option<BalanceOut> = .None
+        if account.balance is .Some(b) {
+            let amount: str = try { ledger.Money.to_decimal(b.amount)? } catch { ledger.MoneyError.Malformed | ledger.MoneyError.TooPrecise | ledger.MoneyError.Overflow | ledger.MoneyError.UnknownCurrency | ledger.MoneyError.CurrencyMismatch => return money_failure() }
+            balance = .Some(BalanceOut {
+                amount,
+                currency: b.amount.currency.clone(),
+                read_at_s: b.read_at_s,
+                stated_date: date_text(b.stated_date),
+            })
+        }
+        out.push(AccountOut { id: account.id, institution: account.institution, currency: account.currency, balance: move balance })
+    }
+    json_response<AccountsOut>(200, AccountsOut { accounts: out })
+}
+
+priv fn handle_balances(req: http.Request) -> http.Response needs { ledger.LedgerCatalog } {
+    let pairs: Vec<Pair> = try {
+        parse_query(req.query())?
+    } catch {
+        BadInput { message } => return bad_input(message),
+    }
+    let source: str = try { require(pairs.view_of(), "source")? } catch { BadInput { message } => return bad_input(message) }
+    let account_id: str = try { require(pairs.view_of(), "account_id")? } catch { BadInput { message } => return bad_input(message) }
+    let limit: u64 = try { parse_limit(pairs.view_of(), BALANCE_LIMIT)? } catch { BadInput { message } => return bad_input(message) }
+    let rows: Vec<ledger.Balance> = try {
+        ledger.LedgerCatalog.balances(source, account_id, limit)?
+    } catch {
+        ledger.CatalogError { message } => return ledger_failure(message),
+    }
+    let out: Vec<BalanceOut> = []
+    for row in move rows {
+        let amount: str = try { ledger.Money.to_decimal(row.amount)? } catch { ledger.MoneyError.Malformed | ledger.MoneyError.TooPrecise | ledger.MoneyError.Overflow | ledger.MoneyError.UnknownCurrency | ledger.MoneyError.CurrencyMismatch => return money_failure() }
+        out.push(BalanceOut { amount, currency: row.amount.currency.clone(), read_at_s: row.read_at_s, stated_date: date_text(row.stated_date) })
+    }
+    json_response<BalancesOut>(200, BalancesOut { balances: out })
+}
+
+priv fn handle_transactions(req: http.Request) -> http.Response needs { ledger.LedgerBrowser } {
+    let pairs: Vec<Pair> = try {
+        parse_query(req.query())?
+    } catch {
+        BadInput { message } => return bad_input(message),
+    }
+    let source: str = try { require(pairs.view_of(), "source")? } catch { BadInput { message } => return bad_input(message) }
+    let cursor: Option<str> = opt_text(pairs.view_of(), "cursor")
+    let limit: u64 = try { parse_limit(pairs.view_of(), DEFAULT_LIMIT)? } catch { BadInput { message } => return bad_input(message) }
+    let page: ledger.TransactionPage = try {
+        ledger.LedgerBrowser.transactions(source, cursor, limit)?
+    } catch {
+        ledger.CatalogError { message } => return ledger_failure(message),
+    }
+    let out: Vec<TxnOut> = []
+    for item in move page.transactions {
+        let converted: TxnOut = try { txn_out(move item)? } catch { ledger.MoneyError.Malformed | ledger.MoneyError.TooPrecise | ledger.MoneyError.Overflow | ledger.MoneyError.UnknownCurrency | ledger.MoneyError.CurrencyMismatch => return money_failure() }
+        out.push(move converted)
+    }
+    json_response<TransactionsOut>(200, TransactionsOut { transactions: out, next: page.next })
+}
+
+priv fn handle_transaction(req: http.Request) -> http.Response needs { ledger.LedgerBrowser } {
+    let pairs: Vec<Pair> = try {
+        parse_query(req.query())?
+    } catch {
+        BadInput { message } => return bad_input(message),
+    }
+    let source: str = try { require(pairs.view_of(), "source")? } catch { BadInput { message } => return bad_input(message) }
+    let key: str = try { require(pairs.view_of(), "key")? } catch { BadInput { message } => return bad_input(message) }
+    let item: Option<ledger.KeyedTransaction> = try {
+        ledger.LedgerBrowser.transaction(source, key)?
+    } catch {
+        ledger.CatalogError { message } => return ledger_failure(message),
+    }
+    match move item {
+        .None => json_error(404, "not_found", "transaction not found"),
+        .Some(t) => {
+            let out: TransactionDetailOut = try { transaction_detail_out(move t)? } catch { ledger.MoneyError.Malformed | ledger.MoneyError.TooPrecise | ledger.MoneyError.Overflow | ledger.MoneyError.UnknownCurrency | ledger.MoneyError.CurrencyMismatch => return money_failure() }
+            json_response<TransactionDetailOut>(200, out)
+        },
+    }
+}
+
+/// The SPA fallback answer: the embedded gzip bundle for any non-API path, with ETag handling.
+priv fn spa_response(req: http.Request, gzip: [u8], etag: str) -> http.Response {
+    if req.header("if-none-match") is .Some(value) {
+        if value == etag {
+            return http.Response {
+                status: 304,
+                content_type: "",
+                headers: "ETag: ${etag}\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n",
+                body: http.Body.Empty,
+            }
+        }
+    }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(gzip)
+    http.Response {
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        headers: "Content-Encoding: gzip\r\nETag: ${etag}\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\nX-Content-Type-Options: nosniff\r\n",
+        body: http.Body.Bytes(bytes),
+    }
+}

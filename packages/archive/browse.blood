@@ -1,0 +1,1224 @@
+/// Browser: page-shaped reads of the archive for the web UI. Every listing is keyset-paginated
+/// with opaque cursors, carries media metadata, and resolves names like `Reader`. Media bytes come
+/// only from plain files inside the source's media directory.
+///
+/// The hot message and preview queries stay single-table, with one `ORDER BY` term and a filter
+/// the index covers, because the SQLite engine here trims ordered index scans only in that shape.
+/// Names and media metadata are resolved for the returned page only.
+namespace archive;
+
+/// Largest page any browser call returns.
+priv const MAX_PAGE: u64 = 1000
+
+/// Largest media file served.
+priv const MAX_MEDIA_BYTES: u64 = 536870912
+
+/// Largest timestamp, used as an inclusive upper bound when no cursor bounds the query.
+priv const MAX_TS: i64 = 9223372036854775807
+
+/// Most rows read when filling the remainder of one timestamp in a page. A single second with
+/// more messages than this is paginated by timestamp range only.
+priv const SAME_TS_CAP: u64 = 4096
+
+/// A keyset position inside the messages table. Message order is always
+/// `timestamp_s DESC, rowid ASC`: the ordered index scan returns equal timestamps with rowid
+/// ascending in both directions. `exhausted` says there is no further row with the same timestamp
+/// in the page direction, so the next call can skip the same-timestamp query.
+@derive(Copy)
+priv struct Position {
+    ts: i64,
+    rowid: i64,
+    exhausted: bool,
+}
+
+/// The cursor at `pos`, encoded as URL-safe base64 of `ts`, `rowid` and the exhausted flag.
+priv fn message_cursor(ts: i64, rowid: i64, exhausted: bool) -> str {
+    encode_cursor(["${ts}", "${rowid}", if exhausted { "1" } else { "0" }])
+}
+
+/// Decodes a message cursor, or `.None` when it is malformed.
+priv fn parse_position(text: str) -> Option<Position> {
+    let parts: Vec<str> = decode_cursor(text, 3) ?? return .None
+    let ts: i64 = try { std.num.parse_i64(parts[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let rowid: i64 = try { std.num.parse_i64(parts[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let exhausted: bool = if parts[2] == "0" { false } else if parts[2] == "1" { true } else { return .None }
+    .Some(Position { ts, rowid, exhausted })
+}
+
+/// Base64url of the parts, separated by NUL bytes. URL-safe and opaque.
+priv fn encode_cursor(parts: [str]) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..parts.len() {
+        if i > 0 {
+            bytes.push(0u8)
+        }
+        let part: Vec<u8> = std.bytes.of_str(parts[i])
+        bytes.push_bytes(part.view_of())
+    }
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+/// Splits an encoded cursor back into `expected` UTF-8 parts, or `.None` when it is malformed.
+priv fn decode_cursor(text: str, expected: u64) -> Option<Vec<str>> {
+    if text.len() > 2048 {
+        return .None
+    }
+    let encoded: Vec<u8> = std.bytes.of_str(text)
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(encoded.view_of(), std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let view: [u8] = bytes.view_of()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i] == 0u8 {
+            let part: str = try { std.text.from_utf8_slice(view[start..i])? } catch { std.Malformed { .. } => return .None }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    let last: str = try { std.text.from_utf8_slice(view[start..view.len()])? } catch { std.Malformed { .. } => return .None }
+    out.push(last)
+    if out.len() != expected {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn invalid_cursor() -> connector.CatalogError {
+    connector.CatalogError { message: "invalid cursor" }
+}
+
+priv fn invalid_cursor_reason(reason: str) -> connector.CatalogError {
+    connector.CatalogError { message: "invalid cursor: ${reason}" }
+}
+
+priv fn page_limit(limit: u64) -> u64 {
+    if limit < 1 { 1 } else if limit > MAX_PAGE { MAX_PAGE } else { limit }
+}
+
+/// Finds the source called `name`.
+priv fn find_web_source(entries: [WebSource], name: str) -> WebSource fails { connector.CatalogError } {
+    for entry in entries {
+        if entry.name == name {
+            return WebSource { name: entry.name.clone(), path: entry.path.clone(), media_dir: entry.media_dir.clone() }
+        }
+    }
+    fail connector.CatalogError { message: "unknown source: ${name}" }
+}
+
+/// The database path of `name`, checked for existence. A missing file is an error: opening it
+/// would create an empty archive and hide a wrong path.
+priv fn readable_web_path(entries: [WebSource], name: str) -> str needs { std.sys.Fs } fails { connector.CatalogError } {
+    let path = find_web_source(entries, name)?.path
+    let present: bool = try { std.sys.Fs.exists(path)? } catch { _ => fail connector.CatalogError { message: "cannot check archive file: ${path}" } }
+    if !present {
+        fail connector.CatalogError { message: "archive file not found: ${path}" }
+    }
+    path
+}
+
+/// A cheap stamp of one file: modification time and size. `-` when it does not exist.
+priv fn file_stamp(path: str) -> str needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st {
+        .Some(s) => "${s.modified.ns}:${s.len}",
+        .None => "-",
+    }
+}
+
+/// The file stamps of one source: the database and its WAL, when present.
+priv fn source_revision(path: str) -> str needs { std.sys.Fs } {
+    "${file_stamp(path)}|${file_stamp("${path}-wal")}"
+}
+
+/// A stable identity of the archive inode. A replaced or restored file gets a new identity.
+priv fn file_identity(path: str) -> str needs { std.sys.Fs } fails { connector.CatalogError } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail connector.CatalogError { message: "cannot read archive file: ${path}" },
+    }
+    "${st.dev}:${st.inode}:${st.inode_hi}"
+}
+
+@derive(sql.Row)
+priv struct CounterRow {
+    counter: i64,
+}
+
+/// The Writer's revision counter, or `.None` for an archive without the `revision` table.
+priv fn revision_counter() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let row: Option<CounterRow> = try {
+        sql"SELECT counter AS counter FROM revision WHERE id = 1 LIMIT 1".query_opt<CounterRow>()?
+    } catch {
+        sql.Error.NotFound => return .None,
+        _ => ?,
+    }
+    match row {
+        .Some(r) => .Some(r.counter),
+        .None => .None,
+    }
+}
+
+/// Serves the archives in `entries` through `connector.Browser`.
+pub layer Browser(move entries: Vec<WebSource>): connector.Browser needs { std.sys.Fs, std.sys.Clock } {
+    fn revision(source: str) -> str fails { connector.CatalogError } {
+        let path = find_web_source(entries.view_of(), source)?.path
+        let stamps: str = source_revision(path)
+        let present: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !present {
+            return stamps
+        }
+        let counter: Option<i64> = try {
+            provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+                revision_counter()?
+            }
+        } catch {
+            sql.Error.NotFound => .None,
+            _ => fail connector.CatalogError { message: "cannot read the revision" },
+        }
+        match counter {
+            .Some(c) => "${c}|${stamps}",
+            .None => stamps,
+        }
+    }
+
+    fn chats(source: str, cursor: Option<str>, limit: u64) -> connector.ChatPage fails { connector.CatalogError } {
+        let path = readable_web_path(entries.view_of(), source)?
+        let max: u64 = page_limit(limit)
+        let parsed: Option<ChatPosition> = .None
+        if cursor is .Some(text) {
+            match parse_chat_position(text) {
+                .Some(p) => parsed = .Some(p),
+                .None => fail invalid_cursor(),
+            }
+        }
+        try {
+            chats_at(path, parsed, max)?
+        } catch {
+            e => fail connector.CatalogError { message: "${e}" },
+        }
+    }
+
+    fn contacts(source: str, cursor: Option<str>, limit: u64) -> connector.ContactPage fails { connector.CatalogError } {
+        let path = readable_web_path(entries.view_of(), source)?
+        let max: u64 = page_limit(limit)
+        let parsed: Option<ContactPosition> = .None
+        if cursor is .Some(text) {
+            match parse_contact_position(text) {
+                .Some(p) => parsed = .Some(p),
+                .None => fail invalid_cursor(),
+            }
+        }
+        try {
+            contacts_at(path, parsed, max)?
+        } catch {
+            e => fail connector.CatalogError { message: "${e}" },
+        }
+    }
+
+    fn messages(source: str, filter: connector.MessageFilter) -> connector.MessagePage fails { connector.CatalogError } {
+        let path = readable_web_path(entries.view_of(), source)?
+        let max: u64 = page_limit(filter.limit)
+        let before: Option<Position> = .None
+        if filter.before is .Some(text) {
+            match parse_position(text) {
+                .Some(p) => before = .Some(p),
+                .None => fail invalid_cursor(),
+            }
+        }
+        let after: Option<Position> = .None
+        if filter.after is .Some(text) {
+            match parse_position(text) {
+                .Some(p) => after = .Some(p),
+                .None => fail invalid_cursor(),
+            }
+        }
+        if filter.around is .Some(_) {
+            if filter.before is .Some(_) || filter.after is .Some(_) {
+                fail invalid_cursor_reason("around cannot be combined with before or after")
+            }
+            if filter.chat_id.is_empty() {
+                fail invalid_cursor_reason("around needs chat_id")
+            }
+        }
+        if filter.before is .Some(_) && filter.after is .Some(_) {
+            fail invalid_cursor_reason("before and after cannot be combined")
+        }
+        try {
+            messages_at(path, filter, max, before, after)?
+        } catch {
+            e => fail connector.CatalogError { message: "${e}" },
+        }
+    }
+
+    fn message(source: str, chat_id: str, id: str) -> Option<connector.MessageDetail> fails { connector.CatalogError } {
+        let path = readable_web_path(entries.view_of(), source)?
+        try {
+            message_at(path, chat_id, id)?
+        } catch {
+            e => fail connector.CatalogError { message: "${e}" },
+        }
+    }
+
+    fn media(source: str, chat_id: str, message_id: str) -> Option<connector.MediaFile> fails { connector.CatalogError } {
+        let src: WebSource = find_web_source(entries.view_of(), source)?
+        let path = readable_web_path(entries.view_of(), source)?
+        let row: Option<MediaRow> = try { media_row_at(path, chat_id, message_id)? } catch { e => fail connector.CatalogError { message: "${e}" } }
+        match row {
+            .None => .None,
+            .Some(r) => read_media_file(src.media_dir, move r),
+        }
+    }
+
+    fn changes(source: str, cursor: Option<str>, limit: u64) -> connector.ChangePage fails { connector.CatalogError } {
+        let path = readable_web_path(entries.view_of(), source)?
+        let max: u64 = page_limit(limit)
+        let parsed: Option<ChangeCursor> = .None
+        if cursor is .Some(text) {
+            match parse_change_cursor(text) {
+                .Some(c) => parsed = .Some(c),
+                .None => fail invalid_cursor(),
+            }
+        }
+        let file_id: str = file_identity(path.clone())?
+        try {
+            changes_at(path, parsed, max, file_id)?
+        } catch {
+            e => fail connector.CatalogError { message: "${e}" },
+        }
+    }
+}
+
+/// One decoded incremental-change cursor: position in `changes`, the identity of the change row
+/// at that position, and the file/schema identity it was issued against.
+priv struct ChangeCursor {
+    seq: i64,
+    chat_id: str,
+    message_id: str,
+    schema_version: i64,
+    file_id: str,
+}
+
+@derive(sql.Row)
+priv struct ChangeRow {
+    seq: i64,
+    chat_id: str,
+    message_id: str,
+}
+
+/// The incremental-change cursor, URL-safe base64 of six NUL-separated fields.
+priv fn change_cursor(seq: i64, chat_id: str, message_id: str, schema_version: i64, file_id: str) -> str {
+    encode_cursor(["1", "${seq}", chat_id.clone(), message_id.clone(), "${schema_version}", file_id.clone()])
+}
+
+priv fn parse_change_cursor(text: str) -> Option<ChangeCursor> {
+    let parts: Vec<str> = decode_cursor(text, 6) ?? return .None
+    if parts[0] != "1" {
+        return .None
+    }
+    let seq: i64 = try { std.num.parse_i64(parts[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let schema_version: i64 = try { std.num.parse_i64(parts[4])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if seq < 0 || schema_version < 0 {
+        return .None
+    }
+    if seq == 0 && (parts[2].len() > 0 || parts[3].len() > 0) {
+        return .None
+    }
+    .Some(ChangeCursor { seq, chat_id: parts[2].clone(), message_id: parts[3].clone(), schema_version, file_id: parts[5].clone() })
+}
+
+/// The head cursor of the current file: the last change row identity, or zero when there are none.
+priv fn head_cursor(schema_version: i64, file_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let head: Option<ChangeRow> = try {
+        sql"SELECT seq AS seq, chat_id AS chat_id, message_id AS message_id FROM changes ORDER BY seq DESC LIMIT 1".query_opt<ChangeRow>()?
+    } catch {
+        sql.Error.NotFound => .None,
+        _ => ?,
+    }
+    match head {
+        .Some(h) => change_cursor(h.seq, h.chat_id, h.message_id, schema_version, file_id),
+        .None => change_cursor(0, "", "", schema_version, file_id),
+    }
+}
+
+/// Whether `cursor` still describes this file: same schema and inode, and the row at its position
+/// still has the same `(chat_id, message_id)`. An archive without the `changes` table accepts
+/// only the zero position.
+priv fn change_cursor_valid(cursor: ChangeCursor, schema_version: i64, file_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if cursor.schema_version != schema_version || cursor.file_id != file_id {
+        return false
+    }
+    if cursor.seq == 0 {
+        return true
+    }
+    let seq: i64 = cursor.seq
+    let row: Option<ChangeRow> = try {
+        sql"SELECT seq AS seq, chat_id AS chat_id, message_id AS message_id FROM changes WHERE seq = ${seq} LIMIT 1".query_opt<ChangeRow>()?
+    } catch {
+        sql.Error.NotFound => return false,
+        _ => ?,
+    }
+    match row {
+        .Some(r) => r.chat_id == cursor.chat_id && r.message_id == cursor.message_id,
+        .None => false,
+    }
+}
+
+/// Change rows strictly after `after_seq`, in insertion order.
+priv fn fetch_change_rows(after_seq: i64, want: u64) -> Vec<ChangeRow> needs { sql.Db } fails { sql.Error } {
+    if want == 0 {
+        return []
+    }
+    try {
+        sql"SELECT seq AS seq, chat_id AS chat_id, message_id AS message_id FROM changes WHERE seq > ${after_seq} ORDER BY seq ASC LIMIT ${want}".query_as<ChangeRow>()?
+    } catch {
+        sql.Error.NotFound => [],
+        _ => ?,
+    }
+}
+
+priv fn message_row_by_id(chat_id: str, id: str) -> Option<MsgRow> needs { sql.Db } fails { sql.Error } {
+    sql"${sql.frag(plain_select_sql())} WHERE m.chat_id = ${chat_id} AND m.id = ${id} LIMIT 1".query_opt<MsgRow>()?
+}
+
+priv fn changes_page(cursor: Option<ChangeCursor>, limit: u64, file_id: str) -> connector.ChangePage needs { sql.Db } fails { sql.Error } {
+    let schema_version: i64 = sql.scalar<i64>("PRAGMA schema_version", [])?
+    match cursor {
+        .None => {
+            let head: str = head_cursor(schema_version, file_id.clone())?
+            let empty: Vec<connector.BrowserMessage> = []
+            connector.ChangePage { messages: empty, cursor: head, more: false, reset: false }
+        },
+        .Some(c) => {
+            if !change_cursor_valid(c, schema_version, file_id.clone())? {
+                let head: str = head_cursor(schema_version, file_id.clone())?
+                let empty: Vec<connector.BrowserMessage> = []
+                return connector.ChangePage { messages: empty, cursor: head, more: false, reset: true }
+            }
+            let raw: Vec<ChangeRow> = fetch_change_rows(c.seq, limit + 1)?
+            let more: bool = raw.len() > limit
+            let keep: u64 = if raw.len() > limit { limit } else { raw.len() }
+            let msg_rows: Vec<MsgRow> = []
+            for i in 0..keep {
+                let chat_id: str = raw[i].chat_id.clone()
+                let message_id: str = raw[i].message_id.clone()
+                let row: Option<MsgRow> = message_row_by_id(chat_id, message_id)?
+                if row is .Some(r) {
+                    msg_rows.push(r)
+                }
+            }
+            let next_cursor: str = if keep > 0 {
+                change_cursor(raw[keep - 1].seq, raw[keep - 1].chat_id.clone(), raw[keep - 1].message_id.clone(), schema_version, file_id.clone())
+            } else {
+                change_cursor(c.seq, c.chat_id.clone(), c.message_id.clone(), schema_version, file_id.clone())
+            }
+            let messages: Vec<connector.BrowserMessage> = enrich(msg_rows)?
+            connector.ChangePage { messages, cursor: next_cursor, more, reset: false }
+        },
+    }
+}
+
+priv fn changes_at(path: str, cursor: Option<ChangeCursor>, limit: u64, file_id: str) -> connector.ChangePage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+        changes_page(cursor, limit, file_id)?
+    }
+}
+
+/// One decoded chat cursor: the last activity time and chat id.
+priv struct ChatPosition {
+    ts: i64,
+    id: str,
+}
+
+priv fn parse_chat_position(text: str) -> Option<ChatPosition> {
+    let parts: Vec<str> = decode_cursor(text, 2) ?? return .None
+    let ts: i64 = try { std.num.parse_i64(parts[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(ChatPosition { ts, id: parts[1].clone() })
+}
+
+/// One decoded contact cursor: the name and contact id.
+priv struct ContactPosition {
+    name: str,
+    id: str,
+}
+
+priv fn parse_contact_position(text: str) -> Option<ContactPosition> {
+    let parts: Vec<str> = decode_cursor(text, 2) ?? return .None
+    .Some(ContactPosition { name: parts[0].clone(), id: parts[1].clone() })
+}
+
+@derive(sql.Row)
+priv struct ChatBrowseRow {
+    id: str,
+    name: str,
+    is_group: bool,
+    last_message_s: i64,
+}
+
+@derive(sql.Row)
+priv struct StatRow {
+    chat_id: str,
+    message_count: i64,
+}
+
+@derive(sql.Row)
+priv struct PreviewRow {
+    sender_id: str,
+    from_me: bool,
+    kind: str,
+    text: str,
+}
+
+@derive(sql.Row)
+priv struct ContactNameRow {
+    name: str,
+    push_name: str,
+}
+
+@derive(sql.Row)
+priv struct ContactBrowseRow {
+    id: str,
+    name: str,
+    push_name: str,
+}
+
+@derive(sql.Row)
+priv struct MsgRow {
+    rowid: i64,
+    id: str,
+    chat_id: str,
+    sender_id: str,
+    from_me: bool,
+    timestamp_s: i64,
+    kind: str,
+    text: str,
+    target_id: str,
+}
+
+@derive(sql.Row)
+priv struct ChatNameRow {
+    name: str,
+}
+
+@derive(sql.Row)
+priv struct MediaRow {
+    mime: str,
+    file_name: str,
+    size: i64,
+    path: str,
+}
+
+@derive(sql.Row)
+priv struct MediaMetaRow {
+    mime: str,
+    file_name: str,
+    size: i64,
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values on a UTF-8 boundary.
+priv fn truncate_chars(text: str, max_chars: u64) -> str {
+    let n: u64 = text.len()
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < n && count < max_chars {
+        let b: u8 = text.byte(at)
+        let width: u64 = if b < 128u8 { 1 } else if b < 224u8 { 2 } else if b < 240u8 { 3 } else { 4 }
+        at += width
+        count += 1
+    }
+    if at >= n {
+        text.clone()
+    } else {
+        text[0..at].clone()
+    }
+}
+
+priv fn chats_at(path: str, cursor: Option<ChatPosition>, limit: u64) -> connector.ChatPage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+        chats_page(cursor, limit)?
+    }
+}
+
+priv fn chats_page(cursor: Option<ChatPosition>, limit: u64) -> connector.ChatPage needs { sql.Db } fails { sql.Error } {
+    let conds: Vec<sql.Query> = []
+    if cursor is .Some(pos) {
+        let ts: i64 = pos.ts
+        let id: str = pos.id.clone()
+        conds.push(sql"(c.last_message_s < ${ts} OR (c.last_message_s = ${ts} AND c.chat_id > ${id}))")
+    }
+    let filter: sql.Query = sql.where_all(conds.view_of())
+    let rows: Vec<ChatBrowseRow> = sql"SELECT c.chat_id AS id, c.name AS name, c.is_group AS is_group, c.last_message_s AS last_message_s FROM chats AS c ${filter} ORDER BY c.last_message_s DESC, c.chat_id ASC LIMIT ${limit + 1}".query_as<ChatBrowseRow>()?
+    let next: Option<str> = .None
+    if rows.len() > limit {
+        let last_ts: i64 = rows[limit - 1].last_message_s
+        let last_id: str = rows[limit - 1].id.clone()
+        next = .Some(encode_cursor(["${last_ts}", last_id]))
+    }
+    rows.truncate(limit)
+    let stats: Option<Vec<StatRow>> = try {
+        .Some(sql"SELECT chat_id, message_count FROM chat_stats".query_as<StatRow>()?)
+    } catch {
+        sql.Error.NotFound => .None,
+        _ => ?,
+    }
+    let out: Vec<connector.ChatSummary> = []
+    for row in move rows {
+        let count: u64 = match stats {
+            .Some(list) => count_of(list.view_of(), row.id.clone()),
+            .None => count_messages(row.id.clone())?,
+        }
+        let preview: Option<connector.ChatPreview> = .None
+        let latest: Option<PreviewRow> = sql"SELECT m.sender_id AS sender_id, m.from_me AS from_me, m.kind AS kind, m.text AS text FROM messages AS m WHERE m.chat_id = ${row.id} AND m.timestamp_s <= ${MAX_TS} ORDER BY m.timestamp_s DESC LIMIT 1".query_opt<PreviewRow>()?
+        if latest is .Some(p) {
+            preview = .Some(connector.ChatPreview {
+                text: truncate_chars(p.text, 200),
+                kind: p.kind,
+                sender_name: contact_display_name(p.sender_id)?,
+                from_me: p.from_me,
+            })
+        }
+        out.push(connector.ChatSummary {
+            id: row.id,
+            name: row.name,
+            is_group: row.is_group,
+            last_message_s: row.last_message_s,
+            message_count: count,
+            preview: move preview,
+        })
+    }
+    connector.ChatPage { chats: out, next }
+}
+
+priv fn count_of(list: [StatRow], chat_id: str) -> u64 {
+    for row in list {
+        if row.chat_id == chat_id {
+            return if row.message_count < 0 { 0 } else { row.message_count.to_u64() }
+        }
+    }
+    0
+}
+
+/// Slow fallback for an archive that has not been migrated to `chat_stats`.
+priv fn count_messages(chat_id: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: i64 = sql"SELECT COUNT(*) FROM messages WHERE chat_id = ${chat_id}".scalar<i64>()?
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+priv fn contact_display_name(contact_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    if contact_id.is_empty() {
+        return ""
+    }
+    let row: Option<ContactNameRow> = sql"SELECT name, push_name FROM contacts WHERE contact_id = ${contact_id} LIMIT 1".query_opt<ContactNameRow>()?
+    match row {
+        .Some(c) => if !c.name.is_empty() { c.name } else { c.push_name },
+        .None => "",
+    }
+}
+
+priv fn contacts_at(path: str, cursor: Option<ContactPosition>, limit: u64) -> connector.ContactPage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+        contacts_page(cursor, limit)?
+    }
+}
+
+priv fn contacts_page(cursor: Option<ContactPosition>, limit: u64) -> connector.ContactPage needs { sql.Db } fails { sql.Error } {
+    let conds: Vec<sql.Query> = []
+    if cursor is .Some(pos) {
+        let name: str = pos.name.clone()
+        let id: str = pos.id.clone()
+        conds.push(sql"(name COLLATE NOCASE > ${name} OR (name COLLATE NOCASE = ${name} AND contact_id > ${id}))")
+    }
+    let filter: sql.Query = sql.where_all(conds.view_of())
+    let rows: Vec<ContactBrowseRow> = sql"SELECT contact_id AS id, name, push_name FROM contacts ${filter} ORDER BY name COLLATE NOCASE ASC, contact_id ASC LIMIT ${limit + 1}".query_as<ContactBrowseRow>()?
+    let next: Option<str> = .None
+    if rows.len() > limit {
+        next = .Some(encode_cursor([rows[limit - 1].name.clone(), rows[limit - 1].id.clone()]))
+    }
+    rows.truncate(limit)
+    let out: Vec<connector.Contact> = []
+    for row in move rows {
+        out.push(connector.Contact { id: row.id, name: row.name, push_name: row.push_name })
+    }
+    connector.ContactPage { contacts: out, next }
+}
+
+/// The plain message columns, without expressions or joins, so the ordered index scan can trim
+/// to the page size. Return a string and wrap it in `sql.frag` at the call site: an inline
+/// `sql.frag(...)` interpolation keeps the query in the static-shape fast path.
+priv fn plain_select_sql() -> str {
+    "SELECT m.rowid AS rowid, m.id AS id, m.chat_id AS chat_id, m.sender_id AS sender_id, m.from_me AS from_me, m.timestamp_s AS timestamp_s, m.kind AS kind, m.text AS text, m.target_id AS target_id FROM messages AS m"
+}
+
+priv fn is_empty_query(q: sql.Query) -> bool {
+    q.is_empty()
+}
+
+/// The one equality prefix the fast path can use. More than one filter column means the general
+/// path.
+priv fn fast_prefix(filter: connector.MessageFilter) -> sql.Query {
+    if !filter.chat_id.is_empty() {
+        let chat_id: str = filter.chat_id.clone()
+        return sql"m.chat_id = ${chat_id}"
+    }
+    if !filter.sender_id.is_empty() {
+        let sender_id: str = filter.sender_id.clone()
+        return sql"m.sender_id = ${sender_id}"
+    }
+    if !filter.kind.is_empty() {
+        let kind: str = filter.kind.clone()
+        return sql"m.kind = ${kind}"
+    }
+    sql.frag("")
+}
+
+/// Whether the ordered fast path can serve `filter`.
+priv fn fast_eligible(filter: connector.MessageFilter) -> bool {
+    if !filter.contains.is_empty() {
+        return false
+    }
+    let count: u64 = 0
+    if !filter.chat_id.is_empty() { count += 1 }
+    if !filter.sender_id.is_empty() { count += 1 }
+    if !filter.kind.is_empty() { count += 1 }
+    count <= 1
+}
+
+priv fn in_time_bounds(filter: connector.MessageFilter, ts: i64) -> bool {
+    if filter.since_s is .Some(since_s) && ts < since_s { return false }
+    if filter.until_s is .Some(until_s) && ts >= until_s { return false }
+    true
+}
+
+priv fn min_optional(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+/// Fetches rows at exactly one timestamp. The index yields equal timestamps in rowid ascending
+/// order; a `DESC` reversal is done here. No `ORDER BY rowid` appears in SQL: the planner would
+/// answer it with a primary-table walk, and no rowid filter appears either for the same reason.
+priv fn fetch_same_ts(filter: connector.MessageFilter, ts: i64, rowid_desc: bool, limit: u64) -> Vec<MsgRow> needs { sql.Db } fails { sql.Error } {
+    let conds: Vec<sql.Query> = []
+    let prefix: sql.Query = fast_prefix(filter)
+    if !is_empty_query(prefix) {
+        conds.push(prefix)
+    }
+    conds.push(sql"m.timestamp_s = ${ts}")
+    let filter_query: sql.Query = sql.where_all(conds.view_of())
+    let rows: Vec<MsgRow> = sql"${sql.frag(plain_select_sql())} ${filter_query} LIMIT ${limit}".query_as<MsgRow>()?
+    if rowid_desc {
+        rows.reverse()
+    }
+    rows
+}
+
+/// One range query over the timestamp index: a covered equality prefix, an optional inclusive
+/// lower bound and an optional exclusive upper bound. Returns rows ordered newest first.
+priv fn fetch_fast_range(filter: connector.MessageFilter, lower: Option<i64>, upper_exclusive: Option<i64>, ascending: bool, limit: u64) -> Vec<MsgRow> needs { sql.Db } fails { sql.Error } {
+    if limit == 0 {
+        return []
+    }
+    let conds: Vec<sql.Query> = []
+    let prefix: sql.Query = fast_prefix(filter)
+    if !is_empty_query(prefix) {
+        conds.push(prefix)
+    }
+    if lower is .Some(value) {
+        let low: i64 = value
+        conds.push(sql"m.timestamp_s >= ${low}")
+    }
+    if upper_exclusive is .Some(value) {
+        let high: i64 = value
+        conds.push(sql"m.timestamp_s < ${high}")
+    } else {
+        let high: i64 = MAX_TS
+        conds.push(sql"m.timestamp_s <= ${high}")
+    }
+    let order: sql.Query = if ascending { sql.frag("ORDER BY m.timestamp_s ASC") } else { sql.frag("ORDER BY m.timestamp_s DESC") }
+    let filter_query: sql.Query = sql.where_all(conds.view_of())
+    sql"${sql.frag(plain_select_sql())} ${filter_query} ${order} LIMIT ${limit}".query_as<MsgRow>()?
+}
+
+/// Fast descending fetch: newest first, strictly older than `upper` when given.
+priv fn fast_desc(filter: connector.MessageFilter, upper: Option<Position>, want: u64) -> Vec<MsgRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<MsgRow> = []
+    if want == 0 {
+        return out
+    }
+    let cursor_ts: Option<i64> = .None
+    if upper is .Some(pos) {
+        cursor_ts = .Some(pos.ts)
+        if !pos.exhausted && in_time_bounds(filter, pos.ts) {
+            let same = fetch_same_ts(filter, pos.ts, false, SAME_TS_CAP)?
+            for row in move same {
+                if row.rowid > pos.rowid {
+                    out.push(move row)
+                    if out.len() >= want {
+                        return out
+                    }
+                }
+            }
+        }
+    }
+    if cursor_ts is .Some(ts) && ts == i64.MIN {
+        return out
+    }
+    let upper_exclusive: Option<i64> = min_optional(cursor_ts, filter.until_s)
+    if upper_exclusive is .Some(high) {
+        if filter.since_s is .Some(low) {
+            if low >= high {
+                return out
+            }
+        }
+    }
+    let remaining: u64 = want - out.len()
+    let rows = fetch_fast_range(filter, filter.since_s, upper_exclusive, false, remaining)?
+    for row in move rows {
+        out.push(move row)
+    }
+    out
+}
+
+/// The conditions for timestamps strictly newer than `after_ts` in the general direction.
+priv fn newer_timestamp_conds(filter: connector.MessageFilter, after_ts: i64) -> Vec<sql.Query> {
+    let conds: Vec<sql.Query> = []
+    let prefix: sql.Query = fast_prefix(filter)
+    if !is_empty_query(prefix) {
+        conds.push(prefix)
+    }
+    let used_since: bool = false
+    if filter.since_s is .Some(since_s) {
+        if since_s > after_ts {
+            conds.push(sql"m.timestamp_s >= ${since_s}")
+            used_since = true
+        }
+    }
+    if !used_since {
+        let low: i64 = after_ts
+        conds.push(sql"m.timestamp_s > ${low}")
+    }
+    if filter.until_s is .Some(until_s) {
+        conds.push(sql"m.timestamp_s < ${until_s}")
+    } else {
+        let high: i64 = MAX_TS
+        conds.push(sql"m.timestamp_s <= ${high}")
+    }
+    conds
+}
+
+@derive(sql.Row, Copy)
+priv struct TimestampRow {
+    timestamp_s: i64,
+}
+
+/// The lowest matching timestamp strictly newer than `after_ts`, or `.None`.
+priv fn next_timestamp_after(filter: connector.MessageFilter, after_ts: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if after_ts == MAX_TS {
+        return .None
+    }
+    let conds: Vec<sql.Query> = newer_timestamp_conds(filter, after_ts)
+    let filter_query: sql.Query = sql.where_all(conds.view_of())
+    let row: Option<TimestampRow> = sql"SELECT m.timestamp_s AS timestamp_s FROM messages AS m ${filter_query} ORDER BY m.timestamp_s ASC LIMIT 1".query_opt<TimestampRow>()?
+    match row {
+        .Some(r) => .Some(r.timestamp_s),
+        .None => .None,
+    }
+}
+
+/// Fast ascending fetch: the messages just newer than `lower`, oldest first in the reverse of the
+/// list order (`timestamp_s ASC, rowid DESC`). Newer timestamps are found one at a time because
+/// the index scan orders equal timestamps by rowid ascending in both directions.
+priv fn fast_asc(filter: connector.MessageFilter, lower: Position, want: u64) -> Vec<MsgRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<MsgRow> = []
+    if want == 0 {
+        return out
+    }
+    if !lower.exhausted && in_time_bounds(filter, lower.ts) {
+        let same = fetch_same_ts(filter, lower.ts, true, SAME_TS_CAP)?
+        for row in move same {
+            if row.rowid < lower.rowid {
+                out.push(move row)
+                if out.len() >= want {
+                    return out
+                }
+            }
+        }
+    }
+    let cursor_ts: i64 = lower.ts
+    let guard: u64 = 0
+    while out.len() < want && guard <= want && cursor_ts < MAX_TS {
+        guard += 1
+        let next: Option<i64> = next_timestamp_after(filter, cursor_ts)?
+        match next {
+            .None => break,
+            .Some(ts) => {
+                cursor_ts = ts
+                if !in_time_bounds(filter, ts) {
+                    continue
+                }
+                let group = fetch_same_ts(filter, ts, true, SAME_TS_CAP)?
+                for row in move group {
+                    out.push(move row)
+                    if out.len() >= want {
+                        return out
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The general filter predicates over `messages AS m`.
+priv fn general_conditions(filter: connector.MessageFilter) -> Vec<sql.Query> {
+    let conds: Vec<sql.Query> = []
+    if !filter.chat_id.is_empty() {
+        let chat_id: str = filter.chat_id.clone()
+        conds.push(sql"m.chat_id = ${chat_id}")
+    }
+    if !filter.contains.is_empty() {
+        let pattern: str = contains_pattern(filter.contains)
+        conds.push(sql"m.text LIKE ${pattern} ${sql.frag(r"ESCAPE '\'")}")
+    }
+    if !filter.kind.is_empty() {
+        let kind: str = filter.kind.clone()
+        conds.push(sql"m.kind = ${kind}")
+    }
+    if !filter.sender_id.is_empty() {
+        let sender_id: str = filter.sender_id.clone()
+        conds.push(sql"m.sender_id = ${sender_id}")
+    }
+    if filter.since_s is .Some(since_s) {
+        conds.push(sql"m.timestamp_s >= ${since_s}")
+    }
+    if filter.until_s is .Some(until_s) {
+        conds.push(sql"m.timestamp_s < ${until_s}")
+    }
+    conds
+}
+
+priv fn older_condition(pos: Position) -> sql.Query {
+    let ts: i64 = pos.ts
+    let rowid: i64 = pos.rowid
+    sql"(m.timestamp_s < ${ts} OR (m.timestamp_s = ${ts} AND m.rowid > ${rowid}))"
+}
+
+priv fn newer_condition(pos: Position) -> sql.Query {
+    let ts: i64 = pos.ts
+    let rowid: i64 = pos.rowid
+    sql"(m.timestamp_s > ${ts} OR (m.timestamp_s = ${ts} AND m.rowid < ${rowid}))"
+}
+
+priv fn general_desc(filter: connector.MessageFilter, before: Option<Position>, want: u64) -> Vec<MsgRow> needs { sql.Db } fails { sql.Error } {
+    if want == 0 {
+        return []
+    }
+    let conds: Vec<sql.Query> = general_conditions(filter)
+    if before is .Some(pos) {
+        conds.push(older_condition(pos))
+    }
+    let filter_query: sql.Query = sql.where_all(conds.view_of())
+    sql"${sql.frag(plain_select_sql())} ${filter_query} ORDER BY m.timestamp_s DESC, m.rowid ASC LIMIT ${want}".query_as<MsgRow>()?
+}
+
+priv fn general_asc(filter: connector.MessageFilter, after: Position, want: u64) -> Vec<MsgRow> needs { sql.Db } fails { sql.Error } {
+    if want == 0 {
+        return []
+    }
+    let conds: Vec<sql.Query> = general_conditions(filter)
+    conds.push(newer_condition(after))
+    let filter_query: sql.Query = sql.where_all(conds.view_of())
+    sql"${sql.frag(plain_select_sql())} ${filter_query} ORDER BY m.timestamp_s ASC, m.rowid DESC LIMIT ${want}".query_as<MsgRow>()?
+}
+
+/// Newest first, strictly older than `before` when given.
+priv fn fetch_desc(filter: connector.MessageFilter, before: Option<Position>, want: u64) -> Vec<MsgRow> needs { sql.Db } fails { sql.Error } {
+    if fast_eligible(filter) {
+        fast_desc(filter, before, want)?
+    } else {
+        general_desc(filter, before, want)?
+    }
+}
+
+/// Oldest first among messages newer than `after`.
+priv fn fetch_asc(filter: connector.MessageFilter, after: Position, want: u64) -> Vec<MsgRow> needs { sql.Db } fails { sql.Error } {
+    if fast_eligible(filter) {
+        fast_asc(filter, after, want)?
+    } else {
+        general_asc(filter, after, want)?
+    }
+}
+
+priv fn messages_at(path: str, filter: connector.MessageFilter, limit: u64, before: Option<Position>, after: Option<Position>) -> connector.MessagePage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+        if filter.around is .Some(around_id) {
+            return around_page(around_id, filter, limit)?
+        }
+        if after is .Some(pos) {
+            return after_page(filter, pos, limit)?
+        }
+        before_page(filter, before, limit)?
+    }
+}
+
+/// A normal or `before` page: newest first.
+priv fn before_page(filter: connector.MessageFilter, before: Option<Position>, limit: u64) -> connector.MessagePage needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<MsgRow> = fetch_desc(filter, before, limit + 1)?
+    let next: Option<str> = .None
+    if rows.len() > limit {
+        let oldest = Position { ts: rows[limit - 1].timestamp_s, rowid: rows[limit - 1].rowid, exhausted: false }
+        let exhausted: bool = rows[limit].timestamp_s != oldest.ts
+        next = .Some(message_cursor(oldest.ts, oldest.rowid, exhausted))
+    }
+    rows.truncate(limit)
+    let prev: Option<str> = .None
+    if rows.len() > 0 && before is .Some(_) {
+        let first = Position { ts: rows[0].timestamp_s, rowid: rows[0].rowid, exhausted: false }
+        let check = fetch_asc(filter, first, 1)?
+        if check.len() > 0 {
+            prev = .Some(message_cursor(first.ts, first.rowid, false))
+        }
+    }
+    let messages: Vec<connector.BrowserMessage> = enrich(rows)?
+    connector.MessagePage { messages, next, prev }
+}
+
+/// An `after` page: the oldest `limit` messages newer than the cursor, returned newest first.
+priv fn after_page(filter: connector.MessageFilter, after: Position, limit: u64) -> connector.MessagePage needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<MsgRow> = fetch_asc(filter, after, limit + 1)?
+    let more_newer: bool = rows.len() > limit
+    let prev: Option<str> = .None
+    if more_newer {
+        let newest = Position { ts: rows[limit - 1].timestamp_s, rowid: rows[limit - 1].rowid, exhausted: false }
+        let exhausted: bool = rows[limit].timestamp_s != newest.ts
+        prev = .Some(message_cursor(newest.ts, newest.rowid, exhausted))
+    }
+    rows.truncate(limit)
+    let next: Option<str> = .None
+    if rows.len() > 0 {
+        let oldest = Position { ts: rows[0].timestamp_s, rowid: rows[0].rowid, exhausted: false }
+        let check = fetch_desc(filter, .Some(oldest), 1)?
+        if check.len() > 0 {
+            next = .Some(message_cursor(oldest.ts, oldest.rowid, false))
+        }
+    }
+    rows.reverse()
+    let messages: Vec<connector.BrowserMessage> = enrich(rows)?
+    connector.MessagePage { messages, next, prev }
+}
+
+/// The window around one message, newest first.
+priv fn around_page(around_id: str, filter: connector.MessageFilter, limit: u64) -> connector.MessagePage needs { sql.Db } fails { sql.Error } {
+    let chat_id: str = filter.chat_id.clone()
+    let target: Option<MsgRow> = sql"${sql.frag(plain_select_sql())} WHERE m.chat_id = ${chat_id} AND m.id = ${around_id} LIMIT 1".query_opt<MsgRow>()?
+    let row: MsgRow = match move target {
+        .Some(t) => t,
+        .None => {
+            let empty: Vec<connector.BrowserMessage> = []
+            return connector.MessagePage { messages: empty, next: .None, prev: .None }
+        },
+    }
+    let pos = Position { ts: row.timestamp_s, rowid: row.rowid, exhausted: false }
+    let older_count: u64 = (limit - 1) / 2
+    let newer_count: u64 = limit - 1 - older_count
+    let older_rows: Vec<MsgRow> = fetch_desc(filter, .Some(pos), older_count + 1)?
+    let more_older: bool = older_rows.len() > older_count
+    older_rows.truncate(older_count)
+    let newer_rows: Vec<MsgRow> = fetch_asc(filter, pos, newer_count + 1)?
+    let more_newer: bool = newer_rows.len() > newer_count
+    newer_rows.truncate(newer_count)
+    newer_rows.reverse()
+    let next: Option<str> = .None
+    if more_older {
+        let oldest = if older_rows.len() > 0 {
+            Position { ts: older_rows[older_rows.len() - 1].timestamp_s, rowid: older_rows[older_rows.len() - 1].rowid, exhausted: false }
+        } else {
+            pos
+        }
+        next = .Some(message_cursor(oldest.ts, oldest.rowid, false))
+    }
+    let prev: Option<str> = .None
+    if more_newer {
+        let newest = if newer_rows.len() > 0 {
+            Position { ts: newer_rows[0].timestamp_s, rowid: newer_rows[0].rowid, exhausted: false }
+        } else {
+            pos
+        }
+        prev = .Some(message_cursor(newest.ts, newest.rowid, false))
+    }
+    let all_rows: Vec<MsgRow> = []
+    for item in move newer_rows {
+        all_rows.push(move item)
+    }
+    all_rows.push(move row)
+    for item in move older_rows {
+        all_rows.push(move item)
+    }
+    let messages: Vec<connector.BrowserMessage> = enrich(all_rows)?
+    connector.MessagePage { messages, next, prev }
+}
+
+/// Turns the plain message rows into browser messages, resolving the page's chat names, sender
+/// names and media metadata through cached small lookups.
+priv fn enrich(move rows: Vec<MsgRow>) -> Vec<connector.BrowserMessage> needs { sql.Db } fails { sql.Error } {
+    let chat_ids: Vec<str> = []
+    let chat_names: Vec<str> = []
+    let contact_ids: Vec<str> = []
+    let contact_names: Vec<str> = []
+    let out: Vec<connector.BrowserMessage> = []
+    for row in move rows {
+        let chat_name: str = lookup_chat(mut chat_ids, mut chat_names, row.chat_id.clone())?
+        let sender_name: str = lookup_contact(mut contact_ids, mut contact_names, row.sender_id.clone())?
+        let media: Option<connector.MessageMedia> = .None
+        let media_row: Option<MediaMetaRow> = sql"SELECT mime, file_name, size FROM media WHERE chat_id = ${row.chat_id} AND message_id = ${row.id} LIMIT 1".query_opt<MediaMetaRow>()?
+        if media_row is .Some(m) {
+            media = .Some(connector.MessageMedia { mime: m.mime, file_name: m.file_name, size: m.size })
+        }
+        out.push(connector.BrowserMessage {
+            id: row.id,
+            chat_id: row.chat_id,
+            chat_name,
+            sender_id: row.sender_id,
+            sender_name,
+            from_me: row.from_me,
+            timestamp_s: row.timestamp_s,
+            kind: row.kind,
+            text: row.text,
+            target_id: row.target_id,
+            media: move media,
+        })
+    }
+    out
+}
+
+priv fn lookup_chat(mut keys: Vec<str>, mut values: Vec<str>, chat_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    for i in 0..keys.len() {
+        if keys[i] == chat_id {
+            return values[i].clone()
+        }
+    }
+    let row: Option<ChatNameRow> = sql"SELECT name FROM chats WHERE chat_id = ${chat_id} LIMIT 1".query_opt<ChatNameRow>()?
+    let name: str = match row {
+        .Some(r) => r.name,
+        .None => "",
+    }
+    keys.push(chat_id.clone())
+    values.push(name.clone())
+    name
+}
+
+priv fn lookup_contact(mut keys: Vec<str>, mut values: Vec<str>, contact_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    if contact_id.is_empty() {
+        return ""
+    }
+    for i in 0..keys.len() {
+        if keys[i] == contact_id {
+            return values[i].clone()
+        }
+    }
+    let name: str = contact_display_name(contact_id.clone())?
+    keys.push(contact_id.clone())
+    values.push(name.clone())
+    name
+}
+
+priv fn message_at(path: str, chat_id: str, id: str) -> Option<connector.MessageDetail> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+        let row: Option<MsgRow> = sql"${sql.frag(plain_select_sql())} WHERE m.chat_id = ${chat_id} AND m.id = ${id} LIMIT 1".query_opt<MsgRow>()?
+        match move row {
+            .None => .None,
+            .Some(r) => {
+                let raw: Vec<u8> = sql"SELECT raw FROM messages WHERE chat_id = ${chat_id} AND id = ${id}".scalar<Vec<u8>>()?
+                let rows: Vec<MsgRow> = [r]
+                let messages: Vec<connector.BrowserMessage> = enrich(rows)?
+                match messages.get_cloned(0) {
+                    .Some(m) => .Some(connector.MessageDetail { message: m, raw }),
+                    .None => .None,
+                }
+            },
+        }
+    }
+}
+
+priv fn media_row_at(path: str, chat_id: str, message_id: str) -> Option<MediaRow> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+        sql"SELECT mime, file_name, size, path FROM media WHERE chat_id = ${chat_id} AND message_id = ${message_id} LIMIT 1".query_opt<MediaRow>()?
+    }
+}
+
+/// Whether `text` is a non-empty run of lower-case hex digits.
+priv fn is_lower_hex(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `relative` is exactly the `<2 hex>/<64 hex>.<ext>` shape the writer produces. Anything
+/// else, including a traversal or an absolute path, is refused before it reaches the filesystem.
+priv fn valid_media_relative(relative: str) -> bool {
+    let dirs: Vec<str> = relative.split("/")
+    if dirs.len() != 2 {
+        return false
+    }
+    if !is_lower_hex(dirs[0]) || dirs[0].len() != 2 {
+        return false
+    }
+    let parts: Vec<str> = dirs[1].split(".")
+    if parts.len() != 2 {
+        return false
+    }
+    if !is_lower_hex(parts[0]) || parts[0].len() != 64 {
+        return false
+    }
+    let ext: str = parts[1]
+    ext == "jpg" || ext == "png" || ext == "webp" || ext == "gif" || ext == "mp4" || ext == "ogg" || ext == "mp3" || ext == "m4a" || ext == "pdf" || ext == "bin"
+}
+
+/// Reads a stored media file. The row must name a plain file under `media_dir` after resolving
+/// symbolic links; a link that leaves the directory, another file type, a missing file and a file
+/// over [[MAX_MEDIA_BYTES]] all yield `.None`.
+priv fn read_media_file(media_dir: str, move row: MediaRow) -> Option<connector.MediaFile> needs { std.sys.Fs } {
+    if !valid_media_relative(row.path) {
+        return .None
+    }
+    let resolved_dir: str = try { std.sys.Fs.resolve(media_dir)? } catch { std.sys.IoError { .. } => return .None }
+    let candidate: str = std.path.join(media_dir, row.path)
+    let resolved: str = try { std.sys.Fs.resolve(candidate)? } catch { std.sys.IoError { .. } => return .None }
+    let root: str = if resolved_dir.ends_with("/") { resolved_dir } else { "${resolved_dir}/" }
+    if !resolved.starts_with(root) {
+        return .None
+    }
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(resolved)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != std.sys.FileKind.File || st.len > MAX_MEDIA_BYTES {
+        return .None
+    }
+    let bytes: Vec<u8> = try {
+        let bounded: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(resolved, MAX_MEDIA_BYTES)?
+        std.bytes.Bytes.into_vec(move bounded)
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(connector.MediaFile {
+        mime: row.mime,
+        file_name: row.file_name,
+        size: bytes.len().to_i64(),
+        data: bytes,
+    })
+}

@@ -26,6 +26,12 @@ priv fn prepare_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails 
     }
 }
 
+/// Advances the ledger's revision counter, so readers notice WAL writes even when file size and
+/// mtime match.
+priv fn bump_revision(tx: sql.Tx) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE revision SET counter = counter + 1 WHERE id = 1")?
+}
+
 /// Errors carry no text from the database, which could quote a value.
 priv fn record_at(path: str, snapshots: [ledger.Snapshot]) -> ledger.Recorded needs { std.sys.Fs, std.sys.Clock } fails { ledger.SinkError } {
     try {
@@ -37,6 +43,9 @@ priv fn record_at(path: str, snapshots: [ledger.Snapshot]) -> ledger.Recorded ne
                     let one = write_snapshot(tx, snapshot)?
                     total.added += one.added
                     total.removed += one.removed
+                }
+                if snapshots.len() > 0 {
+                    bump_revision(tx)?
                 }
                 total
             })?

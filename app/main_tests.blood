@@ -3,18 +3,21 @@ namespace itsmine;
 
 test "no arguments runs the default config" {
     match parse_args([]) {
-        .Ok(Command.Run { path }) => assert path == DEFAULT_CONFIG_PATH,
+        .Ok(Command.Run { path, no_connect }) => {
+            assert path == DEFAULT_CONFIG_PATH
+            assert !no_connect
+        },
         _ => assert false,
     }
 }
 
 test "--config takes the next argument or follows an equals sign" {
     match parse_args(["--config", "a/b.toml"]) {
-        .Ok(Command.Run { path }) => assert path == "a/b.toml",
+        .Ok(Command.Run { path, .. }) => assert path == "a/b.toml",
         _ => assert false,
     }
     match parse_args(["--config=c.toml"]) {
-        .Ok(Command.Run { path }) => assert path == "c.toml",
+        .Ok(Command.Run { path, .. }) => assert path == "c.toml",
         _ => assert false,
     }
 }
@@ -33,6 +36,30 @@ test "the single word schema asks for the schema, and nothing may follow it" {
         _ => assert false,
     }
     assert parse_args(["schema", "--config", "a.toml"]).is_err()
+}
+
+test "--no-connect is accepted alone or beside --config" {
+    match parse_args(["--no-connect"]) {
+        .Ok(Command.Run { path, no_connect }) => {
+            assert path == DEFAULT_CONFIG_PATH
+            assert no_connect
+        },
+        _ => assert false,
+    }
+    match parse_args(["--no-connect", "--config", "a.toml"]) {
+        .Ok(Command.Run { path, no_connect }) => {
+            assert path == "a.toml"
+            assert no_connect
+        },
+        _ => assert false,
+    }
+    match parse_args(["--config=a.toml", "--no-connect"]) {
+        .Ok(Command.Run { path, no_connect }) => {
+            assert path == "a.toml"
+            assert no_connect
+        },
+        _ => assert false,
+    }
 }
 
 test "--config without a path and unknown arguments are refused" {

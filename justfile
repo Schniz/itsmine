@@ -24,6 +24,15 @@ test:
 lint:
     blood lint
 
+# Build the web UI and embed it into packages/web/embedded_html.blood
+web:
+    cd web && bun install && bun run build
+    bun tools/embed_web.ts
+
+# Embed the existing web/dist/index.html without rebuilding it
+web-embed:
+    bun tools/embed_web.ts
+
 # Check, test and lint
 ci: check test lint
 

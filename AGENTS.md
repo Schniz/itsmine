@@ -14,6 +14,7 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 | `packages/ledger` | Contract for bank and card data: money, snapshots, `LedgerSink`, `LedgerCatalog`. No I/O. |
 | `packages/ledger_archive` | SQLite implementation of `LedgerSink` and `LedgerCatalog` |
 | `packages/mcp` | Remote MCP server (Streamable HTTP) over `Catalog` and `LedgerCatalog` |
+| `packages/web` | Combined HTTP app: embedded web UI, read-only JSON API, `/mcp` routing |
 | `packages/wa_binary` | WhatsApp binary XML nodes, tokens, JIDs |
 | `packages/wa_proto` | Hand-written protobuf codecs for the WAProto subset we use |
 | `packages/wa_noise` | Noise XX handshake and framing. Sans-I/O. |
@@ -34,6 +35,9 @@ Read `.agents/skills/blood/SKILL.md` (and `references/traps.md`) before writing 
 | `packages/tg_store` | Telegram session state (keys, update positions, backfill, media jobs) in its own SQLite file |
 | `packages/telegram` | The Telegram connector: QR login, history, updates, media |
 | `app` | TOML config, connector wiring, `main` |
+
+`tools/embed_web.ts` (bun) gzips `web/dist/index.html` into `packages/web/embedded_html.blood`.
+`web/` is the frontend source. `just web` builds and embeds it.
 
 The connectors are receive-only: they never send user messages.
 

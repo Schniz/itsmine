@@ -107,6 +107,7 @@ COPY packages/wa_proto/package.blood packages/wa_proto/
 COPY packages/wa_signal/package.blood packages/wa_signal/
 COPY packages/wa_store/package.blood packages/wa_store/
 COPY packages/whatsapp/package.blood packages/whatsapp/
+COPY packages/web/package.blood packages/web/
 RUN blood pkg fetch
 
 # ---------------------------------------------------------------------------

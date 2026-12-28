@@ -11,7 +11,7 @@
 >
 > Use it at your own risk.
 
-Keep your own copy of your chat and bank data. `itsmine` links to WhatsApp as a companion device and to Telegram as a user account, and can read Hapoalim, Leumi, Max and Isracard. It archives data into SQLite and serves it over [MCP](docs/mcp.md). It never sends messages.
+Keep your own copy of your chat and bank data. `itsmine` links to WhatsApp as a companion device and to Telegram as a user account, and can read Hapoalim, Leumi, Max and Isracard. It archives data into SQLite and serves it over [MCP](docs/mcp.md), a [JSON API](docs/web.md) and a bundled web UI on the same listener. It never sends messages.
 
 ## Quick start
 
@@ -26,14 +26,14 @@ blood build app -o build/itsmine
 
 Scan the QR code on your phone, in WhatsApp: **Linked devices → Link a device**.
 
-MCP listens on `127.0.0.1:8765` by default. Change the listen hostname and port in `itsmine.toml`:
+MCP and the web UI listen on `127.0.0.1:8765` by default. Open <http://127.0.0.1:8765/> for the web UI, or connect MCP at `/mcp`. Change the listen hostname and port in `itsmine.toml`:
 
 ```toml
 [mcp]
 listen = "127.0.0.1:8765" # or "0.0.0.0:8765" to accept connections from other machines
 ```
 
-The endpoint has no authentication. A non-loopback `listen` prints a warning at start-up, and any client that can reach it can read every archived message and bank transaction.
+The listener has no authentication. A non-loopback `listen` prints a warning at start-up, and any client that can reach it can read every archived message and bank transaction.
 
 ### Telegram
 
@@ -62,6 +62,7 @@ docker compose logs -f itsmine
 | [SPEC.md](SPEC.md) | Scope, architecture and what is missing |
 | [docs/config.md](docs/config.md) | Configuration |
 | [docs/mcp.md](docs/mcp.md) | MCP endpoint |
+| [docs/web.md](docs/web.md) | Web UI and JSON API |
 | [docs/docker.md](docs/docker.md) | Docker |
 
 ## Packages
@@ -70,13 +71,13 @@ Each package has a README with its contract, main API and limits. The app has on
 
 **Contracts**
 
-- [connector](packages/connector/README.md): source-agnostic events, `Sink` and `Catalog`. No I/O.
-- [ledger](packages/ledger/README.md): money, dates, snapshots, `LedgerSink` and `LedgerCatalog`. No I/O.
+- [connector](packages/connector/README.md): source-agnostic events, `Sink`, `Catalog` and `Browser`. No I/O.
+- [ledger](packages/ledger/README.md): money, dates, snapshots, `LedgerSink`, `LedgerCatalog` and `LedgerBrowser`. No I/O.
 
 **Storage**
 
-- [archive](packages/archive/README.md): SQLite `Writer` and `Reader` for connector events and media files.
-- [ledger_archive](packages/ledger_archive/README.md): SQLite `Writer` and `Reader` for one bank login.
+- [archive](packages/archive/README.md): SQLite `Writer`, `Reader` and paged `Browser` for connector events and media files.
+- [ledger_archive](packages/ledger_archive/README.md): SQLite `Writer`, `Reader` and paged `Browser` for one bank login.
 - [wa_store](packages/wa_store/README.md): WhatsApp keys, Signal sessions and the download job queue.
 - [tg_store](packages/tg_store/README.md): Telegram keys, update positions, backfill and media jobs.
 
@@ -108,6 +109,7 @@ Each package has a README with its contract, main API and limits. The app has on
 **Server and support**
 
 - [mcp](packages/mcp/README.md): remote MCP server over Streamable HTTP, `Auth` service and tools.
+- [web](packages/web/README.md): combined HTTP app with the embedded web UI, JSON API and `/mcp` routing.
 - [qr](packages/qr/README.md): QR code encoder and terminal renderer.
 - [app](app/README.md): TOML config, connector wiring and `main`.
 
@@ -127,7 +129,9 @@ blood test app packages/*
 blood lint
 ```
 
-Run these from the repository root. [AGENTS.md](AGENTS.md) has the layout and rules. `fixtures/` holds test vectors with throwaway keys and fictitious numbers.
+The web UI source lives in `web/` and embeds into `packages/web/embedded_html.blood` with
+`just web` (bun). The generated file is committed, so `blood build app` needs no bun. Run these
+from the repository root. [AGENTS.md](AGENTS.md) has the layout and rules. `fixtures/` holds test vectors with throwaway keys and fictitious numbers.
 
 ## Acknowledgments
 

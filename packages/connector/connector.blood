@@ -128,3 +128,128 @@ pub service Catalog {
     /// Newest first. Readers clamp `query.limit` to 1..=500.
     fn messages(source: str, query: MessageQuery) -> Vec<StoredMessage> fails { CatalogError }
 }
+
+/// The latest message of a chat, shortened for a list.
+pub struct ChatPreview {
+    /// Message body, truncated to about 200 characters.
+    pub text: str,
+    pub kind: str,
+    /// Address book name, then push name, or empty when both are unknown.
+    pub sender_name: str,
+    pub from_me: bool,
+}
+
+/// One chat row with its message count and latest message, for the web UI.
+pub struct ChatSummary {
+    pub id: str,
+    pub name: str,
+    pub is_group: bool,
+    pub last_message_s: i64,
+    pub message_count: u64,
+    pub preview: Option<ChatPreview>,
+}
+
+/// One page of chats, newest activity first. `next` is an opaque cursor for the next page.
+pub struct ChatPage {
+    pub chats: Vec<ChatSummary>,
+    pub next: Option<str>,
+}
+
+/// One page of contacts. `next` is an opaque cursor for the next page.
+pub struct ContactPage {
+    pub contacts: Vec<Contact>,
+    pub next: Option<str>,
+}
+
+/// Media metadata that belongs to a message.
+pub struct MessageMedia {
+    pub mime: str,
+    pub file_name: str,
+    pub size: i64,
+}
+
+/// One message with resolved chat and sender names and its media metadata.
+pub struct BrowserMessage {
+    pub id: str,
+    pub chat_id: str,
+    pub chat_name: str,
+    pub sender_id: str,
+    pub sender_name: str,
+    pub from_me: bool,
+    pub timestamp_s: i64,
+    pub kind: str,
+    pub text: str,
+    pub target_id: str,
+    pub media: Option<MessageMedia>,
+}
+
+/// Filters for `Browser.messages`. Empty strings and `.None` mean no bound. `before` and `after`
+/// are opaque cursors from an earlier page; `around` is a message id and needs `chat_id`.
+pub struct MessageFilter {
+    pub chat_id: str,
+    pub contains: str,
+    pub kind: str,
+    pub sender_id: str,
+    pub since_s: Option<i64>,
+    pub until_s: Option<i64>,
+    pub before: Option<str>,
+    pub after: Option<str>,
+    pub around: Option<str>,
+    pub limit: u64,
+}
+
+/// One page of messages, always newest first. `next` is the cursor for older messages, `prev` the
+/// cursor for newer messages.
+pub struct MessagePage {
+    pub messages: Vec<BrowserMessage>,
+    pub next: Option<str>,
+    pub prev: Option<str>,
+}
+
+/// One message with its original payload bytes.
+pub struct MessageDetail {
+    pub message: BrowserMessage,
+    pub raw: Vec<u8>,
+}
+
+/// Media bytes of one message, read from the source's media directory.
+pub struct MediaFile {
+    pub mime: str,
+    pub file_name: str,
+    pub size: i64,
+    pub data: Vec<u8>,
+}
+
+/// One incremental-change page. `messages` lists new inserts and messages whose media changed,
+/// in insertion order. `cursor` is the opaque cursor to pass again. `more` asks for another call.
+/// `reset` says the supplied cursor no longer describes this file.
+pub struct ChangePage {
+    pub messages: Vec<BrowserMessage>,
+    pub cursor: str,
+    pub more: bool,
+    pub reset: bool,
+}
+
+/// Page-shaped read side of chat archives for the web UI. Unlike `Catalog`, every listing is
+/// keyset-paginated and carries media metadata. `revision` changes when the source's files change.
+pub service Browser {
+    /// An opaque value that changes when the source's database files change.
+    fn revision(source: str) -> str fails { CatalogError }
+    /// Most recently active first. Readers clamp `limit` to 1..=1000.
+    fn chats(source: str, cursor: Option<str>, limit: u64) -> ChatPage fails { CatalogError }
+    /// By name, then id. Readers clamp `limit` to 1..=1000.
+    fn contacts(source: str, cursor: Option<str>, limit: u64) -> ContactPage fails { CatalogError }
+    /// Newest first. Readers clamp `filter.limit` to 1..=1000. An invalid cursor or an `around`
+    /// without `chat_id` fails `CatalogError` with a message that starts with `invalid cursor`.
+    fn messages(source: str, filter: MessageFilter) -> MessagePage fails { CatalogError }
+    /// One message and its original payload, or `.None` when it is not in the archive.
+    fn message(source: str, chat_id: str, id: str) -> Option<MessageDetail> fails { CatalogError }
+    /// The media bytes of one message, or `.None` when no file was downloaded or the stored path
+    /// is not a plain file inside the source's media directory.
+    fn media(source: str, chat_id: str, message_id: str) -> Option<MediaFile> fails { CatalogError }
+    /// Incremental changes in insertion order. With no cursor, `messages` is empty and `cursor` is
+    /// the current head. A cursor that no longer describes the file returns `reset: true` with the
+    /// current head cursor. Readers clamp `limit` to 1..=1000; an invalid cursor fails `CatalogError`
+    /// with a message that starts with `invalid cursor`.
+    fn changes(source: str, cursor: Option<str>, limit: u64) -> ChangePage fails { CatalogError }
+}

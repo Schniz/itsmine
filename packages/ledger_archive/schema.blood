@@ -50,5 +50,16 @@ priv fn migrations() -> Vec<sql.Migration> {
             CREATE INDEX transactions_date ON transactions (date);
             """,
         },
+        sql.Migration {
+            version: 2,
+            name: "revision",
+            up: """
+            CREATE TABLE revision (
+                id INTEGER PRIMARY KEY,
+                counter INTEGER NOT NULL
+            );
+            INSERT INTO revision (id, counter) VALUES (1, 0);
+            """,
+        },
     ]
 }

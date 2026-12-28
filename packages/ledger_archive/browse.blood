@@ -1,0 +1,197 @@
+/// Browser: page-shaped reads of one ledger for the web UI. Every listing is keyset-paginated
+/// with opaque cursors and carries a source-unique key and account identity.
+namespace ledger_archive;
+
+/// Largest page any browser call returns.
+priv const MAX_PAGE: u64 = 1000
+
+priv fn encode_cursor(parts: [str]) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..parts.len() {
+        if i > 0 {
+            bytes.push(0u8)
+        }
+        let part: Vec<u8> = std.bytes.of_str(parts[i])
+        bytes.push_bytes(part.view_of())
+    }
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+priv fn decode_cursor(text: str, expected: u64) -> Option<Vec<str>> {
+    if text.len() > 2048 {
+        return .None
+    }
+    let encoded: Vec<u8> = std.bytes.of_str(text)
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(encoded.view_of(), std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let view: [u8] = bytes.view_of()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i] == 0u8 {
+            let part: str = try { std.text.from_utf8_slice(view[start..i])? } catch { std.Malformed { .. } => return .None }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    let last: str = try { std.text.from_utf8_slice(view[start..view.len()])? } catch { std.Malformed { .. } => return .None }
+    out.push(last)
+    if out.len() != expected {
+        return .None
+    }
+    .Some(out)
+}
+
+/// One decoded transaction cursor: the date and primary key of the last returned row.
+priv struct TransactionPosition {
+    date: str,
+    pk: i64,
+}
+
+priv fn parse_transaction_position(text: str) -> Option<TransactionPosition> {
+    let parts: Vec<str> = decode_cursor(text, 2) ?? return .None
+    try { let _ = ledger.Date.parse(parts[0])? } catch { ledger.DateError.Invalid => return .None }
+    let pk: i64 = try { std.num.parse_i64(parts[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(TransactionPosition { date: parts[0].clone(), pk })
+}
+
+priv fn invalid_cursor() -> ledger.CatalogError {
+    ledger.CatalogError { message: "invalid cursor" }
+}
+
+priv fn page_limit(limit: u64) -> u64 {
+    if limit < 1 { 1 } else if limit > MAX_PAGE { MAX_PAGE } else { limit }
+}
+
+/// A cheap stamp of one file: modification time and size. `-` when it does not exist.
+priv fn file_stamp(path: str) -> str needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st {
+        .Some(s) => "${s.modified.ns}:${s.len}",
+        .None => "-",
+    }
+}
+
+priv fn source_revision(path: str) -> str needs { std.sys.Fs } {
+    "${file_stamp(path)}|${file_stamp("${path}-wal")}"
+}
+
+@derive(sql.Row)
+priv struct CounterRow {
+    counter: i64,
+}
+
+/// The Writer's revision counter, or `.None` for a ledger without the `revision` table.
+priv fn revision_counter() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let row: Option<CounterRow> = try {
+        sql"SELECT counter AS counter FROM revision WHERE id = 1 LIMIT 1".query_opt<CounterRow>()?
+    } catch {
+        sql.Error.NotFound => return .None,
+        _ => ?,
+    }
+    match row {
+        .Some(r) => .Some(r.counter),
+        .None => .None,
+    }
+}
+
+/// Serves the ledgers in `entries` through `ledger.LedgerBrowser`.
+pub layer Browser(move entries: Vec<Source>): ledger.LedgerBrowser needs { std.sys.Fs, std.sys.Clock } {
+    fn revision(source: str) -> str fails { ledger.CatalogError } {
+        let path = source_path(entries.view_of(), source)?
+        let stamps: str = source_revision(path)
+        let present: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !present {
+            return stamps
+        }
+        let counter: Option<i64> = try {
+            provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+                revision_counter()?
+            }
+        } catch {
+            sql.Error.NotFound => .None,
+            _ => fail ledger.CatalogError { message: "cannot read the revision" },
+        }
+        match counter {
+            .Some(c) => "${c}|${stamps}",
+            .None => stamps,
+        }
+    }
+
+    fn transactions(source: str, cursor: Option<str>, limit: u64) -> ledger.TransactionPage fails { ledger.CatalogError } {
+        let path = readable_path(entries.view_of(), source)?
+        let max: u64 = page_limit(limit)
+        let position: Option<TransactionPosition> = .None
+        if cursor is .Some(text) {
+            match parse_transaction_position(text) {
+                .Some(pos) => position = .Some(pos),
+                .None => fail invalid_cursor(),
+            }
+        }
+        transactions_page_at(path, position, max)?
+    }
+
+    fn transaction(source: str, key: str) -> Option<ledger.KeyedTransaction> fails { ledger.CatalogError } {
+        let path = readable_path(entries.view_of(), source)?
+        let pk: i64 = try { std.num.parse_i64(key)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        transaction_at(path, pk)?
+    }
+}
+
+priv fn transactions_page_at(path: str, cursor: Option<TransactionPosition>, limit: u64) -> ledger.TransactionPage needs { std.sys.Fs, std.sys.Clock } fails { ledger.CatalogError } {
+    try {
+        provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+            let conds: Vec<sql.Query> = []
+            if cursor is .Some(pos) {
+                let date: str = pos.date.clone()
+                let pk: i64 = pos.pk
+                conds.push(sql"(t.date < ${date} OR (t.date = ${date} AND t.pk < ${pk}))")
+            }
+            let filter: sql.Query = sql.where_all(conds.view_of())
+            let rows: Vec<TransactionRow> = sql"${select_transactions()} ${filter} ORDER BY t.date DESC, t.pk DESC LIMIT ${limit + 1}".query_as<TransactionRow>()?
+            let next: Option<str> = .None
+            if rows.len() > limit {
+                next = .Some(encode_cursor([rows[limit - 1].date.clone(), "${rows[limit - 1].pk}"]))
+            }
+            rows.truncate(limit)
+            let out: Vec<ledger.KeyedTransaction> = []
+            for row in move rows {
+                let key: str = "${row.pk}"
+                let account_id: str = row.account_id.clone()
+                let institution: str = row.institution.clone()
+                let transaction: ledger.Transaction = transaction_of(row)?
+                out.push(ledger.KeyedTransaction { key, account_id, institution, transaction })
+            }
+            ledger.TransactionPage { transactions: out, next }
+        }
+    } catch {
+        ledger.DateError.Invalid => fail read_error(),
+        _ => fail read_error(),
+    }
+}
+
+priv fn transaction_at(path: str, pk: i64) -> Option<ledger.KeyedTransaction> needs { std.sys.Fs, std.sys.Clock } fails { ledger.CatalogError } {
+    try {
+        provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+            let row: Option<TransactionRow> = sql"${select_transactions()} WHERE t.pk = ${pk} LIMIT 1".query_opt<TransactionRow>()?
+            match move row {
+                .None => .None,
+                .Some(r) => {
+                    let key: str = "${r.pk}"
+                    let account_id: str = r.account_id.clone()
+                    let institution: str = r.institution.clone()
+                    let transaction: ledger.Transaction = transaction_of(r)?
+                    .Some(ledger.KeyedTransaction { key, account_id, institution, transaction })
+                },
+            }
+        }
+    } catch {
+        ledger.DateError.Invalid => fail read_error(),
+        _ => fail read_error(),
+    }
+}

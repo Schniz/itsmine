@@ -1,0 +1,419 @@
+/// The combined HTTP application: the embedded web UI, the JSON API and `/mcp` on one listener.
+/// The `Host` (DNS rebinding), `Origin` and `mcp.Auth` gates run before any API handler. The API
+/// also accepts an `Origin` equal to the request's own `Host`, so the bundled page works on
+/// `http://127.0.0.1:8765` without an `allowed_origins` entry.
+namespace web;
+
+/// How often an idle reactor wakes to check for shutdown, in milliseconds.
+priv const TICK_MS: u64 = 100
+
+priv const ROUTE_MCP: u32 = 0
+priv const ROUTE_SOURCES: u32 = 1
+priv const ROUTE_CHATS: u32 = 2
+priv const ROUTE_CONTACTS: u32 = 3
+priv const ROUTE_MESSAGES: u32 = 4
+priv const ROUTE_MESSAGE: u32 = 5
+priv const ROUTE_MEDIA: u32 = 6
+priv const ROUTE_ACCOUNTS: u32 = 7
+priv const ROUTE_BALANCES: u32 = 8
+priv const ROUTE_TRANSACTIONS: u32 = 9
+priv const ROUTE_TRANSACTION: u32 = 10
+priv const ROUTE_CHANGES: u32 = 11
+priv const ROUTE_FALLBACK: u32 = 12
+
+/// Whether `origin` may call the API. No `Origin` came from a client program and passes. A listed
+/// origin passes. `http://<host>` and `https://<host>` pass when `<host>` is the request's own
+/// `Host` header: that is the bundled UI, and a foreign page cannot forge it.
+priv fn web_origin_allowed(config: mcp.Config, origin: Option<str>, host: Option<str>) -> bool {
+    match origin {
+        .None => true,
+        .Some(o) => {
+            if config.allowed_origins.contains(o) {
+                return true
+            }
+            match host {
+                .Some(h) => {
+                    let http_prefix: str = "http://"
+                    let https_prefix: str = "https://"
+                    if o.starts_with(http_prefix) && o[http_prefix.len()..] == h {
+                        true
+                    } else if o.starts_with(https_prefix) && o[https_prefix.len()..] == h {
+                        true
+                    } else {
+                        false
+                    }
+                },
+                .None => false,
+            }
+        },
+    }
+}
+
+
+/// Whether `text` is a valid port in `1..=65535`, without a leading zero.
+priv fn valid_port_text(text: str) -> bool {
+    let n: u64 = text.len()
+    if n == 0 || n > 5 {
+        return false
+    }
+    if n > 1 && text.byte(0) == 48u8 {
+        return false
+    }
+    let value: u64 = 0
+    for i in 0..n {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        value = value * 10 + (b - 48u8).to_u64()
+    }
+    value >= 1 && value <= 65535
+}
+
+/// Parses a `Host` header into its host part (brackets kept for IPv6) and validates any port.
+/// Unbracketed colons are refused so an unbracketed IPv6 literal cannot pass as a host name.
+priv fn parse_host_header(header: str) -> Option<str> {
+    let n: u64 = header.len()
+    if n == 0 {
+        return .None
+    }
+    if header.byte(0) == 91u8 {
+        let close: u64 = n
+        let i: u64 = 1
+        while i < n {
+            if header.byte(i) == 93u8 {
+                close = i
+                break
+            }
+            i += 1
+        }
+        if close <= 1 || close == n {
+            return .None
+        }
+        if close + 1 < n {
+            if header.byte(close + 1) != 58u8 {
+                return .None
+            }
+            if !valid_port_text(header[close + 2..n]) {
+                return .None
+            }
+        }
+        return .Some(header[0..close + 1].clone())
+    }
+    let colon: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if header.byte(i) == 58u8 {
+            colon = i
+            break
+        }
+        i += 1
+    }
+    let host_part: str = if colon == n {
+        header.clone()
+    } else {
+        for j in colon + 1..n {
+            if header.byte(j) == 58u8 {
+                return .None
+            }
+        }
+        if !valid_port_text(header[colon + 1..n]) {
+            return .None
+        }
+        header[0..colon].clone()
+    }
+    if host_part.len() == 0 {
+        return .None
+    }
+    for j in 0..host_part.len() {
+        let b: u8 = host_part.byte(j)
+        if b <= 32u8 || b >= 127u8 || b == 47u8 || b == 92u8 || b == 64u8 || b == 63u8 || b == 35u8 || b == 91u8 || b == 93u8 || b == 37u8 {
+            return .None
+        }
+    }
+    .Some(host_part)
+}
+
+/// Whether `text` is a strict dotted-quad IPv4 literal: four decimal octets, 0..255, no leading zeros.
+priv fn is_strict_ipv4(text: str) -> bool {
+    let parts: Vec<str> = text.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    for part in parts {
+        let n: u64 = part.len()
+        if n == 0 || n > 3 {
+            return false
+        }
+        if n > 1 && part.byte(0) == 48u8 {
+            return false
+        }
+        let value: u64 = 0
+        for i in 0..n {
+            let b: u8 = part.byte(i)
+            if b < 48u8 || b > 57u8 {
+                return false
+            }
+            value = value * 10 + (b - 48u8).to_u64()
+        }
+        if value > 255 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+/// Whether `text` is a strict IPv6 literal without brackets: hex groups, at most one `::`, and an
+/// optional dotted-quad tail. A zone id or any other character is refused.
+priv fn is_strict_ipv6(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if !(is_hex_digit(b) || b == 58u8 || b == 46u8) {
+            return false
+        }
+    }
+    let sides: Vec<str> = text.split("::")
+    if sides.len() > 2 {
+        return false
+    }
+    let compressed: bool = sides.len() == 2
+    let groups: Vec<str> = []
+    for side in sides {
+        if side.len() == 0 {
+            continue
+        }
+        for g in side.split(":") {
+            if g.len() == 0 {
+                return false
+            }
+            groups.push(g.clone())
+        }
+    }
+    let count: u64 = 0
+    for gi in 0..groups.len() {
+        let g: str = groups[gi].clone()
+        if gi == groups.len() - 1 && g.contains(".") {
+            if !is_strict_ipv4(g) {
+                return false
+            }
+            count += 2
+        } else {
+            if g.len() > 4 {
+                return false
+            }
+            for i in 0..g.len() {
+                if !is_hex_digit(g.byte(i)) {
+                    return false
+                }
+            }
+            count += 1
+        }
+    }
+    if compressed { count < 8 } else { count == 8 }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// The host part of an `http` or `https` origin, or `.None` for anything else.
+priv fn origin_host(origin: str) -> Option<str> {
+    let sep: u64 = try {
+        origin.find("://")?
+    } catch {
+        std.NotFound => return .None,
+    }
+    let scheme: str = origin[0..sep].clone()
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    let rest: str = origin[sep + 3..].clone()
+    if rest.len() == 0 || rest.contains("/") || rest.contains("?") || rest.contains("#") {
+        return .None
+    }
+    parse_host_header(rest)
+}
+
+/// Whether a parsed `Host` host part (brackets kept for IPv6) matches the host of an entry in
+/// `allowed_origins`. The entry's port is not compared and the `Host` port is ignored: a reverse
+/// proxy may forward `Host: example.com`, `Host: example.com:443` or an external port.
+priv fn allowed_host_matches(config: mcp.Config, host: str) -> bool {
+    for allowed in config.allowed_origins {
+        match origin_host(allowed) {
+            .Some(allowed_host) => if eq_ignore_ascii_case(host, allowed_host) {
+                return true
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+/// Whether a non-loopback server accepts `raw` as its `Host`: `localhost`, a strict IPv4 or
+/// bracketed IPv6 literal (with an optional port), or the host of an `allowed_origins` entry.
+priv fn web_host_allowed(config: mcp.Config, raw: str) -> bool {
+    let host: str = match parse_host_header(raw) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    if host.byte(0) == 91u8 {
+        if !host.ends_with("]") {
+            return false
+        }
+        return is_strict_ipv6(host[1..host.len() - 1])
+    }
+    if eq_ignore_ascii_case(host, "localhost") {
+        return true
+    }
+    if is_strict_ipv4(host) {
+        return true
+    }
+    allowed_host_matches(config, host)
+}
+
+/// The `Host` gate for the API and the web UI. On loopback it keeps the stricter MCP rule
+/// (`mcp.host_refusal`). On any other bind address it requires a `Host` header (a missing one is
+/// `400`) and accepts only `localhost`, a strict IPv4 or bracketed IPv6 literal with an optional
+/// port, or the host of an `allowed_origins` entry. A foreign name gets `403`, which also stops a
+/// DNS-rebound page whose GET request sends no `Origin`.
+priv fn web_host_refusal(config: mcp.Config, host: Option<str>) -> Option<u16> {
+    if mcp.Config.binds_loopback(config) {
+        return mcp.host_refusal(config, host)
+    }
+    match host {
+        .None => .Some(400),
+        .Some(h) => if web_host_allowed(config, h) { .None } else { .Some(403) },
+    }
+}
+
+/// A refusal of the `Host` check for an API route.
+priv fn host_refusal_response(status: u16) -> http.Response {
+    if status == 400u16 {
+        json_error(400, "bad_request", "host is required")
+    } else {
+        json_error(403, "forbidden", "host is not allowed")
+    }
+}
+
+/// Whether the request path is `/api` or under `/api/`. Compared as raw bytes, before any UTF-8
+/// decoding: an API-looking path never falls back to the SPA document.
+priv fn is_api_request_path(req: http.Request) -> bool {
+    let path: [u8] = req.path()
+    if path.len() == 4u64 {
+        return path[0] == 47u8 && path[1] == 97u8 && path[2] == 112u8 && path[3] == 105u8
+    }
+    path.len() >= 5u64 && path[0] == 47u8 && path[1] == 97u8 && path[2] == 112u8 && path[3] == 105u8 && path[4] == 47u8
+}
+
+/// The combined app as an `http.App`. It holds the MCP config, the embedded gzip bundle and its
+/// ETag, and reads the catalogs and browser services per request.
+priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): http.App needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, mcp.ENDPOINT, ROUTE_MCP)?
+        b.add(http.Method.Get, "/api/sources", ROUTE_SOURCES)?
+        b.add(http.Method.Get, "/api/chats", ROUTE_CHATS)?
+        b.add(http.Method.Get, "/api/contacts", ROUTE_CONTACTS)?
+        b.add(http.Method.Get, "/api/messages", ROUTE_MESSAGES)?
+        b.add(http.Method.Get, "/api/message", ROUTE_MESSAGE)?
+        b.add(http.Method.Get, "/api/media", ROUTE_MEDIA)?
+        b.add(http.Method.Get, "/api/accounts", ROUTE_ACCOUNTS)?
+        b.add(http.Method.Get, "/api/balances", ROUTE_BALANCES)?
+        b.add(http.Method.Get, "/api/transactions", ROUTE_TRANSACTIONS)?
+        b.add(http.Method.Get, "/api/transaction", ROUTE_TRANSACTION)?
+        b.add(http.Method.Get, "/api/changes", ROUTE_CHANGES)?
+        b.add(http.Method.Get, "/*rest", ROUTE_FALLBACK)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        let route: u32 = req.route_id()
+        if route == ROUTE_MCP {
+            let transport: mcp.Request = mcp.Request {
+                method: req.method(),
+                host: req.header("host"),
+                origin: req.header("origin"),
+                authorization: req.header("authorization"),
+                protocol_version: req.header("mcp-protocol-version"),
+                content_type: req.header("content-type"),
+            }
+            return mcp.respond(config, transport, req.body_bytes())
+        }
+        let is_api: bool = route >= ROUTE_SOURCES && route <= ROUTE_CHANGES
+        let host: Option<str> = req.header("host")
+        let origin: Option<str> = req.header("origin")
+        if web_host_refusal(config, host.clone()) is .Some(status) {
+            return if is_api { host_refusal_response(status) } else { http.Response.empty(status) }
+        }
+        if !web_origin_allowed(config, origin.clone(), host.clone()) {
+            return if is_api { json_error(403, "forbidden", "origin is not allowed") } else { http.Response.empty(403) }
+        }
+        let _principal: mcp.Principal = try {
+            mcp.Auth.authenticate(mcp.AuthRequest {
+                method: req.method(),
+                host: host.clone(),
+                origin: origin.clone(),
+                authorization: req.header("authorization"),
+            })?
+        } catch {
+            mcp.Unauthorized { challenge } => return unauthorized_response(challenge),
+        }
+        match route {
+            ROUTE_SOURCES => handle_sources(),
+            ROUTE_CHATS => handle_chats(req),
+            ROUTE_CONTACTS => handle_contacts(req),
+            ROUTE_MESSAGES => handle_messages(req),
+            ROUTE_MESSAGE => handle_message(req),
+            ROUTE_MEDIA => handle_media(req),
+            ROUTE_ACCOUNTS => handle_accounts(req),
+            ROUTE_BALANCES => handle_balances(req),
+            ROUTE_TRANSACTIONS => handle_transactions(req),
+            ROUTE_TRANSACTION => handle_transaction(req),
+            ROUTE_CHANGES => handle_changes(req),
+            ROUTE_FALLBACK => {
+                if is_api_request_path(req) {
+                    json_error(404, "not_found", "not found")
+                } else {
+                    spa_response(req, gzip.view_of(), etag)
+                }
+            },
+            _ => json_error(404, "not_found", "not found"),
+        }
+    }
+}
+
+/// Serves the web UI, the JSON API and `/mcp` on `config`'s address until `shutdown` is cancelled.
+/// It does not drain. Refuses to start on an invalid config. The caller provides [[mcp.Auth]].
+pub fn serve(move config: mcp.Config, move gzip: Vec<u8>, move etag: str, shutdown: std.tasks.CancelToken) needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { mcp.ConfigError, std.sys.IoError, http.RouteConflict } {
+    mcp.Config.validate(config)?
+    let port: u16 = config.port
+    let options: http.ServeOptions = http.ServeOptions {
+        addr: config.addr,
+        config: http.Config {
+            max_body: config.max_body_bytes,
+            idle_ms: config.request_timeout_ms,
+            write_ms: config.write_timeout_ms,
+        },
+        max_conns: config.max_connections,
+        tick_ms: .Some(TICK_MS),
+    }
+    provide { WebApp(move config, move gzip, move etag) } {
+        http.serve_with(port, options, { _ => if shutdown.is_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue } })?
+    }
+}

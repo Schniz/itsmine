@@ -9,6 +9,13 @@ pub struct Source {
     pub path: str,
 }
 
+/// One archive the web browser serves: the source name, the database file and its media directory.
+pub struct WebSource {
+    pub name: str,
+    pub path: str,
+    pub media_dir: str,
+}
+
 /// How every archive file is opened. `trusted` skips SQLite's admission walk over the whole file,
 /// which costs time proportional to the file size. Without it, every append and every read would
 /// pay that cost, and a 100k-message append took 25 s instead of 3.6 s in release. Only files this

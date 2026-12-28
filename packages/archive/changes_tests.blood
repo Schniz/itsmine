@@ -1,0 +1,312 @@
+/// Incremental changes for the web UI: insertion order, late and replaced media, renames,
+/// cursor reset on replaced/restored/VACUUMed files, and old archives without the change tables.
+namespace archive;
+
+priv fn changes_web(move path: str, move media: str) -> WebSource {
+    WebSource { name: "db", path, media_dir: media }
+}
+
+priv fn media_of(m: connector.BrowserMessage) -> connector.MessageMedia {
+    match m.media {
+        .Some(media) => media.clone(),
+        .None => connector.MessageMedia { mime: "", file_name: "", size: 0 },
+    }
+}
+
+priv fn change_ids(page: connector.ChangePage) -> str {
+    let out: Vec<str> = []
+    for m in page.messages {
+        out.push(m.id.clone())
+    }
+    std.text.join(out, ",")
+}
+
+test "changes head cursor is empty and advances through inserts in insertion order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("changes-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { Writer(path.clone(), media.clone()) } {
+            let _ = connector.Sink.append([
+                connector.Event.Chat(connector.Chat { id: "c1", name: "Family", is_group: true, last_message_s: 200 }),
+                connector.Event.Contact(connector.Contact { id: "u1", name: "Ada", push_name: "ada" }),
+                bmsg("m1", "c1", "u1", 200, false, "text", "first", "", []),
+                bmsg("m2", "c1", "u1", 100, false, "text", "second", "", []),
+            ])?
+        }
+        provide { Browser([changes_web(path.clone(), media.clone())]) } {
+            let head = connector.Browser.changes("db", .None, 50)?
+            assert head.messages.len() == 0u64
+            assert !head.more && !head.reset
+            let again = connector.Browser.changes("db", .Some(head.cursor.clone()), 50)?
+            assert again.messages.len() == 0u64
+            assert again.cursor == head.cursor
+
+            provide { Writer(path.clone(), media.clone()) } {
+                let _ = connector.Sink.append([
+                    bmsg("m3", "c1", "u1", 50, false, "text", "backfilled", "", []),
+                    bmsg("m4", "c1", "u1", 300, false, "text", "new", "", []),
+                ])?
+            }
+            let page = connector.Browser.changes("db", .Some(head.cursor.clone()), 50)?
+            assert !page.reset
+            assert change_ids(page.clone()) == "m3,m4"
+            assert page.messages[0].chat_name == "Family"
+            assert page.messages[0].sender_name == "Ada"
+            assert page.messages[0].text == "backfilled"
+            assert page.cursor != head.cursor
+            let empty = connector.Browser.changes("db", .Some(page.cursor.clone()), 50)?
+            assert empty.messages.len() == 0u64
+            assert !empty.reset
+
+            provide { Writer(path.clone(), media.clone()) } {
+                let _ = connector.Sink.append([
+                    bmsg("m5", "c1", "u1", 400, false, "text", "p1", "", []),
+                    bmsg("m6", "c1", "u1", 401, false, "text", "p2", "", []),
+                    bmsg("m7", "c1", "u1", 402, false, "text", "p3", "", []),
+                ])?
+            }
+            let p1 = connector.Browser.changes("db", .Some(page.cursor.clone()), 2)?
+            assert change_ids(p1.clone()) == "m5,m6"
+            assert p1.more && !p1.reset
+            let p2 = connector.Browser.changes("db", .Some(p1.cursor.clone()), 2)?
+            assert change_ids(p2.clone()) == "m7"
+            assert !p2.more && !p2.reset
+            let p3 = connector.Browser.changes("db", .Some(p2.cursor.clone()), 2)?
+            assert p3.messages.len() == 0u64
+            assert !p3.more
+        }
+    }
+}
+
+test "changes returns late media once, and a replaced media row again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("changes-media")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { Writer(path.clone(), media.clone()) } {
+            let _ = connector.Sink.append([
+                connector.Event.Chat(connector.Chat { id: "c1", name: "Family", is_group: true, last_message_s: 100 }),
+                connector.Event.Contact(connector.Contact { id: "u1", name: "Ada", push_name: "ada" }),
+                bmsg("m1", "c1", "u1", 100, false, "image", "caption", "", []),
+            ])?
+        }
+        provide { Browser([changes_web(path.clone(), media.clone())]) } {
+            let head = connector.Browser.changes("db", .None, 50)?
+            provide { Writer(path.clone(), media.clone()) } {
+                let _ = connector.Sink.append([
+                    connector.Event.Media(connector.Media { chat_id: "c1", message_id: "m1", mime: "image/png", file_name: "a.png", data: std.bytes.of_str("AAA") }),
+                ])?
+            }
+            let page = connector.Browser.changes("db", .Some(head.cursor.clone()), 50)?
+            assert change_ids(page.clone()) == "m1"
+            assert page.messages[0].media is .Some(_)
+            assert media_of(page.messages[0]).mime == "image/png"
+            assert media_of(page.messages[0]).file_name == "a.png"
+            assert media_of(page.messages[0]).size == 3i64
+            let next = page.cursor.clone()
+
+            // A different media row replaces the old one and shows up after the cursor.
+            provide { Writer(path.clone(), media.clone()) } {
+                let _ = connector.Sink.append([
+                    connector.Event.Media(connector.Media { chat_id: "c1", message_id: "m1", mime: "image/jpeg", file_name: "b.jpg", data: std.bytes.of_str("BBBB") }),
+                ])?
+            }
+            let replaced = connector.Browser.changes("db", .Some(next), 50)?
+            assert change_ids(replaced.clone()) == "m1"
+            assert media_of(replaced.messages[0]).mime == "image/jpeg"
+            assert media_of(replaced.messages[0]).file_name == "b.jpg"
+            assert media_of(replaced.messages[0]).size == 4i64
+            let after_replace = replaced.cursor.clone()
+            let file: connector.MediaFile = connector.Browser.media("db", "c1", "m1")? ?? connector.MediaFile { mime: "", file_name: "", size: 0, data: [] }
+            assert file.mime == "image/jpeg"
+            assert file.data == std.bytes.of_str("BBBB")
+
+            // Appending the same media again is a no-op for both changes and revision.
+            let rev_before = connector.Browser.revision("db")?
+            provide { Writer(path.clone(), media.clone()) } {
+                let _ = connector.Sink.append([
+                    connector.Event.Media(connector.Media { chat_id: "c1", message_id: "m1", mime: "image/jpeg", file_name: "b.jpg", data: std.bytes.of_str("BBBB") }),
+                ])?
+            }
+            let unchanged = connector.Browser.changes("db", .Some(after_replace), 50)?
+            assert unchanged.messages.len() == 0u64
+            assert connector.Browser.revision("db")? == rev_before
+        }
+    }
+}
+
+test "media in the same batch as its new message yields one change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("changes-batch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { Writer(path.clone(), media.clone()) } {
+            let _ = connector.Sink.append([])?
+        }
+        provide { Browser([changes_web(path.clone(), media.clone())]) } {
+            let head = connector.Browser.changes("db", .None, 50)?
+            provide { Writer(path.clone(), media.clone()) } {
+                let _ = connector.Sink.append([
+                    connector.Event.Contact(connector.Contact { id: "u1", name: "Ada", push_name: "ada" }),
+                    bmsg("m1", "c1", "u1", 100, false, "image", "caption", "", []),
+                    connector.Event.Media(connector.Media { chat_id: "c1", message_id: "m1", mime: "image/png", file_name: "a.png", data: std.bytes.of_str("AAA") }),
+                ])?
+            }
+            let page = connector.Browser.changes("db", .Some(head.cursor.clone()), 50)?
+            assert change_ids(page.clone()) == "m1"
+            assert media_of(page.messages[0]).mime == "image/png"
+        }
+    }
+}
+
+test "duplicate messages change nothing, and renames only move revision" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("changes-rename")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { Writer(path.clone(), media.clone()) } {
+            let _ = connector.Sink.append([
+                connector.Event.Chat(connector.Chat { id: "c1", name: "Family", is_group: true, last_message_s: 100 }),
+                connector.Event.Contact(connector.Contact { id: "u1", name: "Ada", push_name: "ada" }),
+                bmsg("m1", "c1", "u1", 100, false, "text", "first", "", []),
+            ])?
+        }
+        provide { Browser([changes_web(path.clone(), media.clone())]) } {
+            let head = connector.Browser.changes("db", .None, 50)?
+            let rev_before = connector.Browser.revision("db")?
+            // A redelivered message with different text is ignored, and no change is emitted.
+            provide { Writer(path.clone(), media.clone()) } {
+                let _ = connector.Sink.append([bmsg("m1", "c1", "u1", 100, false, "text", "changed", "", [])])?
+            }
+            assert connector.Browser.revision("db")? == rev_before
+            let none = connector.Browser.changes("db", .Some(head.cursor.clone()), 50)?
+            assert none.messages.len() == 0u64
+            let detail: connector.MessageDetail = connector.Browser.message("db", "c1", "m1")? ?? connector.MessageDetail { message: connector.BrowserMessage { id: "", chat_id: "", chat_name: "", sender_id: "", sender_name: "", from_me: false, timestamp_s: 0, kind: "", text: "", target_id: "", media: .None }, raw: [] }
+            assert detail.message.text == "first"
+
+            // Names are resolved through chats/contacts; they move revision, not the change stream.
+            provide { Writer(path.clone(), media.clone()) } {
+                let _ = connector.Sink.append([
+                    connector.Event.Chat(connector.Chat { id: "c1", name: "Renamed", is_group: true, last_message_s: 100 }),
+                    connector.Event.Contact(connector.Contact { id: "u1", name: "New Ada", push_name: "ada" }),
+                ])?
+            }
+            assert connector.Browser.revision("db")? != rev_before
+            let still_none = connector.Browser.changes("db", .Some(head.cursor.clone()), 50)?
+            assert still_none.messages.len() == 0u64
+            let renamed: connector.MessageDetail = connector.Browser.message("db", "c1", "m1")? ?? connector.MessageDetail { message: connector.BrowserMessage { id: "", chat_id: "", chat_name: "", sender_id: "", sender_name: "", from_me: false, timestamp_s: 0, kind: "", text: "", target_id: "", media: .None }, raw: [] }
+            assert renamed.message.chat_name == "Renamed"
+            assert renamed.message.sender_name == "New Ada"
+        }
+    }
+}
+
+test "a replaced file resets the cursor and the returned cursor works on the new file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("changes-replace")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let a_path = std.path.join(root, "a.db")
+        let b_path = std.path.join(root, "b.db")
+        let a_media = std.path.join(root, "a.media")
+        let b_media = std.path.join(root, "b.media")
+        provide { Writer(a_path.clone(), a_media.clone()) } {
+            let _ = connector.Sink.append([
+                connector.Event.Chat(connector.Chat { id: "c1", name: "A", is_group: false, last_message_s: 10 }),
+                bmsg("a1", "c1", "u1", 10, false, "text", "a", "", []),
+            ])?
+        }
+        provide { Writer(b_path.clone(), b_media.clone()) } {
+            let _ = connector.Sink.append([
+                connector.Event.Chat(connector.Chat { id: "c2", name: "B", is_group: false, last_message_s: 20 }),
+                bmsg("b1", "c2", "u2", 20, false, "text", "b", "", []),
+            ])?
+        }
+        provide { Browser([changes_web(a_path.clone(), a_media.clone())]) } {
+            let head = connector.Browser.changes("db", .None, 50)?
+            // Copy a different archive over the same path.
+            provide { Writer(a_path.clone(), a_media.clone()) } {
+                let _ = connector.Sink.append([bmsg("a2", "c1", "u1", 11, false, "text", "a2", "", [])])?
+            }
+            let advanced = connector.Browser.changes("db", .Some(head.cursor.clone()), 50)?
+            assert change_ids(advanced.clone()) == "a2"
+            std.sys.Fs.copy_file(b_path.clone(), a_path.clone())?;
+            let reset = connector.Browser.changes("db", .Some(advanced.cursor.clone()), 50)?
+            assert reset.reset
+            assert reset.messages.len() == 0u64
+            assert !reset.more
+            let fresh = connector.Browser.changes("db", .Some(reset.cursor.clone()), 50)?
+            assert !fresh.reset
+            assert fresh.messages.len() == 0u64
+        }
+    }
+}
+
+test "a restored backup and VACUUM both reset a cursor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("changes-restore")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let path = std.path.join(root, "archive.db")
+        let backup = std.path.join(root, "backup.db")
+        let media = std.path.join(root, "media")
+        provide { Writer(path.clone(), media.clone()) } {
+            let _ = connector.Sink.append([
+                connector.Event.Chat(connector.Chat { id: "c1", name: "A", is_group: false, last_message_s: 10 }),
+                bmsg("m1", "c1", "u1", 10, false, "text", "one", "", []),
+            ])?
+        }
+        // Copy a backup of the file with one message.
+        std.sys.Fs.copy_file(path.clone(), backup.clone())?;
+        provide { Browser([changes_web(path.clone(), media.clone())]) } {
+            let head = connector.Browser.changes("db", .None, 50)?
+            provide { Writer(path.clone(), media.clone()) } {
+                let _ = connector.Sink.append([bmsg("m2", "c1", "u1", 11, false, "text", "two", "", [])])?
+            }
+            let page = connector.Browser.changes("db", .Some(head.cursor.clone()), 50)?
+            assert change_ids(page.clone()) == "m2"
+            // Restore the older file: the cursor row is gone.
+            std.sys.Fs.copy_file(backup.clone(), path.clone())?;
+            let reset = connector.Browser.changes("db", .Some(page.cursor.clone()), 50)?
+            assert reset.reset
+            assert reset.messages.len() == 0u64
+            let head2 = reset.cursor.clone();
+            // VACUUM changes schema_version, which invalidates the cursor.
+            let ok = connector.Browser.changes("db", .Some(head2.clone()), 50)?
+            assert !ok.reset
+            provide { sql.sqlite.Open(path.clone(), .{}) } {
+                sql.exec_script("VACUUM")?
+            }
+            let vac = connector.Browser.changes("db", .Some(head2.clone()), 50)?
+            assert vac.reset
+        }
+    }
+}
+
+test "a malformed make-believe cursor is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("changes-bad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "archive.db")
+        let media = std.path.join(std.r#test.TempDir.path(dir), "media")
+        provide { Writer(path.clone(), media.clone()) } {
+            let _ = connector.Sink.append([])?
+        }
+        provide { Browser([changes_web(path.clone(), media.clone())]) } {
+            for bad in ["%%%", "aGVsbG8", "not-base64!"] {
+                let err: str = try {
+                    let _ = connector.Browser.changes("db", .Some(bad.clone()), 50)?
+                    "ok"
+                } catch {
+                    connector.CatalogError { message } => message.clone(),
+                }
+                assert err.starts_with("invalid cursor")
+            }
+        }
+    }
+}

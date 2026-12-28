@@ -47,5 +47,36 @@ priv fn migrations() -> Vec<sql.Migration> {
             );
             """,
         },
+        sql.Migration {
+            version: 2,
+            name: "web_paging",
+            up: """
+            CREATE INDEX chats_recent_id ON chats (last_message_s DESC, chat_id ASC);
+            CREATE INDEX contacts_name_id ON contacts (name COLLATE NOCASE ASC, contact_id ASC);
+            CREATE INDEX messages_sender_time ON messages (sender_id, timestamp_s);
+            CREATE INDEX messages_kind_time ON messages (kind, timestamp_s);
+            CREATE TABLE chat_stats (
+                chat_id TEXT PRIMARY KEY,
+                message_count INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO chat_stats (chat_id, message_count) SELECT chat_id, COUNT(*) FROM messages GROUP BY chat_id;
+            """,
+        },
+        sql.Migration {
+            version: 3,
+            name: "changes",
+            up: """
+            CREATE TABLE changes (
+                seq INTEGER PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                message_id TEXT NOT NULL
+            );
+            CREATE TABLE revision (
+                id INTEGER PRIMARY KEY,
+                counter INTEGER NOT NULL
+            );
+            INSERT INTO revision (id, counter) VALUES (1, 0);
+            """,
+        },
     ]
 }
