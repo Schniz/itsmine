@@ -134,7 +134,12 @@ priv fn run_links(name: str, cancel: std.tasks.CancelToken, wake: std.sync.Chann
                 failures = if reached { 0u64 } else if code == STATUS_RESTART_REQUIRED { failures } else { failures + 1u64 }
                 match move next {
                     Next.Redial { after_ms } => {
-                        std.sys.Stdio.eprintln("whatsapp ${name}: the link ended with status ${code}; dialing again in ${after_ms} ms")
+                        // A link that was up and then dropped is routine. A failed redial says more.
+                        if reached && code == STATUS_CONNECTION_LOST {
+                            std.sys.Stdio.eprintln("whatsapp ${name}: connection lost; reconnecting")
+                        } else {
+                            std.sys.Stdio.eprintln("whatsapp ${name}: the link ended with status ${code}; dialing again in ${after_ms} ms")
+                        }
                         sleep_checked(after_ms, cancel)
                     },
                     Next.PairAgain => {

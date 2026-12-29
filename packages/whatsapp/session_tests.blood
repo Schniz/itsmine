@@ -172,6 +172,15 @@ test "keepalive pings every 30 s and ends the link after 35 s of silence" {
     assert session_tests_stops(Session.on_tick(mut s, 35000, false))[0] == STATUS_CONNECTION_LOST
 }
 
+test "a tick that comes late pings first, and ends the link only if that ping goes unanswered" {
+    let s = Session.start(session_tests_creds()?, 0)
+    let late: Vec<Action> = Session.on_tick(mut s, 90000, false)
+    assert session_tests_stops(late).len() == 0
+    assert session_tests_sends(late).len() == 1
+    assert session_tests_stops(Session.on_tick(mut s, 94999, false)).len() == 0
+    assert session_tests_stops(Session.on_tick(mut s, 95000, false))[0] == STATUS_CONNECTION_LOST
+}
+
 test "login asks for pre-keys and media hosts, sets the link passive and active, and sends unified session" {
     let s = Session.start(session_tests_creds()?, 2000)
     let success: wa_binary.Node = element("success", [attr("t", "1700000000"), attr("lid", "123456789012345:3@lid")], [])

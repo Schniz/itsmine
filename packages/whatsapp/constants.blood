@@ -7,9 +7,10 @@ pub const WS_URL: str = "wss://web.whatsapp.com/ws/chat"
 pub const WS_ORIGIN: str = "https://web.whatsapp.com"
 
 /// A keepalive ping every 30 s. The link is dead after 35 s with nothing received (Baileys adds 5 s
-/// to its 30 s interval).
+/// to its 30 s interval), once the last ping has had `PONG_WAIT_MS` to be answered.
 pub const KEEPALIVE_MS: u64 = 30000
 pub const KEEPALIVE_DEAD_MS: u64 = 35000
+pub const PONG_WAIT_MS: u64 = 5000
 
 /// Pairing QR: the first ref shows for 60 s, each later ref for 20 s. When the refs run out, the
 /// client waits this long before it dials again.
