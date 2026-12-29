@@ -78,8 +78,16 @@ body,
   margin: 0;
   overflow: hidden;
 }
+@supports (height: 100dvh) {
+  html,
+  body,
+  #root {
+    height: 100dvh;
+  }
+}
 
 body {
+  overscroll-behavior: none;
   background: var(--bg);
   color: var(--text);
   font-family: 'Inter', 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
@@ -102,6 +110,17 @@ textarea {
 
 button {
   cursor: default;
+  touch-action: manipulation;
+}
+.sidebar-backdrop {
+  display: none;
+}
+.list-split-mobile {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 a {
@@ -277,6 +296,12 @@ code {
   background: var(--hover);
   color: var(--text);
 }
+/* Phone-only controls stay hidden on desktop. */
+.icon-btn.sidebar-close,
+.icon-btn.mobile-back,
+.icon-btn.peek-close {
+  display: none;
+}
 .icon-btn.is-fav {
   color: var(--yellow);
 }
@@ -392,6 +417,7 @@ code {
 .main {
   flex: 1;
   min-width: 0;
+  width: 100%;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -419,15 +445,21 @@ code {
 /* Sidebar                                                                    */
 
 .sidebar {
-  width: 232px;
-  flex: none;
+  width: 100%;
+  min-width: 0;
   background: var(--sidebar-bg);
-  border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
   user-select: none;
+}
+.app-shell {
+  flex: 1;
+  min-width: 0;
+}
+.sidebar-handle {
+  width: 1px;
 }
 
 .sidebar-top {
@@ -677,6 +709,9 @@ code {
   scrollbar-width: none;
 }
 .topbar-chips::-webkit-scrollbar {
+  display: none;
+}
+.topbar-chips:empty {
   display: none;
 }
 .topbar-right {
@@ -1070,6 +1105,7 @@ code {
   min-width: 0;
   min-height: 0;
   height: 100%;
+  padding: 0;
   overflow: hidden;
   outline: none;
 }
@@ -1432,6 +1468,7 @@ code {
 /* Media in thread */
 .msg-media {
   display: block;
+  width: fit-content;
   border: none;
   background: transparent;
   padding: 0;
@@ -2140,6 +2177,8 @@ code {
 }
 .chart-table-details {
   margin-top: 4px;
+  max-width: 100%;
+  overflow-x: auto;
 }
 .chart-table-details summary {
   font-size: 11.5px;
@@ -3255,6 +3294,10 @@ code {
 [data-slot='toast-region'] {
   z-index: 100;
   padding: 14px;
+  pointer-events: none;
+}
+.toast {
+  pointer-events: auto;
 }
 .toast {
   display: flex;
@@ -3286,9 +3329,6 @@ code {
 }
 
 @media (max-width: 900px) {
-  .sidebar {
-    width: 196px;
-  }
   .help-body {
     columns: 1;
   }
@@ -3297,5 +3337,836 @@ code {
   }
   .lb-side {
     width: 100%;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Phone layout: single column, drawer sidebar, full-screen sheets, touch UI  */
+/* Mirrors lib/hooks.ts PHONE_QUERY.                                          */
+
+@media (max-width: 720px), (pointer: coarse) and (max-width: 1024px) {
+  :root {
+    --bottom-pad: calc(env(safe-area-inset-bottom) + 12px);
+  }
+  .app {
+    height: 100dvh;
+  }
+
+  /* Sidebar becomes a drawer */
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 70;
+    width: min(86vw, 320px);
+    height: auto;
+    border-right: 1px solid var(--border);
+    padding-top: env(safe-area-inset-top);
+    padding-left: env(safe-area-inset-left);
+    transform: translateX(-105%);
+    transition: transform 180ms ease;
+    visibility: hidden;
+    box-shadow: 12px 0 40px rgba(0, 0, 0, 0.45);
+  }
+  .sidebar.open {
+    transform: translateX(0);
+    visibility: visible;
+  }
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 65;
+    background: rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease;
+  }
+  .sidebar-backdrop.open {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .icon-btn.sidebar-close {
+    display: inline-flex;
+    position: absolute;
+    top: calc(8px + env(safe-area-inset-top));
+    right: 8px;
+    width: 40px;
+    height: 40px;
+    z-index: 2;
+  }
+  .sidebar-top {
+    padding: 10px 48px 6px 10px;
+    gap: 4px;
+  }
+  .ws-trigger {
+    min-height: 48px;
+    padding: 8px 8px;
+    gap: 10px;
+  }
+  .side-search {
+    margin-top: 4px;
+  }
+  .side-search .kbd {
+    display: none;
+  }
+  .side-item {
+    height: 44px;
+    padding: 0 10px;
+    gap: 10px;
+    font-size: 15px;
+  }
+  .side-heading {
+    font-size: 12px;
+    padding: 0 10px 6px;
+  }
+  .side-count {
+    font-size: 12px;
+  }
+  .sidebar-scroll {
+    padding: 4px 10px 12px;
+  }
+  .side-fav {
+    padding-right: 44px;
+  }
+  .side-unfav {
+    opacity: 0.85;
+    width: 36px;
+    height: 36px;
+    right: 2px;
+  }
+  .sidebar-footer {
+    padding: 6px 10px calc(6px + var(--bottom-pad));
+    gap: 4px;
+  }
+  .sidebar-footer .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  /* Main column respects the horizontal safe areas (landscape notch) */
+  .main {
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+  }
+  /* Detail views and chat drop the global top bar; their own header takes the status-bar inset. */
+  .main.no-topbar .chat-header,
+  .main.no-topbar .detail-head {
+    height: calc(52px + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+  }
+
+  /* Top bar */
+  .topbar {
+    height: auto;
+    min-height: calc(48px + env(safe-area-inset-top));
+    flex-wrap: wrap;
+    gap: 2px;
+    padding: env(safe-area-inset-top) 8px 0 6px;
+  }
+  .topbar-icon {
+    width: 44px;
+    height: 44px;
+  }
+  .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+  .crumbs {
+    flex: 1 1 0%;
+    min-width: 0;
+    margin-left: 0;
+    overflow: hidden;
+  }
+  .crumb-wrap:not(:last-child),
+  .crumb-sep {
+    display: none;
+  }
+  .crumb {
+    font-size: 15px;
+    font-weight: 600;
+    max-width: 100%;
+    padding: 6px 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .topbar-chat .crumbs {
+    display: none;
+  }
+  .topbar-chips {
+    order: 10;
+    flex: 1 0 100%;
+    padding: 0 2px 6px;
+    gap: 6px;
+    min-height: 0;
+    overflow-x: auto;
+  }
+  .chip {
+    height: 32px;
+    padding: 0 4px 0 10px;
+    font-size: 12.5px;
+  }
+  .chip-value {
+    max-width: 34vw;
+  }
+  .chip-x {
+    width: 28px;
+    height: 28px;
+  }
+  .chip-clear {
+    padding: 0 10px;
+  }
+
+  /* Buttons and controls */
+  .btn {
+    height: auto;
+    min-height: 40px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+  .btn-sm {
+    min-height: 36px;
+  }
+  .btn-xs {
+    height: auto;
+    min-height: 34px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  .kbd {
+    font-size: 11px;
+  }
+
+  /* Lists and rows */
+  .list-toolbar {
+    height: 44px;
+    padding: 0 14px;
+  }
+  .list-toolbar-title {
+    font-size: 13px;
+  }
+  .list-footer-hint {
+    display: none;
+  }
+  .vlist {
+    padding-bottom: var(--bottom-pad);
+  }
+  .vgroup-header {
+    padding: 0 14px;
+    font-size: 12.5px;
+  }
+  .vgroup-count {
+    font-size: 12px;
+  }
+  .row {
+    padding: 0 14px;
+    gap: 10px;
+    -webkit-touch-callout: none;
+  }
+  .row.selected {
+    padding-left: 24px;
+  }
+  .row-check {
+    left: 4px;
+    width: 16px;
+    height: 16px;
+  }
+  .chat-row-name {
+    font-size: 14.5px;
+  }
+  .chat-row-time {
+    font-size: 11.5px;
+  }
+  .chat-row-preview {
+    font-size: 13px;
+  }
+  .contact-row-main {
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 1px;
+    overflow: hidden;
+  }
+  .contact-row-name {
+    max-width: 100%;
+    font-size: 14.5px;
+  }
+  .contact-row-sub {
+    font-size: 12.5px;
+  }
+  .contact-row-id {
+    display: none;
+  }
+  .account-row-name {
+    font-size: 14px;
+  }
+  .account-row-id {
+    display: none;
+  }
+  .account-row-sub {
+    font-size: 12px;
+  }
+  .account-row-balance .txn-amount {
+    font-size: 13px;
+  }
+
+  /* Chat thread */
+  .chat-header {
+    height: 52px;
+    padding: 0 4px 0 10px;
+    gap: 8px;
+  }
+  .chat-header .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+  .chat-header-name {
+    font-size: 15px;
+  }
+  .chat-header-meta {
+    display: none;
+  }
+  .chat-actions-anchor {
+    display: inline-flex;
+  }
+  .chat-mobile-pane {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .chat-mobile-pane .chat-thread-pane {
+    flex: 1;
+    min-height: 0;
+  }
+  .chat-mobile-pane.has-detail .chat-thread-pane {
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .chat-mobile-pane > .detail-panel {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    height: auto;
+  }
+  .thread-scroll {
+    padding-bottom: 0;
+  }
+  .thread-inner {
+    padding-bottom: calc(18px + var(--bottom-pad));
+  }
+  .msg-row {
+    padding: 9px 12px;
+    gap: 9px;
+    -webkit-touch-callout: none;
+  }
+  .msg-author {
+    font-size: 13px;
+  }
+  .msg-text {
+    font-size: 14px;
+  }
+  .msg-image img {
+    max-width: min(320px, 72vw);
+    max-height: 260px;
+  }
+  .msg-video video {
+    max-width: 100%;
+    max-height: 260px;
+  }
+  .msg-audio,
+  .msg-attachment {
+    max-width: 100%;
+  }
+  .msg-attachment-name {
+    font-size: 13px;
+  }
+  .reply-bar {
+    padding: 4px 8px;
+  }
+  .tag-btn {
+    min-height: 28px;
+    padding: 2px 6px;
+    font-size: 12px;
+  }
+  .reaction-chip {
+    height: 30px;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+
+  /* Detail panels and sheets */
+  .detail-head {
+    height: 52px;
+    padding: 0 4px 0 4px;
+    gap: 4px;
+  }
+  .detail-head .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+  .icon-btn.mobile-back {
+    display: inline-flex;
+  }
+  .icon-btn.detail-close {
+    display: none;
+  }
+  .detail-title-row {
+    gap: 4px;
+    flex: 1;
+  }
+  .detail-title {
+    font-size: 14px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .detail-body {
+    padding: 12px 14px calc(20px + var(--bottom-pad));
+  }
+  .props {
+    grid-template-columns: 78px minmax(0, 1fr);
+    gap: 8px 10px;
+    font-size: 13px;
+  }
+  .props dt {
+    font-size: 12.5px;
+  }
+  .big-amount {
+    font-size: 20px;
+    overflow-wrap: anywhere;
+  }
+  .detail-media-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .related-row {
+    min-height: 44px;
+    padding: 8px 8px;
+    font-size: 13.5px;
+  }
+  .detail-section h4 {
+    font-size: 12px;
+  }
+  .hex-pre {
+    font-size: 11.5px;
+  }
+
+  /* Search */
+  .search-bar {
+    height: 54px;
+    padding: 0 8px 0 12px;
+    gap: 6px;
+  }
+  .search-input {
+    font-size: 16px;
+    height: 44px;
+  }
+  .search-bar .icon-btn {
+    width: 40px;
+    height: 40px;
+  }
+  .search-bar .kbd {
+    display: none;
+  }
+  .search-idle {
+    padding: 16px 14px calc(12px + var(--bottom-pad));
+  }
+  .recent-chip {
+    min-height: 38px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+  .search-row-title {
+    font-size: 14px;
+  }
+  .search-row-top .muted {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .search-row-snippet {
+    font-size: 13px;
+  }
+  .search-row-time {
+    font-size: 11.5px;
+  }
+
+  /* Transactions */
+  .txn-toolbar {
+    height: auto;
+    min-height: 48px;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px 14px;
+  }
+  .txn-toolbar-left {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    width: 100%;
+    overflow: visible;
+  }
+  .txn-totals {
+    max-width: 100%;
+    gap: 6px;
+  }
+  .total-chip {
+    height: 28px;
+    font-size: 12px;
+    flex: none;
+  }
+  .txn-cols {
+    display: none;
+  }
+  .txn-row {
+    grid-template-columns: 60px minmax(0, 1fr) auto;
+    column-gap: 8px;
+  }
+  .txn-date {
+    font-size: 11.5px;
+  }
+  .txn-desc-text {
+    font-size: 13.5px;
+  }
+  .txn-memo {
+    display: none;
+  }
+  .txn-amount {
+    font-size: 13px;
+  }
+  .txn-orig {
+    font-size: 10.5px;
+  }
+  .txn-group-head {
+    flex-wrap: wrap;
+    row-gap: 0;
+    align-items: center;
+  }
+  .group-totals {
+    font-size: 11px;
+    gap: 6px;
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  /* Media gallery */
+  .media-toolbar {
+    height: 54px;
+    padding: 0 12px;
+    gap: 8px;
+  }
+  .media-toolbar .list-toolbar-title {
+    display: none;
+  }
+  .media-tabs {
+    gap: 4px;
+  }
+  .media-tab {
+    height: 40px;
+    padding: 0 10px;
+    font-size: 13px;
+    gap: 6px;
+  }
+  .media-tab-count {
+    font-size: 11px;
+  }
+  .media-scroll {
+    padding-bottom: calc(12px + var(--bottom-pad));
+  }
+  .media-group {
+    padding: 0 12px;
+  }
+  .media-grid {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    gap: 6px;
+  }
+  .media-tile {
+    -webkit-touch-callout: none;
+  }
+  .media-overlay {
+    opacity: 1;
+  }
+  .media-file-name {
+    font-size: 12.5px;
+  }
+
+  /* Menus, popovers, dialogs */
+  [data-slot='menu-content'],
+  [data-slot='menu-sub-content'] {
+    min-width: 220px;
+    max-width: calc(100vw - 16px);
+    max-height: var(--available-height, 70dvh);
+    font-size: 15px;
+  }
+  [data-slot='menu-item'],
+  [data-slot='menu-checkbox-item'],
+  [data-slot='menu-radio-item'],
+  [data-slot='menu-trigger'] {
+    min-height: 44px;
+    padding: 8px 10px;
+    gap: 10px;
+    font-size: 15px;
+  }
+  [data-slot='menu-checkbox-item'],
+  [data-slot='menu-radio-item'] {
+    padding-inline-start: 38px;
+  }
+  [data-slot='menu-group-label'] {
+    font-size: 12px;
+    padding: 8px 10px 4px;
+  }
+  [data-slot='menu-content'] .kbd,
+  [data-slot='menu-content'] [data-slot='menu-shortcut'],
+  [data-slot='menu-content'] .menu-shortcut {
+    display: none;
+  }
+  [data-slot='popover-content'] {
+    max-width: calc(100vw - 12px);
+    max-height: min(var(--available-height, 100dvh), calc(var(--app-vvh, 100dvh) - 12px));
+  }
+  .peek-pop {
+    width: calc(100vw - 24px);
+    max-width: 360px;
+    max-height: min(60dvh, calc(var(--app-vvh, 100dvh) - 80px));
+  }
+  .peek-card {
+    position: relative;
+    padding: 12px;
+    font-size: 13px;
+  }
+  .icon-btn.peek-close {
+    display: inline-flex;
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 36px;
+    height: 36px;
+    z-index: 2;
+  }
+  .peek-head {
+    padding-right: 36px;
+  }
+  .peek-title strong {
+    font-size: 14px;
+  }
+  .peek-title span {
+    font-size: 12px;
+  }
+  .peek-facts {
+    font-size: 12.5px;
+  }
+  .peek-foot {
+    display: none;
+  }
+  /* Input popovers/sheets sit at the top, above the keyboard, capped by visualViewport. */
+  .filter-pop,
+  .txn-filter-pop {
+    position: fixed !important;
+    top: calc(env(safe-area-inset-top) + 8px + var(--app-vv-top, 0px)) !important;
+    right: 8px !important;
+    bottom: auto !important;
+    left: 8px !important;
+    width: auto !important;
+    max-width: none !important;
+    max-height: calc(var(--app-vvh, 100dvh) - 20px) !important;
+    margin: 0 !important;
+  }
+  .filter-panel {
+    padding: 14px;
+    gap: 12px;
+  }
+  .filter-title {
+    font-size: 15px;
+  }
+  .filter-label {
+    font-size: 12px;
+  }
+  .filter-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .filter-dates {
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .filter-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  [data-slot='input'] {
+    height: 44px;
+    padding: 0 12px;
+    font-size: 16px;
+  }
+  [data-slot='listbox'] {
+    width: 100%;
+    max-height: 168px;
+  }
+  [data-slot='listbox-item'] {
+    min-height: 40px;
+    padding: 6px 8px;
+    font-size: 14px;
+  }
+  [data-slot='dialog-content'] {
+    max-width: calc(100vw - 16px);
+    max-height: calc(var(--app-vvh, 100dvh) - 24px);
+  }
+  .cmd-dialog,
+  .help-dialog {
+    position: fixed !important;
+    top: calc(env(safe-area-inset-top) + 8px + var(--app-vv-top, 0px)) !important;
+    right: 8px !important;
+    bottom: auto !important;
+    left: 8px !important;
+    width: auto !important;
+    max-width: none !important;
+    max-height: calc(var(--app-vvh, 100dvh) - 20px) !important;
+    margin: 0 !important;
+  }
+  .cmd-dialog [data-slot='command'] {
+    max-height: calc(var(--app-vvh, 100dvh) - 40px);
+  }
+  .cmd-input-row {
+    height: 52px;
+    padding: 0 12px;
+    gap: 8px;
+  }
+  [data-slot='command-input'] {
+    font-size: 16px;
+  }
+  .cmd-input-row .kbd {
+    display: none;
+  }
+  .cmd-list {
+    max-height: calc(var(--app-vvh, 100dvh) - 112px);
+    padding: 4px;
+  }
+  [data-slot='command-item'] {
+    min-height: 44px;
+    padding: 8px 10px;
+    font-size: 15px;
+    gap: 10px;
+    -webkit-touch-callout: none;
+  }
+  [data-slot='command-group-label'] {
+    font-size: 12px;
+    padding: 8px 10px 4px;
+  }
+  [data-slot='command-shortcut'] {
+    display: none;
+  }
+  .help-head {
+    padding: 12px 8px 10px 14px;
+  }
+  .help-body {
+    flex: 1;
+    min-height: 0;
+    padding: 12px 14px calc(12px + var(--bottom-pad));
+  }
+  .help-section li {
+    min-height: 32px;
+    font-size: 13px;
+  }
+
+  /* Lightbox: full screen */
+  .lb-dialog {
+    width: 100vw;
+    max-width: 100vw;
+    height: var(--app-vvh, 100dvh);
+    max-height: var(--app-vvh, 100dvh);
+    border: none;
+    border-radius: 0;
+  }
+  .lb {
+    flex-direction: column;
+    height: var(--app-vvh, 100dvh);
+    max-height: var(--app-vvh, 100dvh);
+    padding-top: env(safe-area-inset-top);
+  }
+  .lb-stage {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: 62dvh;
+  }
+  .lb-stage img,
+  .lb-stage video {
+    max-height: 62dvh;
+  }
+  .lb-side {
+    width: 100%;
+    flex: 0 1 auto;
+    max-height: 46dvh;
+    padding: 12px 14px calc(12px + var(--bottom-pad));
+    gap: 8px;
+  }
+  .lb-head {
+    position: sticky;
+    top: 0;
+    background: var(--bg);
+    z-index: 1;
+  }
+  .lb-head .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+  .lb-actions {
+    margin-top: 8px;
+  }
+
+  /* Toast */
+  [data-slot='toast-region'] {
+    padding: calc(12px + env(safe-area-inset-top)) 12px calc(12px + var(--bottom-pad));
+  }
+  .toast {
+    max-width: min(340px, calc(100vw - 24px));
+  }
+}
+
+/* Touch: hide keyboard-only hints. */
+@media (hover: none), (pointer: coarse) {
+  .list-footer-hint,
+  .chat-info-tips,
+  .search-tips-keys,
+  .peek-foot,
+  .side-search .kbd,
+  .search-bar .kbd,
+  .cmd-input-row .kbd,
+  .cmd-list .kbd {
+    display: none !important;
+  }
+}
+
+/* No hover: reveal hover-only affordances and suppress tooltips. */
+@media (hover: none) {
+  .media-overlay {
+    opacity: 1;
+  }
+  .side-unfav {
+    opacity: 0.85;
+  }
+  [data-slot='tooltip-content'] {
+    display: none;
+  }
+}
+
+/* iOS focus zoom guard: form controls must be >= 16px on touch and narrow screens. */
+@media (max-width: 720px), (pointer: coarse) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),
+  textarea,
+  select,
+  [data-slot='input'],
+  [data-slot='command-input'],
+  .search-input {
+    font-size: 16px !important;
   }
 }

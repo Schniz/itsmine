@@ -1,5 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
 
+/** Phone layout: narrow screens, and touch devices in portrait or landscape. Mirrors the CSS media query. */
+export const PHONE_QUERY = '(max-width: 720px), (pointer: coarse) and (max-width: 1024px)'
+
+export function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => (typeof window !== 'undefined' ? window.matchMedia(query).matches : false))
+  useEffect(() => {
+    const mq = window.matchMedia(query)
+    const onChange = () => setMatches(mq.matches)
+    onChange()
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [query])
+  return matches
+}
+
+export function useIsPhone(): boolean {
+  return useMediaQuery(PHONE_QUERY)
+}
+
 /** Current unix seconds, refreshed on an interval (for relative labels). */
 export function useNow(intervalMs = 30000): number {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000))

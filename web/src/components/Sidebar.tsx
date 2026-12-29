@@ -8,7 +8,15 @@ import { Avatar } from './Avatar'
 import { Kbd } from './Kbd'
 import type { ThemePref } from '../context'
 
-export function Sidebar() {
+export function Sidebar({
+  mobileOpen = false,
+  onNavigate,
+  onClose,
+}: {
+  mobileOpen?: boolean
+  onNavigate?: () => void
+  onClose?: () => void
+} = {}) {
   const app = useApp()
   const route = useRoute()
   const activeSourceName = route.view === 'root' ? null : route.source
@@ -22,6 +30,7 @@ export function Sidebar() {
   const kind = activeSource?.kind ?? null
 
   const go = (url: string) => {
+    onNavigate?.()
     if (routeToUrl(route) === url && !('messageId' in route && route.messageId)) return
     navigate(url)
   }
@@ -43,14 +52,20 @@ export function Sidebar() {
   const searchActive = route.view === 'search'
 
   return (
-    <aside className="sidebar" aria-label="Sidebar">
+    <aside className={`sidebar${mobileOpen ? ' open' : ''}`} aria-label="Sidebar">
+      <button className="icon-btn sidebar-close" aria-label="Close navigation" onClick={onClose}>
+        <Icon name="x" size={16} />
+      </button>
       <div className="sidebar-top">
         <Menu
           onAction={(value) => {
             if (value.startsWith('source:')) {
               const name = value.slice('source:'.length)
               const s = sources.find((x) => x.name === name)
-              if (s) navigate(s.kind === 'chat' ? `/s/${encodeURIComponent(s.name)}/chats` : `/s/${encodeURIComponent(s.name)}/transactions`)
+              if (s) {
+                onNavigate?.()
+                navigate(s.kind === 'chat' ? `/s/${encodeURIComponent(s.name)}/chats` : `/s/${encodeURIComponent(s.name)}/transactions`)
+              }
             }
           }}
         >
@@ -110,6 +125,7 @@ export function Sidebar() {
             className={`side-item side-search${searchActive ? ' active' : ''}`}
             onClick={() => {
               if (activeSource) {
+                onNavigate?.()
                 navigate(`/s/${encodeURIComponent(activeSource.name)}/search`)
               }
             }}

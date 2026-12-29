@@ -64,6 +64,7 @@ export function MessageDetail({
   chatName,
   onJumpTarget,
   onInspect,
+  onClose,
 }: {
   source: string
   chatId: string
@@ -72,6 +73,7 @@ export function MessageDetail({
   chatName: string
   onJumpTarget: (id: string) => void
   onInspect: (id: string) => void
+  onClose: () => void
 }) {
   const app = useApp()
   const msg = useMemo(() => messages.find((m) => m.id === messageId) ?? null, [messages, messageId])
@@ -112,7 +114,17 @@ export function MessageDetail({
     return (
       <div className="detail-panel">
         <div className="detail-head">
-          <span className="detail-title muted">Message</span>
+          <div className="detail-title-row">
+            <button className="icon-btn mobile-back" aria-label="Back to chat" onClick={onClose}>
+              <Icon name="chevronLeft" size={18} />
+            </button>
+            <span className="detail-title muted">Message</span>
+          </div>
+          <div className="detail-head-actions">
+            <button className="icon-btn detail-close" aria-label="Close message" onClick={onClose}>
+              <Icon name="x" size={14} />
+            </button>
+          </div>
         </div>
         <div className="detail-body">
           <div className="empty-state delayed-fade">
@@ -137,6 +149,9 @@ export function MessageDetail({
     <div className="detail-panel">
       <div className="detail-head">
         <div className="detail-title-row">
+          <button className="icon-btn mobile-back" aria-label="Back to chat" onClick={onClose}>
+            <Icon name="chevronLeft" size={18} />
+          </button>
           <span className="badge badge-kind">
             <Icon name={kindIcon(msg.kind)} size={12} />
             {kindLabel(msg.kind)}
@@ -146,6 +161,9 @@ export function MessageDetail({
           </span>
         </div>
         <div className="detail-head-actions">
+          <button className="icon-btn detail-close" aria-label="Close message" onClick={onClose}>
+            <Icon name="x" size={14} />
+          </button>
           <button className="icon-btn" title="Copy message ID (⌘.)" aria-label="Copy message ID" onClick={() => app.copyId(msg.id, 'Message ID')}>
             <Icon name="copy" size={14} />
           </button>

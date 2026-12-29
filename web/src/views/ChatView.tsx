@@ -16,7 +16,7 @@ import { Icon, kindIcon } from '../icons'
 import { mediaUrl } from '../lib/api'
 import { getMessageDetail, prefetchMessageDetail } from '../lib/detailCache'
 import { setOpenFocused } from '../lib/chords'
-import { blurActiveIfNotInput } from '../lib/hooks'
+import { blurActiveIfNotInput, useIsPhone } from '../lib/hooks'
 import { useFocusEffect, type FocusState } from '../lib/focus'
 import { formatBytes, formatTime, hueFor, kindLabel } from '../lib/format'
 import { downloadMedia, isAudioMime, isImageMime, isVideoMime } from '../lib/media'
@@ -40,7 +40,7 @@ import {
 } from '../lib/router'
 import { ensureThread, getState, hasChatFilter, loadAround, loadNewer, loadOlder, mergeThreadMessages, threadKey, useStoreSelector } from '../lib/store'
 import { previewForMessage, singleLine } from '../lib/text'
-import { getFilterAnchor, setFilterOpener } from '../lib/viewControls'
+import { getFilterAnchor, setFilterAnchor, setFilterOpener } from '../lib/viewControls'
 import type { Chat, Message } from '../lib/types'
 
 const KINDS = ['text', 'image', 'video', 'audio', 'document', 'sticker', 'reaction', 'edit', 'revoke', 'other']
@@ -533,6 +533,7 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
   const { source, chatId } = route
   const app = useApp()
   const loc = useLocation()
+  const isPhone = useIsPhone()
   const filter = route.filter
   const filtered = hasChatFilter(filter)
   const tKey = threadKey(chatId, filter)
@@ -549,6 +550,7 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
   const [anchor, setAnchor] = useState<string | null>(null)
   const [flashId, setFlashId] = useState<string | null>(null)
   const [filterOpen, setFilterOpen] = useState(false)
+  const [infoOpen, setInfoOpen] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const preserveRef = useRef<{ height: number; top: number } | null>(null)
   const didInit = useRef(false)
@@ -557,6 +559,9 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
   const scrollSaveRaf = useRef<number | null>(null)
   const restoreTarget = useRef<number | null>(null)
   const atBottomRef = useRef(true)
+  // Keep the initial landing pinned to the newest message while lazy images expand the thread,
+  // until the user scrolls or moves the cursor.
+  const pinBottomRef = useRef(true)
   const lastNewestId = useRef<string | null>(null)
 
   const filterKey = `${filter.q}\u0000${filter.kind}\u0000${filter.sender}`
@@ -582,6 +587,13 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
     setFilterOpener(() => setFilterOpen(true))
     return () => setFilterOpener(null)
   }, [chatId])
+
+  const filterAnchorRef = useRef<HTMLSpanElement | null>(null)
+  useEffect(() => {
+    if (!isPhone) return
+    setFilterAnchor(filterAnchorRef.current)
+    return () => setFilterAnchor(null)
+  }, [isPhone])
 
   useEffect(() => {
     return () => {
@@ -684,6 +696,7 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
   const scrollToMessage = useCallback((id: string, flash = true): boolean => {
     const el = scrollRef.current
     if (!el) return false
+    pinBottomRef.current = false
     const target = el.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(id)}"]`)
     if (!target) return false
     const r = target.getBoundingClientRect()
@@ -708,11 +721,28 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
     if (saved) {
       setCursor(saved.cursor)
       if (el && didInit.current) {
+        pinBottomRef.current = false
         el.scrollTop = saved.scrollTop
         atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
       }
     }
   }, [loc.key])
+
+  // Crossing the phone/desktop breakpoint remounts the thread DOM; keep its scroll position.
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el || !didInit.current) return
+    const saved = getViewState<Saved>(loc.key)
+    const top = saved ? saved.scrollTop : el.scrollHeight
+    pinBottomRef.current = !saved
+    el.scrollTop = top
+    restoreTarget.current = saved ? saved.scrollTop : null
+    atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
+    window.setTimeout(() => {
+      if (restoreTarget.current === top) restoreTarget.current = null
+    }, 2000)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPhone])
 
   // Images in the thread may not have laid out yet when a saved scroll position is restored.
   // Re-apply the target scroll as they load, until the user moves or a couple of seconds pass.
@@ -756,6 +786,7 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
     if (!didInit.current) {
       const saved = getViewState<Saved>(loc.key)
       if (saved) {
+        pinBottomRef.current = false
         el.scrollTop = saved.scrollTop
         restoreTarget.current = saved.scrollTop
         window.setTimeout(() => {
@@ -764,6 +795,7 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
         setCursor(saved.cursor)
         saveViewState(loc.key, { scrollTop: saved.scrollTop, cursor: saved.cursor } satisfies Saved)
       } else {
+        pinBottomRef.current = true
         el.scrollTop = el.scrollHeight
         saveViewState(loc.key, { scrollTop: el.scrollTop, cursor: cursorRef.current } satisfies Saved)
       }
@@ -780,6 +812,7 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
     const p = preserveRef.current
     preserveRef.current = null
     restoreTarget.current = null
+    pinBottomRef.current = false
     el.scrollTop = p.top + (el.scrollHeight - p.height)
     atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
   }, [thread?.messages.length])
@@ -791,7 +824,10 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
     if (!el || !inner) return
     const ro = new ResizeObserver(() => {
       if (!didInit.current || restoreTarget.current != null || preserveRef.current != null) return
-      if (atBottomRef.current) el.scrollTop = el.scrollHeight
+      if (pinBottomRef.current || atBottomRef.current) {
+        el.scrollTop = el.scrollHeight
+        if (pinBottomRef.current) atBottomRef.current = true
+      }
     })
     ro.observe(inner)
     return () => ro.disconnect()
@@ -808,7 +844,7 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
     if (newest && newest !== lastNewestId.current) {
       lastNewestId.current = newest
       const el = scrollRef.current
-      if (el && didInit.current && atBottomRef.current && !preserveRef.current) {
+      if (el && didInit.current && (pinBottomRef.current || atBottomRef.current) && !preserveRef.current) {
         restoreTarget.current = null
         el.scrollTop = el.scrollHeight
       }
@@ -823,7 +859,12 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
       scrollSaveRaf.current = null
       const e = scrollRef.current
       if (!e) return
-      atBottomRef.current = e.scrollHeight - e.scrollTop - e.clientHeight <= 48
+      if (pinBottomRef.current) {
+        atBottomRef.current = true
+        if (e.scrollHeight - e.scrollTop - e.clientHeight > 1) e.scrollTop = e.scrollHeight
+      } else {
+        atBottomRef.current = e.scrollHeight - e.scrollTop - e.clientHeight <= 48
+      }
       saveViewState(loc.key, { scrollTop: e.scrollTop, cursor: cursorRef.current } satisfies Saved)
       const t = getState().data[source]?.threads[tKey]
       if (!t) return
@@ -865,6 +906,11 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
     closeDetail(baseUrl())
   }, [baseUrl])
 
+  const goBackToChats = useCallback(() => {
+    if (loc.openedFrom) window.history.back()
+    else navigate(`/s/${encodeURIComponent(source)}/chats`, { replace: true })
+  }, [loc.openedFrom, source])
+
   const jumpToTarget = useCallback(
     async (id: string) => {
       if (!id) return
@@ -885,6 +931,7 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
     (delta: number, openAfter = false) => {
       blurActiveIfNotInput()
       restoreTarget.current = null
+      pinBottomRef.current = false
       if (!flatIds.length) return
       const idx = cursor ? flatIds.indexOf(cursor) : -1
       let next = idx + delta
@@ -1036,7 +1083,12 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
   // Keep the cursor visible on first load when deep-linked.
   const header = (
     <div className="chat-header">
-      <Avatar name={chatName} id={chatId} size={22} group={chat?.is_group} />
+      {isPhone && (
+        <button className="icon-btn mobile-back" aria-label="Back to chats" onClick={goBackToChats}>
+          <Icon name="chevronLeft" size={18} />
+        </button>
+      )}
+      <Avatar name={chatName} id={chatId} size={isPhone ? 26 : 22} group={chat?.is_group} />
       <div className="chat-header-title">
         <span className="chat-header-name" dir="auto">
           {chatName}
@@ -1048,24 +1100,97 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
       </div>
       <div className="chat-header-actions">
         {thread?.loadingOlder && <span className="muted small delayed-fade">loading older…</span>}
-        {route.messageId && (
-          <Tooltip>
-            <TooltipTrigger className="icon-btn" aria-label="Chat info" onClick={closeDetailPanel}>
-              <Icon name="info" size={15} />
-            </TooltipTrigger>
-            <TooltipContent side="bottom">Chat info</TooltipContent>
-          </Tooltip>
+        {isPhone ? (
+          <>
+            <button className="icon-btn" aria-label="Chat info" onClick={() => setInfoOpen(true)}>
+              <Icon name="info" size={17} />
+            </button>
+            <span ref={filterAnchorRef} className="chat-actions-anchor">
+              <Menu
+                onAction={(action) => {
+                  if (action === 'nav') app.toggleSidebar()
+                  else if (action === 'search') navigate(`/s/${encodeURIComponent(source)}/search`)
+                  else if (action === 'filter') setFilterOpen(true)
+                  else if (action === 'display') app.openCommand('display')
+                  else if (action === 'favorite') app.toggleFavorite(source, 'chat', chatId)
+                  else if (action === 'copy-id') app.copyId(chatId, 'Chat ID')
+                  else if (action === 'copy-link')
+                    app.copyLink(`/s/${encodeURIComponent(source)}/chats/${encodeURIComponent(chatId)}`, 'Chat link')
+                }}
+              >
+                <MenuTrigger className="icon-btn" aria-label="Chat actions">
+                  <Icon name="ellipsis" size={18} />
+                </MenuTrigger>
+                <MenuContent side="bottom" align="end" sideOffset={6} className="menu">
+                  <MenuItem value="nav">
+                    <MenuItemIcon>
+                      <Icon name="panelLeft" size={14} />
+                    </MenuItemIcon>
+                    Open navigation
+                  </MenuItem>
+                  <MenuItem value="search">
+                    <MenuItemIcon>
+                      <Icon name="search" size={14} />
+                    </MenuItemIcon>
+                    Search
+                  </MenuItem>
+                  <MenuItem value="filter">
+                    <MenuItemIcon>
+                      <Icon name="filter" size={14} />
+                    </MenuItemIcon>
+                    Filter messages
+                  </MenuItem>
+                  <MenuItem value="display">
+                    <MenuItemIcon>
+                      <Icon name="sliders" size={14} />
+                    </MenuItemIcon>
+                    Display options
+                  </MenuItem>
+                  <MenuSeparator />
+                  <MenuItem value="favorite">
+                    <MenuItemIcon>
+                      <Icon name="star" size={14} />
+                    </MenuItemIcon>
+                    {app.isFavorite(source, 'chat', chatId) ? 'Remove from favorites' : 'Add to favorites'}
+                  </MenuItem>
+                  <MenuItem value="copy-id">
+                    <MenuItemIcon>
+                      <Icon name="copy" size={14} />
+                    </MenuItemIcon>
+                    Copy chat ID
+                  </MenuItem>
+                  <MenuItem value="copy-link">
+                    <MenuItemIcon>
+                      <Icon name="link" size={14} />
+                    </MenuItemIcon>
+                    Copy link to chat
+                  </MenuItem>
+                </MenuContent>
+              </Menu>
+            </span>
+          </>
+        ) : (
+          <>
+            {route.messageId && (
+              <Tooltip>
+                <TooltipTrigger className="icon-btn" aria-label="Chat info" onClick={closeDetailPanel}>
+                  <Icon name="info" size={15} />
+                </TooltipTrigger>
+                <TooltipContent side="bottom">Chat info</TooltipContent>
+              </Tooltip>
+            )}
+            <Tooltip shortcut="[">
+              <TooltipTrigger
+                className={`icon-btn${app.isFavorite(source, 'chat', chatId) ? ' is-fav' : ''}`}
+                aria-label="Toggle favorite"
+                onClick={() => app.toggleFavorite(source, 'chat', chatId)}
+              >
+                <Icon name="star" size={15} />
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Favorite chat</TooltipContent>
+            </Tooltip>
+          </>
         )}
-        <Tooltip shortcut="[">
-          <TooltipTrigger
-            className={`icon-btn${app.isFavorite(source, 'chat', chatId) ? ' is-fav' : ''}`}
-            aria-label="Toggle favorite"
-            onClick={() => app.toggleFavorite(source, 'chat', chatId)}
-          >
-            <Icon name="star" size={15} />
-          </TooltipTrigger>
-          <TooltipContent side="bottom">Favorite chat</TooltipContent>
-        </Tooltip>
       </div>
     </div>
   )
@@ -1086,89 +1211,131 @@ export function ChatView({ route }: { route: Extract<Route, { view: 'chat' }> })
     )
   }
 
+  const threadPane = (
+    <div className="chat-thread-pane">
+      {header}
+      <Popover open={filterOpen} onOpenChange={(next) => setFilterOpen(next)}>
+        <PopoverContent
+          anchor={getFilterAnchor()}
+          side="bottom"
+          align="end"
+          sideOffset={6}
+          className="filter-pop"
+          initialFocus="auto"
+        >
+          <ChatFilterPanel source={source} filter={filter} senders={senders} onChange={applyFilter} onClear={clearFilter} />
+        </PopoverContent>
+      </Popover>
+      <div
+        className="thread-scroll"
+        ref={scrollRef}
+        onScroll={onScroll}
+        onWheel={() => {
+          pinBottomRef.current = false
+        }}
+        onTouchStart={() => {
+          pinBottomRef.current = false
+        }}
+        onPointerDown={() => {
+          pinBottomRef.current = false
+        }}
+        onKeyDown={(e) => {
+          if (['PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) pinBottomRef.current = false
+        }}
+        tabIndex={0}
+      >
+        <div className="thread-inner">
+          {thread.next && (
+            <div className="thread-top-hint muted small delayed-fade">
+              {thread.loadingOlder ? 'Loading older messages…' : 'Scroll up for older messages'}
+            </div>
+          )}
+          {!items.length ? (
+            <EmptyState
+              icon={filtered ? 'filter' : 'messageSquare'}
+              title={filtered ? 'No messages match this filter' : 'No messages in this chat'}
+            >
+              {filtered ? (
+                <button className="btn btn-xs" onClick={clearFilter}>
+                  Clear filters
+                </button>
+              ) : null}
+            </EmptyState>
+          ) : (
+            dayGroups.map((day) => (
+              <Fragment key={day.key}>
+                <div className="day-sep">
+                  <span>{day.label}</span>
+                </div>
+                {day.items.map((item) => (
+                  <ThreadRow
+                    key={item.message.id}
+                    source={source}
+                    chatId={chatId}
+                    item={item}
+                    query={filter.q}
+                    isCursor={cursor === item.message.id}
+                    isSelected={selected.has(item.message.id)}
+                    isFlash={flashId === item.message.id}
+                    onClick={handleRowClick}
+                    onOpenDetail={openDetail}
+                    onJumpTarget={jumpToTarget}
+                  />
+                ))}
+              </Fragment>
+            ))
+          )}
+          {threadError && <div className="error-text small">{threadError}</div>}
+        </div>
+      </div>
+    </div>
+  )
+
+  const detailPane = route.messageId ? (
+    <MessageDetail
+      source={source}
+      chatId={chatId}
+      messageId={route.messageId}
+      messages={thread.messages}
+      chatName={chatName}
+      onJumpTarget={jumpToTarget}
+      onInspect={(id) => {
+        setCursor(id)
+        openDetail(id)
+      }}
+      onClose={closeDetailPanel}
+    />
+  ) : (
+    <ChatInfo
+      source={source}
+      chatId={chatId}
+      chat={chat}
+      messages={thread.messages}
+      onClose={isPhone ? () => setInfoOpen(false) : undefined}
+    />
+  )
+
+  if (isPhone) {
+    const detailShown = Boolean(route.messageId) || infoOpen
+    return (
+      <div className="view view-chat">
+        <div className={`chat-mobile-pane${detailShown ? ' has-detail' : ''}`}>
+          {threadPane}
+          {detailShown ? detailPane : null}
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="view view-chat">
-      <Resizable className="chat-split" defaultLayout={[60, 40]}>
-        <ResizablePanel defaultSize={60} minSize={34}>
-          <div className="chat-thread-pane">
-            {header}
-            <Popover open={filterOpen} onOpenChange={(next) => setFilterOpen(next)}>
-              <PopoverContent
-                anchor={getFilterAnchor()}
-                side="bottom"
-                align="end"
-                sideOffset={6}
-                className="filter-pop"
-                initialFocus="auto"
-              >
-                <ChatFilterPanel source={source} filter={filter} senders={senders} onChange={applyFilter} onClear={clearFilter} />
-              </PopoverContent>
-            </Popover>
-            <div className="thread-scroll" ref={scrollRef} onScroll={onScroll} tabIndex={0}>
-              <div className="thread-inner">
-                {thread.next && (
-                  <div className="thread-top-hint muted small delayed-fade">
-                    {thread.loadingOlder ? 'Loading older messages…' : 'Scroll up for older messages'}
-                  </div>
-                )}
-                {!items.length ? (
-                  <EmptyState
-                    icon={filtered ? 'filter' : 'messageSquare'}
-                    title={filtered ? 'No messages match this filter' : 'No messages in this chat'}
-                  >
-                    {filtered ? (
-                      <button className="btn btn-xs" onClick={clearFilter}>
-                        Clear filters
-                      </button>
-                    ) : null}
-                  </EmptyState>
-                ) : (
-                  dayGroups.map((day) => (
-                    <Fragment key={day.key}>
-                      <div className="day-sep">
-                        <span>{day.label}</span>
-                      </div>
-                      {day.items.map((item) => (
-                        <ThreadRow
-                          key={item.message.id}
-                          source={source}
-                          chatId={chatId}
-                          item={item}
-                          query={filter.q}
-                          isCursor={cursor === item.message.id}
-                          isSelected={selected.has(item.message.id)}
-                          isFlash={flashId === item.message.id}
-                          onClick={handleRowClick}
-                          onOpenDetail={openDetail}
-                          onJumpTarget={jumpToTarget}
-                        />
-                      ))}
-                    </Fragment>
-                  ))
-                )}
-                {threadError && <div className="error-text small">{threadError}</div>}
-              </div>
-            </div>
-          </div>
+      <Resizable className="chat-split" autoSaveId="itsmine-chat-split" defaultLayout={[60, 40]}>
+        <ResizablePanel id="chat-thread" defaultSize={60} minSize="260px">
+          {threadPane}
         </ResizablePanel>
         <ResizableHandle aria-label="Resize detail panel" className="resize-handle" />
-        <ResizablePanel defaultSize={40} minSize={24} maxSize={68}>
-          {route.messageId ? (
-            <MessageDetail
-              source={source}
-              chatId={chatId}
-              messageId={route.messageId}
-              messages={thread.messages}
-              chatName={chatName}
-              onJumpTarget={jumpToTarget}
-              onInspect={(id) => {
-                setCursor(id)
-                openDetail(id)
-              }}
-            />
-          ) : (
-            <ChatInfo source={source} chatId={chatId} chat={chat} messages={thread.messages} />
-          )}
+        <ResizablePanel id="chat-detail" defaultSize={40} minSize="240px" maxSize={68}>
+          {detailPane}
         </ResizablePanel>
       </Resizable>
     </div>

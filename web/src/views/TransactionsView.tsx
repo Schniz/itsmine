@@ -16,7 +16,7 @@ import { prefetchTxnDetail } from '../lib/detailCache'
 import { setOpenFocused } from '../lib/chords'
 import { useFocusEffect, type FocusState } from '../lib/focus'
 import { formatDateString } from '../lib/format'
-import { blurActiveIfNotInput } from '../lib/hooks'
+import { blurActiveIfNotInput, useIsPhone } from '../lib/hooks'
 import { closeDetail, getViewState, navigate, routeToUrl, saveViewState, useLocation, type Route } from '../lib/router'
 import { ensureSource, useStoreSelector } from '../lib/store'
 import {
@@ -173,8 +173,9 @@ export function TransactionsView({ route }: { route: Extract<Route, { view: 'tra
   const txns = useStoreSelector((s) => s.data[source]?.transactions ?? null)
   const accounts = useStoreSelector((s) => s.data[source]?.accounts ?? EMPTY_ACCOUNTS)
   const error = useStoreSelector((s) => s.data[source]?.error ?? null)
-  const rowH = app.display.density === 'compact' ? 36 : 40
-  const headerH = 32
+  const isPhone = useIsPhone()
+  const rowH = isPhone ? (app.display.density === 'compact' ? 54 : 64) : app.display.density === 'compact' ? 36 : 40
+  const headerH = isPhone ? 44 : 32
 
   useEffect(() => {
     ensureSource(source)
@@ -433,13 +434,17 @@ export function TransactionsView({ route }: { route: Extract<Route, { view: 'tra
   }, [focusTxn, selected, source])
   useFocusEffect(focusState, [focusState])
 
-  const onViewport = useCallback((el: HTMLDivElement) => {
-    listEl.current = el
-    if (pendingScroll.current != null) {
-      el.scrollTop = pendingScroll.current
-      pendingScroll.current = null
-    }
-  }, [])
+  const onViewport = useCallback(
+    (el: HTMLDivElement) => {
+      listEl.current = el
+      const top = pendingScroll.current ?? getViewState<Saved>(loc.key)?.scrollTop ?? null
+      if (top != null) {
+        el.scrollTop = top
+        pendingScroll.current = null
+      }
+    },
+    [loc.key]
+  )
 
   const onFilterAccount = useCallback(
     (accountId: string) => {
@@ -687,22 +692,31 @@ export function TransactionsView({ route }: { route: Extract<Route, { view: 'tra
     />
   ) : null
 
+  if (isPhone) {
+    return (
+      <div className="view view-transactions">
+        {filterPopover}
+        <div className="list-split-mobile">{detail ?? list}</div>
+      </div>
+    )
+  }
+
   return (
     <div className="view view-transactions">
       {filterPopover}
       {detail ? (
-        <Resizable key="split" className="list-split" defaultLayout={[58, 42]}>
-          <ResizablePanel defaultSize={58} minSize={32}>
+        <Resizable key="split" className="list-split" autoSaveId="itsmine-transactions-split" defaultLayout={[58, 42]}>
+          <ResizablePanel id="transactions-list" defaultSize={58} minSize="280px">
             {list}
           </ResizablePanel>
           <ResizableHandle aria-label="Resize transaction detail" className="resize-handle" />
-          <ResizablePanel defaultSize={42} minSize={26}>
+          <ResizablePanel id="transactions-detail" defaultSize={42} minSize="240px">
             {detail}
           </ResizablePanel>
         </Resizable>
       ) : (
-        <Resizable key="single" className="list-split">
-          <ResizablePanel>{list}</ResizablePanel>
+        <Resizable key="single" className="list-split" autoSaveId="itsmine-transactions-split">
+          <ResizablePanel id="transactions-list">{list}</ResizablePanel>
         </Resizable>
       )}
     </div>

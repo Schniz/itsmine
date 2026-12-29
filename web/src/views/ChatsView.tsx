@@ -11,7 +11,7 @@ import { formatRelative, recencyBucket, RECENCY_ORDER } from '../lib/format'
 import { prefetchChat, useStoreSelector } from '../lib/store'
 import { useFocusEffect, type FocusState } from '../lib/focus'
 import { setOpenFocused } from '../lib/chords'
-import { blurActiveIfNotInput } from '../lib/hooks'
+import { blurActiveIfNotInput, useIsPhone } from '../lib/hooks'
 import { getViewState, navigate, saveViewState, useLocation, type Route } from '../lib/router'
 import { computeRowTop, ensureScrollForRow } from '../lib/virtual'
 import { previewForMessage } from '../lib/text'
@@ -30,8 +30,9 @@ export function ChatsView({ route }: { route: Extract<Route, { view: 'chats' }> 
     return [...chatsRaw].sort((a, b) => b.last_message_s - a.last_message_s)
   }, [chatsRaw])
 
-  const rowH = app.display.density === 'compact' ? 36 : 44
-  const headerH = 30
+  const isPhone = useIsPhone()
+  const rowH = isPhone ? (app.display.density === 'compact' ? 52 : 64) : app.display.density === 'compact' ? 36 : 44
+  const headerH = isPhone ? 32 : 30
 
   const saved = useMemo(() => getViewState<Saved>(loc.key), [loc.key])
   const [cursor, setCursor] = useState<string | null>(saved?.cursor ?? null)
@@ -82,13 +83,17 @@ export function ChatsView({ route }: { route: Extract<Route, { view: 'chats' }> 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loc.key])
 
-  const onViewport = useCallback((el: HTMLDivElement) => {
-    listEl.current = el
-    if (pendingScroll.current != null) {
-      el.scrollTop = pendingScroll.current
-      pendingScroll.current = null
-    }
-  }, [])
+  const onViewport = useCallback(
+    (el: HTMLDivElement) => {
+      listEl.current = el
+      const top = pendingScroll.current ?? getViewState<Saved>(loc.key)?.scrollTop ?? null
+      if (top != null) {
+        el.scrollTop = top
+        pendingScroll.current = null
+      }
+    },
+    [loc.key]
+  )
 
   const save = useCallback(
     (patch: Partial<Saved>) => {
@@ -294,7 +299,12 @@ export function ChatsView({ route }: { route: Extract<Route, { view: 'chats' }> 
                     <Icon name="check" size={12} />
                   </span>
                 )}
-                <Avatar name={name} id={c.id} size={app.display.density === 'compact' ? 20 : 24} group={c.is_group} />
+                <Avatar
+                  name={name}
+                  id={c.id}
+                  size={isPhone ? (app.display.density === 'compact' ? 26 : 32) : app.display.density === 'compact' ? 20 : 24}
+                  group={c.is_group}
+                />
                 <div className="chat-row-main">
                   <div className="chat-row-top">
                     <span className="chat-row-name" dir="auto">

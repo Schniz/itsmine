@@ -48,8 +48,13 @@ export function TransactionDetail({
     return (
       <div className="detail-panel">
         <div className="detail-head">
-          <span className="detail-title">Transaction</span>
-          <button className="icon-btn" aria-label="Close transaction" onClick={onClose}>
+          <div className="detail-title-row">
+            <button className="icon-btn mobile-back" aria-label="Back to transactions" onClick={onClose}>
+              <Icon name="chevronLeft" size={18} />
+            </button>
+            <span className="detail-title">Transaction</span>
+          </div>
+          <button className="icon-btn detail-close" aria-label="Close transaction" onClick={onClose}>
             <Icon name="x" size={14} />
           </button>
         </div>
@@ -81,6 +86,9 @@ export function TransactionDetail({
     <div className="detail-panel">
       <div className="detail-head">
         <div className="detail-title-row">
+          <button className="icon-btn mobile-back" aria-label="Back to transactions" onClick={onClose}>
+            <Icon name="chevronLeft" size={18} />
+          </button>
           <span className="detail-title">Transaction</span>
           <span className="mono muted small" title={txn.key}>
             {txn.key}
@@ -93,7 +101,7 @@ export function TransactionDetail({
           <button className="icon-btn" aria-label="Copy link" title="Copy link (⌘⇧,)" onClick={() => app.copyLink(link, 'Transaction link')}>
             <Icon name="link" size={14} />
           </button>
-          <button className="icon-btn" aria-label="Close transaction" title="Back (Esc)" onClick={onClose}>
+          <button className="icon-btn detail-close" aria-label="Close transaction" title="Back (Esc)" onClick={onClose}>
             <Icon name="x" size={14} />
           </button>
         </div>

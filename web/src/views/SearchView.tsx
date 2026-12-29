@@ -14,6 +14,7 @@ import { setOpenFocused } from '../lib/chords'
 import { useFocusEffect, type FocusState } from '../lib/focus'
 import { navigate, routeToUrl, useLocation, type Route } from '../lib/router'
 import { ensureSource, useStoreSelector } from '../lib/store'
+import { useIsPhone } from '../lib/hooks'
 import { highlightSegments, previewForMessage, snippetAround } from '../lib/text'
 import { categoryLabel } from '../lib/transactions'
 import { setFilterOpener } from '../lib/viewControls'
@@ -272,7 +273,9 @@ export function SearchView({ route }: { route: Extract<Route, { view: 'search' }
   }, [messages, localChats, localContacts, localTxns])
 
   const flat = useMemo(() => results.flatMap((g) => g.rows), [results])
-  const rowH = app.display.density === 'compact' ? 38 : 48
+  const isPhone = useIsPhone()
+  const rowH = isPhone ? (app.display.density === 'compact' ? 52 : 64) : app.display.density === 'compact' ? 38 : 48
+  const headerH = isPhone ? 32 : 30
 
   const openResult = useCallback(
     (r: Result) => {
@@ -484,7 +487,7 @@ export function SearchView({ route }: { route: Extract<Route, { view: 'search' }
             <ul>
               <li>Search reads message text across every chat in this source.</li>
               <li>Chats and contacts are matched locally, so they appear instantly.</li>
-              <li>
+              <li className="search-tips-keys">
                 Press <span className="kbd">j</span>/<span className="kbd">k</span> to move, <span className="kbd">Enter</span> to open,{' '}
                 <span className="kbd">Space</span> to peek.
               </li>
@@ -499,7 +502,7 @@ export function SearchView({ route }: { route: Extract<Route, { view: 'search' }
         <VirtualGroupList<Result>
           groups={results}
           rowHeight={rowH}
-          headerHeight={30}
+          headerHeight={headerH}
           rowKey={(r) => r.key}
           ariaLabel="Search results"
           onReachEnd={loadMore}
