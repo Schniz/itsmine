@@ -49,6 +49,8 @@ pub struct Session {
     pub last_received_ms: u64,
     /// When the next keepalive ping is due, in ms.
     pub next_ping_ms: u64,
+    /// When the last keepalive ping went out, in ms (0 when none has).
+    pub ping_sent_ms: u64,
     /// The next `iq` ID to use.
     pub next_id: u64,
     pub pending: Vec<Pending>,
@@ -80,6 +82,7 @@ pub fn Session.start(move creds: wa_store.Credentials, now_ms: u64) -> Session {
         creds: creds,
         last_received_ms: now_ms,
         next_ping_ms: now_ms + KEEPALIVE_MS,
+        ping_sent_ms: 0u64,
         next_id: 1u64,
         pending: [],
         qr_current: "",
@@ -109,13 +112,18 @@ pub fn Session.new_id(mut s: Session) -> str {
 /// again now, not when the answer runs out.
 pub fn Session.on_tick(mut s: Session, now_ms: u64, refresh_media: bool) -> Vec<Action> {
     let out: Vec<Action> = []
-    if now_ms >= s.last_received_ms + KEEPALIVE_DEAD_MS {
-        out.push(Action.Log("no data from the server for 35 s"))
+    // Silence counts only against a ping that had time to be answered. The protocol can be held up by a slow
+    // store, or the machine can sleep: no ping goes out then, so the silence says nothing about the link.
+    let unanswered: bool = s.ping_sent_ms > s.last_received_ms && now_ms >= s.ping_sent_ms + PONG_WAIT_MS
+    if unanswered && now_ms >= s.last_received_ms + KEEPALIVE_DEAD_MS {
+        let silent_s: u64 = (now_ms - s.last_received_ms) / 1000u64
+        out.push(Action.Log("a ping got no answer; nothing received for ${silent_s} s"))
         out.push(Action.Stop(STATUS_CONNECTION_LOST))
         return out
     }
     if now_ms >= s.next_ping_ms {
         s.next_ping_ms = now_ms + KEEPALIVE_MS
+        s.ping_sent_ms = now_ms
         let id: str = Session.new_id(mut s)
         out.push(Action.Send(ping(id)))
     }
