@@ -32,6 +32,9 @@ export function PeekCard() {
           initialFocus="none"
         >
           <div className="peek-card">
+            <button className="icon-btn peek-close" aria-label="Close peek" onClick={() => app.setPeek(null)}>
+              <Icon name="x" size={14} />
+            </button>
             {peek.type === 'chat' && (
               <>
                 <div className="peek-head">

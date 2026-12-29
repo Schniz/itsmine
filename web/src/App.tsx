@@ -1,3 +1,4 @@
+import { Resizable, ResizableHandle, ResizablePanel, createResizableController, resizableStorageKey } from '@ui-sdk/react/resizable'
 import { useShortcut } from '@ui-sdk/react/shortcuts'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppContext, findRowEl, type AppContextValue, type DisplayOptions, type Favorites, type LightboxState, type PeekPayload, type ThemePref } from './context'
@@ -16,7 +17,7 @@ import { MediaView } from './views/MediaView'
 import { SearchView } from './views/SearchView'
 import { AccountsView } from './views/AccountsView'
 import { TransactionsView } from './views/TransactionsView'
-import { useNow } from './lib/hooks'
+import { useIsPhone, useNow } from './lib/hooks'
 import { getFocus } from './lib/focus'
 import { openFocusedNow } from './lib/chords'
 import { defaultUrlForSource, navigate, parseRoute, routeToUrl, useLocation } from './lib/router'
@@ -26,6 +27,19 @@ const THEME_KEY = 'itsmine.theme'
 const SIDEBAR_KEY = 'itsmine.sidebar'
 const FAV_KEY = 'itsmine.favorites'
 const DISPLAY_KEY = 'itsmine.display'
+const SHELL_AUTOSAVE_ID = 'itsmine-shell'
+const SHELL_IDS = 'sidebar,main'
+
+function hasSavedShellLayout(): boolean {
+  try {
+    const raw = localStorage.getItem(resizableStorageKey(SHELL_AUTOSAVE_ID))
+    if (!raw) return false
+    const saved = JSON.parse(raw) as Record<string, unknown>
+    return Boolean(saved && typeof saved === 'object' && Array.isArray(saved[SHELL_IDS]))
+  } catch {
+    return false
+  }
+}
 
 function loadTheme(): ThemePref {
   try {
@@ -140,9 +154,83 @@ export default function App() {
     sessionKey: 0,
   })
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [sidebarController] = useState(() => createResizableController())
+  const isPhone = useIsPhone()
   const redirectedRef = useRef(false)
+  const routeKey = loc.pathname + loc.search
+
+  // Keep the legacy itsmine.sidebar preference and the resizable shell in sync.
+  useEffect(() => {
+    if (isPhone) return
+    const prefCollapsed = loadSidebar()
+    let raf = 0
+    let tries = 0
+    const check = () => {
+      const layout = sidebarController.getLayout()
+      if (layout.length < 2) {
+        if (tries++ < 30) raf = requestAnimationFrame(check)
+        return
+      }
+      if (prefCollapsed && !hasSavedShellLayout() && !sidebarController.isCollapsed('sidebar')) {
+        sidebarController.collapse('sidebar')
+      }
+      const collapsed = sidebarController.isCollapsed('sidebar')
+      setSidebarCollapsedState((prev) => (prev === collapsed ? prev : collapsed))
+    }
+    raf = requestAnimationFrame(check)
+    return () => cancelAnimationFrame(raf)
+  }, [isPhone, sidebarController])
+
+  // The sidebar is a drawer on phones. Close it whenever navigation happens or Escape is pressed.
+  useEffect(() => {
+    setDrawerOpen(false)
+  }, [routeKey])
+  useEffect(() => {
+    if (!drawerOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawerOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [drawerOpen])
 
   const effectiveTheme: 'dark' | 'light' = theme === 'system' ? (systemLight ? 'light' : 'dark') : theme
+
+  // iOS Safari does not shrink dvh for the keyboard: only visualViewport changes. Publish its
+  // height and offset so dialogs/popovers can sit at the top above the keyboard.
+  useEffect(() => {
+    const vv = window.visualViewport
+    const root = document.documentElement
+    const update = () => {
+      const height = vv ? vv.height : window.innerHeight
+      const top = vv ? vv.offsetTop : 0
+      root.style.setProperty('--app-vvh', `${Math.round(height)}px`)
+      root.style.setProperty('--app-vv-top', `${Math.round(top)}px`)
+    }
+    let focusTimer = 0
+    const later = () => {
+      update()
+      window.clearTimeout(focusTimer)
+      focusTimer = window.setTimeout(update, 300)
+    }
+    update()
+    vv?.addEventListener('resize', update)
+    vv?.addEventListener('scroll', update)
+    window.addEventListener('resize', update)
+    window.addEventListener('orientationchange', update)
+    document.addEventListener('focusin', later)
+    document.addEventListener('focusout', later)
+    return () => {
+      window.clearTimeout(focusTimer)
+      vv?.removeEventListener('resize', update)
+      vv?.removeEventListener('scroll', update)
+      window.removeEventListener('resize', update)
+      window.removeEventListener('orientationchange', update)
+      document.removeEventListener('focusin', later)
+      document.removeEventListener('focusout', later)
+    }
+  }, [])
 
   useEffect(() => {
     initStore()
@@ -193,7 +281,23 @@ export default function App() {
 
   const setTheme = useCallback((t: ThemePref) => setThemeState(t), [])
   const setSidebarCollapsed = useCallback((v: boolean) => setSidebarCollapsedState(v), [])
-  const toggleSidebar = useCallback(() => setSidebarCollapsedState((v) => !v), [])
+  const toggleSidebar = useCallback(() => {
+    if (isPhone) {
+      setDrawerOpen((v) => !v)
+      return
+    }
+    if (sidebarController.getLayout().length < 2) {
+      setSidebarCollapsedState((v) => !v)
+      return
+    }
+    if (sidebarController.isCollapsed('sidebar')) sidebarController.expand('sidebar')
+    else sidebarController.collapse('sidebar')
+  }, [isPhone, sidebarController])
+  const onShellLayoutChange = useCallback((layout: number[]) => {
+    if (layout.length < 2) return
+    const collapsed = layout[0]! <= 0.01
+    setSidebarCollapsedState((prev) => (prev === collapsed ? prev : collapsed))
+  }, [])
   const setDisplay = useCallback((patch: Partial<DisplayOptions>) => setDisplayState((d) => ({ ...d, ...patch })), [])
 
   const toggleFavorite = useCallback((source: string, kind: 'chat' | 'account', id: string) => {
@@ -575,31 +679,77 @@ export default function App() {
   const unknownSource =
     route.view !== 'root' && sourcesLoaded && !sources.some((s) => s.name === route.source)
 
+  // On phones, detail views and the chat thread replace the global top bar with their own header
+  // (back, title, actions) so there is only one header row.
+  const hideTopBar =
+    isPhone &&
+    (route.view === 'chat' ||
+      (route.view === 'contacts' && Boolean(route.contactId)) ||
+      (route.view === 'accounts' && Boolean(route.accountId)) ||
+      (route.view === 'transactions' && Boolean(route.key)))
+
+  const mainPane = (
+    <div className={`main${hideTopBar ? ' no-topbar' : ''}`}>
+      {!hideTopBar && <TopBar />}
+      <div className="content">
+        {unknownSource ? (
+          <div className="view">
+            <EmptyState icon="alert" title={`Unknown source “${route.source}”`}>
+              {sources.length ? (
+                <button
+                  className="btn btn-sm"
+                  onClick={() => navigate(defaultUrlForSource(sources[0]!))}
+                >
+                  Go to {sources[0]!.name}
+                </button>
+              ) : null}
+            </EmptyState>
+          </div>
+        ) : (
+          renderView()
+        )}
+      </div>
+    </div>
+  )
+
   return (
     <AppContext.Provider value={ctx}>
       <div className="app">
-        {!sidebarCollapsed && <Sidebar />}
-        <div className="main">
-          <TopBar />
-          <div className="content">
-            {unknownSource ? (
-              <div className="view">
-                <EmptyState icon="alert" title={`Unknown source “${route.source}”`}>
-                  {sources.length ? (
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => navigate(defaultUrlForSource(sources[0]!))}
-                    >
-                      Go to {sources[0]!.name}
-                    </button>
-                  ) : null}
-                </EmptyState>
-              </div>
-            ) : (
-              renderView()
-            )}
-          </div>
-        </div>
+        {isPhone ? (
+          <>
+            <Sidebar
+              mobileOpen={drawerOpen}
+              onNavigate={() => setDrawerOpen(false)}
+              onClose={() => setDrawerOpen(false)}
+            />
+            <div
+              className={`sidebar-backdrop${drawerOpen ? ' open' : ''}`}
+              onClick={() => setDrawerOpen(false)}
+              aria-hidden="true"
+            />
+            {mainPane}
+          </>
+        ) : (
+          <Resizable
+            className="app-shell"
+            autoSaveId={SHELL_AUTOSAVE_ID}
+            controller={sidebarController}
+            onLayoutChange={onShellLayoutChange}
+          >
+            <ResizablePanel
+              id="sidebar"
+              defaultSize="232px"
+              minSize="160px"
+              maxSize="400px"
+              collapsible
+              collapsedSize="0px"
+            >
+              <Sidebar />
+            </ResizablePanel>
+            <ResizableHandle aria-label="Resize sidebar" className="sidebar-handle" />
+            <ResizablePanel id="main">{mainPane}</ResizablePanel>
+          </Resizable>
+        )}
         <CommandMenu open={command.open} initialPage={command.page} sessionKey={command.sessionKey} onClose={closeCommand} />
         <ShortcutsHelp open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
         <PeekCard />

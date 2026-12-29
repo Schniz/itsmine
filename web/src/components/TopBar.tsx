@@ -2,8 +2,9 @@ import { Tooltip, TooltipArrow, TooltipContent, TooltipShortcut, TooltipTrigger 
 import { useEffect, useRef } from 'react'
 import { useApp } from '../context'
 import { Icon } from '../icons'
-import { navigate, routeToUrl, useRoute, type Route } from '../lib/router'
+import { navigate, routeToUrl, useLocation, useRoute, type LocationState, type Route } from '../lib/router'
 import { defaultUrlForSource } from '../lib/router'
+import { useIsPhone } from '../lib/hooks'
 import { useStoreSelector } from '../lib/store'
 import { EMPTY_CHAT_FILTER } from '../lib/router'
 import { EMPTY_FILTERS, describeFilters, hasActiveFilters, categoryLabel } from '../lib/transactions'
@@ -79,9 +80,39 @@ function buildCrumbs(route: Route, d: CrumbData): { crumbs: Crumb[]; sourceLabel
   return { crumbs, sourceLabel, sourceKind: kind }
 }
 
+function backActionFor(route: Route, loc: LocationState, sourceKind: string): (() => void) | null {
+  if (route.view === 'root' || route.view === 'chats') return null
+  const base = `/s/${encodeURIComponent(route.source)}`
+  const sourceHome = () =>
+    navigate(sourceKind === 'ledger' ? `${base}/transactions` : `${base}/chats`)
+  switch (route.view) {
+    case 'chat': {
+      // Detail panels have their own back button in the panel header.
+      if (route.messageId) return null
+      return () => {
+        if (loc.openedFrom) window.history.back()
+        else navigate(`${base}/chats`, { replace: true })
+      }
+    }
+    case 'contacts':
+      if (route.contactId) return null
+      return sourceHome
+    case 'accounts':
+      if (route.accountId) return null
+      return sourceHome
+    case 'transactions':
+      if (route.key) return null
+      return sourceHome
+    default:
+      return sourceHome
+  }
+}
+
 export function TopBar() {
   const app = useApp()
   const route = useRoute()
+  const loc = useLocation()
+  const isPhone = useIsPhone()
   const sources = useStoreSelector((s) => s.sources)
   const chats = useStoreSelector((s) => (route.view !== 'root' ? s.data[route.source]?.chats ?? null : null))
   const contacts = useStoreSelector((s) => (route.view !== 'root' ? s.data[route.source]?.contacts ?? null : null))
@@ -93,7 +124,8 @@ export function TopBar() {
   const threadChatName = useStoreSelector((s) =>
     route.view === 'chat' ? s.data[route.source]?.threads[route.chatId]?.messages[0]?.chat_name ?? null : null
   )
-  const { crumbs } = buildCrumbs(route, { sources, chats, contacts, accounts, transactions, chatName, threadChatName })
+  const { crumbs, sourceKind } = buildCrumbs(route, { sources, chats, contacts, accounts, transactions, chatName, threadChatName })
+  const backAction = isPhone ? backActionFor(route, loc, sourceKind) : null
 
   type Chip = { id: string; label: string; value: string; remove: () => void }
   let chips: Chip[] = []
@@ -162,17 +194,27 @@ export function TopBar() {
   }, [filterAvailable])
 
   return (
-    <header className="topbar">
+    <header className={`topbar topbar-${route.view}`}>
       <Tooltip shortcut="[">
-        <TooltipTrigger className="icon-btn topbar-icon" aria-label="Toggle sidebar" onClick={app.toggleSidebar}>
-          <Icon name="panelLeft" size={15} />
+        <TooltipTrigger
+          className="icon-btn topbar-icon"
+          aria-label={isPhone ? 'Open navigation' : 'Toggle sidebar'}
+          onClick={app.toggleSidebar}
+        >
+          <Icon name="panelLeft" size={isPhone ? 18 : 15} />
         </TooltipTrigger>
         <TooltipContent side="bottom">
-          Toggle sidebar
+          {isPhone ? 'Navigation' : 'Toggle sidebar'}
           <TooltipShortcut />
           <TooltipArrow />
         </TooltipContent>
       </Tooltip>
+
+      {backAction && (
+        <button className="icon-btn topbar-icon topbar-back" aria-label="Back" onClick={backAction}>
+          <Icon name="chevronLeft" size={18} />
+        </button>
+      )}
 
       <nav className="crumbs" aria-label="Breadcrumb">
         {crumbs.map((c, i) => (

@@ -13,7 +13,7 @@ import { formatMoney } from '../lib/decimal'
 import { setOpenFocused } from '../lib/chords'
 import { useFocusEffect, type FocusState } from '../lib/focus'
 import { formatDateTime, formatRelative, formatUnix } from '../lib/format'
-import { blurActiveIfNotInput } from '../lib/hooks'
+import { blurActiveIfNotInput, useIsPhone } from '../lib/hooks'
 import { closeDetail, getViewState, navigate, routeToUrl, saveViewState, useLocation, type Route } from '../lib/router'
 import { ensureBalances, ensureSource, useStoreSelector } from '../lib/store'
 import { computeRowTop, ensureScrollForRow } from '../lib/virtual'
@@ -32,6 +32,7 @@ function AccountDetail({
   onClose: () => void
 }) {
   const app = useApp()
+  const isPhone = useIsPhone()
   const balances = useStoreSelector((s) => s.data[source]?.balances[account.id])
   const isFav = app.isFavorite(source, 'account', account.id)
   const link = `/s/${encodeURIComponent(source)}/accounts/${encodeURIComponent(account.id)}`
@@ -56,7 +57,12 @@ function AccountDetail({
     <div className="detail-panel">
       <div className="detail-head">
         <div className="detail-title-row">
-          <span className="detail-title">Account</span>
+          <button className="icon-btn mobile-back" aria-label="Back to accounts" onClick={onClose}>
+            <Icon name="chevronLeft" size={18} />
+          </button>
+          <span className="detail-title" dir="auto">
+            {isPhone ? account.institution : 'Account'}
+          </span>
         </div>
         <div className="detail-head-actions">
           <button
@@ -73,7 +79,7 @@ function AccountDetail({
           <button className="icon-btn" aria-label="Copy link" title="Copy link (⌘⇧,)" onClick={() => app.copyLink(link, 'Account link')}>
             <Icon name="link" size={14} />
           </button>
-          <button className="icon-btn" aria-label="Close account" title="Back (Esc)" onClick={onClose}>
+          <button className="icon-btn detail-close" aria-label="Close account" title="Back (Esc)" onClick={onClose}>
             <Icon name="x" size={14} />
           </button>
         </div>
@@ -157,8 +163,9 @@ export function AccountsView({ route }: { route: Extract<Route, { view: 'account
   const accounts = useStoreSelector((s) => s.data[source]?.accounts ?? null)
   const balancesMap = useStoreSelector((s) => s.data[source]?.balances)
   const error = useStoreSelector((s) => s.data[source]?.error ?? null)
-  const rowH = app.display.density === 'compact' ? 38 : 44
-  const headerH = 28
+  const isPhone = useIsPhone()
+  const rowH = isPhone ? (app.display.density === 'compact' ? 54 : 64) : app.display.density === 'compact' ? 38 : 44
+  const headerH = isPhone ? 32 : 28
 
   useEffect(() => {
     ensureSource(source)
@@ -344,13 +351,17 @@ export function AccountsView({ route }: { route: Extract<Route, { view: 'account
   )
   useFocusEffect(focusState, [focusState])
 
-  const onViewport = useCallback((el: HTMLDivElement) => {
-    listEl.current = el
-    if (pendingScroll.current != null) {
-      el.scrollTop = pendingScroll.current
-      pendingScroll.current = null
-    }
-  }, [])
+  const onViewport = useCallback(
+    (el: HTMLDivElement) => {
+      listEl.current = el
+      const top = pendingScroll.current ?? getViewState<Saved>(loc.key)?.scrollTop ?? null
+      if (top != null) {
+        el.scrollTop = top
+        pendingScroll.current = null
+      }
+    },
+    [loc.key]
+  )
 
   if (!accounts) {
     return (
@@ -437,7 +448,7 @@ export function AccountsView({ route }: { route: Extract<Route, { view: 'account
                     <Icon name="check" size={12} />
                   </span>
                 )}
-                <Avatar name={a.institution} id={a.institution} size={26} square />
+                <Avatar name={a.institution} id={a.institution} size={isPhone ? 32 : 26} square />
                 <div className="account-row-main">
                   <div className="account-row-top">
                     <span className="account-row-name">{a.institution}</span>
@@ -532,21 +543,29 @@ export function AccountsView({ route }: { route: Extract<Route, { view: 'account
     </div>
   ) : null
 
+  if (isPhone) {
+    return (
+      <div className="view view-accounts">
+        <div className="list-split-mobile">{detail ?? list}</div>
+      </div>
+    )
+  }
+
   return (
     <div className="view view-accounts">
       {detail ? (
-        <Resizable key="split" className="list-split" defaultLayout={[45, 55]}>
-          <ResizablePanel defaultSize={45} minSize={28}>
+        <Resizable key="split" className="list-split" autoSaveId="itsmine-accounts-split" defaultLayout={[45, 55]}>
+          <ResizablePanel id="accounts-list" defaultSize={45} minSize="230px">
             {list}
           </ResizablePanel>
           <ResizableHandle aria-label="Resize account detail" className="resize-handle" />
-          <ResizablePanel defaultSize={55} minSize={28}>
+          <ResizablePanel id="accounts-detail" defaultSize={55} minSize="240px">
             {detail}
           </ResizablePanel>
         </Resizable>
       ) : (
-        <Resizable key="single" className="list-split">
-          <ResizablePanel>{list}</ResizablePanel>
+        <Resizable key="single" className="list-split" autoSaveId="itsmine-accounts-split">
+          <ResizablePanel id="accounts-list">{list}</ResizablePanel>
         </Resizable>
       )}
     </div>

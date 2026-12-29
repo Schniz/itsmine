@@ -15,7 +15,7 @@ import { fetchMessages } from '../lib/api'
 import { setOpenFocused } from '../lib/chords'
 import { useFocusEffect, type FocusState } from '../lib/focus'
 import { formatDate, formatTime, kindLabel } from '../lib/format'
-import { blurActiveIfNotInput } from '../lib/hooks'
+import { blurActiveIfNotInput, useIsPhone } from '../lib/hooks'
 import { closeDetail, getViewState, navigate, routeToUrl, saveViewState, useLocation, type Route } from '../lib/router'
 import { ensureSource, useStoreSelector } from '../lib/store'
 import { previewForMessage } from '../lib/text'
@@ -48,6 +48,7 @@ function ContactDetail({
   onClose: () => void
 }) {
   const app = useApp()
+  const isPhone = useIsPhone()
   const [messages, setMessages] = useState<Message[] | null>(null)
   const [next, setNext] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -100,12 +101,15 @@ function ContactDetail({
     <div className="detail-panel">
       <div className="detail-head">
         <div className="detail-title-row">
+          <button className="icon-btn mobile-back" aria-label="Back to contacts" onClick={onClose}>
+            <Icon name="chevronLeft" size={18} />
+          </button>
           <span className="detail-title" dir="auto">
-            Contact
+            {isPhone ? contactName(contact) : 'Contact'}
           </span>
         </div>
         <div className="detail-head-actions">
-          <button className="icon-btn" aria-label="Close contact" onClick={onClose} title="Back to contacts (Esc)">
+          <button className="icon-btn detail-close" aria-label="Close contact" onClick={onClose} title="Back to contacts (Esc)">
             <Icon name="x" size={14} />
           </button>
         </div>
@@ -187,8 +191,9 @@ export function ContactsView({ route }: { route: Extract<Route, { view: 'contact
   const loc = useLocation()
   const contacts = useStoreSelector((s) => s.data[source]?.contacts ?? null)
   const error = useStoreSelector((s) => s.data[source]?.error ?? null)
-  const rowH = app.display.density === 'compact' ? 34 : 40
-  const headerH = 28
+  const isPhone = useIsPhone()
+  const rowH = isPhone ? (app.display.density === 'compact' ? 50 : 58) : app.display.density === 'compact' ? 34 : 40
+  const headerH = isPhone ? 32 : 28
 
   useEffect(() => {
     ensureSource(source)
@@ -398,13 +403,17 @@ export function ContactsView({ route }: { route: Extract<Route, { view: 'contact
   )
   useFocusEffect(focusState, [focusState])
 
-  const onViewport = useCallback((el: HTMLDivElement) => {
-    listEl.current = el
-    if (pendingScroll.current != null) {
-      el.scrollTop = pendingScroll.current
-      pendingScroll.current = null
-    }
-  }, [])
+  const onViewport = useCallback(
+    (el: HTMLDivElement) => {
+      listEl.current = el
+      const top = pendingScroll.current ?? getViewState<Saved>(loc.key)?.scrollTop ?? null
+      if (top != null) {
+        el.scrollTop = top
+        pendingScroll.current = null
+      }
+    },
+    [loc.key]
+  )
 
   if (!contacts) {
     return (
@@ -513,7 +522,11 @@ export function ContactsView({ route }: { route: Extract<Route, { view: 'contact
                     <Icon name="check" size={12} />
                   </span>
                 )}
-                <Avatar name={name} id={c.id} size={app.display.density === 'compact' ? 18 : 22} />
+                <Avatar
+                  name={name}
+                  id={c.id}
+                  size={isPhone ? (app.display.density === 'compact' ? 24 : 28) : app.display.density === 'compact' ? 18 : 22}
+                />
                 <div className="contact-row-main">
                   <span className="contact-row-name" dir="auto">
                     {c.name || c.push_name || <span className="muted">Unknown contact</span>}
@@ -599,22 +612,31 @@ export function ContactsView({ route }: { route: Extract<Route, { view: 'contact
     </div>
   ) : null
 
+  if (isPhone) {
+    return (
+      <div className="view view-contacts">
+        {filterPopover}
+        <div className="list-split-mobile">{detail ?? list}</div>
+      </div>
+    )
+  }
+
   return (
     <div className="view view-contacts">
       {filterPopover}
       {detail ? (
-        <Resizable key="split" className="list-split" defaultLayout={[45, 55]}>
-          <ResizablePanel defaultSize={45} minSize={28}>
+        <Resizable key="split" className="list-split" autoSaveId="itsmine-contacts-split" defaultLayout={[45, 55]}>
+          <ResizablePanel id="contacts-list" defaultSize={45} minSize="230px">
             {list}
           </ResizablePanel>
           <ResizableHandle aria-label="Resize contact detail" className="resize-handle" />
-          <ResizablePanel defaultSize={55} minSize={28}>
+          <ResizablePanel id="contacts-detail" defaultSize={55} minSize="240px">
             {detail}
           </ResizablePanel>
         </Resizable>
       ) : (
-        <Resizable key="single" className="list-split">
-          <ResizablePanel>{list}</ResizablePanel>
+        <Resizable key="single" className="list-split" autoSaveId="itsmine-contacts-split">
+          <ResizablePanel id="contacts-list">{list}</ResizablePanel>
         </Resizable>
       )}
     </div>

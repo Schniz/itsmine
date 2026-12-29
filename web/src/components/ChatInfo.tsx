@@ -12,11 +12,13 @@ export function ChatInfo({
   chatId,
   chat,
   messages,
+  onClose,
 }: {
   source: string
   chatId: string
   chat: Chat | null
   messages: Message[]
+  onClose?: () => void
 }) {
   const app = useApp()
   const name = chat?.name || messages[0]?.chat_name || chatId
@@ -48,11 +50,21 @@ export function ChatInfo({
     <div className="detail-panel">
       <div className="detail-head">
         <div className="detail-title-row">
+          {onClose && (
+            <button className="icon-btn mobile-back" aria-label="Back to chat" onClick={onClose}>
+              <Icon name="chevronLeft" size={18} />
+            </button>
+          )}
           <span className="detail-title" dir="auto">
             Chat info
           </span>
         </div>
         <div className="detail-head-actions">
+          {onClose && (
+            <button className="icon-btn detail-close" aria-label="Close chat info" onClick={onClose}>
+              <Icon name="x" size={14} />
+            </button>
+          )}
           <button
             className={`icon-btn${isFav ? ' is-fav' : ''}`}
             aria-label={isFav ? 'Remove from favorites' : 'Add to favorites'}
@@ -145,7 +157,7 @@ export function ChatInfo({
           )}
         </section>
 
-        <section className="detail-section">
+        <section className="detail-section chat-info-tips">
           <h4>Tips</h4>
           <p className="small muted">
             Press <span className="kbd">j</span>/<span className="kbd">k</span> to move through messages,{' '}
