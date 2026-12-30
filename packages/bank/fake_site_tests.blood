@@ -44,16 +44,17 @@ priv fn code_page(mode: str) -> str {
   const inputs = Array.from(document.querySelectorAll('form.auth-otp-login input[type="text"]'));
   const digits = inputs.map(() => '');
   const error = document.querySelector('.errors-rb .error-message');
-  inputs.forEach((el, i) => el.addEventListener('input', () => { digits[i] = el.value; error.textContent = ''; }));
+  // As on a slow page, an old error stays until the answer to the next code arrives.
+  inputs.forEach((el, i) => el.addEventListener('input', () => { digits[i] = el.value; }));
   document.querySelector('form.auth-otp-login .btn-red_1').addEventListener('click', (event) => {
     if (!event.isTrusted) return;
     const mode = '__MODE__';
     const code = digits.join('');
     if (code === '123456' && mode !== 'twice') {
-      location.href = '/ng-portals/rb/he/homepage';
+      setTimeout(() => { location.href = '/ng-portals/rb/he/homepage'; }, 1000);
       return;
     }
-    error.textContent = 'wrong code';
+    setTimeout(() => { error.textContent = 'wrong code'; }, 300);
   });
 </script>
 """

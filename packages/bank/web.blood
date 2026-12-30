@@ -43,6 +43,8 @@ priv const OTP_MAX_CODES: u32 = 2
 priv const OTP_POLL_MS: u64 = 200
 /// Longest wait for one look at the page after a code is sent. A cancellation is seen within this.
 priv const OTP_LOOK_MS: u64 = 1000
+/// How long an error that showed before a code was sent is not read as its refusal.
+priv const OTP_STALE_MS: u64 = 10000
 
 priv fn site_of(institution: str, home: str) -> Site {
     Site { institution: institution.clone(), home: home.clone(), origin: home.clone(), settle_ms: SETTLE_MS, login_wait_ms: LOGIN_WAIT_MS, route_wait_ms: ROUTE_WAIT_MS, pause_ms: ISRACARD_DELAY_MS }
@@ -321,10 +323,13 @@ priv fn code_error_shown(web: Site, page: cdp.Page, deadline_ns: u64) -> bool ne
 }
 
 /// Waits for a code from the desk until `deadline_s`. The page stays open.
+///
+/// The bank accepted the password and no code was sent, so every way out is `CodeRequired`, also a
+/// shutdown or a lost browser. Another error would hold the login for 24 hours.
 priv fn wait_code(web: Site, page: cdp.Page, ctx: CodeCtx, deadline_s: i64) -> str needs { cdp.Browser, std.sys.Clock, std.tasks.Tasks } fails { BankError } {
     loop {
         if code_cancelled(ctx) {
-            fail BankError.BrowserUnavailable { at: site_step(web, "one-time code") }
+            fail BankError.CodeRequired
         }
         let now_s: i64 = wall_s()
         if now_s >= deadline_s {
@@ -339,7 +344,7 @@ priv fn wait_code(web: Site, page: cdp.Page, ctx: CodeCtx, deadline_s: i64) -> s
         let slept: Result<(), cdp.Error> = try cdp.idle(step)
         match move slept {
             Result.Ok(_) => (),
-            Result.Err(error) => fail web_error(web, "one-time code", error),
+            Result.Err(_) => fail BankError.CodeRequired,
         }
     }
 }
@@ -368,6 +373,9 @@ priv fn enter_code(web: Site, page: cdp.Page, form: LoginForm, code: str, ctx: C
         on(web, "one-time code", try page.main_frame().type_text(selector, digit))?
     }
     expect_origin(web, page)?
+    // The error of an earlier code can still show. It must not refuse this one.
+    let stale: bool = code_error_shown(web, page, std.sys.Clock.now() + OTP_LOOK_MS * NS_PER_MS)
+    let stale_until_ns: u64 = std.sys.Clock.now() + OTP_STALE_MS * NS_PER_MS
     let clicked: Result<(), cdp.Error> = try page.main_frame().click(OTP_SUBMIT, 0)
     match move clicked {
         Result.Ok(_) => (),
@@ -394,7 +402,9 @@ priv fn enter_code(web: Site, page: cdp.Page, form: LoginForm, code: str, ctx: C
                 Result.Err(error) => fail error,
             }
         }
-        if code_error_shown(web, page, deadline_ns) {
+        if !code_error_shown(web, page, deadline_ns) {
+            stale = false
+        } else if !stale || std.sys.Clock.now() >= stale_until_ns {
             return false
         }
         let next_s: i64 = wall_s()

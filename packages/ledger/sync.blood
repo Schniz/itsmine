@@ -32,7 +32,7 @@ pub struct SyncStatus {
 }
 
 /// Why a request was refused.
-@derive(std.Eq, std.Show)
+@derive(Copy, std.Eq, std.Show)
 pub enum SyncError {
     /// No source has this name.
     UnknownSource,
