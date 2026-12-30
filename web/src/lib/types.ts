@@ -106,3 +106,18 @@ export type ChangesResponse = {
 }
 
 export type ApiErrorBody = { error: { code: string; message: string } }
+
+export type SyncState = 'idle' | 'running' | 'needs_code'
+
+export type SyncStatus = {
+  source: string
+  state: SyncState
+  message: string
+  code_deadline: number | null
+  next_run: number | null
+  last_success: number | null
+}
+
+export type SyncResponse = {
+  sources: SyncStatus[]
+}

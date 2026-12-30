@@ -8,6 +8,7 @@ import { CommandMenu } from './components/CommandMenu'
 import { ShortcutsHelp } from './components/ShortcutsHelp'
 import { PeekCard } from './components/PeekCard'
 import { Lightbox } from './components/Lightbox'
+import { CodePrompt } from './components/CodePrompt'
 import { ToastHost, showToast } from './components/Toast'
 import { EmptyState } from './components/Empty'
 import { ChatsView } from './views/ChatsView'
@@ -22,6 +23,7 @@ import { getFocus } from './lib/focus'
 import { openFocusedNow } from './lib/chords'
 import { defaultUrlForSource, navigate, parseRoute, routeToUrl, useLocation } from './lib/router'
 import { ensureSource, initStore, useStoreSelector } from './lib/store'
+import { initSyncMonitor } from './lib/syncMonitor'
 
 const THEME_KEY = 'itsmine.theme'
 const SIDEBAR_KEY = 'itsmine.sidebar'
@@ -234,6 +236,10 @@ export default function App() {
 
   useEffect(() => {
     initStore()
+  }, [])
+
+  useEffect(() => {
+    initSyncMonitor()
   }, [])
 
   useEffect(() => {
@@ -754,6 +760,7 @@ export default function App() {
         <ShortcutsHelp open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
         <PeekCard />
         <Lightbox />
+        <CodePrompt />
         <ToastHost />
       </div>
     </AppContext.Provider>

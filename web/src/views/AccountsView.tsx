@@ -9,6 +9,7 @@ import { EmptyState } from '../components/Empty'
 import { Kbd } from '../components/Kbd'
 import { VirtualGroupList, type VGroup } from '../components/VirtualGroupList'
 import { Icon } from '../icons'
+import { showToast } from '../components/Toast'
 import { formatMoney } from '../lib/decimal'
 import { setOpenFocused } from '../lib/chords'
 import { useFocusEffect, type FocusState } from '../lib/focus'
@@ -16,9 +17,11 @@ import { formatDateTime, formatRelative, formatUnix } from '../lib/format'
 import { blurActiveIfNotInput, useIsPhone } from '../lib/hooks'
 import { closeDetail, getViewState, navigate, routeToUrl, saveViewState, useLocation, type Route } from '../lib/router'
 import { ensureBalances, ensureSource, useStoreSelector } from '../lib/store'
+import { formatLastSuccess, formatNextRun, syncStateLabel } from '../lib/syncControl'
+import { triggerSyncNow, useSyncMonitor } from '../lib/syncMonitor'
 import { computeRowTop, ensureScrollForRow } from '../lib/virtual'
 import { EMPTY_FILTERS } from '../lib/transactions'
-import type { Account } from '../lib/types'
+import type { Account, SyncStatus } from '../lib/types'
 
 type Saved = { cursor: string | null; scrollTop: number; selected: string[] }
 
@@ -156,6 +159,64 @@ function AccountDetail({
   )
 }
 
+function LedgerSyncStrip({
+  source,
+  status,
+  now,
+  pending,
+  onSyncNow,
+}: {
+  source: string
+  status: SyncStatus
+  now: number
+  pending: boolean
+  onSyncNow: () => void
+}) {
+  const running = status.state === 'running'
+  const needsCode = status.state === 'needs_code'
+  const busy = running || pending
+  const disabled = busy || needsCode
+  const stateText = pending && !running ? 'Starting' : syncStateLabel(status.state)
+  return (
+    <div className="ledger-sync-strip" aria-label={`Sync status for ${source}`}>
+      <div className="ledger-sync-main">
+        <div className="ledger-sync-line">
+          <span className={`sync-dot sync-${status.state}`} aria-hidden="true" />
+          <span className="ledger-sync-state">{stateText}</span>
+          {status.message && (
+            <span className="ledger-sync-message" title={status.message}>
+              {status.message}
+            </span>
+          )}
+        </div>
+        <div className="ledger-sync-meta">
+          <span>Last success {formatLastSuccess(status.last_success, now)}</span>
+          <span className="ledger-sync-sep">·</span>
+          <span>Next run {formatNextRun(status.next_run, now)}</span>
+        </div>
+      </div>
+      <button
+        type="button"
+        className="btn btn-xs ledger-sync-btn"
+        onClick={onSyncNow}
+        disabled={disabled}
+        title={
+          running
+            ? 'A sync runs now'
+            : needsCode
+              ? 'Enter the one-time code first'
+              : pending
+                ? 'Starting sync'
+                : 'Sync now'
+        }
+      >
+        <Icon name="refresh" size={12} />
+        {running ? 'Syncing…' : pending ? 'Starting…' : 'Sync now'}
+      </button>
+    </div>
+  )
+}
+
 export function AccountsView({ route }: { route: Extract<Route, { view: 'accounts' }> }) {
   const { source } = route
   const app = useApp()
@@ -166,9 +227,19 @@ export function AccountsView({ route }: { route: Extract<Route, { view: 'account
   const isPhone = useIsPhone()
   const rowH = isPhone ? (app.display.density === 'compact' ? 54 : 64) : app.display.density === 'compact' ? 38 : 44
   const headerH = isPhone ? 32 : 28
+  const monitor = useSyncMonitor()
+  const syncStatus = monitor.supported ? monitor.statuses.find((s) => s.source === source) ?? null : null
+  const [syncPending, setSyncPending] = useState(false)
 
   useEffect(() => {
     ensureSource(source)
+  }, [source])
+
+  const onSyncNow = useCallback(() => {
+    setSyncPending(true)
+    void triggerSyncNow(source)
+      .catch((err) => showToast('Sync failed', (err as Error)?.message))
+      .finally(() => setSyncPending(false))
   }, [source])
 
   const saved = useMemo(() => getViewState<Saved>(loc.key), [loc.key])
@@ -380,6 +451,15 @@ export function AccountsView({ route }: { route: Extract<Route, { view: 'account
           Accounts <span className="count">{accounts.length}</span>
         </span>
       </div>
+      {syncStatus && (
+        <LedgerSyncStrip
+          source={source}
+          status={syncStatus}
+          now={app.now}
+          pending={syncPending}
+          onSyncNow={onSyncNow}
+        />
+      )}
       <VirtualGroupList<Account>
         groups={groups}
         rowHeight={rowH}
