@@ -33,6 +33,17 @@ priv const POLL_MS: u64 = 250
 priv const NS_PER_MS: u64 = 1000000
 priv const MAX_WAIT_MS: u64 = 86400000
 
+/// The Hapoalim one-time-code form and its parts. These selectors come from a third-party fork and
+/// are not verified against the real bank.
+priv const OTP_FORM: str = "form.auth-otp-login"
+priv const OTP_INPUTS: str = "form.auth-otp-login input[type=\"text\"]"
+priv const OTP_SUBMIT: str = "form.auth-otp-login .btn-red_1"
+priv const OTP_ERROR: str = ".errors-rb .error-message, .auth-otp-login .error"
+priv const OTP_MAX_CODES: u32 = 2
+priv const OTP_POLL_MS: u64 = 200
+/// Longest wait for one look at the page after a code is sent. A cancellation is seen within this.
+priv const OTP_LOOK_MS: u64 = 1000
+
 priv fn site_of(institution: str, home: str) -> Site {
     Site { institution: institution.clone(), home: home.clone(), origin: home.clone(), settle_ms: SETTLE_MS, login_wait_ms: LOGIN_WAIT_MS, route_wait_ms: ROUTE_WAIT_MS, pause_ms: ISRACARD_DELAY_MS }
 }
@@ -171,7 +182,7 @@ priv fn settle(web: Site, ms: u64, step: str) -> () needs { cdp.Browser } fails 
 }
 
 /// Fills the login form of the institution, submits it one time and reads the outcome.
-priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Credentials, until: cdp.WaitUntil, mut mark: LoginMark) -> () needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Credentials, until: cdp.WaitUntil, mut mark: LoginMark, ctx: CodeCtx) -> () needs { cdp.Browser, std.sys.Clock, std.tasks.Tasks } fails { BankError } {
     let values: Vec<str> = []
     for field in form.inputs {
         let value: str = Credentials.get(credentials, field.field)?
@@ -202,12 +213,13 @@ priv fn form_login(web: Site, page: cdp.Page, form: LoginForm, credentials: Cred
         fail BankError.ChangedPage { at: site_step(web, "submit button") }
     }
     // From here the password can have left the browser.
-    login_outcome(web, page, form)?
+    login_outcome(web, page, form, ctx)?
     mark.confirmed()
 }
 
-/// Waits for a sign of the form. No known sign in time is `LoginUnrecognized`.
-priv fn login_outcome(web: Site, page: cdp.Page, form: LoginForm) -> () needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+/// Waits for a sign of the form. No known sign in time is `LoginUnrecognized`. Hapoalim can ask
+/// for a one-time code first.
+priv fn login_outcome(web: Site, page: cdp.Page, form: LoginForm, ctx: CodeCtx) -> () needs { cdp.Browser, std.sys.Clock, std.tasks.Tasks } fails { BankError } {
     let deadline_ns: u64 = std.sys.Clock.now() + std.num.min(web.login_wait_ms, MAX_WAIT_MS) * NS_PER_MS
     loop {
         let left: u64 = remaining_ms(deadline_ns)
@@ -223,6 +235,12 @@ priv fn login_outcome(web: Site, page: cdp.Page, form: LoginForm) -> () needs { 
                 Result.Err(BankError.LoginUnrecognized) => (),
                 Result.Err(error) => fail error,
             }
+            if web.institution == "hapoalim" {
+                if code_form_inputs(web, page, deadline_ns) is .Some(_) {
+                    one_time_code_login(web, page, form, ctx)?
+                    return
+                }
+            }
             if asks_for_code(web, page, deadline_ns) {
                 fail BankError.CodeRequired
             }
@@ -235,6 +253,179 @@ priv fn login_outcome(web: Site, page: cdp.Page, form: LoginForm) -> () needs { 
         if slept is Result.Err(_) {
             fail BankError.LoginUnrecognized
         }
+    }
+}
+
+/// Whether the Hapoalim one-time-code form shows, and how many digit fields it holds.
+priv fn code_form_inputs(web: Site, page: cdp.Page, deadline_ns: u64) -> Option<u64> needs { cdp.Browser, std.sys.Clock } {
+    let left: u64 = remaining_ms(deadline_ns)
+    if left == 0 {
+        return .None
+    }
+    let found: Result<str, BankError> = try page_text_within(
+        web,
+        page,
+        "function () { const f = document.querySelector('${OTP_FORM}'); if (!f || !f.getClientRects().length) return 'n'; const inputs = f.querySelectorAll('${OTP_INPUTS}'); if (!inputs.length) return 'n'; return 'y' + inputs.length; }",
+        [],
+        "read the outcome",
+        left,
+    )
+    match move found {
+        Result.Ok(answer) => {
+            if !answer.starts_with("y") {
+                return .None
+            }
+            let tail: str = answer[1..answer.len()].clone()
+            let count: Option<u64> = try std.num.parse_u64(tail)
+            count
+        },
+        Result.Err(_) => .None,
+    }
+}
+
+/// Marks each digit field of the Hapoalim one-time-code form with its index and returns how many
+/// there are. The selectors can then name one field.
+priv fn mark_code_inputs(web: Site, page: cdp.Page) -> u64 needs { cdp.Browser } fails { BankError } {
+    let marked: std.json.Value = on(
+        web,
+        "one-time code",
+        try page.main_frame().eval_all(
+            OTP_INPUTS,
+            "function (inputs) { for (let i = 0; i < inputs.length; i++) inputs[i].setAttribute('data-bank-otp', String(i)); return inputs.length; }",
+        ),
+    )?
+    match marked.as_u64() {
+        .Some(count) => count,
+        .None => fail BankError.ChangedPage { at: site_step(web, "one-time code") },
+    }
+}
+
+/// Whether the one-time-code form shows an error.
+priv fn code_error_shown(web: Site, page: cdp.Page, deadline_ns: u64) -> bool needs { cdp.Browser, std.sys.Clock } {
+    let left: u64 = remaining_ms(deadline_ns)
+    if left == 0 {
+        return false
+    }
+    let found: Result<str, BankError> = try page_text_within(
+        web,
+        page,
+        "function () { const e = document.querySelector('${OTP_ERROR}'); if (!e || !e.getClientRects().length) return 'n'; return ((e.innerText || '').trim().length > 0) ? 'y' : 'n'; }",
+        [],
+        "read the outcome",
+        left,
+    )
+    match move found {
+        Result.Ok(answer) => answer == "y",
+        Result.Err(_) => false,
+    }
+}
+
+/// Waits for a code from the desk until `deadline_s`. The page stays open.
+priv fn wait_code(web: Site, page: cdp.Page, ctx: CodeCtx, deadline_s: i64) -> str needs { cdp.Browser, std.sys.Clock, std.tasks.Tasks } fails { BankError } {
+    loop {
+        if code_cancelled(ctx) {
+            fail BankError.BrowserUnavailable { at: site_step(web, "one-time code") }
+        }
+        let now_s: i64 = wall_s()
+        if now_s >= deadline_s {
+            fail BankError.CodeRequired
+        }
+        match code_take(ctx) {
+            .Some(code) => return code,
+            .None => (),
+        }
+        let left_ms: i64 = (deadline_s - now_s) * 1000
+        let step: u64 = if left_ms < OTP_POLL_MS.to_i64() { if left_ms < 1 { 1 } else { left_ms.to_u64() } } else { OTP_POLL_MS }
+        let slept: Result<(), cdp.Error> = try cdp.idle(step)
+        match move slept {
+            Result.Ok(_) => (),
+            Result.Err(error) => fail web_error(web, "one-time code", error),
+        }
+    }
+}
+
+/// Enters one code into the Hapoalim form with real typing and a trusted click. Returns `true`
+/// when the login passes and `false` when the bank refused the code.
+priv fn enter_code(web: Site, page: cdp.Page, form: LoginForm, code: str, ctx: CodeCtx, deadline_s: i64) -> bool needs { cdp.Browser, std.sys.Clock, std.tasks.Tasks } fails { BankError } {
+    // Nothing is typed or sent off the institution's own origin.
+    expect_origin(web, page)?
+    let count: u64 = mark_code_inputs(web, page)?
+    if count == 0 {
+        fail BankError.ChangedPage { at: site_step(web, "one-time code") }
+    }
+    if count != code.len() {
+        return false
+    }
+    for i in 0..code.len() {
+        let ready: u64 = mark_code_inputs(web, page)?
+        if ready != code.len() {
+            fail BankError.ChangedPage { at: site_step(web, "one-time code") }
+        }
+        let selector: str = "${OTP_INPUTS}[data-bank-otp=\"${i}\"]"
+        let digit: str = code[i..i + 1].clone()
+        on(web, "one-time code", try page.main_frame().focus(selector))?
+        on(web, "one-time code", try page.press(cdp.Key.Backspace))?
+        on(web, "one-time code", try page.main_frame().type_text(selector, digit))?
+    }
+    expect_origin(web, page)?
+    let clicked: Result<(), cdp.Error> = try page.main_frame().click(OTP_SUBMIT, 0)
+    match move clicked {
+        Result.Ok(_) => (),
+        Result.Err(cdp.Error.NotFound { .. }) => fail BankError.ChangedPage { at: site_step(web, "one-time code submit") },
+        Result.Err(error) => fail web_error(web, "one-time code submit", error),
+    }
+    loop {
+        if code_cancelled(ctx) {
+            fail BankError.BrowserUnavailable { at: site_step(web, "one-time code") }
+        }
+        let now_s: i64 = wall_s()
+        if now_s >= deadline_s {
+            fail BankError.CodeRequired
+        }
+        let remaining_s: i64 = deadline_s - now_s
+        let look_ns: u64 = std.num.min(remaining_s.to_u64() * 1000000000u64, OTP_LOOK_MS * NS_PER_MS)
+        let deadline_ns: u64 = std.sys.Clock.now() + look_ns
+        let state: Result<PageState, BankError> = try page_state(web, page, form, deadline_ns)
+        if state is Result.Ok(found) {
+            let judged: Result<(), BankError> = try login_judge(form, found)
+            match move judged {
+                Result.Ok(_) => return true,
+                Result.Err(BankError.LoginUnrecognized) => (),
+                Result.Err(error) => fail error,
+            }
+        }
+        if code_error_shown(web, page, deadline_ns) {
+            return false
+        }
+        let next_s: i64 = wall_s()
+        if next_s >= deadline_s {
+            fail BankError.CodeRequired
+        }
+        let left_ms: i64 = (deadline_s - next_s) * 1000
+        let step: u64 = if left_ms < OTP_POLL_MS.to_i64() { if left_ms < 1 { 1 } else { left_ms.to_u64() } } else { OTP_POLL_MS }
+        let slept: Result<(), cdp.Error> = try cdp.idle(step)
+        match move slept {
+            Result.Ok(_) => (),
+            Result.Err(error) => fail web_error(web, "one-time code", error),
+        }
+    }
+}
+
+/// Waits for at most two codes and enters them. No code in time, or two refused codes, is
+/// `CodeRequired`. A code is never logged or put into an error.
+priv fn one_time_code_login(web: Site, page: cdp.Page, form: LoginForm, ctx: CodeCtx) -> () needs { cdp.Browser, std.sys.Clock, std.tasks.Tasks } fails { BankError } {
+    let deadline_s: i64 = code_wait(ctx, wall_s())?
+    let attempts: u32 = 0
+    loop {
+        let code: str = wait_code(web, page, ctx, deadline_s)?
+        attempts += 1
+        if enter_code(web, page, form, code, ctx, deadline_s)? {
+            return
+        }
+        if attempts >= OTP_MAX_CODES {
+            fail BankError.CodeRequired
+        }
+        code_again(ctx, deadline_s, wall_s())?
     }
 }
 

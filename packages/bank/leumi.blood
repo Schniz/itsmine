@@ -269,11 +269,11 @@ priv fn forex_amount(credit: Option<ledger.Money>, debit: Option<ledger.Money>, 
     }
 }
 
-priv fn leumi_browse(web: Site, credentials: Credentials, window: Window, mut mark: LoginMark) -> Scraped needs { cdp.Browser, std.sys.Clock } fails { BankError } {
+priv fn leumi_browse(web: Site, credentials: Credentials, window: Window, mut mark: LoginMark, ctx: CodeCtx) -> Scraped needs { cdp.Browser, std.sys.Clock, std.tasks.Tasks } fails { BankError } {
     let form: LoginForm = login_form_of("leumi")?
     let page: cdp.Page = open_page(web, cdp.PageOptions {})?
     defer close_page(page)
-    form_login(web, page, form, credentials, cdp.WaitUntil.NetworkIdle2, mut mark)?
+    form_login(web, page, form, credentials, cdp.WaitUntil.NetworkIdle2, mut mark, ctx)?
 
     let labels: Vec<str> = leumi_accounts(web, page)?
     let snapshots: Vec<ledger.Snapshot> = []

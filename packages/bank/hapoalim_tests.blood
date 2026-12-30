@@ -366,7 +366,7 @@ test "hapoalim: a failed half keeps the rows of the other ranges" {
 
 /// A Scraper that uses the real Hapoalim scrape with the test bank.
 priv layer HapoalimRangeScraper(mode: HapoalimRangeMode, fail_start: str, windows: std.sync.Channel<i64>): Scraper needs { Transport, std.sys.Clock, std.sys.Random } {
-    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+    fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
         let _ = std.sync.Channel.send(windows, days_between(window.from_date, window.today))
         mark.confirmed()
         hapoalim_scrape(HapoalimSession { rest_context: "/ctx", xsrf_token: "t" }, window)?

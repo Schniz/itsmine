@@ -27,7 +27,7 @@ priv enum Says {
 
 /// `log` gets the days of the window of each login.
 priv layer ScriptedScraper(says: Says, log: std.sync.Channel<i64>): Scraper {
-    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+    fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
         let first: bool = std.sync.Channel.len(log) == 0
         let _ = std.sync.Channel.send(log, days_between(window.from_date, window.today))
         match says {
@@ -162,6 +162,24 @@ priv fn restart(path: str, password: str, says: Says, holds_account: bool) -> st
     }
 }
 
+/// A process start and one manual turn (`sync_now`).
+priv fn restart_manual(path: str, password: str, says: Says, holds_account: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BankError } {
+    let company: Company = listed("max")?
+    let guard: LoginGuard = LoginGuard.new(company, max_credentials(password), path)?
+    let log: std.sync.Channel<i64> = std.sync.Channel.new<i64>(4)
+    defer std.sync.Channel.release<i64>(move log)
+    provide { ScriptedScraper(says, log), EmptyLedger, FakeCatalog(holds_account) } {
+        let outcome: Result<Turn, BankError> = try run_once("max", company, Schedule.default(), mut guard, true)
+        let tried: str = if std.sync.Channel.len(log) == 0 {
+            ""
+        } else {
+            let days: i64 = try { std.sync.Channel.recv(log)? } catch { std.sync.ChannelClosed { .. } => 0 - 1 }
+            "tried ${days}"
+        }
+        described(outcome, tried)
+    }
+}
+
 /// A process start and one turn, with a ledger that counts stored rows.
 priv fn restart_rows(path: str, password: str, says: Says, rows: std.sync.Channel<i64>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BankError } {
     let company: Company = listed("max")?
@@ -272,13 +290,127 @@ test "a block and a refused client permit one login a day" {
     }
 }
 
-test "a code request and an unknown answer permit one login a day" {
+test "an unknown answer permits one login a day" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
             let dir = std.r#test.TempDir.with_prefix("bank-guard")?
             defer std.r#test.TempDir.close_quiet(move dir)
-            permits_one_a_day(BankError.CodeRequired, std.path.join(std.r#test.TempDir.path(dir), "code"))?
             permits_one_a_day(BankError.LoginUnrecognized, std.path.join(std.r#test.TempDir.path(dir), "unknown"))?
+        }
+    }
+}
+
+priv const CODE_HELD: str = "held: the login asks for a one-time code; press \"Sync now\" to try again"
+
+test "a one-time-code request stops scheduled logins until a manual sync" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-code-scheduled")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.After(BankError.CodeRequired), true)? == "tried 1460"
+            assert restart(path, PASSWORD, Says.Reads, true)? == CODE_HELD
+            pass_s(DAY_S)
+            assert restart(path, PASSWORD, Says.Reads, true)? == CODE_HELD
+            assert read_state(path)?.hold is .Some(LoginHold.CodeRequired)
+        }
+    }
+}
+
+test "a manual sync after a one-time-code request waits five minutes and shows why it waits" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-code-manual")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.After(BankError.CodeRequired), true)? == "tried 1460"
+            pass_s(299)
+            assert restart_manual(path, PASSWORD, Says.Reads, true)? == "waits 1"
+            let guard: LoginGuard = LoginGuard.new(listed("max")?, max_credentials(PASSWORD), path)?
+            let pause: Option<Pause> = LoginGuard.pause(mut guard, now_s(), DEFAULT_INTERVAL_S.to_i64(), true)
+            assert pause is .Some(_)
+            if pause is .Some(found) {
+                assert found.why.contains("five minutes")
+                assert found.until_s == .Some(test_now() + 300)
+            }
+            pass_s(1)
+            assert restart(path, PASSWORD, Says.Reads, true)? == CODE_HELD
+            assert restart_manual(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+        }
+    }
+}
+
+test "a manual sync skips the configured interval but not the one-hour minimum" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-manual-interval")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+            pass_s(1800)
+            assert restart_manual(path, PASSWORD, Says.Reads, true)? == "waits 1800"
+            assert restart(path, PASSWORD, Says.Reads, true)? == "waits ${DEFAULT_INTERVAL_S.to_i64() - 1800}"
+            pass_s(1799)
+            assert restart_manual(path, PASSWORD, Says.Reads, true)? == "waits 1"
+            pass_s(1)
+            assert restart_manual(path, PASSWORD, Says.Reads, true)? == "tried 45"
+        }
+    }
+}
+
+test "a manual sync never skips a refusal hold or an unfinished attempt" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-manual-hold")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let i: u64 = 0
+            for error in [BankError.Blocked, BankError.ClientRefused, BankError.LoginUnrecognized] {
+                let path: str = std.path.join(std.r#test.TempDir.path(dir), "case-${i}")
+                i += 1
+                set_clock(test_now())
+                assert restart(path, PASSWORD, Says.After(error.clone()), true)? == "tried 1460"
+                pass_s(23 * HOUR)
+                assert restart_manual(path, PASSWORD, Says.Reads, true)? == "waits 3600"
+                pass_s(HOUR)
+                assert restart_manual(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+            }
+            for error in [BankError.InvalidPassword, BankError.ChangePassword] {
+                let path: str = std.path.join(std.r#test.TempDir.path(dir), "case-${i}")
+                i += 1
+                set_clock(test_now())
+                assert restart(path, PASSWORD, Says.After(error.clone()), true)? == "tried 1460"
+                pass_s(30 * DAY_S)
+                assert restart_manual(path, PASSWORD, Says.Reads, true)?.starts_with("held: ")
+            }
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "unfinished")
+            let company: Company = listed("max")?
+            set_clock(test_now())
+            let first: LoginGuard = LoginGuard.new(company, max_credentials(PASSWORD), path)?
+            assert (try LoginGuard.begin(mut first, now_s(), false, DEFAULT_INTERVAL_S.to_i64())) is .Ok(_)
+            assert restart_manual(path, PASSWORD, Says.Reads, true)? == "waits ${DAY_S}"
+            pass_s(HOUR)
+            assert restart_manual(path, PASSWORD, Says.Reads, true)? == "waits ${23 * HOUR}"
+            pass_s(23 * HOUR)
+            assert restart_manual(path, PASSWORD, Says.Reads, true)? == "tried 1460"
+        }
+    }
+}
+
+test "new credentials after a one-time-code request behave as before" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bank-code-new-creds")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+            set_clock(test_now())
+            assert restart(path, PASSWORD, Says.After(BankError.CodeRequired), true)? == "tried 1460"
+            pass_s(59 * 60)
+            assert restart(path, OTHER_PASSWORD, Says.Reads, true)? == "waits 60"
+            pass_s(60)
+            assert restart(path, OTHER_PASSWORD, Says.Reads, true)? == "tried 1460"
         }
     }
 }
@@ -1022,7 +1154,7 @@ test "a state file that cannot be read or written stops the login" {
 
 /// Takes the write permission of the state file while the login runs.
 priv layer LockingScraper(path: str, logins: std.sync.Channel<i64>): Scraper needs { std.sys.Fs } {
-    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+    fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
         let _ = std.sync.Channel.send(logins, 1i64)
         let locked: Result<(), std.sys.IoError> = try set_mode(path, 0o400)
         assert locked is .Ok(_)
@@ -1033,7 +1165,7 @@ priv layer LockingScraper(path: str, logins: std.sync.Channel<i64>): Scraper nee
 
 /// Takes the write permission of the state file and completes a scrape.
 priv layer LockingSuccessScraper(path: str): Scraper needs { std.sys.Fs } {
-    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+    fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
         let locked: Result<(), std.sys.IoError> = try set_mode(path, 0o400)
         assert locked is .Ok(_)
         mark.confirmed()
@@ -1170,8 +1302,10 @@ priv fn run_for(says: Says, turns: u64, path: str) -> (u64, i64, str) needs { st
     let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
     defer stop.close()
     let start: i64 = now_s()
+    let desk: Desk = Desk.new(["max"])
+    defer Desk.release(move desk)
     provide { std.sys.Stdio.Capture, ScriptedScraper(says, log), EmptyLedger, StoppingCatalog(counted, stop, turns) } {
-        run("max", company, max_credentials(PASSWORD), Schedule.default(), path, stop.token())?
+        run(Desk.share(desk), "max", company, max_credentials(PASSWORD), Schedule.default(), path, stop.token())?
         let logged: str = std.sys.Stdio.Capture.stderr_text()?
         (std.sync.Channel.len(log), now_s() - start, move logged)
     }
