@@ -3,7 +3,7 @@ namespace ledger_archive;
 
 /// Serves the ledgers in `entries` by source name. Each call opens its file read-only, runs one
 /// query and closes it again.
-pub layer Reader(move entries: Vec<Source>): ledger.LedgerCatalog needs { std.sys.Fs, std.sys.Clock } {
+pub layer Reader(move entries: Vec<Source>): ledger.LedgerCatalog needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn sources() -> Vec<str> {
         let names: Vec<str> = []
         for entry in entries {
@@ -89,7 +89,7 @@ priv fn account_of(row: AccountRow) -> ledger.Account fails { ledger.DateError }
     ledger.Account { id: row.account_id.clone(), institution: row.institution.clone(), currency: row.currency.clone(), balance: move balance }
 }
 
-priv fn accounts_at(path: str) -> Vec<ledger.Account> needs { std.sys.Fs, std.sys.Clock } fails { ledger.CatalogError } {
+priv fn accounts_at(path: str) -> Vec<ledger.Account> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ledger.CatalogError } {
     try {
         provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
             let rows = sql"SELECT account_id, institution, currency, balance_minor, balance_currency, balance_read_at_s, balance_date FROM accounts ORDER BY institution, account_id".query_as<AccountRow>()?
@@ -104,7 +104,7 @@ priv fn accounts_at(path: str) -> Vec<ledger.Account> needs { std.sys.Fs, std.sy
     }
 }
 
-priv fn balances_at(path: str, account_id: str, limit: u64) -> Vec<ledger.Balance> needs { std.sys.Fs, std.sys.Clock } fails { ledger.CatalogError } {
+priv fn balances_at(path: str, account_id: str, limit: u64) -> Vec<ledger.Balance> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ledger.CatalogError } {
     try {
         provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
             let rows = sql"SELECT h.minor AS minor, h.currency AS currency, h.read_at_s AS read_at_s, h.stated_date AS stated_date FROM balance_history AS h JOIN accounts AS a ON a.pk = h.account_pk WHERE a.account_id = ${account_id} ORDER BY h.read_at_s DESC LIMIT ${page(limit)}".query_as<BalanceRow>()?
@@ -123,7 +123,7 @@ priv fn balances_at(path: str, account_id: str, limit: u64) -> Vec<ledger.Balanc
     }
 }
 
-priv fn transactions_at(path: str, query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> needs { std.sys.Fs, std.sys.Clock } fails { ledger.CatalogError } {
+priv fn transactions_at(path: str, query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ledger.CatalogError } {
     try {
         provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
             let rows = sql"${select_transactions()} ${sql.where_all(filters(query))} ORDER BY t.date DESC, t.pk DESC LIMIT ${page(query.limit)}".query_as<TransactionRow>()?

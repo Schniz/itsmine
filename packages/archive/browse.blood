@@ -156,7 +156,7 @@ priv fn revision_counter() -> Option<i64> needs { sql.Db } fails { sql.Error } {
     let row: Option<CounterRow> = try {
         sql"SELECT counter AS counter FROM revision WHERE id = 1 LIMIT 1".query_opt<CounterRow>()?
     } catch {
-        sql.Error.NotFound => return .None,
+        sql.Error.Usage => return .None,
         _ => ?,
     }
     match row {
@@ -166,7 +166,7 @@ priv fn revision_counter() -> Option<i64> needs { sql.Db } fails { sql.Error } {
 }
 
 /// Serves the archives in `entries` through `connector.Browser`.
-pub layer Browser(move entries: Vec<WebSource>): connector.Browser needs { std.sys.Fs, std.sys.Clock } {
+pub layer Browser(move entries: Vec<WebSource>): connector.Browser needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn revision(source: str) -> str fails { connector.CatalogError } {
         let path = find_web_source(entries.view_of(), source)?.path
         let stamps: str = source_revision(path)
@@ -179,7 +179,7 @@ pub layer Browser(move entries: Vec<WebSource>): connector.Browser needs { std.s
                 revision_counter()?
             }
         } catch {
-            sql.Error.NotFound => .None,
+            sql.Error.Usage => .None,
             _ => fail connector.CatalogError { message: "cannot read the revision" },
         }
         match counter {
@@ -338,7 +338,7 @@ priv fn head_cursor(schema_version: i64, file_id: str) -> str needs { sql.Db } f
     let head: Option<ChangeRow> = try {
         sql"SELECT seq AS seq, chat_id AS chat_id, message_id AS message_id FROM changes ORDER BY seq DESC LIMIT 1".query_opt<ChangeRow>()?
     } catch {
-        sql.Error.NotFound => .None,
+        sql.Error.Usage => .None,
         _ => ?,
     }
     match head {
@@ -361,7 +361,7 @@ priv fn change_cursor_valid(cursor: ChangeCursor, schema_version: i64, file_id: 
     let row: Option<ChangeRow> = try {
         sql"SELECT seq AS seq, chat_id AS chat_id, message_id AS message_id FROM changes WHERE seq = ${seq} LIMIT 1".query_opt<ChangeRow>()?
     } catch {
-        sql.Error.NotFound => return false,
+        sql.Error.Usage => return false,
         _ => ?,
     }
     match row {
@@ -378,7 +378,7 @@ priv fn fetch_change_rows(after_seq: i64, want: u64) -> Vec<ChangeRow> needs { s
     try {
         sql"SELECT seq AS seq, chat_id AS chat_id, message_id AS message_id FROM changes WHERE seq > ${after_seq} ORDER BY seq ASC LIMIT ${want}".query_as<ChangeRow>()?
     } catch {
-        sql.Error.NotFound => [],
+        sql.Error.Usage => [],
         _ => ?,
     }
 }
@@ -424,7 +424,7 @@ priv fn changes_page(cursor: Option<ChangeCursor>, limit: u64, file_id: str) -> 
     }
 }
 
-priv fn changes_at(path: str, cursor: Option<ChangeCursor>, limit: u64, file_id: str) -> connector.ChangePage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn changes_at(path: str, cursor: Option<ChangeCursor>, limit: u64, file_id: str) -> connector.ChangePage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
         changes_page(cursor, limit, file_id)?
     }
@@ -539,7 +539,7 @@ priv fn truncate_chars(text: str, max_chars: u64) -> str {
     }
 }
 
-priv fn chats_at(path: str, cursor: Option<ChatPosition>, limit: u64) -> connector.ChatPage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn chats_at(path: str, cursor: Option<ChatPosition>, limit: u64) -> connector.ChatPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
         chats_page(cursor, limit)?
     }
@@ -564,7 +564,7 @@ priv fn chats_page(cursor: Option<ChatPosition>, limit: u64) -> connector.ChatPa
     let stats: Option<Vec<StatRow>> = try {
         .Some(sql"SELECT chat_id, message_count FROM chat_stats".query_as<StatRow>()?)
     } catch {
-        sql.Error.NotFound => .None,
+        sql.Error.Usage => .None,
         _ => ?,
     }
     let out: Vec<connector.ChatSummary> = []
@@ -621,7 +621,7 @@ priv fn contact_display_name(contact_id: str) -> str needs { sql.Db } fails { sq
     }
 }
 
-priv fn contacts_at(path: str, cursor: Option<ContactPosition>, limit: u64) -> connector.ContactPage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn contacts_at(path: str, cursor: Option<ContactPosition>, limit: u64) -> connector.ContactPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
         contacts_page(cursor, limit)?
     }
@@ -959,7 +959,7 @@ priv fn fetch_asc(filter: connector.MessageFilter, after: Position, want: u64) -
     }
 }
 
-priv fn messages_at(path: str, filter: connector.MessageFilter, limit: u64, before: Option<Position>, after: Option<Position>) -> connector.MessagePage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn messages_at(path: str, filter: connector.MessageFilter, limit: u64, before: Option<Position>, after: Option<Position>) -> connector.MessagePage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
         if filter.around is .Some(around_id) {
             return around_page(around_id, filter, limit)?
@@ -1132,7 +1132,7 @@ priv fn lookup_contact(mut keys: Vec<str>, mut values: Vec<str>, contact_id: str
     name
 }
 
-priv fn message_at(path: str, chat_id: str, id: str) -> Option<connector.MessageDetail> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn message_at(path: str, chat_id: str, id: str) -> Option<connector.MessageDetail> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
         let row: Option<MsgRow> = sql"${sql.frag(plain_select_sql())} WHERE m.chat_id = ${chat_id} AND m.id = ${id} LIMIT 1".query_opt<MsgRow>()?
         match move row {
@@ -1150,7 +1150,7 @@ priv fn message_at(path: str, chat_id: str, id: str) -> Option<connector.Message
     }
 }
 
-priv fn media_row_at(path: str, chat_id: str, message_id: str) -> Option<MediaRow> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn media_row_at(path: str, chat_id: str, message_id: str) -> Option<MediaRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
         sql"SELECT mime, file_name, size, path FROM media WHERE chat_id = ${chat_id} AND message_id = ${message_id} LIMIT 1".query_opt<MediaRow>()?
     }

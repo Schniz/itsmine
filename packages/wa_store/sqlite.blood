@@ -48,7 +48,7 @@ priv fn ensure_side_files(path: str) -> () needs { std.sys.Fs } fails { StoreErr
 }
 
 /// Makes the file if it is missing, with owner-only permissions, and applies the migrations.
-priv fn prepare_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn prepare_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     ensure_private_file(path)?
     ensure_side_files(path)?
     try {
@@ -150,7 +150,7 @@ priv fn credentials_of(move row: DeviceRow) -> Credentials {
 }
 
 /// Reads the stored credentials over a read-only connection.
-priv fn read_credentials(path: str) -> Option<Credentials> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn read_credentials(path: str) -> Option<Credentials> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     let row: Option<DeviceRow> = try {
         provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
             sql"SELECT noise_public, noise_private, identity_public, identity_private, signed_prekey_id, signed_prekey_public, signed_prekey_private, signed_prekey_signature, registration_id, adv_secret, next_prekey_id, first_unuploaded_prekey_id, platform, account_identity, routing_info, own_jid, own_lid FROM device WHERE id = 1".query_opt<DeviceRow>()?
@@ -165,7 +165,7 @@ priv fn read_credentials(path: str) -> Option<Credentials> needs { std.sys.Fs, s
 }
 
 /// Reads the pinned account over a read-only connection.
-priv fn read_pin(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn read_pin(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     try {
         provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
             sql.scalar_opt<str>("SELECT account FROM account_pin WHERE id = 1", [])?
@@ -282,7 +282,7 @@ priv fn marker_rows(markers: [str]) -> Vec<str> needs { sql.Db } fails { sql.Err
 }
 
 /// Reads everything `request` names over one read-only connection.
-priv fn read_found(path: str, request: Lookup) -> Found needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn read_found(path: str, request: Lookup) -> Found needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     check_lookup(request)?
     if request.addresses.len() == 0 && request.sender_keys.len() == 0 && request.prekey_ids.len() == 0 && request.phone_numbers.len() == 0 && request.lids.len() == 0 && request.app_state_key_ids.len() == 0 && request.history_markers.len() == 0 {
         return Found {}
@@ -485,7 +485,7 @@ priv fn requeue_failed_in(tx: sql.Tx, key: str) -> bool needs { sql.Db } fails {
 }
 
 /// Holds the next job `request` allows, in one immediate transaction.
-priv fn claim_sqlite(path: str, request: ClaimRequest) -> Option<Job> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn claim_sqlite(path: str, request: ClaimRequest) -> Option<Job> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     check_claim(request)?
     let found: Option<Job> = try {
         provide { sql.sqlite.Open(path, open_options()) } {
@@ -501,7 +501,7 @@ priv fn claim_sqlite(path: str, request: ClaimRequest) -> Option<Job> needs { st
 }
 
 /// Settles one claim, in one immediate transaction.
-priv fn settle_sqlite(path: str, id: u64, claim: u64, move outcome: Settle) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn settle_sqlite(path: str, id: u64, claim: u64, move outcome: Settle) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     check_settle(outcome)?
     let done: bool = try {
         provide { sql.sqlite.Open(path, open_options()) } {
@@ -517,7 +517,7 @@ priv fn settle_sqlite(path: str, id: u64, claim: u64, move outcome: Settle) -> b
 }
 
 /// Makes every held job due again, in one immediate transaction.
-priv fn requeue_sqlite(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn requeue_sqlite(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     try {
         provide { sql.sqlite.Open(path, open_options()) } {
             sql.exec_script("PRAGMA synchronous = FULL")?
@@ -531,7 +531,7 @@ priv fn requeue_sqlite(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fail
 }
 
 /// Makes the failed job `key` due again, in one immediate transaction. `false` when no job with `key` failed.
-priv fn requeue_failed_sqlite(path: str, key: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn requeue_failed_sqlite(path: str, key: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     check_id("job key", key)?
     let moved: bool = try {
         provide { sql.sqlite.Open(path, open_options()) } {
@@ -560,7 +560,7 @@ priv fn clear_sql_state(tx: sql.Tx) -> () needs { sql.Db } fails { sql.Error } {
 
 /// Applies `changes` in one immediate transaction. The synchronous setting is per connection, and
 /// `NORMAL` (the default in WAL mode) can lose the last commits on power loss, so set it to `FULL`.
-priv fn write_commit(path: str, changes: Commit) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn write_commit(path: str, changes: Commit) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     check_commit(changes)?
     try {
         provide { sql.sqlite.Open(path, open_options()) } {
@@ -577,7 +577,7 @@ priv fn write_commit(path: str, changes: Commit) -> () needs { std.sys.Fs, std.s
 }
 
 /// Clears all device state in one transaction. The pin stays.
-priv fn write_reset(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn write_reset(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     try {
         provide { sql.sqlite.Open(path, open_options()) } {
             sql.exec_script("PRAGMA synchronous = FULL")?
@@ -592,7 +592,7 @@ priv fn write_reset(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails {
 
 /// `Store` over one SQLite file at `path`. Creates the file (owner-only) and applies the migrations
 /// when the layer is provided. The file must be one this package owns.
-pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     let prepared: () = prepare_file(path)?
     // Every call takes this gate, so this process opens the file one connection at a time. Two connections
     // that open the same file at once can fail `Busy` before the busy timeout is set, and a write that waits

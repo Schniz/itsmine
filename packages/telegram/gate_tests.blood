@@ -51,9 +51,10 @@ priv struct GateRace {
     writes: u64,
 }
 
-priv layer BlockingSink(state: std.sync.Shared<std.sync.Mutex<GateRace>>): connector.Sink needs { std.sys.Clock } {
+priv layer BlockingSink(state: std.sync.Shared<std.sync.Mutex<GateRace>>, entered: std.sync.Channel<()>): connector.Sink needs { std.sys.Clock } {
     fn append(_events: [connector.Event]) -> u64 fails { connector.SinkError } {
         std.sync.Shared.with_mutex<GateRace, ()>(state, |mut s: GateRace| { s.entered = true })
+        let _ = std.sync.Channel.send<()>(entered, ())
         loop {
             let released = std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.release })
             if released { break }
@@ -68,10 +69,12 @@ priv fn append_in_flight() -> bool needs { connector.Sink } {
     (try connector.Sink.append([])).is_ok()
 }
 
-priv fn revoke_in_flight(state: std.sync.Shared<std.sync.Mutex<GateRace>>) needs { WriteGate } {
+priv fn revoke_in_flight(state: std.sync.Shared<std.sync.Mutex<GateRace>>, revoking: std.sync.Channel<()>, revoked: std.sync.Channel<()>) needs { WriteGate } {
     std.sync.Shared.with_mutex<GateRace, ()>(state, |mut s: GateRace| { s.revoking = true })
+    let _ = std.sync.Channel.send<()>(revoking, ())
     WriteGate.revoke()
     std.sync.Shared.with_mutex<GateRace, ()>(state, |mut s: GateRace| { s.revoked = true })
+    let _ = std.sync.Channel.send<()>(revoked, ())
 }
 
 @derive(Copy)
@@ -80,10 +83,11 @@ priv struct Downloads {
     release: bool,
 }
 
-priv layer BlockingDownloads(state: std.sync.Shared<std.sync.Mutex<Downloads>>, cancel: std.tasks.CancelToken): Api needs { Api, std.sys.Clock, std.tasks.Tasks } {
+priv layer BlockingDownloads(state: std.sync.Shared<std.sync.Mutex<Downloads>>, entered: std.sync.Channel<()>, cancel: std.tasks.CancelToken): Api needs { Api, std.sys.Clock, std.tasks.Tasks } {
     fn call(dc: i32, query: [u8]) -> Vec<u8> fails { ApiError } {
         if query.len >= 4 && std.bytes.load_u32_le(query, 0) == tg_tl.method.UPLOAD_GET_FILE {
             std.sync.Shared.with_mutex<Downloads, ()>(state, |mut s: Downloads| { s.entered += 1 })
+            let _ = std.sync.Channel.send<()>(entered, ())
             loop {
                 let released = std.sync.Shared.with_mutex<Downloads, bool>(state, |mut s: Downloads| { s.release })
                 if released { break }
@@ -97,9 +101,9 @@ priv layer BlockingDownloads(state: std.sync.Shared<std.sync.Mutex<Downloads>>, 
     fn reset() { Api.reset() }
 }
 
-priv fn gated_download(options: Options, gate: std.sync.Shared<std.sync.Mutex<bool>>, world: std.sync.Shared<std.sync.Mutex<World>>, state: std.sync.Shared<std.sync.Mutex<Downloads>>, cancel: std.tasks.CancelToken) -> bool needs { connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn gated_download(options: Options, gate: std.sync.Shared<std.sync.Mutex<bool>>, world: std.sync.Shared<std.sync.Mutex<World>>, state: std.sync.Shared<std.sync.Mutex<Downloads>>, entered: std.sync.Channel<()>, cancel: std.tasks.CancelToken) -> bool needs { connector.Sink, tg_store.Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     provide { FakeApi(world, cancel) } {
-        provide { BlockingDownloads(state, cancel) } {
+        provide { BlockingDownloads(state, entered, cancel) } {
             (try gated_media_step(options, gate, cancel)).is_ok()
         }
     }
@@ -130,13 +134,13 @@ test "downloads overlap with sync append and stop safely on revocation" {
                 }
                 provide { Gate(gate, options) } {
                     WriteGate.authorize(1)?
-                    {
-                            let first: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, cancel) }
-                            let second: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, cancel) }
-                            for _i in 0..5000 {
-                                if (std.sync.Shared.with_mutex<Downloads, u64>(state, |mut s: Downloads| { s.entered })) >= 2 { break }
-                                std.sys.Clock.sleep(std.time.millis(1))
-                            }
+                    scope {
+                            let entered_ch = std.sync.Channel.new<()>(4)
+                            defer std.sync.Channel.release<()>(move entered_ch)
+                            let first: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, entered_ch, cancel) }
+                            let second: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, entered_ch, cancel) }
+                            assert std.sync.Channel.recv_timeout<()>(entered_ch, 5_000_000_000).is_ok()
+                            assert std.sync.Channel.recv_timeout<()>(entered_ch, 5_000_000_000).is_ok()
                             let entered = std.sync.Shared.with_mutex<Downloads, u64>(state, |mut s: Downloads| { s.entered })
                             let sync_ok = provide { GatedSink(gate) } {
                                 (try connector.Sink.append([])).is_ok()
@@ -189,13 +193,13 @@ test "revocation cancels in-flight downloads without waiting for their response"
                 }
                 provide { Gate(gate, options) } {
                     WriteGate.authorize(1)?
-                    {
-                            let first: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, cancel) }
-                            let second: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, cancel) }
-                            for _i in 0..5000 {
-                                if (std.sync.Shared.with_mutex<Downloads, u64>(state, |mut s: Downloads| { s.entered })) >= 2 { break }
-                                std.sys.Clock.sleep(std.time.millis(1))
-                            }
+                    scope {
+                            let entered_ch = std.sync.Channel.new<()>(4)
+                            defer std.sync.Channel.release<()>(move entered_ch)
+                            let first: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, entered_ch, cancel) }
+                            let second: std.tasks.Task<bool, std.tasks.NoError> = fork { gated_download(options, gate, world, state, entered_ch, cancel) }
+                            assert std.sync.Channel.recv_timeout<()>(entered_ch, 5_000_000_000).is_ok()
+                            assert std.sync.Channel.recv_timeout<()>(entered_ch, 5_000_000_000).is_ok()
                             let entered = std.sync.Shared.with_mutex<Downloads, u64>(state, |mut s: Downloads| { s.entered })
                             let sync_ok = provide { GatedSink(gate) } {
                                 (try connector.Sink.append([])).is_ok()
@@ -232,22 +236,22 @@ test "revocation waits for an in-flight append and rejects later appends" {
         defer std.sync.Shared.release_mutex(move gate)
         let state = std.sync.Shared.new_mutex<GateRace>(GateRace { entered: false, release: false, revoking: false, revoked: false, writes: 0 })
         defer std.sync.Shared.release_mutex(move state)
-        provide { BlockingSink(state), SelectiveIdentity, tg_store.Store.Sqlite(options.session_path) } {
+        let entered_ch = std.sync.Channel.new<()>(2)
+        defer std.sync.Channel.release<()>(move entered_ch)
+        provide { BlockingSink(state, entered_ch), SelectiveIdentity, tg_store.Store.Sqlite(options.session_path) } {
             provide { Gate(gate, options), GatedSink(gate) } {
                 WriteGate.authorize(1)?
                 scope {
+                    let revoking_ch = std.sync.Channel.new<()>(2)
+                    defer std.sync.Channel.release<()>(move revoking_ch)
+                    let revoked_ch = std.sync.Channel.new<()>(2)
+                    defer std.sync.Channel.release<()>(move revoked_ch)
                     let writer: std.tasks.Task<bool, std.tasks.NoError> = fork { append_in_flight() }
-                    for _i in 0..5000 {
-                        if (std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.entered })) { break }
-                        std.sys.Clock.sleep(std.time.millis(1))
-                    }
+                    assert std.sync.Channel.recv_timeout<()>(entered_ch, 5_000_000_000).is_ok()
                     let entered = std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.entered })
-                    let revoker: std.tasks.Task<(), std.tasks.NoError> = fork { revoke_in_flight(state) }
-                    for _i in 0..5000 {
-                        if (std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.revoking })) { break }
-                        std.sys.Clock.sleep(std.time.millis(1))
-                    }
-                    std.sys.Clock.sleep(std.time.millis(25))
+                    let revoker: std.tasks.Task<(), std.tasks.NoError> = fork { revoke_in_flight(state, revoking_ch, revoked_ch) }
+                    assert std.sync.Channel.recv_timeout<()>(revoking_ch, 5_000_000_000).is_ok()
+                    assert std.sync.Channel.recv_timeout<()>(revoked_ch, 25_000_000) is .Err(.Timeout)
                     let started = std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.revoking })
                     let before = std.sync.Shared.with_mutex<GateRace, bool>(state, |mut s: GateRace| { s.revoked })
                     std.sync.Shared.with_mutex<GateRace, ()>(state, |mut s: GateRace| { s.release = true })

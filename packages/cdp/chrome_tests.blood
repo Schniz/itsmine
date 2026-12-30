@@ -60,14 +60,14 @@ priv fn scenario_drive(base: str) needs { Browser, std.test.Asserts } fails { Er
     page.close()?
 }
 
-priv fn run_drive(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+priv fn run_drive(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, tls.Tls, std.test.Asserts } fails { Error } {
     provide { Browser.Live(test_config(root)) } {
         scenario_drive(base)?
     }
 }
 
 test "navigate, wait, type, click and select" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() {
             return
         }
@@ -131,14 +131,14 @@ priv fn scenario_failures(base: str) needs { Browser, std.test.Asserts } fails {
     }
 }
 
-priv fn run_failures(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+priv fn run_failures(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, tls.Tls, std.test.Asserts } fails { Error } {
     provide { Browser.Live(test_config(root)) } {
         scenario_failures(base)?
     }
 }
 
 test "script arguments are data, and failures are typed" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() {
             return
         }
@@ -203,14 +203,14 @@ priv fn scenario_frames(base: str, other: str) needs { Browser, std.test.Asserts
     assert still.encode() == "2"
 }
 
-priv fn run_frames(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+priv fn run_frames(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, tls.Tls, std.test.Asserts } fails { Error } {
     provide { Browser.Live(test_config(root)) } {
         scenario_frames(base, base.replace("127.0.0.1", "localhost"))?
     }
 }
 
 test "frames of the same and of another origin" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() {
             return
         }
@@ -263,14 +263,14 @@ priv fn scenario_network(base: str) needs { Browser, std.test.Asserts } fails { 
     assert truthy(after)
 }
 
-priv fn run_network(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+priv fn run_network(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, tls.Tls, std.test.Asserts } fails { Error } {
     provide { Browser.Live(test_config(root)) } {
         scenario_network(base)?
     }
 }
 
 test "requests, responses, bodies and blocking" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() {
             return
         }
@@ -329,14 +329,14 @@ priv fn scenario_settings(base: str) needs { Browser, std.test.Asserts } fails {
     assert closed is .Err(.Protocol { method: _, code: _, message: _ })
 }
 
-priv fn run_settings(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+priv fn run_settings(base: str, root: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, tls.Tls, std.test.Asserts } fails { Error } {
     provide { Browser.Live(test_config(root)) } {
         scenario_settings(base)?
     }
 }
 
 test "cookies, headers, viewport, screenshot and isolation" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() {
             return
         }

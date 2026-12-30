@@ -26,7 +26,7 @@ priv fn open_options() -> sql.sqlite.OpenOptions {
 }
 
 /// Opens the file at `path` (creating it), and applies the migrations once.
-priv fn migrate_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn migrate_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, open_options()) } {
         let steps = migrations()
         let _ = sql.migrate(steps.view_of())?

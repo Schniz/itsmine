@@ -32,7 +32,7 @@ pub enum Error {
 
 /// Runs the connector until the scope it runs in is cancelled, then returns without an error. It fails only
 /// for the conditions in `Error`. Connections that drop are dialed again with capped, jittered backoff.
-pub fn run(options: Options) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+pub fn run(options: Options) needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let name: str = options.name.clone()
     let path: str = options.session_path.clone()
     let workers: u64 = options.media_workers
@@ -63,7 +63,7 @@ pub fn run(options: Options) needs { connector.Sink, std.sys.Net, std.sys.Poll, 
 
 /// The run's tasks: the dial loop, and the workers that run the jobs it records. The workers outlive each link,
 /// so a reconnect keeps them. When the dial loop ends, the workers are stopped and joined before this returns.
-priv fn run_all(name: str, cancel: std.tasks.CancelToken, workers: u64) -> () needs { connector.Sink, wa_store.Store, http.Client, http.HostLookup, Inbound, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn run_all(name: str, cancel: std.tasks.CancelToken, workers: u64) -> () needs { connector.Sink, wa_store.Store, http.Client, http.HostLookup, Inbound, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     ensure_device()?
     requeue_jobs()?
     let wake: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WAKE_TOKENS)
@@ -82,7 +82,7 @@ priv fn run_all(name: str, cancel: std.tasks.CancelToken, workers: u64) -> () ne
 /// the innermost scope, once every worker has started. When the loop ends, `stop` cancels the workers and the
 /// wake channel closes, so they return at once. Then each scope joins its worker on the way out. So the workers
 /// run for exactly as long as the dial loop, and none outlives the run.
-priv fn run_tasks(i: u64, workers: u64, name: str, cancel: std.tasks.CancelToken, stop: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>, mut result: Result<(), Error>) -> () needs { connector.Sink, wa_store.Store, http.Client, http.HostLookup, Inbound, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_tasks(i: u64, workers: u64, name: str, cancel: std.tasks.CancelToken, stop: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>, mut result: Result<(), Error>) -> () needs { connector.Sink, wa_store.Store, http.Client, http.HostLookup, Inbound, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     if i > workers {
         result = try run_links(name, cancel, wake, cell)
         std.tasks.CancelToken.cancel(stop)
@@ -112,7 +112,7 @@ priv fn requeue_jobs() -> () needs { wa_store.Store } fails { Error } {
 
 /// The dial loop. Reads the device's keys, dials, and decides from how the link ended. The links share the run's
 /// wake channel and media cell. They only borrow them.
-priv fn run_links(name: str, cancel: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> () needs { connector.Sink, wa_store.Store, Inbound, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn run_links(name: str, cancel: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> () needs { connector.Sink, wa_store.Store, Inbound, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let restarts: u64 = 0
     let failures: u64 = 0
     loop {

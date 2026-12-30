@@ -6,7 +6,7 @@ Package {
         Dep { name: "wa_proto" }
         Dep { name: "wa_signal" }
         Dep { name: "wa_events" }
-        Dep { name: "wa_store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "wa_store", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "proto", source: .Blood }
     ]
 }

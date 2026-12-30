@@ -6,7 +6,7 @@ namespace archive;
 /// then writes the whole batch in one write transaction, so a row never points at a missing file.
 /// A failed commit can leave a media file behind with no row; that is harmless, and the next
 /// append of the same bytes reuses the file.
-pub layer Writer(path: str, media_dir: str): connector.Sink needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+pub layer Writer(path: str, media_dir: str): connector.Sink needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { connector.SinkError } {
     let migrated: () = migrate_for_sink(path)?
 
     fn append(events: [connector.Event]) -> u64 fails { connector.SinkError } {
@@ -16,12 +16,12 @@ pub layer Writer(path: str, media_dir: str): connector.Sink needs { std.sys.Fs, 
 }
 
 /// `migrate_file` with its `sql.Error` turned into the sink's error type.
-priv fn migrate_for_sink(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+priv fn migrate_for_sink(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { connector.SinkError } {
     try { migrate_file(path)? } catch { e => fail connector.SinkError { message: "${e}" } }
 }
 
 /// Opens the archive, writes `events` and the media rows in one transaction, and closes it again.
-priv fn write_for_sink(path: str, events: [connector.Event], stored: [StoredMedia]) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+priv fn write_for_sink(path: str, events: [connector.Event], stored: [StoredMedia]) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { connector.SinkError } {
     try {
         provide { sql.sqlite.Open(path, open_options()) } { write_batch(events, stored)? }
     } catch { e => fail connector.SinkError { message: "${e}" } }

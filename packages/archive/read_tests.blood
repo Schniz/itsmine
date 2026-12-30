@@ -22,7 +22,7 @@ priv fn query(move chat_id: str, move contains: str, since_s: i64, until_s: i64,
 
 /// Six messages in two chats, one contact with a name, one with only a push name, and chats with
 /// and without a name. The chats table holds c1 "Family", c2 unnamed and c3 "Work Team".
-priv fn seed_fixture(path: str, media: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+priv fn seed_fixture(path: str, media: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { connector.SinkError } {
     provide { archive.Writer(path, media) } {
         let _ = connector.Sink.append([
             connector.Event.Chat(connector.Chat { id: "c1", name: "Family", is_group: true, last_message_s: 0 }),

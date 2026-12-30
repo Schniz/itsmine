@@ -463,9 +463,17 @@ priv fn accept_one(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, listener: std.os.F
 
 /// Serves until `stop`. The port goes to `mtp` once the server listens.
 priv fn serve_mtproto(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, skip: std.sync.Shared<std.sync.Mutex<i64>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let unused = std.sync.Channel.new<u16>(1)
+    defer std.sync.Channel.release<u16>(move unused)
+    serve_mtproto_notify(mtp, skip, unused)?
+}
+
+/// Serves until `stop`, sending the bound port on `ready` as soon as the socket listens.
+priv fn serve_mtproto_notify(mtp: std.sync.Shared<std.sync.Mutex<Mtp>>, skip: std.sync.Shared<std.sync.Mutex<i64>>, ready: std.sync.Channel<u16>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let (listener, port) = listen_somewhere()?
     defer std.sys.Net.close_quiet(move listener)
     std.sync.Shared.with_mutex<Mtp, ()>(mtp, |mut m: Mtp| { m.port = port })
+    let _ = std.sync.Channel.send<u16>(ready, port)
     let conns: Vec<Conn> = []
     loop {
         let (stop, drop_all) = std.sync.Shared.with_mutex<Mtp, (bool, bool)>(mtp, |mut m: Mtp| {

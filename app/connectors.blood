@@ -20,7 +20,7 @@ priv const NS_PER_S: u64 = 1000000000
 
 /// The WhatsApp connector `name`: runs the client until its scope is cancelled. A refusal by the server
 /// is final: dialing a banned or blocked account again only makes it worse, so the connector waits.
-pub fn run_whatsapp(name: str, session: str, media_workers: u64) -> () needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+pub fn run_whatsapp(name: str, session: str, media_workers: u64) -> () needs { connector.Sink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { ConnectorError } {
     try {
         whatsapp.run(whatsapp.Options { name: name.clone(), session_path: session.clone(), media_workers })?
     } catch {
@@ -59,7 +59,7 @@ priv fn run_telegram(config: TelegramConfig) -> () needs { telegram.ArchiveIdent
     }
 }
 
-priv layer TelegramIdentity(path: str): telegram.ArchiveIdentity needs { std.sys.Fs, std.sys.Clock } {
+priv layer TelegramIdentity(path: str): telegram.ArchiveIdentity needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn claim(id: i64) -> bool fails { telegram.IdentityError } {
         try {
             archive.claim_pin(path, "telegram", "${id}")?
@@ -72,7 +72,7 @@ priv layer TelegramIdentity(path: str): telegram.ArchiveIdentity needs { std.sys
 /// Creates the archive of connector `c` if needed and applies its migrations. Used at start-up,
 /// before the MCP server opens the archives. Kinds are matched here and in `run_once`; a new kind is
 /// a new arm in both.
-pub fn open_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock } fails { ConnectorError } {
+pub fn open_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConnectorError } {
     match c {
         .WhatsApp { config } => open_chat_archive(config.database, config.media_dir)?,
         .Telegram { config } => {
@@ -93,7 +93,7 @@ pub fn open_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock 
     }
 }
 
-priv fn open_chat_archive(database: str, media_dir: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { ConnectorError } {
+priv fn open_chat_archive(database: str, media_dir: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConnectorError } {
     try {
         provide { archive.Writer(database, media_dir) } {
             let _ = connector.Sink.append([])?
@@ -104,7 +104,7 @@ priv fn open_chat_archive(database: str, media_dir: str) -> () needs { std.sys.F
 }
 
 /// One attempt at connector `c`: its archive open, then the connector run.
-priv fn run_once(desk: bank.Desk, c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+priv fn run_once(desk: bank.Desk, c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { ConnectorError } {
     match c {
         .WhatsApp { config } => try {
             provide { archive.Writer(config.database, config.media_dir) } {
@@ -142,7 +142,7 @@ priv fn run_bank_service(desk: bank.Desk, config: BankConfig, cancel: std.tasks.
 
 /// Runs connector `c` until its scope is cancelled. After each attempt that fails or returns, the
 /// reason is logged and the next attempt waits, starting at 1 s and doubling up to 60 s.
-pub fn supervise(desk: bank.Desk, c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn supervise(desk: bank.Desk, c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     scope {
         let token: std.tasks.CancelToken = std.tasks.scope_token()
         let delay: u64 = FIRST_BACKOFF_S
@@ -166,7 +166,7 @@ pub fn supervise(desk: bank.Desk, c: ConnectorConfig) -> () needs { ledger.Ledge
 }
 
 /// Supervises `connectors[i..]`, one task each, and returns once every one of them has returned.
-pub fn supervise_all(desk: bank.Desk, connectors: Vec<ConnectorConfig>, i: u64) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn supervise_all(desk: bank.Desk, connectors: Vec<ConnectorConfig>, i: u64) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     if i >= connectors.len() {
         return
     }

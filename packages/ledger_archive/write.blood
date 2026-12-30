@@ -3,7 +3,7 @@ namespace ledger_archive;
 
 /// Writes to the ledger at `path`. Providing the layer creates the file (owner-only) and applies
 /// the migrations. Each `record` reads and writes in one immediate transaction.
-pub layer Writer(path: str): ledger.LedgerSink needs { std.sys.Fs, std.sys.Clock } fails { ledger.SinkError } {
+pub layer Writer(path: str): ledger.LedgerSink needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ledger.SinkError } {
     let prepared: () = prepare_file(path)?
 
     fn record(snapshots: [ledger.Snapshot]) -> ledger.Recorded fails { ledger.SinkError } {
@@ -12,7 +12,7 @@ pub layer Writer(path: str): ledger.LedgerSink needs { std.sys.Fs, std.sys.Clock
     }
 }
 
-priv fn prepare_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { ledger.SinkError } {
+priv fn prepare_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ledger.SinkError } {
     try {
         set_private(path)?
         set_private("${path}-wal")?
@@ -33,7 +33,7 @@ priv fn bump_revision(tx: sql.Tx) -> () needs { sql.Db } fails { sql.Error } {
 }
 
 /// Errors carry no text from the database, which could quote a value.
-priv fn record_at(path: str, snapshots: [ledger.Snapshot]) -> ledger.Recorded needs { std.sys.Fs, std.sys.Clock } fails { ledger.SinkError } {
+priv fn record_at(path: str, snapshots: [ledger.Snapshot]) -> ledger.Recorded needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ledger.SinkError } {
     try {
         create_side_files(path)?
         provide { sql.sqlite.Open(path, open_options()) } {

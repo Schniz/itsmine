@@ -17,8 +17,8 @@
 
 # ubuntu:26.04, the multi-arch index digest.
 ARG UBUNTU_IMAGE=ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
-ARG BLOOD_VERSION=0.0.20
-ARG BLOOD_INSTALL_SHA256=2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8
+ARG BLOOD_VERSION=0.0.28
+ARG BLOOD_INSTALL_SHA256=29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
 
 # ---------------------------------------------------------------------------
 # toolchain: runs on the build host ($BUILDPLATFORM), whatever the target is.

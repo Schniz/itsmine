@@ -42,7 +42,7 @@ test "bootstrap bundle decodes conversations, their messages and chat metadata" 
     assert c.messages.len() == 1
     let entry = c.messages[0]
     assert entry.msg_order_id == .Some(1)
-    let wmi = entry.message ?? WebMessageInfo {}
+    let wmi = entry.message.clone() ?? WebMessageInfo {}
     assert wmi.message_timestamp == .Some(1700000010)
     assert wmi.status == .Some(WebMessageStatus.Read)
     assert wmi.participant == .Some("15557654321@s.whatsapp.net")
@@ -50,10 +50,10 @@ test "bootstrap bundle decodes conversations, their messages and chat metadata" 
     assert wmi.message_c2s_timestamp == .Some(1700000011)
     assert wmi.ephemeral_duration == .Some(86400)
     assert wmi.labels == ["work"]
-    let key = wmi.key ?? MessageKey {}
+    let key = wmi.key.clone() ?? MessageKey {}
     assert key.id == .Some("3EB0C767D0D0A4E3B1C2")
     assert key.from_me == .Some(false)
-    let body = wmi.message ?? Message {}
+    let body = wmi.message.clone() ?? Message {}
     assert body.conversation == .Some("from history")
 
     let second = h.conversations[1]

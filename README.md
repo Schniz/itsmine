@@ -15,7 +15,7 @@ Keep your own copy of your chat and bank data. `itsmine` links to WhatsApp as a 
 
 ## Quick start
 
-You need macOS 15+ on Apple Silicon or Linux, Clang 16+, and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.20.
+You need macOS 15+ on Apple Silicon or Linux, Clang 16+, and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.28.
 
 ```sh
 git clone https://github.com/Schniz/itsmine && cd itsmine

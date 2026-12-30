@@ -6,7 +6,7 @@
 services:
   itsmine:
     build: .
-    image: itsmine:0.0.20
+    image: itsmine:0.0.28
     container_name: itsmine
     environment:
       # The uid and gid that own /config, /data and /state, and the umask.

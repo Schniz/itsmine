@@ -2,7 +2,7 @@
 namespace telegram;
 
 /// Runs one connector session against an invented Telegram server and the real archive wiring.
-pub fn fake_archive_session(path: str, self_id: i64, serial: i64) needs { ArchiveIdentity, connector.Sink, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+pub fn fake_archive_session(path: str, self_id: i64, serial: i64) needs { ArchiveIdentity, connector.Sink, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let options = test_options(path.clone())
     let world = std.sync.Shared.new_mutex<World>(new_world())
     defer std.sync.Shared.release_mutex(move world)
