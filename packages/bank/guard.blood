@@ -4,15 +4,21 @@
 /// - The attempt is written, durably, before the browser starts. A process that ends in the middle
 ///   has still used an attempt. When the file cannot be read or written, there is no login.
 /// - A refused or expired password: no login until the configured credentials change.
-/// - A blocked account, a refused client, a one-time code or an unknown answer: one login in 24
-///   hours unless the credentials change, except that an unknown answer always waits 24 hours.
+/// - A blocked account, a refused client or an unknown answer: one login in 24 hours unless the
+///   credentials change, except that an unknown answer always waits 24 hours.
+/// - A one-time-code request: no scheduled login until a manual sync. A manual sync waits at least
+///   five minutes after that attempt.
 /// - A failure before a credential was sent: no hold. The next try is five minutes later when the
 ///   browser was not available, and `MIN_INTERVAL_S` later for other failures. An earlier password,
 ///   change-password or blocked hold stays.
 /// - A failure after the institution confirmed the login, or a successful login: the configured
 ///   interval applies, at least `MIN_INTERVAL_S`. A `ClientRefused` keeps its 24-hour wait unless
 ///   the credentials change, including after confirmation.
-/// - In every case, at least `MIN_INTERVAL_S` between two logins.
+/// - A manual sync (a `sync_now`) skips the configured interval, but never goes below
+///   `MIN_INTERVAL_S` between logins. It never skips the waits of a refusal hold or an unfinished
+///   attempt. New credentials behave as they do for a scheduled login.
+/// - In every case, at least `MIN_INTERVAL_S` between two logins, except five minutes after a
+///   one-time-code request when a manual sync asks.
 ///
 /// The file has mode 0600. It holds times, the reason of the last refusal and a salted argon2id
 /// digest of the credentials, never the credentials. An exclusive lock on `<file>.lock` makes the
@@ -95,6 +101,12 @@ priv const UNFINISHED_LIMIT: u32 = 1
 /// Wait after a failure that happened before any credential could be sent and the browser was missing.
 priv const BROWSER_RETRY_S: i64 = 300
 
+/// Shortest wait between a one-time-code request and a manual sync.
+priv const CODE_RETRY_S: i64 = 300
+
+/// The text of the pause after a one-time-code request that only a manual sync ends.
+priv const CODE_PAUSE_TEXT: str = "the login asks for a one-time code; press \"Sync now\" to try again"
+
 /// The wait after the last attempt, when no daily hold applies.
 @derive(Copy, std.Eq, std.Json)
 priv enum WaitKind {
@@ -137,8 +149,9 @@ priv fn empty_state() -> LoginState {
 }
 
 /// Whether a login is permitted. `same` says whether the credentials are those of the last login.
-/// `interval_s` is the configured time between scrapes.
-priv fn judge(state: LoginState, same: bool, now_s: i64, interval_s: i64) -> Option<Pause> {
+/// `interval_s` is the configured time between scrapes. `manual` says that a person asked for this
+/// login now.
+priv fn judge(state: LoginState, same: bool, now_s: i64, interval_s: i64, manual: bool) -> Option<Pause> {
     if same {
         if state.hold is .Some(hold) {
             if LoginHold.needs_new_credentials(hold) {
@@ -146,24 +159,44 @@ priv fn judge(state: LoginState, same: bool, now_s: i64, interval_s: i64) -> Opt
             }
         }
     }
+    // A scheduled login never follows a one-time-code request. Only a manual sync tries again.
+    if same && !manual && state.hold == .Some(LoginHold.CodeRequired) {
+        return .Some(Pause { until_s: .None, why: CODE_PAUSE_TEXT })
+    }
     let last: i64 = match state.last_attempt_s {
         .Some(at) => at,
         .None => return .None,
     }
-    let daily: bool = state.unfinished >= UNFINISHED_LIMIT ||
-        state.hold == .Some(LoginHold.LoginUnrecognized) || (same && state.hold.is_some())
-    let normal_s: i64 = if interval_s < MIN_INTERVAL_S.to_i64() { MIN_INTERVAL_S.to_i64() } else { interval_s }
-    let (gap, why): (i64, str) = if daily {
+    let daily_hold: bool = state.hold == .Some(LoginHold.LoginUnrecognized) ||
+        (same && state.hold.is_some() && state.hold != .Some(LoginHold.CodeRequired))
+    let daily: bool = state.unfinished >= UNFINISHED_LIMIT || daily_hold
+    if daily {
         let reason: str = if state.hold is .Some(hold) {
             LoginHold.reason(hold)
         } else {
             "the last logins recorded no result"
         }
-        (DAY_S, move reason)
+        if now_s >= last + DAY_S {
+            return .None
+        }
+        return .Some(Pause { until_s: .Some(last + DAY_S), why: move reason })
+    }
+    if same && manual && state.hold == .Some(LoginHold.CodeRequired) {
+        if now_s >= last + CODE_RETRY_S {
+            return .None
+        }
+        return .Some(Pause { until_s: .Some(last + CODE_RETRY_S), why: "wait five minutes after a one-time-code request before another login" })
+    }
+    let normal_s: i64 = if interval_s < MIN_INTERVAL_S.to_i64() { MIN_INTERVAL_S.to_i64() } else { interval_s }
+    let min_s: i64 = MIN_INTERVAL_S.to_i64()
+    let (gap, why): (i64, str) = if manual && same {
+        // A manual sync skips the configured interval and the short retry waits, but not the
+        // one-hour minimum between two logins.
+        (min_s, "two logins of one account are at least one hour apart")
     } else {
         match state.wait {
             .Some(WaitKind.Browser) => (BROWSER_RETRY_S, "the browser was not available; the next try is five minutes later"),
-            .Some(WaitKind.Min) => (MIN_INTERVAL_S.to_i64(), "two logins of one account are at least one hour apart"),
+            .Some(WaitKind.Min) => (min_s, "two logins of one account are at least one hour apart"),
             _ => (normal_s, "the configured interval between scrapes has not passed"),
         }
     }
@@ -287,7 +320,7 @@ priv fn LoginGuard.save(mut guard: LoginGuard, state: LoginState) -> () needs { 
 
 /// Why there is no login at `now_s`, or `.None` when one is permitted. It records no attempt.
 /// `interval_s` is the configured time between scrapes.
-pub fn LoginGuard.pause(mut guard: LoginGuard, now_s: i64, interval_s: i64 = 21600) -> Option<Pause> needs { std.sys.Fs } {
+pub fn LoginGuard.pause(mut guard: LoginGuard, now_s: i64, interval_s: i64 = 21600, manual: bool = false) -> Option<Pause> needs { std.sys.Fs } {
     let outcome: Result<Option<Pause>, Pause> = try {
         let lock: std.os.Fd = lock_state(guard.path)?
         defer std.sys.Fs.close_quiet(move lock)
@@ -295,7 +328,7 @@ pub fn LoginGuard.pause(mut guard: LoginGuard, now_s: i64, interval_s: i64 = 216
         if looked.corrected {
             LoginGuard.save(mut guard, looked.state)?
         }
-        judge(looked.state, looked.same, now_s, interval_s)
+        judge(looked.state, looked.same, now_s, interval_s, manual)
     }
     match outcome {
         .Ok(found) => found.clone(),
@@ -322,11 +355,20 @@ fn LoginGuard.begin(mut guard: LoginGuard, now_s: i64, ledger_is_empty: bool, in
 }
 
 fn LoginGuard.begin_window(mut guard: LoginGuard, now_s: i64, ledger_is_empty: bool, interval_s: i64 = 21600) -> LoginStart needs { std.sys.Fs, std.sys.Random } fails { Pause } {
+    begin_attempt(mut guard, now_s, ledger_is_empty, interval_s, false)?
+}
+
+/// Records an attempt for a manual sync (`sync_now`), with the manual guard rules.
+priv fn begin_window_manual(mut guard: LoginGuard, now_s: i64, ledger_is_empty: bool, interval_s: i64) -> LoginStart needs { std.sys.Fs, std.sys.Random } fails { Pause } {
+    begin_attempt(mut guard, now_s, ledger_is_empty, interval_s, true)?
+}
+
+priv fn begin_attempt(mut guard: LoginGuard, now_s: i64, ledger_is_empty: bool, interval_s: i64, manual: bool) -> LoginStart needs { std.sys.Fs, std.sys.Random } fails { Pause } {
     let lock: std.os.Fd = lock_state(guard.path)?
     defer std.sys.Fs.close_quiet(move lock)
     let looked: Looked = LoginGuard.look(mut guard, now_s)?
     let state: LoginState = looked.state.clone()
-    if judge(state, looked.same, now_s, interval_s) is .Some(pause) {
+    if judge(state, looked.same, now_s, interval_s, manual) is .Some(pause) {
         if looked.corrected {
             LoginGuard.save(mut guard, state)?
         }

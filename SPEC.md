@@ -312,7 +312,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 
 `bank` is a port of `israeli-bank-scrapers`. **Status: tested against fake sites only.** No connector has contacted a real bank. The fake sites follow the selectors and endpoints of upstream, so they show that the code does what upstream does, not that a bank still works that way. 🟡
 
-**Scope:** Hapoalim, Leumi, Max and Isracard. Accounts, cards, balances and transactions. No loans, mortgages or investments. No entry of one-time codes.
+**Scope:** Hapoalim, Leumi, Max and Isracard. Accounts, cards, balances and transactions. No loans, mortgages or investments. A one-time code can be entered for Hapoalim only.
 
 **Confidence that a connector works on its real site.** This is a judgement, not a measurement.
 
@@ -335,7 +335,10 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - The attempt is written, durably, before the browser starts, as unfinished. A file that cannot be read or written means no login. A crash before a result waits 24 hours. ✅
 - The login step records when a credential can first leave the process and when the institution confirmed the login. ✅
 - A refused or expired password: no login until the configured credentials change. ✅
-- A blocked account, a refused browser (403 or 429), or a code request: one login in 24 hours, unless the credentials change. ✅
+- A blocked account or a refused browser (403 or 429): one login in 24 hours, unless the credentials change. ✅
+- A code request that was not answered: no scheduled login until a manual sync, at least 5 minutes later. ✅
+- Hapoalim code entry: the login waits 5 minutes for a code from the web UI, and takes at most two. The code is held in memory only. A shutdown during the wait counts as an unanswered code. ✅ on the fake site only.
+- A manual sync skips the configured interval, not the one hour between logins, and not the other holds. ✅
 - An unknown answer, or a failure after a credential can have left the process and before the login is confirmed: `LoginUnrecognized`, one login in 24 hours, even if the credentials change. A failed Max logoff before login is this failure and waits 24 hours. ✅
 - A failure before any credential can leave the process (browser unavailable, login page timeout, network error, changed page, HTTP error): no hold and not unfinished. The next try is after 5 minutes for `BrowserUnavailable`, and after one hour for other failures. An earlier `InvalidPassword`, `ChangePassword` or `Blocked` hold stays. ✅
 - A failure after the institution confirmed the login (for example a data page timeout or a ledger write error): no 24-hour hold; the configured interval applies, at least one hour. A `ClientRefused` after a confirmed login keeps its 24-hour wait unless the credentials change. ✅
@@ -358,7 +361,9 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - The config check refuses two bank logins with the same company and credentials.
 - A scrape that leaves a gap can miss data until the next long read: the first scrape that is 7 days or more after the last one.
 - A long scrape with a history failure other than `ChangedPage`, such as `Http` or `Timeout`, is repeated with the full window on the next scrape, also when the scrape fails completely.
-- A code page is found only by `input[autocomplete="one-time-code"]`. Another code page reads as an unknown answer.
+- The Hapoalim code form selectors (`form.auth-otp-login`) come from a third-party fork and are not verified against the real bank. Another form reads as an unknown answer, which waits 24 hours.
+- Every scrape uses a new browser profile, so Hapoalim can ask for a code each time. Device trust is not kept.
+- Other institutions: a code page is found only by `input[autocomplete="one-time-code"]`, and no code can be entered.
 - Isracard keeps the page cache on. Upstream turns it off, and an open upstream pull request reports 403 with it off.
 - Hapoalim: a full single day, or more than 16 transaction requests for one account, marks the account incomplete and reports a failure. Full pages are split into date ranges.
 - Leumi: a row without `DateUTC` fails its account. The time zone of dates and the completeness of a search are not confirmed.

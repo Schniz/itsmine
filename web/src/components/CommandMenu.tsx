@@ -23,9 +23,12 @@ import { ensureSource, useStoreSelector } from '../lib/store'
 import { categoryLabel, EMPTY_FILTERS, type GroupBy } from '../lib/transactions'
 import { formatDateString } from '../lib/format'
 import { formatMoney } from '../lib/decimal'
+import { syncStateLabel } from '../lib/syncControl'
+import { triggerSyncNow, useSyncMonitor } from '../lib/syncMonitor'
 import { Icon, type IconName } from '../icons'
 import type { Account, Chat, Contact, Txn } from '../lib/types'
 import { Kbd } from './Kbd'
+import { showToast } from './Toast'
 
 function Item({
   value,
@@ -119,6 +122,11 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
   const contacts = useStoreSelector((s) => (sourceName ? s.data[sourceName]?.contacts ?? NO_CONTACTS : NO_CONTACTS))
   const accounts = useStoreSelector((s) => (sourceName ? s.data[sourceName]?.accounts ?? NO_ACCOUNTS : NO_ACCOUNTS))
   const txns = useStoreSelector((s) => (sourceName ? s.data[sourceName]?.transactions ?? NO_TXNS : NO_TXNS))
+  const syncMonitor = useSyncMonitor()
+  const syncStatuses = useMemo(() => {
+    if (!syncMonitor.supported) return []
+    return syncMonitor.statuses.filter((s) => sources.some((src) => src.name === s.source && src.kind === 'ledger'))
+  }, [syncMonitor.supported, syncMonitor.statuses, sources])
   const currentPage = pages[pages.length - 1] ?? null
 
   const done = () => onClose()
@@ -137,6 +145,15 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
       const view = value.slice('view:'.length)
       if (sourceName) {
         act(() => navigate(`/s/${encodeURIComponent(sourceName)}/${view}`))
+      }
+      return
+    }
+    if (value.startsWith('sync:')) {
+      const name = value.slice('sync:'.length)
+      if (sources.some((s) => s.name === name && s.kind === 'ledger')) {
+        act(() => {
+          triggerSyncNow(name).catch((err) => showToast('Sync failed', (err as Error)?.message))
+        })
       }
       return
     }
@@ -460,6 +477,24 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
               <Item value="nav-open-txn" label="Open transaction…" icon="receipt" page="open-transaction" />
             )}
           </CommandGroup>
+          {syncStatuses.length > 0 && (
+            <>
+              <CommandSeparator />
+              <CommandGroup>
+                <CommandGroupLabel>Bank sync</CommandGroupLabel>
+                {syncStatuses.map((s) => (
+                  <Item
+                    key={s.source}
+                    value={`sync:${s.source}`}
+                    label={`Sync now: ${s.source}`}
+                    icon="refresh"
+                    keywords={['sync', 'bank', s.source]}
+                    flag={<span className="cmd-meta">{syncStateLabel(s.state)}</span>}
+                  />
+                ))}
+              </CommandGroup>
+            </>
+          )}
           <CommandSeparator />
           <CommandGroup>
             <CommandGroupLabel>Preferences</CommandGroupLabel>

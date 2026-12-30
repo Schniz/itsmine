@@ -1,0 +1,56 @@
+/// Contract for running a bank scrape on demand and for giving it the one-time code that the
+/// institution sent. The web app calls it; the bank connector serves it. A code is kept in memory
+/// only, and is never logged or stored.
+namespace ledger;
+
+/// What the connector of one source does now.
+@derive(Copy, std.Eq, std.Show)
+pub enum SyncState {
+    /// No scrape runs.
+    Idle,
+    /// A scrape runs, or one is asked for and starts soon.
+    Running,
+    /// The login waits for a one-time code.
+    NeedsCode,
+}
+
+/// The state of one source.
+pub struct SyncStatus {
+    /// The name of the ledger source.
+    pub source: str,
+    /// What happens now.
+    pub state: SyncState,
+    /// Why no scrape runs, or why the last one failed. Empty when there is nothing to say. It holds
+    /// no data of the account.
+    pub message: str,
+    /// Unix seconds when the wait for a code ends. Set only for `NeedsCode`.
+    pub code_deadline_s: Option<i64>,
+    /// Unix seconds of the next scheduled scrape. `.None` when none is scheduled.
+    pub next_run_s: Option<i64>,
+    /// Unix seconds of the last stored scrape. `.None` when this process stored none.
+    pub last_success_s: Option<i64>,
+}
+
+/// Why a request was refused.
+@derive(Copy, std.Eq, std.Show)
+pub enum SyncError {
+    /// No source has this name.
+    UnknownSource,
+    /// A scrape runs already.
+    Busy,
+    /// No login waits for a code.
+    NotWaiting,
+    /// The code is not 4 to 8 ASCII digits.
+    BadCode,
+}
+
+/// The connectors that can scrape on demand. Requests return at once; `statuses` shows what came
+/// of them.
+pub service LedgerSync {
+    /// Every source, in configuration order.
+    fn statuses() -> Vec<SyncStatus>
+    /// Asks for a scrape now. The login guard can still refuse it.
+    fn sync_now(source: str) fails { SyncError }
+    /// Gives the code to the login that waits for it.
+    fn submit_code(source: str, code: str) fails { SyncError }
+}

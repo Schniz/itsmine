@@ -28,6 +28,40 @@ priv const HAPOALIM_HOME_PAGE: str = """
 </script>
 """
 
+/// The Hapoalim one-time-code page of the fake site. It uses the selectors of the third-party
+/// fork, ignores an untrusted click, and reads the digits from real input events only. The good
+/// code is `123456`. `mode` is `good`, `retry` (a wrong code then a good one) or `twice` (no code
+/// is accepted).
+priv fn code_page(mode: str) -> str {
+    let template: str = """
+<!doctype html><meta charset="utf-8">
+<form class="auth-otp-login">
+  <input type="text"><input type="text"><input type="text"><input type="text"><input type="text"><input type="text">
+  <div class="errors-rb"><span class="error-message"></span></div>
+  <button type="button" class="btn-red_1">send</button>
+</form>
+<script>
+  const inputs = Array.from(document.querySelectorAll('form.auth-otp-login input[type="text"]'));
+  const digits = inputs.map(() => '');
+  const error = document.querySelector('.errors-rb .error-message');
+  // As on a slow page, an old error stays until the answer to the next code arrives.
+  inputs.forEach((el, i) => el.addEventListener('input', () => { digits[i] = el.value; }));
+  document.querySelector('form.auth-otp-login .btn-red_1').addEventListener('click', (event) => {
+    if (!event.isTrusted) return;
+    const mode = '__MODE__';
+    const code = digits.join('');
+    if (code === '123456' && mode !== 'twice') {
+      setTimeout(() => { location.href = '/ng-portals/rb/he/homepage'; }, 1000);
+      return;
+    }
+    setTimeout(() => { error.textContent = 'wrong code'; }, 300);
+  });
+</script>
+"""
+    template.replace("__MODE__", mode)
+}
+
+/// The old standard code page, with `autocomplete="one-time-code"`. It is not a Hapoalim form.
 priv const CODE_PAGE: str = "<!doctype html><p>code</p><input autocomplete=\"one-time-code\">"
 
 priv const HAPOALIM_TXN_ANSWER: str = "{\"transactions\":[{\"eventDate\":20240310,\"valueDate\":20240311,\"eventAmount\":12.5,\"eventActivityTypeCode\":2,\"serialNumber\":3,\"referenceNumber\":555,\"activityDescription\":\"Test Grocer\"}]}"
@@ -206,8 +240,14 @@ priv layer FakeSite(log: std.sync.Channel<str>, bad_login: bool, huge: HugePage)
             if body.ends_with("|uncertain") {
                 return page(503, "/unknown", "text/plain")
             }
+            let hapoalim: bool = body.starts_with("hapoalim-user|")
+            let code_login: bool = hapoalim && (body.ends_with("|code") || body.ends_with("|code-retry") || body.ends_with("|code-two-wrong"))
             let to: str = if body.ends_with("|${GOOD_PASSWORD}") {
                 if body.starts_with("leumi") { "/eBanking/SO/SPA.aspx#/hpsummary" } else { "/ng-portals/rb/he/homepage" }
+            } else if body.ends_with("|code-retry") {
+                "/code?mode=retry"
+            } else if body.ends_with("|code-two-wrong") {
+                "/code?mode=twice"
             } else if body.ends_with("|code") {
                 "/code"
             } else if body.ends_with("|odd") {
@@ -218,13 +258,14 @@ priv layer FakeSite(log: std.sync.Channel<str>, bad_login: bool, huge: HugePage)
                 "/AUTHENTICATE/LOGON?flow=AUTHENTICATE&state=LOGON&errorcode=1.6&callme=false"
             }
             let answer: http.Response = page(200, to.clone(), "text/plain")
-            return if body.ends_with("|${GOOD_PASSWORD}") { answer.with_added_header("Set-Cookie", "session=ok; Path=/") } else { answer }
+            return if body.ends_with("|${GOOD_PASSWORD}") || code_login { answer.with_added_header("Set-Cookie", "session=ok; Path=/") } else { answer }
         }
         if path == "/AUTHENTICATE/LOGON" || path == "/unknown" {
             return page(200, "<!doctype html><p>no</p>", HTML)
         }
         if path == "/code" {
-            return page(200, CODE_PAGE.clone(), HTML)
+            let mode: str = if query.contains("mode=retry") { "retry" } else if query.contains("mode=twice") { "twice" } else { "good" }
+            return page(200, code_page(mode), HTML)
         }
         if path == "/ng-portals/rb/he/homepage" {
             return page(200, HAPOALIM_HOME_PAGE.clone(), HTML).with_added_header("Set-Cookie", "XSRF-TOKEN=fictitious; Path=/")
@@ -378,7 +419,7 @@ priv fn fake_credentials(institution: str, password: str) -> Credentials fails {
 }
 
 /// One scrape of `institution` in a real Chrome against the fake site.
-priv fn scrape_at_marked(origin: str, profiles: str, institution: str, password: str, mut mark: LoginMark) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { cdp.Error, BankError } {
+priv fn scrape_at_marked(origin: str, profiles: str, institution: str, password: str, mut mark: LoginMark) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { cdp.Error, BankError } {
     let home: str = if institution == "hapoalim" {
         HAPOALIM_URL.clone()
     } else if institution == "leumi" {
@@ -398,7 +439,45 @@ priv fn scrape_at_marked(origin: str, profiles: str, institution: str, password:
     }
 }
 
-priv fn scrape_at(origin: str, profiles: str, institution: str, password: str) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { cdp.Error, BankError } {
+/// One scrape of `institution` in Chrome against the fake site, with the code desk of `source`.
+priv fn scrape_at_desk_marked(origin: str, profiles: str, institution: str, password: str, desk: Desk, source: str, cancel: Option<std.tasks.CancelToken>, mut mark: LoginMark) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { cdp.Error, BankError } {
+    let home: str = if institution == "hapoalim" {
+        HAPOALIM_URL.clone()
+    } else if institution == "leumi" {
+        LEUMI_URL.clone()
+    } else if institution == "max" {
+        MAX_URL.clone()
+    } else {
+        isracard_site().url
+    }
+    let site: Site = Site { institution: institution.clone(), home: move home, origin: origin.clone(), settle_ms: 200, login_wait_ms: 3000, route_wait_ms: 1000, pause_ms: 100 }
+    let credentials: Credentials = fake_credentials(institution, password)?
+    let options: cdp.LaunchOptions = cdp.LaunchOptions { temp_root: .Some(profiles.clone()), args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"] }
+    let config: cdp.Config = cdp.Config { source: cdp.Source.Launch { options: move options } }
+    provide { cdp.Browser.Live(config) } {
+        let outcome: Result<Scraped, BankError> = try bank_scrape_at_desk(site, credentials, test_window()?, mut mark, desk, source, cancel)
+        outcome
+    }
+}
+
+/// The `Scraper` of a fake site in Chrome, with a code desk.
+priv layer FakeDeskScraper(origin: str, profiles: str, institution: str, password: str, move desk: Desk, source: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    defer Desk.release(move desk)
+    fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
+        let result: Result<Scraped, BankError> = try {
+            scrape_at_desk_marked(origin, profiles, institution, password, desk, source, cancel, mut mark)?
+        } catch {
+            cdp.Error.Launch { what } => Result.Err(BankError.BrowserUnavailable { at: what.clone() }),
+            _ => Result.Err(BankError.BrowserUnavailable { at: "the test browser" }),
+        }
+        match move result {
+            .Ok(scraped) => scraped,
+            .Err(error) => fail error,
+        }
+    }
+}
+
+priv fn scrape_at(origin: str, profiles: str, institution: str, password: str) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { cdp.Error, BankError } {
     let mark: LoginMark = LoginMark.none()
     scrape_at_marked(origin, profiles, institution, password, mut mark)?
 }
@@ -552,8 +631,307 @@ test "leumi absent savings is a fixed failure and transactions stay complete" {
     }
 }
 
-priv layer FakeBrowserScraper(origin: str, profiles: str, institution: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } {
-    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+/// What the desk test does with the one-time code.
+@derive(Copy, std.Eq)
+priv enum CodeScript {
+    Good,
+    Retry,
+    TwoWrong,
+    Timeout,
+}
+
+priv layer CodeSink(rows: std.sync.Channel<u64>): ledger.LedgerSink {
+    fn record(snapshots: [ledger.Snapshot]) -> ledger.Recorded fails { ledger.SinkError } {
+        let count: u64 = 0
+        for snapshot in snapshots {
+            count += snapshot.transactions.len()
+        }
+        let _ = std.sync.Channel.send(rows, count)
+        ledger.Recorded { added: snapshots.len, removed: 0 }
+    }
+}
+
+priv layer CodeCatalog: ledger.LedgerCatalog {
+    fn sources() -> Vec<str> fails { ledger.CatalogError } { [] }
+    fn accounts(source: str) -> Vec<ledger.Account> fails { ledger.CatalogError } { [] }
+    fn transactions(source: str, query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> fails { ledger.CatalogError } { [] }
+    fn balances(source: str, account_id: str, limit: u64) -> Vec<ledger.Balance> fails { ledger.CatalogError } { [] }
+}
+
+/// Waits for one of the states of the single Hapoalim source.
+priv fn code_wait_state(want: ledger.SyncState, limit_ms: u64) -> Option<ledger.SyncStatus> needs { ledger.LedgerSync, std.sys.Clock } {
+    let waited: u64 = 0
+    loop {
+        let statuses: Vec<ledger.SyncStatus> = ledger.LedgerSync.statuses()
+        if statuses.len() == 1 && statuses[0].state == want {
+            return .Some(statuses[0].clone())
+        }
+        if waited >= limit_ms {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+}
+
+/// Waits until the login asks again after a refused code.
+priv fn code_wait_refused(limit_ms: u64) -> Option<ledger.SyncStatus> needs { ledger.LedgerSync, std.sys.Clock } {
+    let waited: u64 = 0
+    loop {
+        let statuses: Vec<ledger.SyncStatus> = ledger.LedgerSync.statuses()
+        if statuses.len() == 1 && statuses[0].state == ledger.SyncState.NeedsCode && statuses[0].message == "the code was refused; try again" {
+            return .Some(statuses[0].clone())
+        }
+        if waited >= limit_ms {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+}
+
+/// Waits until the source stores a scrape.
+priv fn code_wait_success(limit_ms: u64) -> Option<ledger.SyncStatus> needs { ledger.LedgerSync, std.sys.Clock } {
+    let waited: u64 = 0
+    loop {
+        let statuses: Vec<ledger.SyncStatus> = ledger.LedgerSync.statuses()
+        if statuses.len() == 1 && statuses[0].state == ledger.SyncState.Idle && statuses[0].last_success_s is .Some(_) {
+            return .Some(statuses[0].clone())
+        }
+        if waited >= limit_ms {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+}
+
+/// Waits until the source is idle with a message (a pause or a failure).
+priv fn code_wait_message(limit_ms: u64) -> Option<ledger.SyncStatus> needs { ledger.LedgerSync, std.sys.Clock } {
+    let waited: u64 = 0
+    loop {
+        let statuses: Vec<ledger.SyncStatus> = ledger.LedgerSync.statuses()
+        if statuses.len() == 1 && statuses[0].state == ledger.SyncState.Idle && statuses[0].message.len() > 0 {
+            return .Some(statuses[0].clone())
+        }
+        if waited >= limit_ms {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+}
+
+/// What one run of the code login showed.
+priv struct CodeReport {
+    code_message: str,
+    deadline_ok: bool,
+    refused: bool,
+    refused_message: str,
+    same_deadline: bool,
+    success: bool,
+    success_message: str,
+    last_success: bool,
+    next_run: bool,
+    failed_message: str,
+    last_success_none: bool,
+    next_run_none: bool,
+    not_waiting: bool,
+    stored_rows: i64,
+}
+
+/// Runs a Hapoalim code login in Chrome through the real desk and the run loop, and drives the
+/// code from this task. The fake code page accepts `123456`.
+priv fn run_code_case(password: str, deadline_s: i64, script: CodeScript) -> CodeReport needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !chrome_here() {
+        return CodeReport {
+            code_message: "", deadline_ok: false, refused: false, refused_message: "", same_deadline: false,
+            success: false, success_message: "", last_success: false, next_run: false, failed_message: "",
+            last_success_none: false, next_run_none: false, not_waiting: false, stored_rows: -1,
+        }
+    }
+    let dir = std.r#test.TempDir.with_prefix("bank-code-run")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let base: str = std.r#test.TempDir.path(dir)
+    let state_path: str = std.path.join(base, "login")
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let origin: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let server_log: std.sync.Channel<str> = std.sync.Channel.new<str>(64)
+    defer std.sync.Channel.release<str>(move server_log)
+    let rows: std.sync.Channel<u64> = std.sync.Channel.new<u64>(8)
+    defer std.sync.Channel.release<u64>(move rows)
+    let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer stop.close()
+    let token: std.tasks.CancelToken = stop.token()
+    let desk: Desk = Desk.new_with_code_deadline(["hapoalim"], deadline_s)
+    defer Desk.release(move desk)
+    let report: CodeReport = CodeReport {
+        code_message: "", deadline_ok: false, refused: false, refused_message: "", same_deadline: false,
+        success: false, success_message: "", last_success: false, next_run: false, failed_message: "",
+        last_success_none: false, next_run_none: false, not_waiting: false, stored_rows: -1,
+    }
+    scope {
+        let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_fake(listener, server_log, token, false, HugePage.None) }
+        provide { Desk.Sync(Desk.share(desk)) } {
+            let job: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let outcome: Result<(), BankError> = try {
+                    let company: Company = listed("hapoalim")?
+                    let credentials: Credentials = fake_credentials("hapoalim", password)?
+                    provide { FakeDeskScraper(origin.clone(), base.clone(), "hapoalim", password.clone(), Desk.share(desk), "hapoalim"), CodeSink(rows), CodeCatalog } {
+                        bank.run(Desk.share(desk), "hapoalim", company, credentials, Schedule.default(), state_path.clone(), token)?
+                    }
+                }
+                let _ = outcome
+            }
+            match script {
+                CodeScript.Good => {
+                    let waiting: Option<ledger.SyncStatus> = code_wait_state(ledger.SyncState.NeedsCode, 20000)
+                    if waiting is .Some(found) {
+                        report.code_message = found.message.clone()
+                        if found.code_deadline_s is .Some(deadline) {
+                            report.deadline_ok = deadline > wall_s() - 1 && deadline <= wall_s() + deadline_s
+                        }
+                    }
+                    let submitted: Result<(), ledger.SyncError> = try ledger.LedgerSync.submit_code("hapoalim", "123456")
+                    let _ = submitted
+                    let done: Option<ledger.SyncStatus> = code_wait_success(20000)
+                    if done is .Some(found) {
+                        report.success = true
+                        report.success_message = found.message.clone()
+                        report.last_success = found.last_success_s is .Some(_)
+                        report.next_run = found.next_run_s is .Some(_)
+                    }
+                    match rows.recv_timeout(2000000000u64) {
+                        .Ok(count) => report.stored_rows = count.to_i64(),
+                        .Err(_) => (),
+                    }
+                },
+                CodeScript.Retry => {
+                    let waiting: Option<ledger.SyncStatus> = code_wait_state(ledger.SyncState.NeedsCode, 20000)
+                    let first_deadline: i64 = if waiting is .Some(found) { found.code_deadline_s ?? 0 } else { 0 }
+                    if waiting is .Some(found) {
+                        report.code_message = found.message.clone()
+                    }
+                    let first: Result<(), ledger.SyncError> = try ledger.LedgerSync.submit_code("hapoalim", "000000")
+                    let _ = first
+                    let refused: Option<ledger.SyncStatus> = code_wait_refused(10000)
+                    if refused is .Some(found) {
+                        report.refused = true
+                        report.refused_message = found.message.clone()
+                        report.same_deadline = found.code_deadline_s == .Some(first_deadline)
+                    }
+                    let second: Result<(), ledger.SyncError> = try ledger.LedgerSync.submit_code("hapoalim", "123456")
+                    let _ = second
+                    let done: Option<ledger.SyncStatus> = code_wait_success(20000)
+                    if done is .Some(found) {
+                        report.success = true
+                        report.success_message = found.message.clone()
+                        report.last_success = found.last_success_s is .Some(_)
+                    }
+                    match rows.recv_timeout(2000000000u64) {
+                        .Ok(count) => report.stored_rows = count.to_i64(),
+                        .Err(_) => (),
+                    }
+                },
+                CodeScript.TwoWrong => {
+                    let waiting: Option<ledger.SyncStatus> = code_wait_state(ledger.SyncState.NeedsCode, 20000)
+                    let _ = waiting
+                    let first: Result<(), ledger.SyncError> = try ledger.LedgerSync.submit_code("hapoalim", "000000")
+                    let _ = first
+                    let refused: Option<ledger.SyncStatus> = code_wait_refused(10000)
+                    if refused is .Some(found) {
+                        report.refused = true
+                        report.refused_message = found.message.clone()
+                    }
+                    let second: Result<(), ledger.SyncError> = try ledger.LedgerSync.submit_code("hapoalim", "111111")
+                    let _ = second
+                    let failed: Option<ledger.SyncStatus> = code_wait_message(20000)
+                    if failed is .Some(found) {
+                        report.failed_message = found.message.clone()
+                        report.last_success_none = found.last_success_s is .None
+                        report.next_run_none = found.next_run_s is .None
+                    }
+                    let after: Result<(), ledger.SyncError> = try ledger.LedgerSync.submit_code("hapoalim", "123456")
+                    report.not_waiting = after is .Err(ledger.SyncError.NotWaiting)
+                },
+                CodeScript.Timeout => {
+                    let waiting: Option<ledger.SyncStatus> = code_wait_state(ledger.SyncState.NeedsCode, 20000)
+                    if waiting is .Some(found) {
+                        report.deadline_ok = found.code_deadline_s is .Some(_)
+                    }
+                    let failed: Option<ledger.SyncStatus> = code_wait_message(20000)
+                    if failed is .Some(found) {
+                        report.failed_message = found.message.clone()
+                        report.last_success_none = found.last_success_s is .None
+                        report.next_run_none = found.next_run_s is .None
+                    }
+                    let after: Result<(), ledger.SyncError> = try ledger.LedgerSync.submit_code("hapoalim", "123456")
+                    report.not_waiting = after is .Err(ledger.SyncError.NotWaiting)
+                },
+            }
+            token.cancel()
+            std.tasks.Task.join_ok(move job)
+        }
+        token.cancel()
+        std.tasks.Task.join_ok(move server)
+    }
+    report
+}
+
+test "hapoalim in Chrome: a code from the desk completes the login" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let report: CodeReport = run_code_case("code", 10, CodeScript.Good)?
+        assert report.code_message == "enter the one-time code sent by the bank"
+        assert report.deadline_ok
+        assert report.success
+        assert report.success_message == ""
+        assert report.last_success
+        assert report.next_run
+        assert report.stored_rows == 1
+        assert !report.code_message.contains("123456")
+    }
+}
+
+test "hapoalim in Chrome: a refused code asks again with a short message" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let report: CodeReport = run_code_case("code-retry", 10, CodeScript.Retry)?
+        assert report.refused
+        assert report.refused_message == "the code was refused; try again"
+        assert report.same_deadline
+        assert report.success
+        assert report.last_success
+        assert report.stored_rows == 1
+        assert !report.refused_message.contains("000000")
+        assert !report.success_message.contains("123456")
+    }
+}
+
+test "hapoalim in Chrome: two refused codes end the login with CodeRequired" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let report: CodeReport = run_code_case("code-two-wrong", 10, CodeScript.TwoWrong)?
+        assert report.refused
+        assert report.failed_message.contains("Sync now")
+        assert report.last_success_none
+        assert report.next_run_none
+        assert report.not_waiting
+        assert !report.failed_message.contains("111111")
+    }
+}
+
+test "hapoalim in Chrome: no code in time ends the login with CodeRequired" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let report: CodeReport = run_code_case("code", 1, CodeScript.Timeout)?
+        assert report.deadline_ok
+        assert report.failed_message.contains("Sync now")
+        assert report.last_success_none
+        assert report.next_run_none
+        assert report.not_waiting
+    }
+}
+
+priv layer FakeBrowserScraper(origin: str, profiles: str, institution: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
         let result: Result<Scraped, BankError> = try {
             scrape_at_marked(origin, profiles, institution, "uncertain", mut mark)?
         } catch {
@@ -571,7 +949,7 @@ priv fn check_browser_turn(institution: str, company: Company, mut guard: LoginG
     if crash {
         assert (try LoginGuard.begin(mut guard, now_s(), false, Schedule.default().interval_s.to_i64())) is .Ok(_)
         let mark: LoginMark = LoginMark.none()
-        assert (try Scraper.scrape(window, mut mark)) is .Err(_)
+        assert (try Scraper.scrape(window, mut mark, .None)) is .Err(_)
     } else {
         assert (try run_once(institution, company, Schedule.default(), mut guard)) is .Err(_)
     }
@@ -732,8 +1110,8 @@ test "a refused password page with more than 100000 characters after the words g
     }
 }
 
-priv layer LeumiMissingScraper(origin: str, profiles: str, log: std.sync.Channel<i64>): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } {
-    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError } {
+priv layer LeumiMissingScraper(origin: str, profiles: str, log: std.sync.Channel<i64>): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
         let _ = std.sync.Channel.send(log, days_between(window.from_date, window.today))
         let result: Result<Scraped, BankError> = try {
             let ran: Result<Scraped, BankError> = scrape_at_marked(origin, profiles, "leumi", GOOD_PASSWORD, mut mark)?

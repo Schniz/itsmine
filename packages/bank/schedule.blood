@@ -46,8 +46,9 @@ pub fn Schedule.new(interval_s: u64, lookback_days: u32) -> Schedule fails { Ban
 }
 
 /// One scrape of one login. A layer holds the credentials and the session of one institution.
+/// `cancel` ends a wait for a one-time code; `.None` means only the enclosing scope can cancel.
 pub service Scraper {
-    fn scrape(window: Window, mut mark: LoginMark) -> Scraped fails { BankError }
+    fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError }
 }
 
 /// Longest sleep before the state file and the clock are looked at again.
@@ -135,12 +136,19 @@ priv fn ledger_is_empty(source: str) -> bool needs { ledger.LedgerCatalog } {
 }
 
 /// Scrapes one time, when the guard permits a login, and stores the snapshots. `source` is the name
-/// of the ledger in the catalog.
-pub fn run_once(source: str, company: Company, schedule: Schedule, mut guard: LoginGuard) -> Turn needs { Scraper, ledger.LedgerSink, ledger.LedgerCatalog, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BankError } {
+/// of the ledger in the catalog. `manual` says that a person asked for this scrape now. `cancel`
+/// ends a wait for a one-time code.
+pub fn run_once(source: str, company: Company, schedule: Schedule, mut guard: LoginGuard, manual: bool = false, cancel: Option<std.tasks.CancelToken> = .None) -> Turn needs { Scraper, ledger.LedgerSink, ledger.LedgerCatalog, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BankError } {
     let now_s: i64 = wall_s()
     let empty: bool = ledger_is_empty(source)
     let interval_s: i64 = schedule.interval_s.to_i64()
-    let permitted: Result<LoginStart, Pause> = try LoginGuard.begin_window(mut guard, now_s, empty, interval_s)
+    let permitted: Result<LoginStart, Pause> = try {
+        if manual {
+            begin_window_manual(mut guard, now_s, empty, interval_s)?
+        } else {
+            LoginGuard.begin_window(mut guard, now_s, empty, interval_s)?
+        }
+    }
     let start: LoginStart = match permitted {
         .Ok(found) => found,
         .Err(pause) => return Turn.Waiting(pause.clone()),
@@ -156,7 +164,7 @@ pub fn run_once(source: str, company: Company, schedule: Schedule, mut guard: Lo
         },
     }
     let outcome: Result<Scraped, BankError> = try {
-        Scraper.scrape(window, mut mark)?
+        Scraper.scrape(window, mut mark, cancel)?
     }
     let scraped: Scraped = match move outcome {
         Result.Ok(found) => found,
@@ -207,26 +215,45 @@ priv fn wall_s() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1000000000i64
 }
 
+/// A fixed failure text for a status message. It holds no data of the account.
+priv fn failure_text(error: BankError) -> str {
+    if error is BankError.BrowserUnavailable { .. } {
+        return "no browser is available"
+    }
+    "the last scrape failed: ${error}"
+}
+
 /// Scrapes on the schedule until `cancel`, and then returns. A refused login does not end it: it
 /// waits as `guard.blood` says, so that a supervisor has no failure to restart. Only a missing
-/// configuration value is a failure. `name` is the ledger's name in the catalog, and `state_path` is
-/// `login_state_path` of its file. A line goes to stderr for each scrape and for each new wait, with
-/// no data of the account.
-pub fn run(name: str, company: Company, credentials: Credentials, schedule: Schedule, state_path: str, cancel: std.tasks.CancelToken) -> () needs { Scraper, ledger.LedgerSink, ledger.LedgerCatalog, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { BankError } {
+/// configuration value is a failure. `desk` is the shared desk of every source; `name` is the
+/// ledger's name in the catalog, and `state_path` is `login_state_path` of its file. A line goes to
+/// stderr for each scrape and for each new wait, with no data of the account.
+pub fn run(move desk: Desk, name: str, company: Company, credentials: Credentials, schedule: Schedule, state_path: str, cancel: std.tasks.CancelToken) -> () needs { Scraper, ledger.LedgerSink, ledger.LedgerCatalog, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { BankError } {
+    defer Desk.release(move desk)
     let guard: LoginGuard = LoginGuard.new(company, credentials, state_path)?
     let due_s: i64 = 0
     let said: str = ""
     let said_long_s: i64 = 0
     while !cancel.is_cancelled() {
+        let manual: bool = desk_take_request(desk, name)
         let now_s: i64 = wall_s()
         // A time much further away than any wait means that the clock went back.
-        if due_s - now_s > DAY_S && due_s - now_s > schedule.interval_s.to_i64() {
+        if !manual && due_s - now_s > DAY_S && due_s - now_s > schedule.interval_s.to_i64() {
             due_s = now_s
         }
-        if now_s >= due_s {
-            let outcome: Result<Turn, BankError> = try run_once(name, company, schedule, mut guard)
-            let pause: Option<Pause> = match move outcome {
-                Result.Ok(Turn.Waiting(found)) => .Some(found.clone()),
+        if manual || now_s >= due_s {
+            desk_begin_turn(desk, name)
+            let outcome: Result<Turn, BankError> = try run_once(name, company, schedule, mut guard, manual, .Some(cancel))
+            match move outcome {
+                Result.Ok(Turn.Waiting(found)) => {
+                    due_s = found.until_s ?? (now_s + RECHECK_S)
+                    let line: str = Pause.text(found)
+                    desk_finish(desk, name, now_s, false, found.until_s, line)
+                    if line != said {
+                        std.sys.Stdio.eprintln("bank ${name}: ${line}")
+                        said = move line
+                    }
+                },
                 Result.Ok(Turn.Done(stored)) => {
                     std.sys.Stdio.eprintln("bank ${name}: stored ${stored.recorded.added} new and removed ${stored.recorded.removed} pending transactions")
                     let named: Vec<str> = []
@@ -248,7 +275,7 @@ pub fn run(name: str, company: Company, credentials: Credentials, schedule: Sche
                     }
                     said = ""
                     due_s = now_s + schedule.interval_s.to_i64()
-                    .None
+                    desk_finish(desk, name, now_s, true, .Some(due_s), "")
                 },
                 Result.Err(error) => {
                     if error is BankError.BrowserUnavailable { .. } {
@@ -257,28 +284,41 @@ pub fn run(name: str, company: Company, credentials: Credentials, schedule: Sche
                         std.sys.Stdio.eprintln("bank ${name}: scrape failed: ${error}")
                     }
                     // Say at once when the next login is permitted.
-                    LoginGuard.pause(mut guard, now_s, schedule.interval_s.to_i64())
+                    let paused: Option<Pause> = LoginGuard.pause(mut guard, now_s, schedule.interval_s.to_i64())
+                    match paused {
+                        .Some(found) => {
+                            due_s = found.until_s ?? (now_s + RECHECK_S)
+                            let line: str = Pause.text(found)
+                            let message: str = if found.until_s is .None { line.clone() } else { failure_text(error.clone()) }
+                            desk_finish(desk, name, now_s, false, found.until_s, message)
+                            if line != said {
+                                std.sys.Stdio.eprintln("bank ${name}: ${line}")
+                                said = move line
+                            }
+                        },
+                        .None => {
+                            due_s = now_s + schedule.interval_s.to_i64()
+                            desk_finish(desk, name, now_s, false, .Some(due_s), failure_text(error.clone()))
+                            said = ""
+                        },
+                    }
                 },
-            }
-            if pause is .Some(found) {
-                due_s = found.until_s ?? (now_s + RECHECK_S)
-                let line: str = Pause.text(found)
-                if line != said {
-                    std.sys.Stdio.eprintln("bank ${name}: ${line}")
-                    said = move line
-                }
             }
         }
         let left_s: i64 = due_s - wall_s()
         let step_s: i64 = if left_s > RECHECK_S { RECHECK_S } else if left_s < 1 { 1 } else { left_s }
-        wait_for(step_s, cancel)
+        wait_for(desk, name, step_s, cancel)
     }
+    desk_stop(desk, name)
 }
 
-priv fn wait_for(seconds: i64, cancel: std.tasks.CancelToken) -> () needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn wait_for(desk: Desk, name: str, seconds: i64, cancel: std.tasks.CancelToken) -> () needs { std.sys.Clock, std.tasks.Tasks } {
     let span_ms: u64 = if seconds <= 0 { 0 } else { seconds.to_u64() * 1000 }
     let deadline_ns: u64 = std.sys.Clock.now() + span_ms * 1000000
     while !cancel.is_cancelled() {
+        if desk_requested(desk, name) {
+            return
+        }
         let now_ns: u64 = std.sys.Clock.now()
         if now_ns >= deadline_ns {
             return

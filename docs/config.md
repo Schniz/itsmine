@@ -97,13 +97,18 @@ password = "your-password"
 
 The login state and lock are `<database>.login` and `<database>.login.lock`. They live beside the ledger and are owner-only. Do not delete or move the state to bypass a wait: it prevents repeated logins that can lock the account.
 
+**One-time codes (Hapoalim).** When the bank asks for a code, the web UI shows a field for 5 minutes. The code stays in memory only. A browser at `browser_endpoint` must keep the session open for longer than that: for browserless, add `timeout=600000` to the URL.
+
+**Sync now** starts a scrape at once. It skips `interval_minutes`, but not the one hour between two logins, and not the wait after a refused password, a blocked account, a refused browser or an unknown answer.
+
 The attempt is written before the browser starts, with the credential digest. The connector records whether a credential could have left the process and whether the institution confirmed the login. The waits are:
 
 | Wait | When it applies | How to end it |
 |---|---|---|
 | No time ends it | The institution refused the password or asks for a new one (`InvalidPassword`, `ChangePassword`) | Change the credentials in the config |
 | 24 hours, even with new credentials | An unknown answer, a failure after a credential could have left the process and before the institution confirmed the login (including a failed Max logoff before login), or an unfinished attempt after a crash | Wait 24 hours |
-| 24 hours, unless credentials change | A blocked account, a refused browser (403/429), including after a confirmed login, or a one-time-code request. No code can be entered by this connector | Wait 24 hours, or change the credentials. New credentials still wait one hour after the last attempt |
+| 24 hours, unless credentials change | A blocked account, a refused browser (403/429), including after a confirmed login | Wait 24 hours, or change the credentials. New credentials still wait one hour after the last attempt |
+| Until you press **Sync now** | The bank asked for a one-time code, and none arrived in 5 minutes or two codes were refused. Only Hapoalim accepts a code | Press **Sync now** in the web UI, at least 5 minutes after that login |
 | 5 minutes | No browser was available, before any credential was sent | Wait 5 minutes, or configure `browser_endpoint` or install Chrome |
 | One hour | A failure before any credential was sent: login page timeout, network error, changed page or HTTP error. Also the minimum between two logins | Wait one hour, and fix the site, network or page |
 | `interval_minutes` (at least one hour) | A successful scrape, or a login that the institution confirmed followed by a data-page or ledger-write failure (except a refused browser, which keeps its 24-hour wait unless credentials change) | Wait the configured interval |

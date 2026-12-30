@@ -1,0 +1,376 @@
+/// The shared in-memory desk of every configured bank login: its state for the web app
+/// (`ledger.LedgerSync`), the request that wakes a sleeping `run`, and the one-time-code handoff
+/// between a login in the browser and the web app.
+///
+/// One `Desk` holds one `Shared<Mutex<DeskState>>`. `Desk.share` hands a handle to another task,
+/// and each handle ends with `Desk.release`. A code waits in memory only: it is never logged, never
+/// written to a file, and never put into an error or a status.
+namespace bank;
+
+/// Seconds a login waits for a one-time code.
+pub const CODE_WAIT_S: i64 = 300
+
+/// The status message while the login waits for a code.
+priv const CODE_WAIT_MESSAGE: str = "enter the one-time code sent by the bank"
+
+/// The status message after the bank refused a code.
+priv const CODE_REFUSED_MESSAGE: str = "the code was refused; try again"
+
+/// One source as the desk tracks it.
+priv struct SourceDesk {
+    source: str,
+    state: ledger.SyncState,
+    message: str,
+    code_deadline_s: Option<i64>,
+    next_run_s: Option<i64>,
+    last_success_s: Option<i64>,
+    /// A manual sync was asked for and the run loop did not take it yet.
+    requested: bool,
+    /// The login waits for a code now.
+    waiting: bool,
+    /// The code that the web app handed in, until the login takes it.
+    submitted: Option<str>,
+}
+
+/// The state of every source, in configuration order.
+priv struct DeskState {
+    sources: Vec<SourceDesk>,
+    /// How long a login waits for a one-time code.
+    code_timeout_s: i64,
+}
+
+priv fn source_desk(source: str) -> SourceDesk {
+    SourceDesk {
+        source: source.clone(),
+        state: ledger.SyncState.Idle,
+        message: "",
+        code_deadline_s: .None,
+        next_run_s: .None,
+        last_success_s: .None,
+        requested: false,
+        waiting: false,
+        submitted: .None,
+    }
+}
+
+/// The in-memory desk of the named bank sources. An empty list has no statuses.
+pub struct Desk {
+    priv state: std.sync.Shared<std.sync.Mutex<DeskState>>,
+}
+
+/// A desk for `sources`, in that order, with the default five-minute code wait.
+pub fn Desk.new(sources: Vec<str>) -> Desk {
+    Desk.new_with_code_deadline(sources, CODE_WAIT_S)
+}
+
+/// A desk for `sources` whose code wait lasts `seconds`. Only tests change the wait.
+pub fn Desk.new_with_code_deadline(sources: Vec<str>, seconds: i64) -> Desk {
+    let kept: Vec<SourceDesk> = []
+    for source in sources {
+        kept.push(source_desk(source))
+    }
+    Desk { state: std.sync.Shared.new_mutex<DeskState>(DeskState { sources: move kept, code_timeout_s: seconds }) }
+}
+
+/// Another handle of the same desk, for another task. Release it with `Desk.release`.
+pub fn Desk.share(desk: Desk) -> Desk {
+    Desk { state: std.sync.Shared.share(desk.state) }
+}
+
+/// Ends one handle. The state lives until the last handle ends.
+pub fn Desk.release(move desk: Desk) {
+    let Desk { state } = move desk
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// The status of every source, in configuration order.
+pub fn Desk.statuses(desk: Desk) -> Vec<ledger.SyncStatus> {
+    std.sync.Shared.with_mutex<DeskState, Vec<ledger.SyncStatus>>(desk.state, |mut st: DeskState| {
+        let out: Vec<ledger.SyncStatus> = []
+        for i in 0..st.sources.len() {
+            let source: str = st.sources[i].source.clone()
+            out.push(ledger.SyncStatus {
+                source: move source,
+                state: st.sources[i].state,
+                message: st.sources[i].message.clone(),
+                code_deadline_s: st.sources[i].code_deadline_s,
+                next_run_s: st.sources[i].next_run_s,
+                last_success_s: st.sources[i].last_success_s,
+            })
+        }
+        out
+    })
+}
+
+/// The position of `source`, or `.None`.
+priv fn index_of(st: DeskState, source: str) -> Option<u64> {
+    for i in 0..st.sources.len() {
+        if st.sources[i].source == source {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether `code` is 4 to 8 ASCII digits.
+priv fn valid_code(code: str) -> bool {
+    let n: u64 = code.len()
+    if n < 4 || n > 8 {
+        return false
+    }
+    for i in 0..n {
+        let b: u8 = code.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// The `ledger.LedgerSync` of `desk`, for the web server task. The layer owns the handle that it
+/// receives and releases it when it ends.
+pub layer Desk.Sync(move desk: Desk): ledger.LedgerSync needs { std.sys.Clock } {
+    defer Desk.release(move desk)
+    fn statuses() -> Vec<ledger.SyncStatus> {
+        Desk.statuses(desk)
+    }
+    fn sync_now(source: str) -> () fails { ledger.SyncError } {
+        desk_request_sync(desk, source)?
+    }
+    fn submit_code(source: str, code: str) -> () fails { ledger.SyncError } {
+        let now_s: i64 = wall_s()
+        desk_submit_code(desk, source, code, now_s)?
+    }
+}
+
+priv fn desk_request_sync(desk: Desk, source: str) -> () fails { ledger.SyncError } {
+    let outcome: Result<(), ledger.SyncError> = std.sync.Shared.with_mutex<DeskState, Result<(), ledger.SyncError>>(desk.state, |mut st: DeskState| {
+        let idx: u64 = match index_of(st, source) {
+            .Some(found) => found,
+            .None => return Result.Err(ledger.SyncError.UnknownSource),
+        }
+        if st.sources[idx].state == ledger.SyncState.Running || st.sources[idx].state == ledger.SyncState.NeedsCode {
+            return Result.Err(ledger.SyncError.Busy)
+        }
+        st.sources[idx].requested = true
+        st.sources[idx].state = ledger.SyncState.Running
+        st.sources[idx].message = ""
+        st.sources[idx].code_deadline_s = .None
+        st.sources[idx].next_run_s = .None
+        Result.Ok(())
+    })
+    match move outcome {
+        Result.Ok(_) => (),
+        Result.Err(error) => fail error,
+    }
+}
+
+priv fn desk_submit_code(desk: Desk, source: str, code: str, now_s: i64) -> () fails { ledger.SyncError } {
+    let outcome: Result<(), ledger.SyncError> = std.sync.Shared.with_mutex<DeskState, Result<(), ledger.SyncError>>(desk.state, |mut st: DeskState| {
+        let idx: u64 = match index_of(st, source) {
+            .Some(found) => found,
+            .None => return Result.Err(ledger.SyncError.UnknownSource),
+        }
+        if !valid_code(code) {
+            return Result.Err(ledger.SyncError.BadCode)
+        }
+        if st.sources[idx].state != ledger.SyncState.NeedsCode || !st.sources[idx].waiting {
+            return Result.Err(ledger.SyncError.NotWaiting)
+        }
+        if st.sources[idx].code_deadline_s is .Some(deadline) {
+            if now_s >= deadline {
+                return Result.Err(ledger.SyncError.NotWaiting)
+            }
+        }
+        st.sources[idx].submitted = .Some(code.clone())
+        st.sources[idx].state = ledger.SyncState.Running
+        st.sources[idx].message = ""
+        st.sources[idx].code_deadline_s = .None
+        Result.Ok(())
+    })
+    match move outcome {
+        Result.Ok(_) => (),
+        Result.Err(error) => fail error,
+    }
+}
+
+/// The run loop records that a turn starts.
+priv fn desk_begin_turn(desk: Desk, source: str) -> () {
+    std.sync.Shared.with_mutex<DeskState, ()>(desk.state, |mut st: DeskState| {
+        match index_of(st, source) {
+            .Some(idx) => {
+                st.sources[idx].state = ledger.SyncState.Running
+                st.sources[idx].message = ""
+                st.sources[idx].code_deadline_s = .None
+                st.sources[idx].next_run_s = .None
+                st.sources[idx].requested = false
+                st.sources[idx].waiting = false
+                st.sources[idx].submitted = .None
+            },
+            .None => (),
+        }
+    })
+}
+
+/// Whether a manual sync waits for the run loop to take it.
+priv fn desk_requested(desk: Desk, source: str) -> bool {
+    std.sync.Shared.with_mutex<DeskState, bool>(desk.state, |mut st: DeskState| {
+        match index_of(st, source) {
+            .Some(idx) => st.sources[idx].requested,
+            .None => false,
+        }
+    })
+}
+
+/// Takes the manual sync request, if there is one.
+priv fn desk_take_request(desk: Desk, source: str) -> bool {
+    std.sync.Shared.with_mutex<DeskState, bool>(desk.state, |mut st: DeskState| {
+        match index_of(st, source) {
+            .Some(idx) => {
+                let had: bool = st.sources[idx].requested
+                st.sources[idx].requested = false
+                had
+            },
+            .None => false,
+        }
+    })
+}
+
+/// Records the end of a turn. A stored scrape sets `last_success_s` to `now_s`.
+priv fn desk_finish(desk: Desk, source: str, now_s: i64, stored: bool, next_run_s: Option<i64>, message: str) -> () {
+    std.sync.Shared.with_mutex<DeskState, ()>(desk.state, |mut st: DeskState| {
+        match index_of(st, source) {
+            .Some(idx) => {
+                st.sources[idx].state = ledger.SyncState.Idle
+                st.sources[idx].message = message.clone()
+                st.sources[idx].code_deadline_s = .None
+                st.sources[idx].next_run_s = next_run_s
+                st.sources[idx].requested = false
+                st.sources[idx].waiting = false
+                st.sources[idx].submitted = .None
+                if stored {
+                    st.sources[idx].last_success_s = .Some(now_s)
+                }
+            },
+            .None => (),
+        }
+    })
+}
+
+/// Clears the active state when `run` ends.
+priv fn desk_stop(desk: Desk, source: str) -> () {
+    std.sync.Shared.with_mutex<DeskState, ()>(desk.state, |mut st: DeskState| {
+        match index_of(st, source) {
+            .Some(idx) => {
+                st.sources[idx].state = ledger.SyncState.Idle
+                st.sources[idx].message = ""
+                st.sources[idx].code_deadline_s = .None
+                st.sources[idx].next_run_s = .None
+                st.sources[idx].requested = false
+                st.sources[idx].waiting = false
+                st.sources[idx].submitted = .None
+            },
+            .None => (),
+        }
+    })
+}
+
+/// A login's handle to the desk for one-time codes. `enabled` is false for a direct
+/// `bank_scrape`, which has no web app to hand a code from, so a code page is `CodeRequired`.
+@derive(Copy)
+priv struct CodeCtx {
+    shared: view std.sync.Shared<std.sync.Mutex<DeskState>>,
+    index: u64,
+    cancel: Option<std.tasks.CancelToken>,
+    enabled: bool,
+}
+
+/// The code handle for `source`, with `cancel` ending the wait.
+priv fn code_for(desk: Desk, source: str, cancel: Option<std.tasks.CancelToken>) -> CodeCtx {
+    let found: Option<u64> = std.sync.Shared.with_mutex<DeskState, Option<u64>>(desk.state, |mut st: DeskState| index_of(st, source))
+    let enabled: bool = found is .Some(_)
+    let index: u64 = match found {
+        .Some(found) => found,
+        .None => 0,
+    }
+    CodeCtx { shared: desk.state, index: index, cancel: cancel, enabled: enabled }
+}
+
+/// A code handle with no desk. A code page is `CodeRequired`.
+priv fn code_none(desk: Desk) -> CodeCtx {
+    CodeCtx { shared: desk.state, index: 0, cancel: .None, enabled: false }
+}
+
+/// Whether this login can wait for a code.
+priv fn code_enabled(ctx: CodeCtx) -> bool {
+    ctx.enabled
+}
+
+/// Whether the run that owns this login was cancelled.
+priv fn code_cancelled(ctx: CodeCtx) -> bool needs { std.tasks.Tasks } {
+    match ctx.cancel {
+        .Some(token) => token.is_cancelled(),
+        .None => false,
+    }
+}
+
+/// Tells the desk that the login waits for a code now, and returns the deadline in Unix seconds.
+/// A login without a code desk fails `CodeRequired`.
+priv fn code_wait(ctx: CodeCtx, now_s: i64) -> i64 fails { BankError } {
+    if !ctx.enabled {
+        fail BankError.CodeRequired
+    }
+    let deadline: i64 = std.sync.Shared.with_mutex<DeskState, i64>(ctx.shared, |mut st: DeskState| {
+        let idx: u64 = ctx.index
+        let until: i64 = now_s + st.code_timeout_s
+        st.sources[idx].state = ledger.SyncState.NeedsCode
+        st.sources[idx].message = CODE_WAIT_MESSAGE
+        st.sources[idx].code_deadline_s = .Some(until)
+        st.sources[idx].next_run_s = .None
+        st.sources[idx].waiting = true
+        st.sources[idx].submitted = .None
+        st.sources[idx].requested = false
+        until
+    })
+    deadline
+}
+
+/// Tells the desk that the bank refused a code, and waits again within the same deadline.
+priv fn code_again(ctx: CodeCtx, deadline_s: i64, now_s: i64) -> () fails { BankError } {
+    if !ctx.enabled {
+        fail BankError.CodeRequired
+    }
+    if now_s >= deadline_s {
+        fail BankError.CodeRequired
+    }
+    std.sync.Shared.with_mutex<DeskState, ()>(ctx.shared, |mut st: DeskState| {
+        let idx: u64 = ctx.index
+        st.sources[idx].state = ledger.SyncState.NeedsCode
+        st.sources[idx].message = CODE_REFUSED_MESSAGE
+        st.sources[idx].code_deadline_s = .Some(deadline_s)
+        st.sources[idx].next_run_s = .None
+        st.sources[idx].waiting = true
+        st.sources[idx].submitted = .None
+    })
+}
+
+/// Takes the code that the web app handed in, if one waits. The login then runs again; the code
+/// is no longer held anywhere.
+priv fn code_take(ctx: CodeCtx) -> Option<str> {
+    if !ctx.enabled {
+        return .None
+    }
+    std.sync.Shared.with_mutex<DeskState, Option<str>>(ctx.shared, |mut st: DeskState| {
+        let idx: u64 = ctx.index
+        if st.sources[idx].waiting && st.sources[idx].submitted is .Some(code) {
+            let found: str = code.clone()
+            st.sources[idx].submitted = .None
+            st.sources[idx].waiting = false
+            st.sources[idx].state = ledger.SyncState.Running
+            st.sources[idx].message = ""
+            st.sources[idx].code_deadline_s = .None
+            return .Some(found)
+        }
+        .None
+    })
+}

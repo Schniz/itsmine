@@ -219,11 +219,11 @@ priv fn hapoalim_rows(body: [u8]) -> Vec<HapoalimRow> fails { BankError } {
     rows
 }
 
-priv fn hapoalim_browse(web: Site, credentials: Credentials, window: Window, mut mark: LoginMark) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random } fails { BankError } {
+priv fn hapoalim_browse(web: Site, credentials: Credentials, window: Window, mut mark: LoginMark, ctx: CodeCtx) -> Scraped needs { cdp.Browser, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BankError } {
     let form: LoginForm = login_form_of("hapoalim")?
     let page: cdp.Page = open_page(web, cdp.PageOptions {})?
     defer close_page(page)
-    form_login(web, page, form, credentials, cdp.WaitUntil.Load, mut mark)?
+    form_login(web, page, form, credentials, cdp.WaitUntil.Load, mut mark, ctx)?
     // `bnhpApp` can exist before `restContext` has a value (upstream pull request 1304).
     let ready: std.json.Value = on(web, "application data", try page.main_frame().wait_for_function("function () { return window.bnhpApp && window.bnhpApp.restContext; }"))?
     let context: str = match ready.as_str() {

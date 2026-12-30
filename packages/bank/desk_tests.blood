@@ -1,0 +1,384 @@
+/// The shared desk: statuses, manual sync requests and one-time-code handoff, with a scripted
+/// scraper and a fake ledger.
+namespace bank;
+
+priv const DS_PASSWORD: str = "correct horse"
+
+/// What the scripted scraper does.
+priv enum DeskSays {
+    /// Takes one byte from `release`, then succeeds.
+    Hold,
+    /// Succeeds at once.
+    Reads,
+    /// Waits for a code from the desk, then succeeds.
+    Code,
+    /// Fails with this error after marking the login submitted.
+    Fails(BankError),
+}
+
+priv layer DeskSink: ledger.LedgerSink {
+    fn record(snapshots: [ledger.Snapshot]) -> ledger.Recorded fails { ledger.SinkError } {
+        ledger.Recorded { added: snapshots.len, removed: 0 }
+    }
+}
+
+priv layer DeskCatalog: ledger.LedgerCatalog {
+    fn sources() -> Vec<str> fails { ledger.CatalogError } { [] }
+    fn accounts(source: str) -> Vec<ledger.Account> fails { ledger.CatalogError } { [] }
+    fn transactions(source: str, query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> fails { ledger.CatalogError } { [] }
+    fn balances(source: str, account_id: str, limit: u64) -> Vec<ledger.Balance> fails { ledger.CatalogError } { [] }
+}
+
+priv fn desktop_credentials() -> Credentials {
+    Credentials.with(Credentials.with(Credentials.empty(), "username", "desk-user"), "password", DS_PASSWORD)
+}
+
+/// A scripted scraper that talks to the desk for one-time codes.
+priv layer DeskScraper(move desk: Desk, source: str, says: DeskSays, log: std.sync.Channel<str>, release: std.sync.Channel<u8>): Scraper needs { std.sys.Clock, std.tasks.Tasks } {
+    defer Desk.release(move desk)
+    fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
+        let ctx: CodeCtx = code_for(desk, source, cancel)
+        match says {
+            DeskSays.Hold => {
+                let _ = std.sync.Channel.send(log, "start")
+                let _: u8 = try { std.sync.Channel.recv(release)? } catch { std.sync.ChannelClosed { .. } => 0u8 }
+                mark.confirmed()
+                Scraped { snapshots: [], failures: [] }
+            },
+            DeskSays.Reads => {
+                let _ = std.sync.Channel.send(log, "read")
+                mark.confirmed()
+                Scraped { snapshots: [], failures: [] }
+            },
+            DeskSays.Code => {
+                let deadline_s: i64 = code_wait(ctx, wall_s())?
+                let _ = std.sync.Channel.send(log, "waiting")
+                loop {
+                    if code_cancelled(ctx) {
+                        let _ = std.sync.Channel.send(log, "cancelled")
+                        fail BankError.BrowserUnavailable { at: "desk test: one-time code" }
+                    }
+                    match code_take(ctx) {
+                        .Some(code) => {
+                            let _ = std.sync.Channel.send(log, "code-${code.len()}")
+                            mark.confirmed()
+                            return Scraped { snapshots: [], failures: [] }
+                        },
+                        .None => (),
+                    }
+                    if wall_s() >= deadline_s {
+                        let _ = std.sync.Channel.send(log, "timeout")
+                        fail BankError.CodeRequired
+                    }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+            },
+            DeskSays.Fails(error) => {
+                mark.submitted()
+                fail error.clone()
+            },
+        }
+    }
+}
+
+priv fn wait_state(want: ledger.SyncState, limit_ms: u64) -> Option<ledger.SyncStatus> needs { ledger.LedgerSync, std.sys.Clock } {
+    let waited: u64 = 0
+    loop {
+        let statuses: Vec<ledger.SyncStatus> = ledger.LedgerSync.statuses()
+        if statuses.len() > 0 && statuses[0].state == want {
+            return .Some(statuses[0].clone())
+        }
+        if waited >= limit_ms {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+}
+
+priv fn wait_success(limit_ms: u64) -> Option<ledger.SyncStatus> needs { ledger.LedgerSync, std.sys.Clock } {
+    let waited: u64 = 0
+    loop {
+        let statuses: Vec<ledger.SyncStatus> = ledger.LedgerSync.statuses()
+        if statuses.len() > 0 && statuses[0].state == ledger.SyncState.Idle && statuses[0].last_success_s is .Some(_) {
+            return .Some(statuses[0].clone())
+        }
+        if waited >= limit_ms {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+}
+
+priv fn wait_idle_message(limit_ms: u64) -> Option<ledger.SyncStatus> needs { ledger.LedgerSync, std.sys.Clock } {
+    let waited: u64 = 0
+    loop {
+        let statuses: Vec<ledger.SyncStatus> = ledger.LedgerSync.statuses()
+        if statuses.len() > 0 && statuses[0].state == ledger.SyncState.Idle && statuses[0].message.len() > 0 {
+            return .Some(statuses[0].clone())
+        }
+        if waited >= limit_ms {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+}
+
+priv fn desk_max_company() -> Company fails { BankError } {
+    listed("max")?
+}
+
+test "an empty desk has no statuses, and the order of sources is kept" {
+    let empty: Desk = Desk.new([])
+    defer Desk.release(move empty)
+    assert Desk.statuses(empty).is_empty()
+    let desk: Desk = Desk.new(["b", "a"])
+    defer Desk.release(move desk)
+    let statuses: Vec<ledger.SyncStatus> = Desk.statuses(desk)
+    assert statuses.len() == 2
+    assert statuses[0].source == "b"
+    assert statuses[1].source == "a"
+    assert statuses[0].state == ledger.SyncState.Idle
+    assert statuses[0].message == ""
+    assert statuses[0].code_deadline_s is .None
+    assert statuses[0].next_run_s is .None
+    assert statuses[0].last_success_s is .None
+}
+
+test "the desk refuses an unknown source and a bad code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let desk: Desk = Desk.new(["max"])
+        defer Desk.release(move desk)
+        provide { Desk.Sync(Desk.share(desk)) } {
+            assert (try ledger.LedgerSync.sync_now("other")) is .Err(ledger.SyncError.UnknownSource)
+            assert (try ledger.LedgerSync.submit_code("other", "123456")) is .Err(ledger.SyncError.UnknownSource)
+            assert (try ledger.LedgerSync.submit_code("max", "123")) is .Err(ledger.SyncError.BadCode)
+            assert (try ledger.LedgerSync.submit_code("max", "123456789")) is .Err(ledger.SyncError.BadCode)
+            assert (try ledger.LedgerSync.submit_code("max", "12a456")) is .Err(ledger.SyncError.BadCode)
+            assert (try ledger.LedgerSync.submit_code("max", "١٢٣٤")) is .Err(ledger.SyncError.BadCode)
+            assert (try ledger.LedgerSync.submit_code("max", "123456")) is .Err(ledger.SyncError.NotWaiting)
+        }
+    }
+}
+
+test "a sync_now wakes the sleeping loop within about a second and shows Running until the turn ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bank-desk-wake")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+        // A login two hours ago: the configured interval is not over, but a manual sync is allowed.
+        {
+            let old_company: Company = desk_max_company()?
+            let old_credentials: Credentials = desktop_credentials()
+            let old_guard: LoginGuard = LoginGuard.new(old_company, old_credentials, state_path)?
+            let past: i64 = wall_s() - 2 * 3600
+            assert (try LoginGuard.begin(mut old_guard, past, false, Schedule.default().interval_s.to_i64())) is .Ok(_)
+            LoginGuard.finish(mut old_guard, .None, .Some(past), LoginMark.none())
+        }
+        let desk: Desk = Desk.new(["max"])
+        defer Desk.release(move desk)
+        let log: std.sync.Channel<str> = std.sync.Channel.new<str>(8)
+        defer std.sync.Channel.release<str>(move log)
+        let release: std.sync.Channel<u8> = std.sync.Channel.new<u8>(8)
+        defer std.sync.Channel.release<u8>(move release)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            provide { Desk.Sync(Desk.share(desk)) } {
+                let job: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let says: DeskSays = DeskSays.Hold
+                    let outcome: Result<(), BankError> = try {
+                        let company: Company = desk_max_company()?
+                        let credentials: Credentials = desktop_credentials()
+                        provide { DeskScraper(Desk.share(desk), "max", says, log, release), DeskSink, DeskCatalog } {
+                            bank.run(Desk.share(desk), "max", company, credentials, Schedule.default(), state_path.clone(), token)?
+                        }
+                    }
+                    let _ = outcome
+                }
+                // The scheduled login is held back by the configured interval, so the loop sleeps.
+                let scheduled_wait: Option<ledger.SyncStatus> = wait_idle_message(3000)
+                assert scheduled_wait is .Some(_)
+                if scheduled_wait is .Some(found) {
+                    assert found.message.contains("configured interval")
+                    assert found.next_run_s is .Some(_)
+                }
+                let started: u64 = std.sys.Clock.now()
+                let synced: Result<(), ledger.SyncError> = try ledger.LedgerSync.sync_now("max")
+                assert synced is .Ok(_)
+                let running: Option<ledger.SyncStatus> = wait_state(ledger.SyncState.Running, 2000)
+                assert running is .Some(_)
+                if running is .Some(found) {
+                    assert found.next_run_s is .None
+                }
+                // A second manual request while the scrape runs is Busy.
+                assert (try ledger.LedgerSync.sync_now("max")) is .Err(ledger.SyncError.Busy)
+                let started_scrape: str = try { std.sync.Channel.recv(log)? } catch { std.sync.ChannelClosed { .. } => "closed" }
+                assert started_scrape == "start"
+                let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1000000
+                assert elapsed_ms < 2500
+                let _ = std.sync.Channel.send(release, 1u8)
+                let done: Option<ledger.SyncStatus> = wait_success(3000)
+                assert done is .Some(_)
+                token.cancel()
+                std.tasks.Task.join_ok(move job)
+            }
+        }
+        assert std.sync.Channel.len(release) == 0
+    }
+}
+
+test "submit_code hands a code to a waiting login, and a refused manual sync shows its reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bank-desk-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+        let desk: Desk = Desk.new_with_code_deadline(["max"], 5)
+        defer Desk.release(move desk)
+        let log: std.sync.Channel<str> = std.sync.Channel.new<str>(8)
+        defer std.sync.Channel.release<str>(move log)
+        let release: std.sync.Channel<u8> = std.sync.Channel.new<u8>(8)
+        defer std.sync.Channel.release<u8>(move release)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            provide { Desk.Sync(Desk.share(desk)) } {
+                let job: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let says: DeskSays = DeskSays.Code
+                    let outcome: Result<(), BankError> = try {
+                        let company: Company = desk_max_company()?
+                        let credentials: Credentials = desktop_credentials()
+                        provide { DeskScraper(Desk.share(desk), "max", says, log, release), DeskSink, DeskCatalog } {
+                            bank.run(Desk.share(desk), "max", company, credentials, Schedule.default(), state_path.clone(), token)?
+                        }
+                    }
+                    let _ = outcome
+                }
+                let waiting: str = try { std.sync.Channel.recv(log)? } catch { std.sync.ChannelClosed { .. } => "closed" }
+                assert waiting == "waiting"
+                let waiting_status: Option<ledger.SyncStatus> = wait_state(ledger.SyncState.NeedsCode, 2000)
+                assert waiting_status is .Some(_)
+                if waiting_status is .Some(found) {
+                    assert found.message == "enter the one-time code sent by the bank"
+                    assert found.code_deadline_s is .Some(_)
+                    let deadline: i64 = found.code_deadline_s ?? 0
+                    assert deadline > wall_s() && deadline <= wall_s() + 5
+                }
+                assert (try ledger.LedgerSync.sync_now("max")) is .Err(ledger.SyncError.Busy)
+                assert (try ledger.LedgerSync.submit_code("max", "12")) is .Err(ledger.SyncError.BadCode)
+                let submitted: Result<(), ledger.SyncError> = try ledger.LedgerSync.submit_code("max", "987654")
+                assert submitted is .Ok(_)
+                let got: str = try { std.sync.Channel.recv(log)? } catch { std.sync.ChannelClosed { .. } => "closed" }
+                assert got == "code-6"
+                let done: Option<ledger.SyncStatus> = wait_success(3000)
+                assert done is .Some(_)
+                if done is .Some(found) {
+                    assert found.state == ledger.SyncState.Idle
+                    assert found.next_run_s is .Some(_)
+                    assert found.last_success_s is .Some(_)
+                }
+                // A manual sync right after a successful login is refused, with the reason shown.
+                let asked: Result<(), ledger.SyncError> = try ledger.LedgerSync.sync_now("max")
+                assert asked is .Ok(_)
+                let refused: Option<ledger.SyncStatus> = wait_idle_message(3000)
+                assert refused is .Some(_)
+                if refused is .Some(found) {
+                    assert found.state == ledger.SyncState.Idle
+                    assert found.message.contains("two logins of one account are at least one hour apart")
+                    assert found.next_run_s is .Some(_)
+                }
+                assert std.sync.Channel.len(log) == 0
+                token.cancel()
+                std.tasks.Task.join_ok(move job)
+            }
+        }
+    }
+}
+
+test "a code wait ends on cancel and on the deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bank-desk-code-wait")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state")
+        // Cancel while waiting for a code.
+        let desk: Desk = Desk.new_with_code_deadline(["max"], 30)
+        defer Desk.release(move desk)
+        let log: std.sync.Channel<str> = std.sync.Channel.new<str>(8)
+        defer std.sync.Channel.release<str>(move log)
+        let release: std.sync.Channel<u8> = std.sync.Channel.new<u8>(8)
+        defer std.sync.Channel.release<u8>(move release)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        let token: std.tasks.CancelToken = stop.token()
+        scope {
+            provide { Desk.Sync(Desk.share(desk)) } {
+                let job: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let says: DeskSays = DeskSays.Code
+                    let outcome: Result<(), BankError> = try {
+                        let company: Company = desk_max_company()?
+                        let credentials: Credentials = desktop_credentials()
+                        provide { DeskScraper(Desk.share(desk), "max", says, log, release), DeskSink, DeskCatalog } {
+                            bank.run(Desk.share(desk), "max", company, credentials, Schedule.default(), state_path.clone(), token)?
+                        }
+                    }
+                    let _ = outcome
+                }
+                let waiting: str = try { std.sync.Channel.recv(log)? } catch { std.sync.ChannelClosed { .. } => "closed" }
+                assert waiting == "waiting"
+                let status: Option<ledger.SyncStatus> = wait_state(ledger.SyncState.NeedsCode, 2000)
+                assert status is .Some(_)
+                let started: u64 = std.sys.Clock.now()
+                token.cancel()
+                let cancelled: str = try { std.sync.Channel.recv(log)? } catch { std.sync.ChannelClosed { .. } => "closed" }
+                assert cancelled == "cancelled"
+                std.tasks.Task.join_ok(move job)
+                let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1000000
+                assert elapsed_ms < 2000
+            }
+        }
+        // The deadline ends the wait without a code.
+        let state_path2: str = std.path.join(std.r#test.TempDir.path(dir), "state2")
+        let desk2: Desk = Desk.new_with_code_deadline(["max"], 1)
+        defer Desk.release(move desk2)
+        let log2: std.sync.Channel<str> = std.sync.Channel.new<str>(8)
+        defer std.sync.Channel.release<str>(move log2)
+        let release2: std.sync.Channel<u8> = std.sync.Channel.new<u8>(8)
+        defer std.sync.Channel.release<u8>(move release2)
+        let stop2: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop2.close()
+        let token2: std.tasks.CancelToken = stop2.token()
+        scope {
+            provide { Desk.Sync(Desk.share(desk2)) } {
+                let job: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let says: DeskSays = DeskSays.Code
+                    let outcome: Result<(), BankError> = try {
+                        let company: Company = desk_max_company()?
+                        let credentials: Credentials = desktop_credentials()
+                        provide { DeskScraper(Desk.share(desk2), "max", says, log2, release2), DeskSink, DeskCatalog } {
+                            bank.run(Desk.share(desk2), "max", company, credentials, Schedule.default(), state_path2.clone(), token2)?
+                        }
+                    }
+                    let _ = outcome
+                }
+                let waiting: str = try { std.sync.Channel.recv(log2)? } catch { std.sync.ChannelClosed { .. } => "closed" }
+                assert waiting == "waiting"
+                let timed_out: str = try { std.sync.Channel.recv(log2)? } catch { std.sync.ChannelClosed { .. } => "closed" }
+                assert timed_out == "timeout"
+                let failed: Option<ledger.SyncStatus> = wait_idle_message(3000)
+                assert failed is .Some(_)
+                if failed is .Some(found) {
+                    assert found.last_success_s is .None
+                    assert found.next_run_s is .None
+                    assert found.message.contains("Sync now")
+                }
+                assert (try ledger.LedgerSync.submit_code("max", "123456")) is .Err(ledger.SyncError.NotWaiting)
+                token2.cancel()
+                std.tasks.Task.join_ok(move job)
+            }
+        }
+    }
+}

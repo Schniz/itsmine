@@ -99,7 +99,7 @@ priv fn home_of(institution: str) -> str {
 }
 
 /// The failure of a scrape and what the fake browser saw.
-priv fn failed_scrape(institution: str, broken: Broken) -> str needs { std.sys.Clock, std.sys.Random } fails { BankError } {
+priv fn failed_scrape(institution: str, broken: Broken) -> str needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BankError } {
     let home: str = home_of(institution)
     let site: Site = Site { institution: institution.clone(), home: home.clone(), origin: home.clone(), settle_ms: 0, login_wait_ms: 0, route_wait_ms: 0, pause_ms: 0 }
     let credentials: Credentials = fake_credentials(institution, GOOD_PASSWORD)?
@@ -166,7 +166,7 @@ priv fn timed_eval(function: str, timeout_ms: u64, home: str, slow: std.sync.Cha
 }
 
 test "a failure before the password is not final, and the page is closed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         assert failed_scrape("hapoalim", Broken.Redirected)? == "BankError.WrongHost { at: hapoalim } | open,close"
         assert failed_scrape("leumi", Broken.Redirected)? == "BankError.WrongHost { at: leumi } | open,close"
         assert failed_scrape("isracard", Broken.Redirected)? == "BankError.WrongHost { at: isracard } | open,close"
@@ -179,7 +179,7 @@ test "a failure before the password is not final, and the page is closed" {
 }
 
 test "after the password, an outcome that is not known is final" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         assert failed_scrape("hapoalim", Broken.LostAfterSubmit)? == "BankError.LoginUnrecognized | open,type,type,click,close"
         assert failed_scrape("leumi", Broken.Silent)? == "BankError.LoginUnrecognized | open,type,type,click,close"
         assert failed_scrape("max", Broken.Silent)? == "BankError.LoginUnrecognized | open,login,close"
@@ -187,12 +187,16 @@ test "after the password, an outcome that is not known is final" {
 }
 
 test "a browser that does not start is a typed failure" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let credentials: Credentials = fake_credentials("max", GOOD_PASSWORD)?
         let source: cdp.Source = browser_source("", "/nonexistent/chrome", true)?
-        provide { Scraper.Live("max", credentials, source) } {
+        let desk: Desk = Desk.new(["max"])
+        defer Desk.release(move desk)
+        let stop: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer stop.close()
+        provide { Scraper.Live("max", credentials, source, Desk.share(desk), "max") } {
             let mark: LoginMark = LoginMark.none()
-            let outcome: Result<Scraped, BankError> = try Scraper.scrape(test_window()?, mut mark)
+            let outcome: Result<Scraped, BankError> = try Scraper.scrape(test_window()?, mut mark, .None)
             assert summary(outcome) == "BankError.BrowserUnavailable { at: max: start the browser }"
             assert !mark.was_submitted()
         }
@@ -200,7 +204,7 @@ test "a browser that does not start is a typed failure" {
 }
 
 test "an outcome wait uses one monotonic deadline and bounds every evaluation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             let home: str = HAPOALIM_URL.clone()
             let site: Site = Site { institution: "hapoalim", home: home.clone(), origin: home.clone(), settle_ms: 0, login_wait_ms: 1000, route_wait_ms: 0, pause_ms: 0 }

@@ -8,6 +8,8 @@ import type {
   MessageDetail,
   MessagesResponse,
   Source,
+  SyncResponse,
+  SyncStatus,
   Txn,
   TxnDetail,
 } from './types'
@@ -53,9 +55,55 @@ export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> 
   return body as T
 }
 
+export async function apiPost<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(path, {
+      method: 'POST',
+      signal,
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(body),
+    })
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw err
+    throw new ApiHttpError(0, 'network', 'Cannot reach itsmine')
+  }
+  let parsed: unknown = null
+  try {
+    parsed = await res.json()
+  } catch {
+    parsed = null
+  }
+  if (!res.ok) {
+    const e = (parsed as { error?: { code?: string; message?: string } } | null)?.error
+    throw new ApiHttpError(res.status, e?.code ?? String(res.status), e?.message ?? res.statusText ?? 'Request failed')
+  }
+  return parsed as T
+}
+
 export async function fetchSources(signal?: AbortSignal): Promise<Source[]> {
   const r = await apiGet<{ sources: Source[] }>('/api/sources', signal)
   return r.sources
+}
+
+/** Null when the server has no /api/sync (an older server). */
+export async function fetchSyncStatus(signal?: AbortSignal): Promise<SyncStatus[] | null> {
+  try {
+    const r = await apiGet<SyncResponse>('/api/sync', signal)
+    return Array.isArray(r?.sources) ? r.sources : []
+  } catch (err) {
+    if (err instanceof ApiHttpError && err.status === 404) return null
+    throw err
+  }
+}
+
+export async function requestSyncNow(source: string, signal?: AbortSignal): Promise<void> {
+  await apiPost<unknown>('/api/sync', { source }, signal)
+}
+
+export async function submitSyncCode(source: string, code: string, signal?: AbortSignal): Promise<void> {
+  await apiPost<unknown>('/api/sync/code', { source, code }, signal)
 }
 
 const PAGE = 1000

@@ -104,7 +104,7 @@ priv fn open_chat_archive(database: str, media_dir: str) -> () needs { std.sys.F
 }
 
 /// One attempt at connector `c`: its archive open, then the connector run.
-priv fn run_once(c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
+priv fn run_once(desk: bank.Desk, c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ConnectorError } {
     match c {
         .WhatsApp { config } => try {
             provide { archive.Writer(config.database, config.media_dir) } {
@@ -123,9 +123,9 @@ priv fn run_once(c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys
             _ => ?,
         },
         .Bank { config } => try {
-            provide { ledger_archive.Writer(config.database), bank.Scraper.Live(config.company.id, config.credentials, config.browser) } {
+            provide { ledger_archive.Writer(config.database), bank.Scraper.Live(config.company.id, config.credentials, config.browser, bank.Desk.share(desk), config.name.clone()) } {
                 scope {
-                    run_bank_service(config, std.tasks.scope_token())?
+                    run_bank_service(desk, config, std.tasks.scope_token())?
                 }
             }
         } catch {
@@ -136,19 +136,19 @@ priv fn run_once(c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys
     }
 }
 
-priv fn run_bank_service(config: BankConfig, cancel: std.tasks.CancelToken) -> () needs { bank.Scraper, ledger.LedgerSink, ledger.LedgerCatalog, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { bank.BankError } {
-    bank.run(config.name, config.company, config.credentials, config.schedule, bank.login_state_path(config.database), cancel)?
+priv fn run_bank_service(desk: bank.Desk, config: BankConfig, cancel: std.tasks.CancelToken) -> () needs { bank.Scraper, ledger.LedgerSink, ledger.LedgerCatalog, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { bank.BankError } {
+    bank.run(bank.Desk.share(desk), config.name, config.company, config.credentials, config.schedule, bank.login_state_path(config.database), cancel)?
 }
 
 /// Runs connector `c` until its scope is cancelled. After each attempt that fails or returns, the
 /// reason is logged and the next attempt waits, starting at 1 s and doubling up to 60 s.
-pub fn supervise(c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn supervise(desk: bank.Desk, c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let token: std.tasks.CancelToken = std.tasks.scope_token()
         let delay: u64 = FIRST_BACKOFF_S
         loop {
             let reason: str = try {
-                run_once(c)?
+                run_once(desk, c)?
                 "stopped without an error"
             } catch {
                 ConnectorError { message } => message,
@@ -166,13 +166,13 @@ pub fn supervise(c: ConnectorConfig) -> () needs { ledger.LedgerCatalog, std.sys
 }
 
 /// Supervises `connectors[i..]`, one task each, and returns once every one of them has returned.
-pub fn supervise_all(connectors: Vec<ConnectorConfig>, i: u64) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn supervise_all(desk: bank.Desk, connectors: Vec<ConnectorConfig>, i: u64) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if i >= connectors.len() {
         return
     }
     scope {
-        let job: std.tasks.Task<(), std.tasks.NoError> = fork { supervise(connectors[i].clone()) }
-        supervise_all(connectors, i + 1)
+        let job: std.tasks.Task<(), std.tasks.NoError> = fork { supervise(desk, connectors[i].clone()) }
+        supervise_all(desk, connectors, i + 1)
         let _ = std.tasks.Task.join_ok(move job)
     }
 }

@@ -265,11 +265,22 @@ priv fn close_watcher(move watcher: std.sys.SignalWatcher) -> () needs { std.sys
 /// scope. A failing service cancels the scope, which wakes the wait and stops the other services.
 /// The watcher stays with the calling task: it is linear, so a fork cannot hold it.
 priv fn serve_catalog(move sources: Vec<archive.Source>, move web_sources: Vec<archive.WebSource>, move ledgers: Vec<ledger_archive.Source>, move ledger_browsers: Vec<ledger_archive.Source>, move config: Config, watcher: std.sys.SignalWatcher, no_connect: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } fails { AppError } {
-    let outcome: Result<(), AppError> = provide { archive.Reader(move sources), archive.Browser(move web_sources), ledger_archive.Reader(move ledgers), ledger_archive.Browser(move ledger_browsers) } {
+    // With `no_connect` no bank task runs, so there is nothing to sync.
+    let names: Vec<str> = []
+    if !no_connect {
+        for c in config.connectors {
+            if c is .Bank { .. } {
+                names.push(ConnectorConfig.name(c))
+            }
+        }
+    }
+    let desk: bank.Desk = bank.Desk.new(names)
+    defer bank.Desk.release(move desk)
+    let outcome: Result<(), AppError> = provide { archive.Reader(move sources), archive.Browser(move web_sources), ledger_archive.Reader(move ledgers), ledger_archive.Browser(move ledger_browsers), bank.Desk.Sync(bank.Desk.share(desk)) } {
         scope {
             let tok: std.tasks.CancelToken = std.tasks.scope_token()
             let services: std.tasks.Task<Result<(), AppError>, std.tasks.NoError> = fork {
-                let result: Result<(), AppError> = try run_services(config.mcp.clone(), config.connectors.clone(), tok, no_connect)
+                let result: Result<(), AppError> = try run_services(desk, config.mcp.clone(), config.connectors.clone(), tok, no_connect)
                 if result is .Err(_) {
                     tok.cancel()
                 }
@@ -287,26 +298,26 @@ priv fn serve_catalog(move sources: Vec<archive.Source>, move web_sources: Vec<a
 /// The MCP server, web UI and connector supervisors. The first to fail cancels the others, and
 /// the failure is returned. Connectors never fail here: `supervise` absorbs their errors. With
 /// `no_connect`, no connector task starts, so nothing dials out.
-priv fn run_services(mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken, no_connect: bool) -> () needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process } fails { AppError } {
+priv fn run_services(desk: bank.Desk, mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken, no_connect: bool) -> () needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, ledger.LedgerSync, mcp.Auth, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process } fails { AppError } {
     let _ = all {
         serve_mcp(mcp_settings, shutdown)?,
-        connectors_task(connectors, no_connect),
+        connectors_task(desk, connectors, no_connect),
     }
 }
 
 /// Runs the connector supervisors, or returns at once when `no_connect` is set.
-priv fn connectors_task(connectors: Vec<ConnectorConfig>, no_connect: bool) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn connectors_task(desk: bank.Desk, connectors: Vec<ConnectorConfig>, no_connect: bool) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if no_connect {
         return
     }
-    supervise_all(connectors, 0)
+    supervise_all(desk, connectors, 0)
 }
 
 /// Serves the MCP endpoint, the JSON API and the web UI until `shutdown` is cancelled. Fails when
 /// it cannot start or stops with an error. A listen address that is not loopback gets a warning
 /// first: the endpoint has no authentication, so every client that can reach it reads every
 /// archived message.
-priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
+priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, ledger.LedgerSync, mcp.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
     let addr: str = format_addr(settings.addr)
     let port: u16 = settings.port
     let config: mcp.Config = mcp_config(settings)

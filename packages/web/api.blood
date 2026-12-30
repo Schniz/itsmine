@@ -1,6 +1,7 @@
-/// The HTTP JSON API and the embedded web bundle: read-only handlers over `connector.Catalog`,
-/// `connector.Browser`, `ledger.LedgerCatalog` and `ledger.LedgerBrowser`. Every answer is JSON
-/// with errors shaped `{"error":{"code","message"}}`, except media bytes and the SPA document.
+/// The HTTP JSON API and the embedded web bundle: read handlers over `connector.Catalog`,
+/// `connector.Browser`, `ledger.LedgerCatalog` and `ledger.LedgerBrowser`, plus the sync commands
+/// over `ledger.LedgerSync`. Every answer is JSON with errors shaped
+/// `{"error":{"code","message"}}`, except media bytes and the SPA document.
 namespace web;
 
 /// Largest `limit` any API call accepts; smaller and larger values clamp to 1..=1000.
@@ -344,6 +345,32 @@ priv struct ChangesOut {
 }
 
 @derive(std.Json)
+priv struct SyncStatusOut {
+    source: str,
+    state: str,
+    message: str,
+    code_deadline: Option<i64>,
+    next_run: Option<i64>,
+    last_success: Option<i64>,
+}
+
+@derive(std.Json)
+priv struct SyncStatusesOut {
+    sources: Vec<SyncStatusOut>,
+}
+
+@derive(std.Json)
+priv struct SyncNowBody {
+    source: str,
+}
+
+@derive(std.Json)
+priv struct SyncCodeBody {
+    source: str,
+    code: str,
+}
+
+@derive(std.Json)
 priv struct TransactionDetailOut {
     key: str,
     account_id: str,
@@ -475,11 +502,11 @@ priv fn handle_sources() -> http.Response needs { connector.Catalog, ledger.Ledg
     let out: Vec<SourceOut> = []
     try {
         for name in connector.Catalog.sources()? {
-            let revision: str = connector.Browser.revision(name.clone())?
+            let revision: str = connector.Browser.revision(name)?
             out.push(SourceOut { name: name.clone(), kind: "chat", revision })
         }
         for name in ledger.LedgerCatalog.sources()? {
-            let revision: str = ledger.LedgerBrowser.revision(name.clone())?
+            let revision: str = ledger.LedgerBrowser.revision(name)?
             out.push(SourceOut { name: name.clone(), kind: "ledger", revision })
         }
         json_response<SourcesOut>(200, SourcesOut { sources: out })
@@ -800,6 +827,111 @@ priv fn handle_transaction(req: http.Request) -> http.Response needs { ledger.Le
             json_response<TransactionDetailOut>(200, out)
         },
     }
+}
+
+priv fn sync_state_text(state: ledger.SyncState) -> str {
+    match state {
+        ledger.SyncState.Idle => "idle",
+        ledger.SyncState.Running => "running",
+        ledger.SyncState.NeedsCode => "needs_code",
+    }
+}
+
+/// Whether a POST body declares `application/json`, parameters allowed, case-insensitive.
+priv fn is_json_content_type(value: Option<str>) -> bool {
+    match value {
+        .None => false,
+        .Some(ct) => {
+            let parts: Vec<str> = ct.split(";")
+            eq_ignore_ascii_case(parts[0].trim(), "application/json")
+        },
+    }
+}
+
+/// A `202` answer with an empty JSON object and no-store.
+priv fn accepted_response() -> http.Response {
+    http.Response {
+        status: 202,
+        content_type: "application/json",
+        headers: "Cache-Control: no-store\r\n",
+        body: http.Body.Text("{}"),
+    }
+}
+
+/// The state-changing POST body: a JSON media type, a bounded body, and a JSON object with the
+/// fields the handler needs. A refusal never quotes the body or the code.
+priv fn json_body_refusal(req: http.Request, config: mcp.Config) -> Option<http.Response> {
+    if !is_json_content_type(req.header("content-type")) {
+        return .Some(json_error(415, "unsupported_media_type", "content type must be application/json"))
+    }
+    if req.body_bytes().len() > config.max_body_bytes {
+        .Some(json_error(413, "too_large", "request body is too large"))
+    } else {
+        .None
+    }
+}
+
+priv fn handle_sync_status() -> http.Response needs { ledger.LedgerSync } {
+    let rows: Vec<ledger.SyncStatus> = ledger.LedgerSync.statuses()
+    let out: Vec<SyncStatusOut> = []
+    for row in move rows {
+        let state: str = sync_state_text(row.state)
+        out.push(SyncStatusOut {
+            source: row.source,
+            state,
+            message: row.message,
+            code_deadline: row.code_deadline_s,
+            next_run: row.next_run_s,
+            last_success: row.last_success_s,
+        })
+    }
+    json_response<SyncStatusesOut>(200, SyncStatusesOut { sources: out })
+}
+
+priv fn handle_sync_now(req: http.Request, config: mcp.Config) -> http.Response needs { ledger.LedgerSync } {
+    if json_body_refusal(req, config) is .Some(answer) {
+        return answer
+    }
+    let parsed: SyncNowBody = try {
+        std.json.decode_bytes<SyncNowBody>(req.body_bytes())?
+    } catch {
+        std.json.Bad { .. } => return json_error(400, "bad_request", "request body must be a JSON object with a source string"),
+    }
+    if parsed.source.len() == 0 {
+        return json_error(400, "bad_request", "source is required")
+    }
+    try {
+        ledger.LedgerSync.sync_now(parsed.source)?
+    } catch {
+        ledger.SyncError.UnknownSource => return json_error(404, "unknown_source", "unknown source"),
+        ledger.SyncError.Busy => return json_error(409, "busy", "a sync is already running"),
+        ledger.SyncError.NotWaiting => return json_error(409, "not_waiting", "no login is waiting for a code"),
+        ledger.SyncError.BadCode => return json_error(400, "bad_code", "code must be 4 to 8 digits"),
+    }
+    accepted_response()
+}
+
+priv fn handle_sync_code(req: http.Request, config: mcp.Config) -> http.Response needs { ledger.LedgerSync } {
+    if json_body_refusal(req, config) is .Some(answer) {
+        return answer
+    }
+    let parsed: SyncCodeBody = try {
+        std.json.decode_bytes<SyncCodeBody>(req.body_bytes())?
+    } catch {
+        std.json.Bad { .. } => return json_error(400, "bad_request", "request body must be a JSON object with source and code strings"),
+    }
+    if parsed.source.len() == 0 {
+        return json_error(400, "bad_request", "source is required")
+    }
+    try {
+        ledger.LedgerSync.submit_code(parsed.source, parsed.code)?
+    } catch {
+        ledger.SyncError.UnknownSource => return json_error(404, "unknown_source", "unknown source"),
+        ledger.SyncError.Busy => return json_error(409, "busy", "a sync is already running"),
+        ledger.SyncError.NotWaiting => return json_error(409, "not_waiting", "no login is waiting for a code"),
+        ledger.SyncError.BadCode => return json_error(400, "bad_code", "code must be 4 to 8 digits"),
+    }
+    accepted_response()
 }
 
 /// The SPA fallback answer: the embedded gzip bundle for any non-API path, with ETag handling.

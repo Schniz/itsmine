@@ -6,7 +6,7 @@ priv fn get(target: str) -> http.Response needs { http.App } {
 }
 
 test "sources lists chat and ledger sources with revisions" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let res = get("/api/sources")
         assert res.status == 200
         assert res.content_type == "application/json"
@@ -17,7 +17,7 @@ test "sources lists chat and ledger sources with revisions" {
 }
 
 test "chats forwards the cursor, clamps the limit and keeps every field" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let res = get("/api/chats?source=wa-main&limit=5000")
         assert res.status == 200
         let text = body_text(move res)
@@ -34,7 +34,7 @@ test "chats forwards the cursor, clamps the limit and keeps every field" {
 }
 
 test "contacts decode the query and carry next" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let res = get("/api/contacts?source=wa-main&cursor=c%201&limit=5")
         assert res.status == 200
         let text = body_text(move res)
@@ -43,7 +43,7 @@ test "contacts decode the query and carry next" {
 }
 
 test "messages forward every filter and return media metadata" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let res = get("/api/messages?source=wa-main&chat_id=c1&q=hello%20world&kind=text&sender_id=u1&since=10&until=20&before=b1&after=a1&limit=5")
         assert res.status == 200
         let text = body_text(move res)
@@ -55,7 +55,7 @@ test "messages forward every filter and return media metadata" {
 }
 
 test "changes returns the incremental page, reset flag and clamps the limit" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let head = get("/api/changes?source=wa-main")
         assert head.status == 200
         assert head.headers.contains("Cache-Control: no-store")
@@ -85,7 +85,7 @@ test "changes returns the incremental page, reset flag and clamps the limit" {
 }
 
 test "message detail returns raw base64 and 404 for an unknown message" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let res = get("/api/message?source=wa-main&chat_id=c1&id=m1")
         assert res.status == 200
         let text = body_text(move res)
@@ -99,7 +99,7 @@ test "message detail returns raw base64 and 404 for an unknown message" {
 }
 
 test "media serves safe types inline and everything else as an attachment" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let png = get("/api/media?source=wa-main&chat_id=c1&message_id=m-img")
         assert png.status == 200
         assert png.content_type == "image/png"
@@ -126,7 +126,7 @@ test "media serves safe types inline and everything else as an attachment" {
 }
 
 test "media download filename cannot inject headers" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let res = get("/api/media?source=wa-main&chat_id=c1&message_id=m-evil")
         assert res.status == 200
         assert res.content_type == "application/octet-stream"
@@ -139,7 +139,7 @@ test "media download filename cannot inject headers" {
 }
 
 test "ledger endpoints return decimal strings and all fields" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let accounts = get("/api/accounts?source=bank")
         assert accounts.status == 200
         let text = body_text(move accounts)
@@ -175,7 +175,7 @@ test "ledger endpoints return decimal strings and all fields" {
 }
 
 test "bad parameters are 400 JSON and unknown or failing sources never leak internals" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         for target in [
             "/api/chats",
             "/api/chats?source=wa-main&limit=abc",
@@ -224,7 +224,7 @@ test "bad parameters are 400 JSON and unknown or failing sources never leak inte
 }
 
 test "SPA fallback serves the gzipped bundle with etag and keeps /api and /mcp reserved" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let root = get("/")
         assert root.status == 200
         assert root.content_type == "text/html; charset=utf-8"
