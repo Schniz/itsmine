@@ -1,0 +1,236 @@
+/// Sync and one-time-code routes: status shape, command responses, the error table, and the
+/// POST security gates (`Content-Type`, body size, `Host`, `Origin`, `Auth`, no CORS).
+namespace web;
+
+priv fn post_json(target: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, target, app_headers("Content-Type: application/json\r\n"), body)
+}
+
+test "GET /api/sync lists every source state and nullable timestamps" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let res = get("/api/sync")
+        assert res.status == 200
+        assert res.content_type == "application/json"
+        assert res.headers.contains("Cache-Control: no-store")
+        assert !res.headers.contains("Access-Control-Allow-Origin")
+        let text = body_text(move res)
+        assert text == "{\"sources\":[{\"source\":\"bank\",\"state\":\"idle\",\"message\":\"\",\"code_deadline\":null,\"next_run\":1800000000,\"last_success\":1700000000},{\"source\":\"waiting\",\"state\":\"needs_code\",\"message\":\"code sent\",\"code_deadline\":1800000120,\"next_run\":null,\"last_success\":null},{\"source\":\"running\",\"state\":\"running\",\"message\":\"\",\"code_deadline\":null,\"next_run\":null,\"last_success\":1700000000}]}"
+    }
+}
+
+test "POST /api/sync starts a scrape and answers 202 with an empty JSON object" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let res = post_json("/api/sync", r#"{"source":"bank"}"#)
+        assert res.status == 202
+        assert res.content_type == "application/json"
+        assert res.headers.contains("Cache-Control: no-store")
+        assert !res.headers.contains("Access-Control-Allow-Origin")
+        assert body_text(move res) == "{}"
+
+        // Parameters on the media type are allowed, and the type is case-insensitive.
+        let with_charset = http.call(.Post, "/api/sync", app_headers("Content-Type: application/json; charset=utf-8\r\n"), r#"{"source":"bank"}"#)
+        assert with_charset.status == 202
+        let upper = http.call(.Post, "/api/sync", app_headers("Content-Type: Application/JSON\r\n"), r#"{"source":"waiting"}"#)
+        assert upper.status == 202
+    }
+}
+
+test "POST /api/sync maps unknown source and busy to their errors" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let unknown = post_json("/api/sync", r#"{"source":"nope"}"#)
+        assert unknown.status == 404
+        assert body_text(move unknown) == "{\"error\":{\"code\":\"unknown_source\",\"message\":\"unknown source\"}}"
+
+        let busy = post_json("/api/sync", r#"{"source":"busy"}"#)
+        assert busy.status == 409
+        assert body_text(move busy) == "{\"error\":{\"code\":\"busy\",\"message\":\"a sync is already running\"}}"
+    }
+}
+
+test "POST /api/sync/code passes a valid code and maps not_waiting, bad_code and unknown_source" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let ok = post_json("/api/sync/code", r#"{"source":"waiting","code":"123456"}"#)
+        assert ok.status == 202
+        assert ok.content_type == "application/json"
+        assert ok.headers.contains("Cache-Control: no-store")
+        let ok_text = body_text(move ok)
+        assert ok_text == "{}"
+        assert !ok_text.contains("123456")
+
+        let not_waiting = post_json("/api/sync/code", r#"{"source":"bank","code":"123456"}"#)
+        assert not_waiting.status == 409
+        assert body_text(move not_waiting) == "{\"error\":{\"code\":\"not_waiting\",\"message\":\"no login is waiting for a code\"}}"
+
+        let short = post_json("/api/sync/code", r#"{"source":"waiting","code":"12"}"#)
+        assert short.status == 400
+        assert body_text(move short) == "{\"error\":{\"code\":\"bad_code\",\"message\":\"code must be 4 to 8 digits\"}}"
+
+        let letters = post_json("/api/sync/code", r#"{"source":"waiting","code":"abcd"}"#)
+        assert letters.status == 400
+        let letters_text = body_text(move letters)
+        assert letters_text.starts_with("{\"error\":{\"code\":\"bad_code\"")
+        assert !letters_text.contains("abcd")
+
+        let unknown = post_json("/api/sync/code", r#"{"source":"nope","code":"1234"}"#)
+        assert unknown.status == 404
+        assert body_text(move unknown) == "{\"error\":{\"code\":\"unknown_source\",\"message\":\"unknown source\"}}"
+    }
+}
+
+test "POST bodies require application/json (parameters allowed) and bounded size" {
+    let base = test_config()
+    let tiny = mcp.Config { max_body_bytes: 16, ..base }
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(tiny, index_gzip(), ETAG.clone()) } {
+        for headers in [
+            "",
+            "Content-Type: text/plain\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Type: multipart/form-data\r\n",
+            "Content-Type: application/jsonish\r\n",
+        ] {
+            let res = http.call(.Post, "/api/sync", app_headers(headers), r#"{"source":"bank"}"#)
+            assert res.status == 415
+            assert res.content_type == "application/json"
+            assert body_text(move res) == "{\"error\":{\"code\":\"unsupported_media_type\",\"message\":\"content type must be application/json\"}}"
+        }
+        // A form-encoded body never runs: same shape, different content type.
+        let form = http.call(.Post, "/api/sync", app_headers("Content-Type: text/plain\r\n"), "source=bank")
+        assert form.status == 415
+
+        // {"source":"bank"} is 17 bytes; this config accepts 16.
+        let big = http.call(.Post, "/api/sync", app_headers("Content-Type: application/json\r\n"), r#"{"source":"bank"}"#)
+        assert big.status == 413
+        assert body_text(move big) == "{\"error\":{\"code\":\"too_large\",\"message\":\"request body is too large\"}}"
+
+        let fits = http.call(.Post, "/api/sync", app_headers("Content-Type: application/json\r\n"), r#"{"source":"x"}"#)
+        assert fits.status == 404
+    }
+    // At the limit exactly, the body is parsed.
+    let exact_base = test_config()
+    let exact = mcp.Config { max_body_bytes: 17, ..exact_base }
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(exact, index_gzip(), ETAG.clone()) } {
+        let res = http.call(.Post, "/api/sync", app_headers("Content-Type: application/json\r\n"), r#"{"source":"bank"}"#)
+        assert res.status == 202
+    }
+}
+
+test "malformed or incomplete POST bodies are bad_request" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        for body in ["", "not json", "{}", "[]", "\"bank\"", r#"{"source":123}"#, r#"{"source":null}"#, r#"{"source":""}"#] {
+            let res = post_json("/api/sync", body)
+            assert res.status == 400
+            assert res.content_type == "application/json"
+            let text = body_text(move res)
+            assert text.starts_with("{\"error\":{\"code\":\"bad_request\"")
+        }
+        for body in ["", "{}", r#"{"source":"waiting"}"#, r#"{"code":"1234"}"#, r#"{"source":123,"code":"1234"}"#, r#"{"source":"waiting","code":1234}"#, r#"{"source":"","code":"1234"}"#] {
+            let res = post_json("/api/sync/code", body)
+            assert res.status == 400
+            assert body_text(move res).starts_with("{\"error\":{\"code\":\"bad_request\"")
+        }
+        // Trailing garbage after a valid object is refused.
+        let trailing = post_json("/api/sync", r#"{"source":"bank"} trailing"#)
+        assert trailing.status == 400
+    }
+}
+
+test "sync routes keep their methods and never answer a CORS preflight" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let get_code = get("/api/sync/code")
+        assert get_code.status == 405
+        assert get_code.headers.contains("Allow: POST")
+        assert !get_code.headers.contains("Access-Control-Allow-Origin")
+
+        let put_sync = http.call(.Put, "/api/sync", app_headers("Content-Type: application/json\r\n"), r#"{"source":"bank"}"#)
+        assert put_sync.status == 405
+        assert put_sync.headers.contains("Allow:")
+
+        let preflight = http.call(.Options, "/api/sync", app_headers("Origin: http://127.0.0.1:8765\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n"))
+        assert preflight.status != 200 && preflight.status != 204
+        let ph = preflight.headers
+        assert !ph.contains("Access-Control-Allow-Origin")
+        assert !ph.contains("Access-Control-Allow-Methods")
+        assert !ph.contains("Access-Control-Allow-Headers")
+    }
+}
+
+test "POST sync routes run the Host, Origin and Auth gates before the body" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let body = r#"{"source":"bank"}"#
+
+        // `http.call` injects a Host when absent, so the missing-Host gate is checked directly.
+        match web_host_refusal(test_config(), .None) {
+            .Some(status) => assert status == 400u16,
+            .None => assert false,
+        }
+
+        let evil_host = http.call(.Post, "/api/sync", "Host: evil.example:8765\r\nContent-Type: application/json\r\n", body)
+        assert evil_host.status == 403
+        assert body_text(move evil_host).contains("\"code\":\"forbidden\"")
+
+        let evil_origin = http.call(.Post, "/api/sync", app_headers("Origin: https://evil.example\r\nContent-Type: application/json\r\n"), body)
+        assert evil_origin.status == 403
+        assert body_text(move evil_origin).contains("origin is not allowed")
+
+        let null_origin = http.call(.Post, "/api/sync/code", app_headers("Origin: null\r\nContent-Type: application/json\r\n"), r#"{"source":"waiting","code":"1234"}"#)
+        assert null_origin.status == 403
+
+        let mismatch = http.call(.Post, "/api/sync", "Host: 127.0.0.1:8765\r\nOrigin: http://localhost:8765\r\nContent-Type: application/json\r\n", body)
+        assert mismatch.status == 403
+
+        let same_origin = http.call(.Post, "/api/sync", app_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), body)
+        assert same_origin.status == 202
+
+        // An evil Origin is refused before the Content-Type check, even for a simple request.
+        let csrf_simple = http.call(.Post, "/api/sync", app_headers("Origin: https://evil.example\r\nContent-Type: text/plain\r\n"), body)
+        assert csrf_simple.status == 403
+
+        // No auth layer: missing Host is refused first; with a good Host, the gate admits.
+        let wrong_port = http.call(.Post, "/api/sync", "Host: 127.0.0.1:9999\r\nContent-Type: application/json\r\n", body)
+        assert wrong_port.status == 403
+    }
+}
+
+test "a refusing Auth layer answers 401 on sync commands, and a gate layer sees Authorization" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, DenyAll, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let res = post_json("/api/sync", r#"{"source":"bank"}"#)
+        assert res.status == 401
+        assert res.headers.contains("WWW-Authenticate: Bearer realm=\"itsmine\"")
+        assert body_text(move res) == ""
+
+        let code = post_json("/api/sync/code", r#"{"source":"waiting","code":"1234"}"#)
+        assert code.status == 401
+        assert body_text(move code) == ""
+
+        let status = get("/api/sync")
+        assert status.status == 401
+    }
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, HeaderGate, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let denied = post_json("/api/sync", r#"{"source":"bank"}"#)
+        assert denied.status == 401
+        let allowed = http.call(.Post, "/api/sync", app_headers("Authorization: Bearer good\r\nContent-Type: application/json\r\n"), r#"{"source":"bank"}"#)
+        assert allowed.status == 202
+        let denied_code = http.call(.Post, "/api/sync/code", app_headers("Authorization: Bearer nope\r\nContent-Type: application/json\r\n"), r#"{"source":"waiting","code":"1234"}"#)
+        assert denied_code.status == 401
+    }
+}
+
+test "off loopback POST sync routes follow the Host gate" {
+    let base = test_config()
+    let any = mcp.Config { addr: 0, ..base }
+    match web_host_refusal(any, .None) {
+        .Some(status) => assert status == 400u16,
+        .None => assert false,
+    }
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(any, index_gzip(), ETAG.clone()) } {
+        let body = r#"{"source":"bank"}"#
+        let rebound = http.call(.Post, "/api/sync", "Host: evil.example\r\nContent-Type: application/json\r\n", body)
+        assert rebound.status == 403
+        let rebound_same = http.call(.Post, "/api/sync", "Host: evil.example\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\n", body)
+        assert rebound_same.status == 403
+        let good = http.call(.Post, "/api/sync", "Host: 192.168.1.10:8799\r\nOrigin: http://192.168.1.10:8799\r\nContent-Type: application/json\r\n", body)
+        assert good.status == 202
+        let code = http.call(.Post, "/api/sync/code", "Host: 192.168.1.10:8799\r\nOrigin: http://192.168.1.10:8799\r\nContent-Type: application/json\r\n", r#"{"source":"waiting","code":"1234"}"#)
+        assert code.status == 202
+    }
+}

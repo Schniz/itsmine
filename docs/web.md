@@ -1,8 +1,9 @@
 # Web UI and JSON API
 
-The same listener as `/mcp` serves the bundled web UI at `/` and a read-only JSON API under
-`/api/`. The web UI and API run the `Host`, `Origin` and `mcp.Auth` gates before any handler.
-The API also accepts an `Origin` equal to `http://<Host>` or `https://<Host>` (the bundled UI).
+The same listener as `/mcp` serves the bundled web UI at `/` and a JSON API under `/api/`. The
+API reads archives and also exposes the sync and one-time-code commands. The web UI and API run
+the `Host`, `Origin` and `mcp.Auth` gates before any handler. The API also accepts an `Origin`
+equal to `http://<Host>` or `https://<Host>` (the bundled UI).
 
 ## Host and Origin rules
 
@@ -45,6 +46,22 @@ needs no `allowed_origins` entry because a strict IPv4 `Host` is accepted.
 - Ledger: `/api/accounts`, `/api/balances`, `/api/transactions`, `/api/transaction`.
 - `limit` clamps to `1..=1000`. Errors are `{"error":{"code","message"}}`; `401` from Auth is
   empty with `WWW-Authenticate`, like `/mcp`. All API answers are `Cache-Control: no-store`.
+- Sync commands (the only state-changing routes):
+  - `GET /api/sync` returns `{"sources":[{"source","state","message","code_deadline","next_run","last_success"}]}`,
+    where `state` is `"idle"`, `"running"` or `"needs_code"` and the three times are Unix seconds
+    or `null`.
+  - `POST /api/sync` with `{"source":"..."}` asks for a scrape now and answers `202 {}`.
+  - `POST /api/sync/code` with `{"source":"...","code":"..."}` gives the one-time code to the
+    login that waits for it and answers `202 {}`.
+  - Both POST routes require `Content-Type: application/json` (parameters allowed; otherwise
+    `415 unsupported_media_type`), bound the body by `max_body_bytes` (`413` when larger), and
+    never log or echo the code. A malformed or incomplete body is `400 bad_request`. Errors from
+    the sync service map to `404 unknown_source`, `409 busy`, `409 not_waiting` and
+    `400 bad_code`.
+  - A cross-origin page cannot send `application/json` without a CORS preflight, and this server
+    never answers a preflight and never sets `Access-Control-Allow-Origin`. With the open `Auth`
+    layer, any client that can reach a non-loopback bind can still call these commands directly,
+    like `/mcp`.
 - `GET /api/changes?source=&cursor=&limit=` (chat sources only) returns
   `{"messages":[Message],"cursor","more","reset"}` in insertion order: new message inserts plus
   messages whose media was inserted or replaced after the cursor. With no cursor (or after a

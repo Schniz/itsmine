@@ -256,6 +256,69 @@ priv layer FakeLedgerBrowser: ledger.LedgerBrowser {
     }
 }
 
+/// A stateless fake of `ledger.LedgerSync`. The source name selects the outcome: `bank` is idle
+/// and not waiting, `busy` refuses a scrape with `Busy`, `waiting` waits for a code and validates
+/// it (4 to 8 ASCII digits), and anything else is unknown.
+priv layer FakeLedgerSync: ledger.LedgerSync {
+    fn statuses() -> Vec<ledger.SyncStatus> {
+        [
+            ledger.SyncStatus {
+                source: "bank",
+                state: ledger.SyncState.Idle,
+                message: "",
+                code_deadline_s: .None,
+                next_run_s: .Some(1800000000),
+                last_success_s: .Some(1700000000),
+            },
+            ledger.SyncStatus {
+                source: "waiting",
+                state: ledger.SyncState.NeedsCode,
+                message: "code sent",
+                code_deadline_s: .Some(1800000120),
+                next_run_s: .None,
+                last_success_s: .None,
+            },
+            ledger.SyncStatus {
+                source: "running",
+                state: ledger.SyncState.Running,
+                message: "",
+                code_deadline_s: .None,
+                next_run_s: .None,
+                last_success_s: .Some(1700000000),
+            },
+        ]
+    }
+
+    fn sync_now(source: str) fails { ledger.SyncError } {
+        if source == "busy" {
+            fail ledger.SyncError.Busy
+        }
+        if source == "bank" || source == "running" || source == "waiting" {
+            return
+        }
+        fail ledger.SyncError.UnknownSource
+    }
+
+    fn submit_code(source: str, code: str) fails { ledger.SyncError } {
+        if source == "waiting" {
+            if code.len() < 4 || code.len() > 8 {
+                fail ledger.SyncError.BadCode
+            }
+            for i in 0..code.len() {
+                let b: u8 = code.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    fail ledger.SyncError.BadCode
+                }
+            }
+            return
+        }
+        if source == "bank" || source == "running" {
+            fail ledger.SyncError.NotWaiting
+        }
+        fail ledger.SyncError.UnknownSource
+    }
+}
+
 priv layer DenyAll: mcp.Auth {
     fn authenticate(_req: mcp.AuthRequest) -> mcp.Principal fails { mcp.Unauthorized } {
         fail mcp.Unauthorized { challenge: "Bearer realm=\"itsmine\"" }
