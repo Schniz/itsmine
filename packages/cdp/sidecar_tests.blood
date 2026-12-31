@@ -9,7 +9,7 @@ priv fn remote(endpoint: str) -> Config {
     Config { source: Source.Connect { endpoint: endpoint.clone() } }
 }
 
-priv fn run_scenario(name: str, endpoint: str, base: str, other: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
+priv fn run_scenario(name: str, endpoint: str, base: str, other: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Error } {
     provide { Browser.Live(remote(endpoint)) } {
         if name == "drive" {
             scenario_drive(base)?
@@ -26,7 +26,7 @@ priv fn run_scenario(name: str, endpoint: str, base: str, other: str) needs { st
 }
 
 test "sidecar: the scenarios pass against a remote browser" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         let endpoint: str = std.sys.Env.var("CDP_SIDECAR") ?? return
         let site: str = std.sys.Env.var("CDP_SITE") ?? return
         let other_site: str = std.sys.Env.var("CDP_OTHER_SITE") ?? return
@@ -59,7 +59,7 @@ test "sidecar: the scenarios pass against a remote browser" {
 }
 
 /// Opens a page, says so, and then waits. The script kills the client or restarts the browser.
-priv fn hold(endpoint: str, signal: str, isolated: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+priv fn hold(endpoint: str, signal: str, isolated: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Process, std.sys.Fs } fails { Error } {
     provide { Browser.Live(remote(endpoint)) } {
         let _ = new_page(PageOptions { isolated: isolated })?
         try { std.sys.Fs.write(signal, std.bytes.of_str("ready"))? } catch { std.sys.IoError { .. } => fail Error.Launch { what: "the signal file" } }
@@ -68,7 +68,7 @@ priv fn hold(endpoint: str, signal: str, isolated: bool) needs { std.sys.Net, st
 }
 
 test "sidecar: hold a page until the client is killed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let endpoint: str = std.sys.Env.var("CDP_SIDECAR") ?? return
         let mode: str = std.sys.Env.var("CDP_HOLD") ?? return
         let signal: str = std.sys.Env.var("CDP_SIGNAL") ?? return
@@ -79,7 +79,7 @@ test "sidecar: hold a page until the client is killed" {
     }
 }
 
-priv fn evaluate_once(endpoint: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+priv fn evaluate_once(endpoint: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Process, std.sys.Fs } fails { Error } {
     provide { Browser.Live(remote(endpoint)) } {
         let page: Page = new_page()?
         let value: std.json.Value = page.main_frame().evaluate("function () { return 'alive'; }")?
@@ -88,7 +88,7 @@ priv fn evaluate_once(endpoint: str) -> str needs { std.sys.Net, std.sys.Poll, s
 }
 
 test "sidecar: a restart is a lost connection, and a new client connects" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let endpoint: str = std.sys.Env.var("CDP_SIDECAR") ?? return
         let mode: str = std.sys.Env.var("CDP_HOLD") ?? return
         let signal: str = std.sys.Env.var("CDP_SIGNAL") ?? return
@@ -107,7 +107,7 @@ test "sidecar: a restart is a lost connection, and a new client connects" {
     }
 }
 
-priv fn count_left(endpoint: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+priv fn count_left(endpoint: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } fails { Error } {
     let conn: Conn = connect_once(endpoint, 10000)?
     let contexts: Result<std.json.Value, Error> = try conn.call(Command { method: "Target.getBrowserContexts", params: jobj([]), session: "" }, "count contexts", 10000)
     let targets: Result<std.json.Value, Error> = try conn.call(Command { method: "Target.getTargets", params: jobj([]), session: "" }, "count targets", 10000)
@@ -122,7 +122,7 @@ priv fn count_left(endpoint: str) -> str needs { std.sys.Net, std.sys.Poll, std.
 }
 
 test "sidecar: count what clients left in the browser" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let endpoint: str = std.sys.Env.var("CDP_SIDECAR") ?? return
         let _ = std.sys.Env.var("CDP_COUNT") ?? return
         std.sys.Stdio.eprintln("left: ${count_left(endpoint)?}")

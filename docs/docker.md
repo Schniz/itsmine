@@ -31,7 +31,7 @@ docker pull ghcr.io/schniz/itsmine:main
 services:
   itsmine:
     build: .
-    image: itsmine:0.0.20
+    image: itsmine:0.0.28
     container_name: itsmine
     environment:
       - PUID=911
@@ -69,7 +69,7 @@ docker compose logs -f itsmine    # the QR codes print here on first start
 Without compose:
 
 ```sh
-docker build -t itsmine:0.0.20 .
+docker build -t itsmine:0.0.28 .
 docker run -d --name=itsmine \
   -e PUID=911 -e PGID=911 -e UMASK=022 -e TZ=Etc/UTC \
   -v "$PWD/config:/config" -v "$PWD/data:/data" -v "$PWD/state:/state" \
@@ -80,7 +80,7 @@ docker run -d --name=itsmine \
   --cap-add CHOWN --cap-add DAC_READ_SEARCH --cap-add FOWNER \
   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP \
   --security-opt no-new-privileges:true \
-  itsmine:0.0.20
+  itsmine:0.0.28
 ```
 
 ### Parameters
@@ -127,7 +127,7 @@ The code refreshes while it waits for a scan, so older blocks have expired.
 
 **Base.** `ubuntu:26.04`, pinned by the digest of its multi-arch index. The build and the runtime use this same image, so the glibc the binary links against is the glibc it runs on.
 
-**Stages.** `toolchain` (Ubuntu 26.04, Clang, lld, Blood `0.0.20`, installed by `tools/install/install.sh` after a SHA-256 check), `deps` (`blood pkg fetch` on the manifests and `package.lock` only) and `rootfs` change rarely. They run on the build host (`$BUILDPLATFORM`). Source edits rebuild from `build` onward. `build` cross-compiles the binary for `$TARGETARCH` on the build host, against the cross glibc of the same Ubuntu release. `runtime` is Ubuntu with the binary, the entrypoint and the files `rootfs` copies in (`tzdata`, the CA bundle and the service names). Only `COPY` runs for the target platform, so an image for the other architecture needs no emulator to build. `binary` is an export helper: `docker buildx build --target binary -o type=local,dest=out .` writes the bare binary to `out/`. CI does not use it. Pins are in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together, and the Ubuntu digest when you move to a new release.
+**Stages.** `toolchain` (Ubuntu 26.04, Clang, lld, Blood `0.0.28`, installed by `tools/install/install.sh` after a SHA-256 check), `deps` (`blood pkg fetch` on the manifests and `package.lock` only) and `rootfs` change rarely. They run on the build host (`$BUILDPLATFORM`). Source edits rebuild from `build` onward. `build` cross-compiles the binary for `$TARGETARCH` on the build host, against the cross glibc of the same Ubuntu release. `runtime` is Ubuntu with the binary, the entrypoint and the files `rootfs` copies in (`tzdata`, the CA bundle and the service names). Only `COPY` runs for the target platform, so an image for the other architecture needs no emulator to build. `binary` is an export helper: `docker buildx build --target binary -o type=local,dest=out .` writes the bare binary to `out/`. CI does not use it. Pins are in the `Dockerfile`: bump `BLOOD_VERSION` and `BLOOD_INSTALL_SHA256` together, and the Ubuntu digest when you move to a new release.
 
 **Platforms.** `linux/amd64` and `linux/arm64`, selected with `docker build --platform ...`. A multi-platform build with `docker buildx build --platform linux/amd64,linux/arm64 .` needs `--push` or an output such as `--output type=oci,dest=image.tar`.
 

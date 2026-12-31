@@ -52,7 +52,7 @@ priv fn check_cancel() -> () fails { Error } {
 }
 
 /// Opens the WebSocket at `url`. A `ws://` URL is not encrypted.
-pub fn Conn.open(url: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+pub fn Conn.open(url: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
     let limits: http.WsClientConfig = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES }
     let config: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: timeout_ms, client: limits }
     let dialed: Result<http.WsConn, http.WsConnError> = provide { http.DnsLookup } {
@@ -85,7 +85,7 @@ priv fn Conn.lose(mut c: Conn, what: str) -> Error {
 }
 
 /// Sends a command and does not wait. Returns the id that its reply will carry.
-pub fn Conn.send(mut c: Conn, command: Command, purpose: Purpose) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn Conn.send(mut c: Conn, command: Command, purpose: Purpose) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     if !c.alive() {
         fail c.lose("the connection is closed")
     }
@@ -103,7 +103,7 @@ pub fn Conn.send(mut c: Conn, command: Command, purpose: Purpose) -> u64 needs {
 }
 
 /// Takes one message from the browser and applies it.
-priv fn Conn.accept(mut c: Conn, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn Conn.accept(mut c: Conn, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let read: Result<Message, Malformed> = try decode(text)
     let message: Message = match move read {
         Result.Ok(m) => m,
@@ -137,7 +137,7 @@ priv fn Conn.accept(mut c: Conn, text: str) needs { std.sys.Net, std.sys.Poll, s
 }
 
 /// Reads at most one event of the socket, waiting no later than `until_ns`.
-pub fn Conn.pump(mut c: Conn, until_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn Conn.pump(mut c: Conn, until_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     check_cancel()?
     if !c.alive() {
         fail c.lose("the connection is closed")
@@ -165,7 +165,7 @@ pub fn Conn.pump(mut c: Conn, until_ns: u64) needs { std.sys.Net, std.sys.Poll, 
 }
 
 /// Sends `command` and reads until its reply. `step` names the wait in a timeout.
-pub fn Conn.call(mut c: Conn, command: Command, step: str, timeout_ms: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn Conn.call(mut c: Conn, command: Command, step: str, timeout_ms: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let id: u64 = c.send(command, Purpose.Caller)?
     let until: u64 = deadline_ns(timeout_ms)
     loop {
@@ -187,7 +187,7 @@ pub fn Conn.call(mut c: Conn, command: Command, step: str, timeout_ms: u64) -> s
 }
 
 /// Reads events for `duration_ms`.
-pub fn Conn.idle(mut c: Conn, duration_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn Conn.idle(mut c: Conn, duration_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let until: u64 = deadline_ns(duration_ms)
     loop {
         c.pump(until)?
@@ -198,7 +198,7 @@ pub fn Conn.idle(mut c: Conn, duration_ms: u64) needs { std.sys.Net, std.sys.Pol
 }
 
 /// Closes the socket.
-pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let Conn { ws, rpc: _, model: _, settled: _, lost, timeout_ms: _ } = move c
     let clean: bool = lost.len() == 0
     std.Vec.drain_with(move ws) { move socket =>

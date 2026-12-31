@@ -3,7 +3,7 @@ namespace archive;
 
 /// Serves the archives in `entries` by source name. Each call opens its file read-only, runs one
 /// query and closes it again. WAL lets these reads run while a `Writer` appends.
-pub layer Reader(move entries: Vec<Source>): connector.Catalog needs { std.sys.Fs, std.sys.Clock } {
+pub layer Reader(move entries: Vec<Source>): connector.Catalog needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn sources() -> Vec<str> {
         let names: Vec<str> = []
         for entry in entries {
@@ -66,19 +66,19 @@ priv fn readable_path(entries: [Source], name: str) -> str needs { std.sys.Fs } 
     path
 }
 
-priv fn chat_rows_at(path: str, contains: str, limit: u64) -> Vec<ChatRow> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn chat_rows_at(path: str, contains: str, limit: u64) -> Vec<ChatRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
         chat_rows(contains, limit)?
     }
 }
 
-priv fn contact_rows_at(path: str, contains: str, limit: u64) -> Vec<ContactRow> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn contact_rows_at(path: str, contains: str, limit: u64) -> Vec<ContactRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
         contact_rows(contains, limit)?
     }
 }
 
-priv fn message_rows_at(path: str, query: connector.MessageQuery, limit: u64) -> Vec<MessageRow> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn message_rows_at(path: str, query: connector.MessageQuery, limit: u64) -> Vec<MessageRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
         message_rows(query.chat_id, query.contains, query.since_s, query.until_s, limit)?
     }

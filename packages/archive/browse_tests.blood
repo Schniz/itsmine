@@ -28,7 +28,7 @@ priv fn web_of(path: str, media: str) -> WebSource {
 }
 
 /// Two chats with messages (one media message, one reaction), one empty chat and three contacts.
-priv fn seed_browse(path: str, media: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { connector.SinkError } {
+priv fn seed_browse(path: str, media: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { connector.SinkError } {
     let long: str = ""
     for _i in 0..250 {
         long.push("x")

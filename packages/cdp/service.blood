@@ -61,7 +61,7 @@ struct Engine {
     priv launched: Vec<Launched>,
 }
 
-priv fn engine_open(config: Config) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+priv fn engine_open(config: Config) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
     match config.source {
         Source.Connect { endpoint } => {
             let conn: Conn = connect(endpoint, config.timeout_ms)?
@@ -71,14 +71,14 @@ priv fn engine_open(config: Config) -> Engine needs { std.sys.Net, std.sys.Poll,
     }
 }
 
-priv fn connect_once(endpoint: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+priv fn connect_once(endpoint: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
     let url: str = browser_socket_url(endpoint, timeout_ms)?
     Conn.open(url, timeout_ms)?
 }
 
 /// Connects to a browser that runs already. A browser that does not answer yet, such as a container that
 /// starts or restarts, is tried again until `timeout_ms` is over.
-priv fn connect(endpoint: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+priv fn connect(endpoint: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
     // A badly written endpoint does not get better with time.
     let _ = parse_endpoint(endpoint)?
     let until: u64 = deadline_ns(timeout_ms)
@@ -97,7 +97,7 @@ priv fn connect(endpoint: str, timeout_ms: u64) -> Conn needs { std.sys.Net, std
     }
 }
 
-priv fn engine_launch(options: LaunchOptions, timeout_ms: u64) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+priv fn engine_launch(options: LaunchOptions, timeout_ms: u64) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
     let (process, url): (Launched, str) = launch(options, timeout_ms)?
     let opened: Result<Conn, Error> = try Conn.open(url, timeout_ms)
     match move opened {
@@ -114,7 +114,7 @@ priv fn engine_launch(options: LaunchOptions, timeout_ms: u64) -> Engine needs {
 }
 
 /// Asks a browser that this program started to exit, so that it saves its profile.
-priv fn ask_to_exit(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn ask_to_exit(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     if !c.alive() {
         return
     }
@@ -127,7 +127,7 @@ priv fn ask_to_exit(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Cloc
 }
 
 /// Closes the pages of a browser that stays.
-priv fn leave_browser(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn leave_browser(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let pages: Vec<u64> = []
     for p in c.model.pages {
         pages.push(p.id)
@@ -138,7 +138,7 @@ priv fn leave_browser(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
     }
 }
 
-priv fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+priv fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Process, std.sys.Fs } {
     let Engine { conn, launched } = move e
     let c: Conn = conn
     let processes: Vec<Launched> = launched
@@ -155,7 +155,7 @@ priv fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Poll, std.sys.
     }
 }
 
-priv fn Engine.perform(mut e: Engine, action: Action) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn Engine.perform(mut e: Engine, action: Action) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     match action {
         Action.NewPage { options } => Reply.Opened(Page { id: e.conn.new_page(options)? }),
         Action.ClosePage { page } => {
@@ -226,11 +226,11 @@ priv fn Engine.perform(mut e: Engine, action: Action) -> Reply needs { std.sys.N
     }
 }
 
-priv fn engine_share(config: Config) -> std.sync.Shared<std.sync.Mutex<Engine>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+priv fn engine_share(config: Config) -> std.sync.Shared<std.sync.Mutex<Engine>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
     std.sync.Shared.new_mutex<Engine>(engine_open(config)?)
 }
 
-priv fn engine_release(move shared: std.sync.Shared<std.sync.Mutex<Engine>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+priv fn engine_release(move shared: std.sync.Shared<std.sync.Mutex<Engine>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Process, std.sys.Fs } {
     let owned: Result<Engine, std.sync.Shared<std.sync.Mutex<Engine>>> = std.sync.Shared.try_unwrap_mutex(move shared)
     match move owned {
         Result.Ok(engine) => Engine.close(move engine),
@@ -242,7 +242,7 @@ priv fn engine_release(move shared: std.sync.Shared<std.sync.Mutex<Engine>>) nee
 /// A real browser, local or remote as `config` says. It starts or connects when the `provide` block
 /// starts. When the block ends, also by a failure or a cancellation, the pages close, a browser that was
 /// started is killed, and its private profile is removed.
-pub layer Browser.Live(config: Config): Browser needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
+pub layer Browser.Live(config: Config): Browser needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs } fails { Error } {
     let engine: std.sync.Shared<std.sync.Mutex<Engine>> = engine_share(config)?
     defer engine_release(move engine)
 

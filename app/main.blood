@@ -25,13 +25,13 @@ priv enum Command {
 /// The process entry point. Host services, the task layer and the MCP authentication layer are
 /// provided here, once. `mcp.Auth.Open` admits every request: see the README on authentication.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, mcp.Auth.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, mcp.Auth.Open } {
         run(std.os.args())
     }
 }
 
 /// Parses the arguments, then runs the config they name, prints the schema, or prints usage.
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, tls.Tls, mcp.Auth } {
     let command: Command = match parse_args(args) {
         .Ok(c) => c,
         .Err(message) => {
@@ -107,7 +107,7 @@ priv fn print_schema() -> u8 needs { std.sys.Stdio } {
 }
 
 /// Runs the config at `path` and returns the exit status: 0 after a clean shutdown, 1 on an error.
-priv fn run_config(path: str, no_connect: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } {
+priv fn run_config(path: str, no_connect: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, tls.Tls, mcp.Auth } {
     try {
         serve_config(path, no_connect)?
         0
@@ -120,7 +120,7 @@ priv fn run_config(path: str, no_connect: bool) -> u8 needs { std.sys.Fs, std.sy
 }
 
 /// Loads the config, creates and migrates every archive, then serves until shutdown.
-priv fn serve_config(path: str, no_connect: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } fails { AppError } {
+priv fn serve_config(path: str, no_connect: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, tls.Tls, mcp.Auth } fails { AppError } {
     let config: Config = try {
         load(path)?
     } catch {
@@ -139,7 +139,7 @@ priv fn serve_config(path: str, no_connect: bool) -> () needs { std.sys.Fs, std.
 }
 
 /// A bank that cannot create its ledger must not stop MCP or the other connectors.
-priv fn prepare_connectors(connectors: Vec<ConnectorConfig>) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+priv fn prepare_connectors(connectors: Vec<ConnectorConfig>) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { AppError } {
     for c in connectors {
         if c is .Bank { .. } {
             try {
@@ -215,7 +215,7 @@ priv fn ledgers_of(connectors: Vec<ConnectorConfig>) -> Vec<ledger_archive.Sourc
 }
 
 /// Makes the directories a connector writes to, then creates and migrates its archive.
-priv fn prepare_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+priv fn prepare_archive(c: ConnectorConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AppError } {
     make_dir(parent_dir(ConnectorConfig.database(c)))?
     if ConnectorConfig.session(c) is .Some(session) { make_dir(parent_dir(session))? }
     if ConnectorConfig.media_dir(c) is .Some(dir) { make_dir(dir)? }
@@ -264,7 +264,7 @@ priv fn close_watcher(move watcher: std.sys.SignalWatcher) -> () needs { std.sys
 /// The services run in a forked task of one scope. The calling task waits for a signal in that
 /// scope. A failing service cancels the scope, which wakes the wait and stops the other services.
 /// The watcher stays with the calling task: it is linear, so a fork cannot hold it.
-priv fn serve_catalog(move sources: Vec<archive.Source>, move web_sources: Vec<archive.WebSource>, move ledgers: Vec<ledger_archive.Source>, move ledger_browsers: Vec<ledger_archive.Source>, move config: Config, watcher: std.sys.SignalWatcher, no_connect: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, mcp.Auth } fails { AppError } {
+priv fn serve_catalog(move sources: Vec<archive.Source>, move web_sources: Vec<archive.WebSource>, move ledgers: Vec<ledger_archive.Source>, move ledger_browsers: Vec<ledger_archive.Source>, move config: Config, watcher: std.sys.SignalWatcher, no_connect: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, tls.Tls, mcp.Auth } fails { AppError } {
     // With `no_connect` no bank task runs, so there is nothing to sync.
     let names: Vec<str> = []
     if !no_connect {
@@ -298,7 +298,7 @@ priv fn serve_catalog(move sources: Vec<archive.Source>, move web_sources: Vec<a
 /// The MCP server, web UI and connector supervisors. The first to fail cancels the others, and
 /// the failure is returned. Connectors never fail here: `supervise` absorbs their errors. With
 /// `no_connect`, no connector task starts, so nothing dials out.
-priv fn run_services(desk: bank.Desk, mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken, no_connect: bool) -> () needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, ledger.LedgerSync, mcp.Auth, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process } fails { AppError } {
+priv fn run_services(desk: bank.Desk, mcp_settings: McpSettings, connectors: Vec<ConnectorConfig>, shutdown: std.tasks.CancelToken, no_connect: bool) -> () needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, ledger.LedgerSync, mcp.Auth, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, tls.Tls } fails { AppError } {
     let _ = all {
         serve_mcp(mcp_settings, shutdown)?,
         connectors_task(desk, connectors, no_connect),
@@ -306,7 +306,7 @@ priv fn run_services(desk: bank.Desk, mcp_settings: McpSettings, connectors: Vec
 }
 
 /// Runs the connector supervisors, or returns at once when `no_connect` is set.
-priv fn connectors_task(desk: bank.Desk, connectors: Vec<ConnectorConfig>, no_connect: bool) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn connectors_task(desk: bank.Desk, connectors: Vec<ConnectorConfig>, no_connect: bool) -> () needs { ledger.LedgerCatalog, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     if no_connect {
         return
     }

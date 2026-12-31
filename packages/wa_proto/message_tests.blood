@@ -203,10 +203,10 @@ test "app state key share keeps every key, its fingerprint and absent fingerprin
     let first = share.keys[0]
     let first_id = first.key_id ?? AppStateSyncKeyId {}
     assert first_id.key_id == .Some(pattern(6, 90))
-    let first_data = first.key_data ?? AppStateSyncKeyData {}
+    let first_data = first.key_data.clone() ?? AppStateSyncKeyData {}
     assert first_data.key_data == .Some(pattern(32, 91))
     assert first_data.timestamp == .Some(1700000006)
-    let fp = first_data.fingerprint ?? AppStateSyncKeyFingerprint {}
+    let fp = first_data.fingerprint.clone() ?? AppStateSyncKeyFingerprint {}
     assert fp.raw_id == .Some(3)
     assert fp.current_index == .Some(4)
     assert fp.device_indexes == [0u32, 1u32, 2u32]

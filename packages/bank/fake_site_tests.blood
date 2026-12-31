@@ -419,7 +419,7 @@ priv fn fake_credentials(institution: str, password: str) -> Credentials fails {
 }
 
 /// One scrape of `institution` in a real Chrome against the fake site.
-priv fn scrape_at_marked(origin: str, profiles: str, institution: str, password: str, mut mark: LoginMark) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { cdp.Error, BankError } {
+priv fn scrape_at_marked(origin: str, profiles: str, institution: str, password: str, mut mark: LoginMark) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks, tls.Tls } fails { cdp.Error, BankError } {
     let home: str = if institution == "hapoalim" {
         HAPOALIM_URL.clone()
     } else if institution == "leumi" {
@@ -440,7 +440,7 @@ priv fn scrape_at_marked(origin: str, profiles: str, institution: str, password:
 }
 
 /// One scrape of `institution` in Chrome against the fake site, with the code desk of `source`.
-priv fn scrape_at_desk_marked(origin: str, profiles: str, institution: str, password: str, desk: Desk, source: str, cancel: Option<std.tasks.CancelToken>, mut mark: LoginMark) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { cdp.Error, BankError } {
+priv fn scrape_at_desk_marked(origin: str, profiles: str, institution: str, password: str, desk: Desk, source: str, cancel: Option<std.tasks.CancelToken>, mut mark: LoginMark) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks, tls.Tls } fails { cdp.Error, BankError } {
     let home: str = if institution == "hapoalim" {
         HAPOALIM_URL.clone()
     } else if institution == "leumi" {
@@ -461,7 +461,7 @@ priv fn scrape_at_desk_marked(origin: str, profiles: str, institution: str, pass
 }
 
 /// The `Scraper` of a fake site in Chrome, with a code desk.
-priv layer FakeDeskScraper(origin: str, profiles: str, institution: str, password: str, move desk: Desk, source: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+priv layer FakeDeskScraper(origin: str, profiles: str, institution: str, password: str, move desk: Desk, source: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks, tls.Tls } {
     defer Desk.release(move desk)
     fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
         let result: Result<Scraped, BankError> = try {
@@ -477,7 +477,7 @@ priv layer FakeDeskScraper(origin: str, profiles: str, institution: str, passwor
     }
 }
 
-priv fn scrape_at(origin: str, profiles: str, institution: str, password: str) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { cdp.Error, BankError } {
+priv fn scrape_at(origin: str, profiles: str, institution: str, password: str) -> Result<Scraped, BankError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks, tls.Tls } fails { cdp.Error, BankError } {
     let mark: LoginMark = LoginMark.none()
     scrape_at_marked(origin, profiles, institution, password, mut mark)?
 }
@@ -493,11 +493,11 @@ priv fn events(log: std.sync.Channel<str>) -> str {
 }
 
 /// Serves the fake site, scrapes once and returns the result, what the server saw and the login mark.
-priv fn run_fake_marked(institution: str, password: str, bad_login: bool) -> (Result<Scraped, BankError>, str, LoginMark) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_fake_marked(institution: str, password: str, bad_login: bool) -> (Result<Scraped, BankError>, str, LoginMark) needs { std.sys.Host, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError } {
     run_fake_at(institution, password, bad_login, HugePage.None)?
 }
 
-priv fn run_fake_at(institution: str, password: str, bad_login: bool, huge: HugePage) -> (Result<Scraped, BankError>, str, LoginMark) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_fake_at(institution: str, password: str, bad_login: bool, huge: HugePage) -> (Result<Scraped, BankError>, str, LoginMark) needs { std.sys.Host, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("bank-chrome")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -524,7 +524,7 @@ priv fn run_fake_at(institution: str, password: str, bad_login: bool, huge: Huge
     }
 }
 
-priv fn run_fake(institution: str, password: str) -> (Result<Scraped, BankError>, str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_fake(institution: str, password: str) -> (Result<Scraped, BankError>, str) needs { std.sys.Host, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError } {
     let (outcome, seen, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, password, false)?
     (move outcome, move seen)
 }
@@ -548,7 +548,7 @@ priv fn summary(outcome: Result<Scraped, BankError>) -> str {
 }
 
 test "hapoalim in Chrome: log in, wait for the application and read the accounts" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() {
             return
         }
@@ -559,7 +559,7 @@ test "hapoalim in Chrome: log in, wait for the application and read the accounts
 }
 
 test "hapoalim in Chrome: a refused password, a code page and an unknown page stop the login" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() {
             return
         }
@@ -575,7 +575,7 @@ test "hapoalim in Chrome: a refused password, a code page and an unknown page st
 }
 
 test "leumi in Chrome: two accounts, savings and foreign currency, after a missed route" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() {
             return
         }
@@ -588,7 +588,7 @@ test "leumi in Chrome: two accounts, savings and foreign currency, after a misse
 }
 
 test "max in Chrome: post the login, read the months and log off" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() {
             return
         }
@@ -602,7 +602,7 @@ test "max in Chrome: post the login, read the months and log off" {
 }
 
 test "isracard in Chrome: the detector script is blocked, and the card list gives the balance" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() {
             return
         }
@@ -616,7 +616,7 @@ test "isracard in Chrome: the detector script is blocked, and the card list give
 }
 
 test "isracard balance page failure is fixed and transactions stay complete" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         let (outcome, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("isracard", GOOD_PASSWORD, false, HugePage.IsracardCardListError)?
         assert summary(outcome) == "7777 none 1 complete; BankError.ChangedPage { at: isracard: card list }"
@@ -624,7 +624,7 @@ test "isracard balance page failure is fixed and transactions stay complete" {
 }
 
 test "leumi absent savings is a fixed failure and transactions stay complete" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         let (outcome, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiNoSavings)?
         assert summary(outcome) == "111-11111_11 100050ILS 1 complete; 222-22222_22 200000ILS 1 complete; 300-555/1-USD 15000USD 1 complete; 300-555/2-EUR 2500EUR 0 complete; BankError.ChangedPage { at: savings }"
@@ -742,7 +742,7 @@ priv struct CodeReport {
 
 /// Runs a Hapoalim code login in Chrome through the real desk and the run loop, and drives the
 /// code from this task. The fake code page accepts `123456`.
-priv fn run_code_case(password: str, deadline_s: i64, script: CodeScript) -> CodeReport needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_code_case(password: str, deadline_s: i64, script: CodeScript) -> CodeReport needs { std.sys.Host, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError } {
     if !chrome_here() {
         return CodeReport {
             code_message: "", deadline_ok: false, refused: false, refused_message: "", same_deadline: false,
@@ -880,7 +880,7 @@ priv fn run_code_case(password: str, deadline_s: i64, script: CodeScript) -> Cod
 }
 
 test "hapoalim in Chrome: a code from the desk completes the login" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         let report: CodeReport = run_code_case("code", 10, CodeScript.Good)?
         assert report.code_message == "enter the one-time code sent by the bank"
         assert report.deadline_ok
@@ -894,7 +894,7 @@ test "hapoalim in Chrome: a code from the desk completes the login" {
 }
 
 test "hapoalim in Chrome: a refused code asks again with a short message" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         let report: CodeReport = run_code_case("code-retry", 10, CodeScript.Retry)?
         assert report.refused
         assert report.refused_message == "the code was refused; try again"
@@ -908,7 +908,7 @@ test "hapoalim in Chrome: a refused code asks again with a short message" {
 }
 
 test "hapoalim in Chrome: two refused codes end the login with CodeRequired" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         let report: CodeReport = run_code_case("code-two-wrong", 10, CodeScript.TwoWrong)?
         assert report.refused
         assert report.failed_message.contains("Sync now")
@@ -920,7 +920,7 @@ test "hapoalim in Chrome: two refused codes end the login with CodeRequired" {
 }
 
 test "hapoalim in Chrome: no code in time ends the login with CodeRequired" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         let report: CodeReport = run_code_case("code", 1, CodeScript.Timeout)?
         assert report.deadline_ok
         assert report.failed_message.contains("Sync now")
@@ -930,7 +930,7 @@ test "hapoalim in Chrome: no code in time ends the login with CodeRequired" {
     }
 }
 
-priv layer FakeBrowserScraper(origin: str, profiles: str, institution: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+priv layer FakeBrowserScraper(origin: str, profiles: str, institution: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks, tls.Tls } {
     fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
         let result: Result<Scraped, BankError> = try {
             scrape_at_marked(origin, profiles, institution, "uncertain", mut mark)?
@@ -969,7 +969,7 @@ priv fn check_browser_restart(path: str, company: Company, credentials: Credenti
 }
 
 /// Runs a real browser login against loopback, then constructs a fresh guard.
-priv fn check_browser_uncertain(institution: str, crash: bool) -> () needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, BankError } {
+priv fn check_browser_uncertain(institution: str, crash: bool) -> () needs { std.sys.Host, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError, BankError } {
     let dir = std.r#test.TempDir.with_prefix("bank-uncertain-browser")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -996,7 +996,7 @@ priv fn check_browser_uncertain(institution: str, crash: bool) -> () needs { std
     check_browser_restart(path, company, credentials, events(log))?
 }
 
-priv fn check_report_submitted(institution: str) -> () needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn check_report_submitted(institution: str) -> () needs { std.sys.Host, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError } {
     let (early, _, before): (Result<Scraped, BankError>, str, LoginMark) = run_fake_marked(institution, GOOD_PASSWORD, true)?
     assert summary(early) == "BankError.Http { status: 500 }"
     assert !before.was_submitted()
@@ -1008,35 +1008,35 @@ priv fn check_report_submitted(institution: str) -> () needs { std.sys.Host, std
 }
 
 test "hapoalim reports submitted only after a credential can leave" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         check_report_submitted("hapoalim")?
     }
 }
 
 test "leumi reports submitted only after a credential can leave" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         check_report_submitted("leumi")?
     }
 }
 
 test "max reports submitted only after a credential can leave" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         check_report_submitted("max")?
     }
 }
 
 test "isracard reports submitted only after a credential can leave" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         check_report_submitted("isracard")?
     }
 }
 
 test "hapoalim browser uncertain result and crash hold across restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         check_browser_uncertain("hapoalim", false)?
         check_browser_uncertain("hapoalim", true)?
@@ -1044,7 +1044,7 @@ test "hapoalim browser uncertain result and crash hold across restart" {
 }
 
 test "leumi browser uncertain result and crash hold across restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         check_browser_uncertain("leumi", false)?
         check_browser_uncertain("leumi", true)?
@@ -1052,7 +1052,7 @@ test "leumi browser uncertain result and crash hold across restart" {
 }
 
 test "max browser uncertain result and crash hold across restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         check_browser_uncertain("max", false)?
         check_browser_uncertain("max", true)?
@@ -1060,7 +1060,7 @@ test "max browser uncertain result and crash hold across restart" {
 }
 
 test "isracard browser uncertain result and crash hold across restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         check_browser_uncertain("isracard", false)?
         check_browser_uncertain("isracard", true)?
@@ -1068,7 +1068,7 @@ test "isracard browser uncertain result and crash hold across restart" {
 }
 
 test "the max and isracard page scripts refuse text over 256 KiB before it crosses CDP" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         let (max_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("max", GOOD_PASSWORD, false, HugePage.MaxBootstrap)?
         assert summary(max_out) == "BankError.ChangedPage { at: max: login bootstrap }"
@@ -1078,7 +1078,7 @@ test "the max and isracard page scripts refuse text over 256 KiB before it cross
 }
 
 test "the leumi account list page scripts refuse text over 256 KiB before it crosses CDP" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         let (accounts_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiAccounts)?
         assert summary(accounts_out) == "BankError.ChangedPage { at: leumi: account list }"
@@ -1086,7 +1086,7 @@ test "the leumi account list page scripts refuse text over 256 KiB before it cro
 }
 
 test "the leumi foreign currency accounts page scripts refuse text over 256 KiB before it crosses CDP" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         let (forex_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiForexAccounts)?
         assert summary(forex_out).contains("BankError.ChangedPage { at: leumi: foreign currency accounts }")
@@ -1094,7 +1094,7 @@ test "the leumi foreign currency accounts page scripts refuse text over 256 KiB 
 }
 
 test "the leumi foreign currency table page scripts refuse text over 256 KiB before it crosses CDP" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         let (table_out, _, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", GOOD_PASSWORD, false, HugePage.LeumiForexTable)?
         assert summary(table_out).contains("BankError.ChangedPage { at: leumi: foreign currency search }")
@@ -1102,7 +1102,7 @@ test "the leumi foreign currency table page scripts refuse text over 256 KiB bef
 }
 
 test "a refused password page with more than 100000 characters after the words gives InvalidPassword" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         let (refused, seen, _): (Result<Scraped, BankError>, str, LoginMark) = run_fake_at("leumi", "wrong", false, HugePage.RefusedLong)?
         assert summary(refused) == "BankError.InvalidPassword"
@@ -1110,7 +1110,7 @@ test "a refused password page with more than 100000 characters after the words g
     }
 }
 
-priv layer LeumiMissingScraper(origin: str, profiles: str, log: std.sync.Channel<i64>): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+priv layer LeumiMissingScraper(origin: str, profiles: str, log: std.sync.Channel<i64>): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks, tls.Tls } {
     fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
         let _ = std.sync.Channel.send(log, days_between(window.from_date, window.today))
         let result: Result<Scraped, BankError> = try {
@@ -1128,7 +1128,7 @@ priv layer LeumiMissingScraper(origin: str, profiles: str, log: std.sync.Channel
 }
 
 test "leumi missing history through run_once does not advance last_success" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         let dir = std.r#test.TempDir.with_prefix("bank-leumi-partial")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1172,7 +1172,7 @@ test "leumi missing history through run_once does not advance last_success" {
 }
 
 /// The scope cancellation used by shutdown interrupts an active browser login.
-priv fn check_cancelled_browser(origin: str, profiles: str, log: std.sync.Channel<str>) -> () needs { std.sys.Host, std.tasks.Tasks } {
+priv fn check_cancelled_browser(origin: str, profiles: str, log: std.sync.Channel<str>) -> () needs { std.sys.Host, std.tasks.Tasks, tls.Tls } {
     let began: u64 = std.sys.Clock.now()
     let seen: str = scope {
         let token: std.tasks.CancelToken = std.tasks.scope_token()
@@ -1189,7 +1189,7 @@ priv fn check_cancelled_browser(origin: str, profiles: str, log: std.sync.Channe
 }
 
 test "cancelling a browser login closes it within the Docker stop timeout" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         if !chrome_here() { return }
         let dir = std.r#test.TempDir.with_prefix("bank-stop-browser")?
         defer std.r#test.TempDir.close_quiet(move dir)

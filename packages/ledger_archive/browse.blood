@@ -91,7 +91,7 @@ priv fn revision_counter() -> Option<i64> needs { sql.Db } fails { sql.Error } {
     let row: Option<CounterRow> = try {
         sql"SELECT counter AS counter FROM revision WHERE id = 1 LIMIT 1".query_opt<CounterRow>()?
     } catch {
-        sql.Error.NotFound => return .None,
+        sql.Error.Usage => return .None,
         _ => ?,
     }
     match row {
@@ -101,7 +101,7 @@ priv fn revision_counter() -> Option<i64> needs { sql.Db } fails { sql.Error } {
 }
 
 /// Serves the ledgers in `entries` through `ledger.LedgerBrowser`.
-pub layer Browser(move entries: Vec<Source>): ledger.LedgerBrowser needs { std.sys.Fs, std.sys.Clock } {
+pub layer Browser(move entries: Vec<Source>): ledger.LedgerBrowser needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn revision(source: str) -> str fails { ledger.CatalogError } {
         let path = source_path(entries.view_of(), source)?
         let stamps: str = source_revision(path)
@@ -114,7 +114,7 @@ pub layer Browser(move entries: Vec<Source>): ledger.LedgerBrowser needs { std.s
                 revision_counter()?
             }
         } catch {
-            sql.Error.NotFound => .None,
+            sql.Error.Usage => .None,
             _ => fail ledger.CatalogError { message: "cannot read the revision" },
         }
         match counter {
@@ -143,7 +143,7 @@ pub layer Browser(move entries: Vec<Source>): ledger.LedgerBrowser needs { std.s
     }
 }
 
-priv fn transactions_page_at(path: str, cursor: Option<TransactionPosition>, limit: u64) -> ledger.TransactionPage needs { std.sys.Fs, std.sys.Clock } fails { ledger.CatalogError } {
+priv fn transactions_page_at(path: str, cursor: Option<TransactionPosition>, limit: u64) -> ledger.TransactionPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ledger.CatalogError } {
     try {
         provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
             let conds: Vec<sql.Query> = []
@@ -175,7 +175,7 @@ priv fn transactions_page_at(path: str, cursor: Option<TransactionPosition>, lim
     }
 }
 
-priv fn transaction_at(path: str, pk: i64) -> Option<ledger.KeyedTransaction> needs { std.sys.Fs, std.sys.Clock } fails { ledger.CatalogError } {
+priv fn transaction_at(path: str, pk: i64) -> Option<ledger.KeyedTransaction> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ledger.CatalogError } {
     try {
         provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
             let row: Option<TransactionRow> = sql"${select_transactions()} WHERE t.pk = ${pk} LIMIT 1".query_opt<TransactionRow>()?

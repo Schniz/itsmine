@@ -480,7 +480,8 @@ priv fn leumi_forex_account(web: Site, page: cdp.Page, value: str, label: str, w
         fail BankError.ChangedPage { at: site_step(web, "foreign currency account") }
     }
     let rows: Option<Vec<Row>> = if json_text(root, "table")? == "yes" {
-        .Some(read_rows(mut json_array(root, "rows")?)?)
+        let rows_cursor: std.json.Cursor = json_array(root, "rows")?
+        .Some(read_rows(mut rows_cursor)?)
     } else if clean(json_text(root, "notice")?).contains(LEUMI_FOREX_NO_ROWS) {
         .None
     } else {
@@ -532,7 +533,8 @@ priv fn read_rows(mut list: std.json.Cursor) -> Vec<Row> fails { BankError } {
     let rows: Vec<Row> = []
     let count: u64 = 0
     while json_next(mut list, mut count)? is .Some(item) {
-        rows.push(Row { cells: strings_of(mut item)? })
+        let row_item: std.json.Cursor = item
+        rows.push(Row { cells: strings_of(mut row_item)? })
     }
     rows
 }

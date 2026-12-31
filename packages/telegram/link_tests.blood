@@ -488,16 +488,22 @@ test "run: a new run clears the media setup stop and downloads the queued file" 
         defer std.sync.Shared.release_mutex(move sink_rows)
         let sink_mtp = std.sync.Shared.share(mtp)
         defer std.sync.Shared.release_mutex(move sink_mtp)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
         provide { SkipClock(clock_skip) } {
             scope {
                 let server: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    let done: Result<(), std.sys.IoError> = try serve_mtproto(server_mtp, server_skip)
+                    let done: Result<(), std.sys.IoError> = try serve_mtproto_notify(server_mtp, server_skip, port_ch)
                     assert done is .Ok(_)
                 }
-                let port: u16 = 0
-                while port == 0 {
-                    std.sys.Clock.sleep(std.time.millis(2))
-                    port = std.sync.Shared.with_mutex<Mtp, u16>(mtp, |mut m: Mtp| { m.port })
+                let port: u16 = match std.sync.Channel.recv_timeout<u16>(port_ch, 5_000_000_000) {
+                    .Ok(p) => p,
+                    .Err(_) => {
+                        tune(mtp, |mut m: Mtp| { m.stop = true })
+                        std.tasks.Task.join_ok(move server)
+                        assert false
+                        return
+                    },
                 }
                 provide { MarkSink(sink_rows, sink_mtp), TestIdentity } {
                     let ended: Result<(), Error> = try run_with(test_options(path.clone()), link_to(port, REQUEST_TIMEOUT_MS))

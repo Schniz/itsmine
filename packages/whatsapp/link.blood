@@ -161,7 +161,7 @@ priv fn link_end_of(move flow: Flow, reached: bool) -> Option<LinkEnd> {
 }
 
 /// Writes one framed message to the socket before the send deadline.
-priv fn link_write(mut ws: http.WsConn, framed: [u8]) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkFault } {
+priv fn link_write(mut ws: http.WsConn, framed: [u8]) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { LinkFault } {
     let deadline: u64 = std.sys.Clock.now() + SEND_TIMEOUT_NS
     try { http.WsConn.send_binary(mut ws, framed, deadline)? } catch { _ => fail LinkFault { what: "the socket write failed" } }
 }
@@ -174,7 +174,7 @@ priv fn link_frame(mut w: Wire, node: wa_binary.Node) -> Vec<u8> fails { LinkFau
 }
 
 /// Frames one node and writes it.
-priv fn link_transmit(mut ws: http.WsConn, mut w: Wire, node: wa_binary.Node) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkFault } {
+priv fn link_transmit(mut ws: http.WsConn, mut w: Wire, node: wa_binary.Node) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { LinkFault } {
     let framed: Vec<u8> = link_frame(mut w, node)?
     link_write(mut ws, framed.view_of())?
 }
@@ -196,7 +196,7 @@ priv fn link_event(move event: Option<http.WsEvent>) -> LinkRead {
 
 /// One read of the socket until `deadline`. A timeout is `Idle`, not an error. A closed socket, or a
 /// message that is not binary, has `Ended`.
-priv fn link_read(mut ws: http.WsConn, deadline: u64) -> LinkRead needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn link_read(mut ws: http.WsConn, deadline: u64) -> LinkRead needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let got: Result<Option<http.WsEvent>, http.WsConnError> = try http.WsConn.next_event(mut ws, deadline)
     match move got {
         Result.Ok(event) => link_event(event),
@@ -241,7 +241,7 @@ priv fn link_print(bytes: Vec<u8>) -> () needs { std.sys.Stdio } {
 }
 
 /// Reads until one whole frame has arrived, or the deadline passes.
-priv fn link_next_frame(mut ws: http.WsConn, mut dec: wa_noise.FrameDecoder, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkFault } {
+priv fn link_next_frame(mut ws: http.WsConn, mut dec: wa_noise.FrameDecoder, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { LinkFault } {
     loop {
         if std.sys.Clock.now() >= deadline {
             fail LinkFault { what: "the server did not answer in time" }
@@ -271,7 +271,7 @@ priv fn link_next_frame(mut ws: http.WsConn, mut dec: wa_noise.FrameDecoder, dea
 
 /// The Noise XX handshake and the client finish, which carries the registration or login payload. Returns
 /// the transport that seals the frames after it.
-priv fn link_handshake(mut ws: http.WsConn, mut out: wa_noise.FrameEncoder, mut dec: wa_noise.FrameDecoder, creds: wa_store.Credentials) -> wa_noise.Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkFault } {
+priv fn link_handshake(mut ws: http.WsConn, mut out: wa_noise.FrameEncoder, mut dec: wa_noise.FrameDecoder, creds: wa_store.Credentials) -> wa_noise.Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { LinkFault } {
     let secret: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail LinkFault { what: "no randomness" } }
     let ephemeral: wa_noise.KeyPair = wa_noise.KeyPair.from_secret(link_arr32(secret.view_of(), "the ephemeral key is not 32 bytes")?)
     let identity: wa_noise.KeyPair = wa_noise.KeyPair.from_secret(link_arr32(creds.noise_private.view_of(), "the noise key is not 32 bytes")?)
@@ -291,7 +291,7 @@ priv fn link_handshake(mut ws: http.WsConn, mut out: wa_noise.FrameEncoder, mut 
 }
 
 /// Frames one node and writes it. A failed write is logged, and the pump stops: the link is over.
-priv fn pump_send(mut ws: http.WsConn, mut w: Wire, node: wa_binary.Node) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn pump_send(mut ws: http.WsConn, mut w: Wire, node: wa_binary.Node) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Stdio } {
     let sent: Result<(), LinkFault> = try link_transmit(mut ws, mut w, node)
     match move sent {
         Result.Ok(_) => true,
@@ -304,7 +304,7 @@ priv fn pump_send(mut ws: http.WsConn, mut w: Wire, node: wa_binary.Node) -> boo
 
 /// Writes every node the protocol has queued, in order. Returns false when the link must end: a write failed,
 /// or the protocol closed its queue after it had sent everything.
-priv fn pump_drain(mut ws: http.WsConn, mut w: Wire, outbound: std.sync.Channel<wa_binary.Node>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn pump_drain(mut ws: http.WsConn, mut w: Wire, outbound: std.sync.Channel<wa_binary.Node>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Stdio } {
     loop {
         let next: Result<wa_binary.Node, std.sync.TryRecvError> = outbound.try_recv()
         match move next {
@@ -373,7 +373,7 @@ priv fn pump_bytes(mut w: Wire, bytes: Vec<u8>, inbound: std.sync.Channel<wa_bin
 /// The pump's loop: queued nodes go out, then one read of the socket, until the socket ends, the run is cancelled,
 /// a write fails, or the protocol closes its queue. Then it closes both queues, so the protocol ends too. The
 /// caller owns the socket and closes it.
-priv fn pump(mut ws: http.WsConn, mut w: Wire, inbound: std.sync.Channel<wa_binary.Node>, outbound: std.sync.Channel<wa_binary.Node>, cancel: std.tasks.CancelToken) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn pump(mut ws: http.WsConn, mut w: Wire, inbound: std.sync.Channel<wa_binary.Node>, outbound: std.sync.Channel<wa_binary.Node>, cancel: std.tasks.CancelToken) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Stdio, std.tasks.Tasks } {
     loop {
         if !pump_drain(mut ws, mut w, outbound) {
             break
@@ -595,7 +595,7 @@ priv fn protocol_task(name: str, move creds: wa_store.Credentials, inbound: std.
 
 /// The handshake, then the two halves: the protocol in a task, and the pump in this frame, which owns the socket.
 /// The caller owns the socket and closes it.
-priv fn link_session(mut ws: http.WsConn, name: str, move creds: wa_store.Credentials, cancel: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> LinkEnd needs { connector.Sink, wa_store.Store, Inbound, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn link_session(mut ws: http.WsConn, name: str, move creds: wa_store.Credentials, cancel: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> LinkEnd needs { connector.Sink, wa_store.Store, Inbound, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Stdio, std.tasks.Tasks } {
     let intro_res: Result<Vec<u8>, LinkFault> = try link_intro(creds.routing_info.view_of())
     let intro: Vec<u8> = match move intro_res {
         Result.Ok(v) => v,
@@ -624,7 +624,7 @@ priv fn link_session(mut ws: http.WsConn, name: str, move creds: wa_store.Creden
 
 /// One dial of the server, from the socket to the end of the link. The socket is closed before this returns,
 /// whatever ended the link. `wake` and `cell` belong to the run; the link only borrows them.
-pub fn link_once(name: str, move creds: wa_store.Credentials, cancel: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> LinkEnd needs { connector.Sink, wa_store.Store, Inbound, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+pub fn link_once(name: str, move creds: wa_store.Credentials, cancel: std.tasks.CancelToken, wake: std.sync.Channel<u8>, cell: std.sync.Shared<std.sync.Mutex<MediaView>>) -> LinkEnd needs { connector.Sink, wa_store.Store, Inbound, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     let url: str = link_url(creds.routing_info.view_of())
     let dialed: Result<http.WsConn, http.WsConnError> = try http.WsConn.connect(url, [("Origin", WS_ORIGIN)], Option.None, http.WsDialConfig { connect_timeout_ms: CONNECT_TIMEOUT_MS })
     let ws: http.WsConn = match move dialed {

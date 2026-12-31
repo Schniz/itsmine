@@ -75,7 +75,7 @@ priv fn bank_scrape_at_ctx(web: Site, credentials: Credentials, window: Window, 
 }
 
 /// A browser for one scrape, started or connected to, and ended.
-priv fn browse_once(institution: str, credentials: Credentials, browser: cdp.Source, window: Window, mut mark: LoginMark, desk: Desk, source: str, cancel: Option<std.tasks.CancelToken>) -> Scraped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BankError } {
+priv fn browse_once(institution: str, credentials: Credentials, browser: cdp.Source, window: Window, mut mark: LoginMark, desk: Desk, source: str, cancel: Option<std.tasks.CancelToken>) -> Scraped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BankError } {
     let outcome: Result<Scraped, BankError> = try {
         provide { cdp.Browser.Live(cdp.Config { source: browser.clone() }) } {
             let scraped: Result<Scraped, BankError> = try bank_scrape_marked_desk(institution, credentials, window, mut mark, desk, source, cancel)
@@ -93,7 +93,7 @@ priv fn browse_once(institution: str, credentials: Credentials, browser: cdp.Sou
 /// The `Scraper` of one login. Each scrape starts or connects to the browser and ends it, so one
 /// login never has two sessions: `run` scrapes one time after the other. `desk` is the shared desk of
 /// the sources, and `source` its name for this login. A one-time code comes from the desk.
-pub layer Scraper.Live(institution: str, credentials: Credentials, browser: cdp.Source, move desk: Desk, source: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+pub layer Scraper.Live(institution: str, credentials: Credentials, browser: cdp.Source, move desk: Desk, source: str): Scraper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     defer Desk.release(move desk)
     fn scrape(window: Window, mut mark: LoginMark, cancel: Option<std.tasks.CancelToken>) -> Scraped fails { BankError } {
         browse_once(institution, credentials, browser, window, mut mark, desk, source, cancel)?
