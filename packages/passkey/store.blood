@@ -1,0 +1,636 @@
+/// Persistent passkey state: one credential, bounded single-use challenges and bounded session
+/// cookie hashes in an owner-only JSON file. A corrupt or unreadable file fails closed: it counts
+/// as registered, never admits a session and never permits registration again. Delete the file and
+/// restart to recover.
+namespace passkey;
+
+/// How long a challenge stays valid, in seconds.
+pub const CHALLENGE_TTL_S: i64 = 300
+
+/// How long a session cookie stays valid, in seconds (30 days).
+pub const SESSION_TTL_S: i64 = 2592000
+
+/// Most outstanding challenges kept at once. The oldest is dropped.
+pub const MAX_PENDING: u64 = 32
+
+/// Most sessions kept at once. The oldest is dropped.
+pub const MAX_SESSIONS: u64 = 32
+
+/// Version of the state file.
+priv const STATE_VERSION: u32 = 1
+
+/// Longest state file read, in bytes.
+priv const MAX_STATE_BYTES: u64 = 65536
+
+/// A refused authentication command.
+@derive(std.Eq, std.Show, Copy)
+pub enum AuthError {
+    AlreadyRegistered,
+    NotRegistered,
+    VerificationFailed,
+    Storage,
+}
+
+/// Whether a passkey is registered and whether a cookie token is a live session.
+@derive(std.Eq, std.Show, Copy)
+pub struct Status {
+    pub registered: bool,
+    pub authenticated: bool,
+    pub corrupt: bool,
+}
+
+/// Options for a registration ceremony.
+pub struct RegistrationOptions {
+    pub challenge: str,
+    pub rp_id: str,
+    pub user_id: str,
+}
+
+/// Options for an assertion (login) ceremony.
+pub struct LoginOptions {
+    pub challenge: str,
+    pub rp_id: str,
+    pub allow_credential: str,
+}
+
+/// A registration request as the endpoint decoded it.
+pub struct RegisterRequest {
+    pub id: str,
+    pub client_data_json: str,
+    pub authenticator_data: str,
+    pub public_key: str,
+    pub algorithm: i64,
+    pub rp_id: str,
+    pub origin: str,
+}
+
+/// A login request as the endpoint decoded it.
+pub struct LoginRequest {
+    pub id: str,
+    pub client_data_json: str,
+    pub authenticator_data: str,
+    pub signature: str,
+    pub rp_id: str,
+    pub origin: str,
+}
+
+/// One session: only the SHA-256 of its cookie token, as base64url.
+@derive(std.Json)
+priv struct StoredSession {
+    token_hash: str,
+    expires_s: i64,
+}
+
+/// One server-issued challenge.
+@derive(std.Json)
+priv struct StoredPending {
+    challenge: str,
+    kind: str,
+    expires_s: i64,
+}
+
+/// The JSON state file.
+@derive(std.Json)
+priv struct FileState {
+    version: u32,
+    credential: Option<Credential>,
+    sessions: Vec<StoredSession>,
+    pending: Vec<StoredPending>,
+}
+
+/// In-memory state.
+priv struct State {
+    corrupt: bool,
+    credential: Option<Credential>,
+    sessions: Vec<StoredSession>,
+    pending: Vec<StoredPending>,
+}
+
+/// The passkey store in memory, backed by one file. Make one per process.
+pub struct Store {
+    priv path: str,
+    priv state: std.sync.Shared<std.sync.Mutex<State>>,
+}
+
+/// Opens the state file at `path`. A missing file is a fresh store; an unreadable or invalid one
+/// is corrupt and fails closed.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } {
+    let state: State = load_state(path)
+    Store { path: path.clone(), state: std.sync.Shared.new_mutex<State>(state) }
+}
+
+/// Whether the state file at `path` is corrupt or unreadable. A missing file is not corrupt.
+pub fn Store.file_corrupt(path: str) -> bool needs { std.sys.Fs } {
+    load_state(path).corrupt
+}
+
+/// Another handle of the same store.
+pub fn Store.share(store: Store) -> Store {
+    Store { path: store.path.clone(), state: std.sync.Shared.share(store.state) }
+}
+
+/// Ends one handle. The state lives until the last handle ends.
+pub fn Store.release(move store: Store) {
+    let Store { path: _, state } = move store
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// A corrupt state: fail closed.
+priv fn corrupt_state() -> State {
+    State { corrupt: true, credential: .None, sessions: [], pending: [] }
+}
+
+/// Reads and validates the file. Any failure is a corrupt state, never an empty registration.
+priv fn load_state(path: str) -> State needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => return corrupt_state() }
+    if !exists {
+        return State { corrupt: false, credential: .None, sessions: [], pending: [] }
+    }
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return corrupt_state() }
+    if raw.len() > MAX_STATE_BYTES {
+        return corrupt_state()
+    }
+    let text: str = try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => return corrupt_state() }
+    let file: FileState = try { std.json.decode<FileState>(text)? } catch { std.json.Bad { .. } => return corrupt_state() }
+    if !file_state_valid(file) {
+        return corrupt_state()
+    }
+    State {
+        corrupt: false,
+        credential: file.credential,
+        sessions: file.sessions,
+        pending: file.pending,
+    }
+}
+
+/// Whether a decoded file is internally consistent.
+priv fn file_state_valid(file: FileState) -> bool {
+    if file.version != STATE_VERSION {
+        return false
+    }
+    if file.sessions.len() > MAX_SESSIONS || file.pending.len() > MAX_PENDING {
+        return false
+    }
+    if file.credential is .Some(cred) {
+        if cred.algorithm != ALG_ES256 && cred.algorithm != ALG_RS256 {
+            return false
+        }
+        let id_bytes: Vec<u8> = canonical_b64url(cred.id, 1023) ?? return false
+        if id_bytes.len() == 0 {
+            return false
+        }
+        let key_bytes: Vec<u8> = canonical_b64url(cred.public_key, 2048) ?? return false
+        if parse_public_key(cred.algorithm, key_bytes.view_of()) is .None {
+            return false
+        }
+    }
+    for session in file.sessions {
+        if session.token_hash.len() > 128 {
+            return false
+        }
+        let hash_bytes: Vec<u8> = canonical_b64url(session.token_hash, 32) ?? return false
+        if hash_bytes.len() != 32 {
+            return false
+        }
+    }
+    for pending in file.pending {
+        if pending.challenge.len() == 0 || pending.challenge.len() > 256 {
+            return false
+        }
+        if pending.kind != "register" && pending.kind != "login" {
+            return false
+        }
+    }
+    true
+}
+
+/// Clones a credential for encoding.
+priv fn clone_credential(value: Option<Credential>) -> Option<Credential> {
+    match value {
+        .Some(c) => .Some(Credential {
+            id: c.id.clone(),
+            public_key: c.public_key.clone(),
+            algorithm: c.algorithm,
+            sign_count: c.sign_count,
+        }),
+        .None => .None,
+    }
+}
+
+/// Clones sessions for encoding.
+priv fn clone_sessions(source: Vec<StoredSession>) -> Vec<StoredSession> {
+    let out: Vec<StoredSession> = []
+    for s in source {
+        out.push(StoredSession { token_hash: s.token_hash.clone(), expires_s: s.expires_s })
+    }
+    out
+}
+
+/// Clones pending challenges for encoding.
+priv fn clone_pending(source: Vec<StoredPending>) -> Vec<StoredPending> {
+    let out: Vec<StoredPending> = []
+    for p in source {
+        out.push(StoredPending { challenge: p.challenge.clone(), kind: p.kind.clone(), expires_s: p.expires_s })
+    }
+    out
+}
+
+/// Writes the state atomically, mode 0600.
+priv fn write_state(path: str, st: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path) ?? false {
+        let held: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+        std.sys.Fs.close_quiet(move held)
+    }
+    let file: FileState = FileState {
+        version: STATE_VERSION,
+        credential: clone_credential(st.credential),
+        sessions: clone_sessions(st.sessions),
+        pending: clone_pending(st.pending),
+    }
+    let text: str = std.json.encode<FileState>(file)
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 0o600)?
+    let written: Result<(), std.sys.IoError> = try std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text).view_of())
+    match written {
+        .Ok(_) => std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?,
+        .Err(error) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail error.clone()
+        },
+    }
+}
+
+/// Persists the state. Any failure maps to `Storage`.
+priv fn persist(path: str, st: State) -> bool needs { std.sys.Fs } {
+    try {
+        write_state(path, st)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Drops expired sessions.
+priv fn prune_sessions(mut st: State, now_s: i64) -> () {
+    let i: u64 = 0
+    while i < st.sessions.len() {
+        if st.sessions[i].expires_s <= now_s {
+            match try st.sessions.swap_remove(i) {
+                .Ok(_) => (),
+                .Err(_) => i += 1,
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Drops expired challenges.
+priv fn prune_pending(mut st: State, now_s: i64) -> () {
+    let i: u64 = 0
+    while i < st.pending.len() {
+        if st.pending[i].expires_s <= now_s {
+            match try st.pending.swap_remove(i) {
+                .Ok(_) => (),
+                .Err(_) => i += 1,
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Base64url of SHA-256 over the decoded token, or `.None` when the token is malformed.
+priv fn token_hash(token: str) -> Option<str> {
+    let bytes: Vec<u8> = canonical_b64url(token, 32) ?? return .None
+    if bytes.len() != 32 {
+        return .None
+    }
+    let digest = std.crypto.sha256(bytes.view_of())
+    .Some(encode_b64url(digest))
+}
+
+/// Whether `token` matches a live session.
+priv fn session_live(st: State, token: str, now_s: i64) -> bool {
+    let hash: str = token_hash(token) ?? return false
+    for i in 0..st.sessions.len() {
+        if st.sessions[i].expires_s > now_s && ct_eq_str(st.sessions[i].token_hash, hash) {
+            return true
+        }
+    }
+    false
+}
+
+/// Removes every session with this token.
+priv fn remove_session(mut st: State, token: str) -> bool {
+    let hash: str = token_hash(token) ?? return false
+    let removed: bool = false
+    let i: u64 = 0
+    let n: u64 = st.sessions.len()
+    while i < n {
+        if ct_eq_str(st.sessions[i].token_hash, hash) {
+            match try st.sessions.swap_remove(i) {
+                .Ok(_) => removed = true,
+                .Err(_) => (),
+            }
+            break
+        }
+        i += 1
+    }
+    removed
+}
+
+/// Adds a session, dropping expired ones and the oldest when full. `false` for a bad token.
+priv fn add_session(mut st: State, token: str, now_s: i64) -> bool {
+    let hash: str = token_hash(token) ?? return false
+    prune_sessions(mut st, now_s)
+    if st.sessions.len() >= MAX_SESSIONS {
+        match try st.sessions.remove(0) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+    st.sessions.push(StoredSession { token_hash: hash, expires_s: now_s + SESSION_TTL_S })
+    true
+}
+
+/// Adds a pending challenge, dropping expired ones and the oldest when full.
+priv fn add_pending(mut st: State, challenge: str, kind: str, now_s: i64) -> () {
+    prune_pending(mut st, now_s)
+    if st.pending.len() >= MAX_PENDING {
+        match try st.pending.remove(0) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+    st.pending.push(StoredPending { challenge: challenge.clone(), kind: kind.clone(), expires_s: now_s + CHALLENGE_TTL_S })
+}
+
+/// Removes the pending challenge `challenge` if present and returns it when it matches `kind` and
+/// is not expired. Consuming happens even when the kind or expiry does not match.
+priv fn consume_pending(mut st: State, challenge: str, kind: str, now_s: i64) -> Option<StoredPending> {
+    let i: u64 = 0
+    let n: u64 = st.pending.len()
+    while i < n {
+        if st.pending[i].challenge == challenge {
+            let taken: StoredPending = try { st.pending.remove(i)? } catch { std.NotFound => return .None }
+            if taken.kind != kind || taken.expires_s <= now_s {
+                return .None
+            }
+            return .Some(taken)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The status for `token`.
+pub fn Store.status(store: Store, token: Option<str>, now_s: i64) -> Status {
+    std.sync.Shared.with_mutex<State, Status>(store.state, |mut st: State| {
+        let registered: bool = st.corrupt || st.credential.is_some()
+        let authenticated: bool = if st.corrupt {
+            false
+        } else {
+            match token {
+                .Some(t) => session_live(st, t, now_s),
+                .None => false,
+            }
+        }
+        Status { registered, authenticated, corrupt: st.corrupt }
+    })
+}
+
+/// Adds a registration challenge. Refuses once a passkey exists or the state is corrupt.
+pub fn Store.register_options(store: Store, challenge: str, now_s: i64) needs { std.sys.Fs } fails { AuthError } {
+    let outcome: Result<(), AuthError> = std.sync.Shared.with_mutex<State, Result<(), AuthError>>(store.state, |mut st: State| {
+        if st.corrupt || st.credential.is_some() {
+            return .Err(AuthError.AlreadyRegistered)
+        }
+        add_pending(mut st, challenge.clone(), "register", now_s)
+        if !persist(store.path, st) {
+            st.pending.truncate(st.pending.len() - 1)
+            return .Err(AuthError.Storage)
+        }
+        .Ok(())
+    })
+    outcome?
+}
+
+/// Adds a login challenge and returns the registered credential id.
+pub fn Store.login_options(store: Store, challenge: str, now_s: i64) -> str needs { std.sys.Fs } fails { AuthError } {
+    let outcome: Result<str, AuthError> = std.sync.Shared.with_mutex<State, Result<str, AuthError>>(store.state, |mut st: State| {
+        if st.corrupt {
+            return .Err(AuthError.NotRegistered)
+        }
+        let cred: Credential = match st.credential {
+            .Some(c) => c.clone(),
+            .None => return .Err(AuthError.NotRegistered),
+        }
+        add_pending(mut st, challenge.clone(), "login", now_s)
+        if !persist(store.path, st) {
+            st.pending.truncate(st.pending.len() - 1)
+            return .Err(AuthError.Storage)
+        }
+        .Ok(cred.id)
+    })
+    outcome?
+}
+
+/// Verifies and stores the first passkey, then creates a session for `token`.
+pub fn Store.register(store: Store, req: RegisterRequest, token: str, now_s: i64) needs { std.sys.Fs } fails { AuthError } {
+    let outcome: Result<(), AuthError> = std.sync.Shared.with_mutex<State, Result<(), AuthError>>(store.state, |mut st: State| {
+        if st.corrupt || st.credential.is_some() {
+            return .Err(AuthError.AlreadyRegistered)
+        }
+        let challenge: str = client_challenge(req.client_data_json) ?? return .Err(AuthError.VerificationFailed)
+        let pending: StoredPending = match consume_pending(mut st, challenge, "register", now_s) {
+            .Some(p) => p,
+            .None => {
+                let _ = persist(store.path, st)
+                return .Err(AuthError.VerificationFailed)
+            },
+        }
+        let params: VerifyParams = VerifyParams { challenge: pending.challenge, rp_id: req.rp_id.clone(), origin: req.origin.clone() }
+        let verified: Result<Credential, VerifyError> = try {
+            let cred: Credential = verify_registration(RegisterInput {
+                id: req.id.clone(),
+                client_data_json: req.client_data_json.clone(),
+                authenticator_data: req.authenticator_data.clone(),
+                public_key: req.public_key.clone(),
+                algorithm: req.algorithm,
+            }, params)?
+            .Ok(cred)
+        } catch {
+            VerifyError.Failed => .Err(VerifyError.Failed),
+        }
+        let cred: Credential = match verified {
+            .Ok(c) => c,
+            .Err(_) => {
+                let _ = persist(store.path, st)
+                return .Err(AuthError.VerificationFailed)
+            },
+        }
+        if !add_session(mut st, token.clone(), now_s) {
+            let _ = persist(store.path, st)
+            return .Err(AuthError.VerificationFailed)
+        }
+        st.credential = .Some(cred)
+        if !persist(store.path, st) {
+            st.credential = .None
+            st.sessions.truncate(st.sessions.len() - 1)
+            return .Err(AuthError.Storage)
+        }
+        .Ok(())
+    })
+    outcome?
+}
+
+/// Verifies an assertion, advances the sign count and creates a session for `token`.
+pub fn Store.login(store: Store, req: LoginRequest, token: str, now_s: i64) needs { std.sys.Fs } fails { AuthError } {
+    let outcome: Result<(), AuthError> = std.sync.Shared.with_mutex<State, Result<(), AuthError>>(store.state, |mut st: State| {
+        if st.corrupt {
+            return .Err(AuthError.VerificationFailed)
+        }
+        let current: Credential = match st.credential {
+            .Some(c) => c.clone(),
+            .None => return .Err(AuthError.VerificationFailed),
+        }
+        let challenge: str = client_challenge(req.client_data_json) ?? return .Err(AuthError.VerificationFailed)
+        let pending: StoredPending = match consume_pending(mut st, challenge, "login", now_s) {
+            .Some(p) => p,
+            .None => {
+                let _ = persist(store.path, st)
+                return .Err(AuthError.VerificationFailed)
+            },
+        }
+        let params: VerifyParams = VerifyParams { challenge: pending.challenge, rp_id: req.rp_id.clone(), origin: req.origin.clone() }
+        let checked: Result<u32, VerifyError> = try {
+            let next: u32 = verify_login(LoginInput {
+                id: req.id.clone(),
+                client_data_json: req.client_data_json.clone(),
+                authenticator_data: req.authenticator_data.clone(),
+                signature: req.signature.clone(),
+            }, params, current)?
+            .Ok(next)
+        } catch {
+            VerifyError.Failed => .Err(VerifyError.Failed),
+        }
+        let next: u32 = match checked {
+            .Ok(n) => n,
+            .Err(_) => {
+                let _ = persist(store.path, st)
+                return .Err(AuthError.VerificationFailed)
+            },
+        }
+        if !add_session(mut st, token.clone(), now_s) {
+            let _ = persist(store.path, st)
+            return .Err(AuthError.VerificationFailed)
+        }
+        st.credential = .Some(Credential {
+            id: current.id.clone(),
+            public_key: current.public_key.clone(),
+            algorithm: current.algorithm,
+            sign_count: next,
+        })
+        if !persist(store.path, st) {
+            st.sessions.truncate(st.sessions.len() - 1)
+            st.credential = .Some(current)
+            return .Err(AuthError.Storage)
+        }
+        .Ok(())
+    })
+    outcome?
+}
+
+/// Removes the session of `token`, if any.
+pub fn Store.logout(store: Store, token: Option<str>, now_s: i64) needs { std.sys.Fs } {
+    let _: bool = std.sync.Shared.with_mutex<State, bool>(store.state, |mut st: State| {
+        if st.corrupt {
+            return false
+        }
+        prune_sessions(mut st, now_s)
+        let removed: bool = match token {
+            .Some(t) => remove_session(mut st, t),
+            .None => false,
+        }
+        if removed {
+            let _ = persist(store.path, st)
+        }
+        removed
+    })
+}
+
+/// Adds a pending challenge with a fixed expiry. Tests use it to replay real WebAuthn vectors.
+priv fn seed_pending(store: Store, challenge: str, kind: str, expires_s: i64) needs { std.sys.Fs } {
+    let _: bool = std.sync.Shared.with_mutex<State, bool>(store.state, |mut st: State| {
+        st.pending.push(StoredPending { challenge: challenge.clone(), kind: kind.clone(), expires_s })
+        persist(store.path, st)
+    })
+}
+
+/// The `Auth` service: cookie sessions, registration and login ceremonies. WebAuthn protocol checks
+/// live in `protocol.blood` and the state file in `store.blood`.
+pub service Auth {
+    /// Registration and session state for a cookie token.
+    fn status(token: Option<str>) -> Status;
+    /// Issues a registration challenge.
+    fn register_options(rp_id: str) -> RegistrationOptions fails { AuthError };
+    /// Verifies a registration and returns the new session token.
+    fn register(req: RegisterRequest) -> str fails { AuthError };
+    /// Issues a login challenge.
+    fn login_options(rp_id: str) -> LoginOptions fails { AuthError };
+    /// Verifies a login and returns the new session token.
+    fn login(req: LoginRequest) -> str fails { AuthError };
+    /// Removes the session of a cookie token.
+    fn logout(token: Option<str>) -> ();
+}
+
+/// Random base64url of `n` bytes. `Errno` maps to `Storage`.
+priv fn random_b64url(n: u64) -> str needs { std.sys.Random } fails { AuthError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(n)? } catch { _ => fail AuthError.Storage }
+    encode_b64url(raw.view_of())
+}
+
+/// Unix seconds now.
+priv fn wall_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000i64
+}
+
+/// The `Auth` service over one `Store`. The layer owns and releases its handle.
+pub layer Store.Auth(move store: Store): Auth needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    defer Store.release(move store)
+
+    fn status(token: Option<str>) -> Status {
+        Store.status(store, token, wall_s())
+    }
+
+    fn register_options(rp_id: str) -> RegistrationOptions fails { AuthError } {
+        let now_s: i64 = wall_s()
+        let challenge: str = random_b64url(32)?
+        Store.register_options(store, challenge, now_s)?
+        let user_id: str = random_b64url(16)?
+        RegistrationOptions { challenge, rp_id: rp_id.clone(), user_id }
+    }
+
+    fn register(req: RegisterRequest) -> str fails { AuthError } {
+        let now_s: i64 = wall_s()
+        let token: str = random_b64url(32)?
+        Store.register(store, req, token, now_s)?
+        token
+    }
+
+    fn login_options(rp_id: str) -> LoginOptions fails { AuthError } {
+        let now_s: i64 = wall_s()
+        let challenge: str = random_b64url(32)?
+        let allow_credential: str = Store.login_options(store, challenge, now_s)?
+        LoginOptions { challenge, rp_id: rp_id.clone(), allow_credential }
+    }
+
+    fn login(req: LoginRequest) -> str fails { AuthError } {
+        let now_s: i64 = wall_s()
+        let token: str = random_b64url(32)?
+        Store.login(store, req, token, now_s)?
+        token
+    }
+
+    fn logout(token: Option<str>) {
+        Store.logout(store, token, wall_s())
+    }
+}

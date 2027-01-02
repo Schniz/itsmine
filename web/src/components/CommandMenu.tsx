@@ -16,6 +16,7 @@ import {
 import { Dialog, DialogBackdrop, DialogContent, DialogTitle } from '@ui-sdk/react/dialog'
 import { useMemo, useRef, useState, type ReactNode } from 'react'
 import { useApp } from '../context'
+import { signOut } from '../lib/auth'
 import { getFocus } from '../lib/focus'
 import { downloadMedia } from '../lib/media'
 import { navigate, routeSource, routeToUrl, useRoute, EMPTY_CHAT_FILTER } from '../lib/router'
@@ -210,6 +211,12 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
     }
     if (value === 'nav-mcp-settings') {
       act(() => navigate('/settings/mcp'))
+      return
+    }
+    if (value === 'sign-out') {
+      act(() => {
+        void signOut()
+      })
       return
     }
     if (value === 'search-messages') {
@@ -499,6 +506,7 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
               icon="plug"
               keywords={['mcp', 'tokens', 'settings', 'api', 'endpoint']}
             />
+            <Item value="sign-out" label="Sign out" icon="logOut" keywords={['logout', 'lock', 'passkey']} />
           </CommandGroup>
           {hasFilters && (
             <>

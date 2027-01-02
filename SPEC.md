@@ -57,7 +57,8 @@ bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 | `ledger` | Contract for bank and card data, paged `LedgerBrowser` | ✅ |
 | `ledger_archive` | SQLite store of one bank login, paged `LedgerBrowser` | ✅ |
 | `mcp` | MCP protocol, tools, `Auth` service, `TokenStore` contract | ✅ |
-| `web` | Combined HTTP app: embedded web UI, JSON API, `/mcp` routing, token API | ✅ |
+| `web` | Combined HTTP app: embedded web UI, JSON API, `/mcp` routing, token API, passkey gate | ✅ |
+| `passkey` | WebAuthn verification and passkey state file; no I/O in the protocol | ✅ |
 | `wa_noise` | Noise XX handshake and framing | 🟢 |
 | `wa_binary` | Binary XML nodes and JIDs | 🟢 handshake path only |
 | `wa_signal` | Curve25519, XEdDSA, sessions, sender keys | ✅ (certificate check is 🟢) |
@@ -87,7 +88,7 @@ bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 
 - A locally launched Chrome has a DevTools port on loopback with no authentication. Other local processes, of any user, can connect to it while it runs. They then control the browser and can read its cookies and what is typed.
 - A Chrome sidecar has the same port on its Docker network. See [docs/docker.md](docs/docker.md#browser-sidecar-optional).
-- The sidecar's Chrome has a route out. It can open an MCP port that is published on a host address other than loopback. MCP tokens are off by default, and the web UI/API have no authentication. The separate networks do not stop this. On OrbStack, they also do not stop a connection to the app's container address.
+- The sidecar's Chrome has a route out. It can open an MCP port that is published on a host address other than loopback. MCP tokens are off by default, and the separate networks do not stop this. The web UI and `/api` require a passkey, which a page in the sidecar's Chrome does not have. On OrbStack, the networks also do not stop a connection to the app's container address.
 - No popups or new tabs, downloads, request rewriting, or worker traffic.
 - JavaScript dialogs close at once. The caller cannot handle them.
 - A click does not check whether another element covers the target.
@@ -103,7 +104,8 @@ TOML. `itsmine.schema.json` is generated from the same definitions as the parser
 |---|---|
 | `[mcp] listen` | `127.0.0.1:8765` (MCP and web UI) |
 | `[mcp] allowed_origins` | `[]` |
-| `[mcp] database` | `itsmine.mcp.db` in the config file's directory |
+| `[mcp] database` | `itsmine.mcp.db` in the config file's directory (MCP token switch and tokens) |
+| `[mcp] auth_file` | `<config dir>/itsmine.auth.json` (web UI passkey state, owner-only) |
 | `[[whatsapp]]`, `[[telegram]]`: `name` | required, `[a-z0-9_-]+`, unique across kinds |
 | `database` | required |
 | `session` | `<database>.session.db` |
@@ -405,12 +407,25 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - Read-only JSON API under `/api/`: sources, chats, contacts, messages, message detail, media,
   accounts, balances, transactions, transaction detail. Keyset pagination with opaque cursors. ✅
 - Same `Host`, `Origin` and `mcp.Auth` checks as `/mcp`; the API also accepts the request's own
-  `Host` as `Origin`, so the bundled page works without an `allowed_origins` entry. Tokens protect
-  `/mcp` only: the web UI and `/api` stay unauthenticated. ✅
+  `Host` as `Origin`, so the bundled page works without an `allowed_origins` entry. API POSTs
+  require `Content-Type: application/json` and an `Origin` header. ✅
+- The web UI requires a passkey (WebAuthn) session cookie; `/api/auth/*` is the only `/api/`
+  prefix reachable without one, and the SPA document stays public. ✅
+- One passkey, registered only when no passkey exists. The state file holds the credential, session
+  hashes and bounded single-use challenges, mode `0600`, written atomically. A corrupt or unreadable
+  file fails closed: status reports `corrupt`, startup warns once naming the file, and the UI shows a
+  recovery page. Recovery: delete the auth file and restart. ✅
+- Every other `/api/*` route without a valid session cookie answers
+  `401 {"error":{"code":"unauthenticated","message":"authentication required"}}`. This includes the
+  MCP token routes. `mcp.Auth.Tokens` admits the web endpoint without a token; the passkey session
+  is the only credential `/api` checks, and an MCP token does not open `/api`. ✅
+- `GET /api/auth/status`; `POST /api/auth/register/options`, `/api/auth/register`,
+  `/api/auth/login/options`, `/api/auth/login`, `/api/auth/logout`. Registration and assertions
+  verify challenge, origin, rpIdHash, UP/UV flags, ES256/RS256 signature and the sign counter. ✅
 - MCP settings and token API: `GET /api/mcp/settings`, `POST /api/mcp/settings`,
-  `POST /api/mcp/tokens`, `POST /api/mcp/tokens/revoke`. Writes require
-  `Content-Type: application/json` (else `415`); inputs are validated (name 1..100 bytes, non-empty
-  sources, existing source names, at most 100 tokens). ✅
+  `POST /api/mcp/tokens`, `POST /api/mcp/tokens/revoke`. Every route requires a passkey session.
+  Writes require `Content-Type: application/json` (else `415`); inputs are validated (name 1..100
+  bytes, non-empty sources, existing source names, at most 100 tokens). ✅
 - Media bytes come only from the source's media directory after path and symlink checks; safe
   image/video/audio types are inline, everything else (including SVG and HTML) is an
   `application/octet-stream` attachment with `nosniff`. ✅
@@ -446,7 +461,9 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - Session files are owner-only. ✅ Media files are owner-only. ✅ Ledger files are owner-only. ✅
 - MCP token database, WAL and shared memory files are owner-only. ✅
 - Archive database is owner-only. ❌
-- Web API and media follow the Host/Origin/Auth gates; no session, login or config data is exposed. ✅
+- Web API and media follow the Host/Origin/Auth gates and the passkey session cookie; only the
+  SPA and `/api/auth/*` are public. The auth file is owner-only and no session, login or config
+  data is exposed. ✅
 - Constant-time secret handling: source review only. No timing test. 🟡
 - Blood cryptography and TLS are pre-alpha and not audited. Accepted risk.
 - IPv4 only.
@@ -470,7 +487,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 4. Backup and restore instructions.
 
 **M4: access**
-1. Static MCP tokens, scoped to sources, with a "require token" switch. ✅
+1. Web UI passkey login ✅, static MCP tokens scoped to sources with a "require token" switch (off by default) ✅.
 2. Media over MCP. 💡
 3. Full-text search. 💡
 

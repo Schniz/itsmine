@@ -46,6 +46,30 @@ test "minimal config takes the default listen address, no origins, and a default
     assert ConnectorConfig.session(c) == .Some("/cfg/data/personal.session.db")
 }
 
+test "auth_file defaults beside the config and resolves relative and absolute paths" {
+    let cfg: Config = parse(minimal(), "/cfg")?
+    assert cfg.mcp.auth_file == "/cfg/itsmine.auth.json"
+    let relative: Config = parse(with_mcp("auth_file = 'state/auth.json'"), "/cfg")?
+    assert relative.mcp.auth_file == "/cfg/state/auth.json"
+    let absolute: Config = parse(with_mcp("auth_file = '/var/lib/itsmine/auth.json'"), "/cfg")?
+    assert absolute.mcp.auth_file == "/var/lib/itsmine/auth.json"
+    assert error_of(with_mcp("auth_file = ''")) == "mcp.auth_file must not be empty"
+}
+
+test "mcp.auth_file joins the connector path clash check" {
+    let text: str = "[mcp]\nauth_file = 'data/p.db'\n[[whatsapp]]\nname = 'p'\ndatabase = 'data/p.db'\n"
+    assert error_of(text) == "mcp.auth_file: path '/cfg/data/p.db' is already used by whatsapp[0].database"
+    let media: str = "[mcp]\nauth_file = 'data/p.media'\n[[whatsapp]]\nname = 'p'\ndatabase = 'data/p.db'\n"
+    assert error_of(media) == "mcp.auth_file: path '/cfg/data/p.media' is already used by whatsapp[0].media_dir"
+}
+
+test "mcp.database joins the path clash check and does not share a path with mcp.auth_file" {
+    let connector: str = "[mcp]\ndatabase = 'data/p.db'\n[[whatsapp]]\nname = 'p'\ndatabase = 'data/p.db'\n"
+    assert error_of(connector) == "mcp.database: path '/cfg/data/p.db' is already used by whatsapp[0].database"
+    let shared: str = "[mcp]\nauth_file = 'state/shared'\ndatabase = 'state/shared'\n[[whatsapp]]\nname = 'p'\ndatabase = 'data/p.db'\n"
+    assert error_of(shared) == "mcp.database: path '/cfg/state/shared' is already used by mcp.auth_file"
+}
+
 test "the listen default in the spec is a valid listen address" {
     assert parse_listen(LISTEN_DEFAULT).is_some()
     assert LISTEN_DEFAULT == "127.0.0.1:8765"
@@ -78,12 +102,12 @@ test "the configured listen hostname wires through to the MCP config" {
     let cfg: Config = parse(with_mcp("listen = '0.0.0.0:8765'"), "/cfg")?
     let any: u32 = 0
     let port: u16 = 8765
-    let wired: mcp.Config = mcp_config(cfg.mcp.clone())
+    let wired: mcp.Config = mcp_config(cfg.mcp)
     assert wired.addr == any
     assert wired.port == port
     assert !mcp.Config.binds_loopback(wired)
     let local: Config = parse(minimal(), "/cfg")?
-    let loopback: mcp.Config = mcp_config(local.mcp.clone())
+    let loopback: mcp.Config = mcp_config(local.mcp)
     assert loopback.addr == LOOPBACK
     assert loopback.port == port
     assert mcp.Config.binds_loopback(loopback)

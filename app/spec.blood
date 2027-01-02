@@ -8,6 +8,9 @@ namespace itsmine;
 /// Address `[mcp] listen` holds when it is absent. Same port as `mcp.DEFAULT_PORT`.
 pub const LISTEN_DEFAULT: str = "127.0.0.1:8765"
 
+/// Passkey state file name when `[mcp] auth_file` is absent. Resolved against the config directory.
+pub const AUTH_FILE_DEFAULT: str = "itsmine.auth.json"
+
 /// Largest TCP port.
 priv const MAX_PORT: u64 = 65535
 
@@ -141,21 +144,28 @@ pub fn mcp_keys() -> Vec<Key> {
             kind: Kind.Text,
             rule: Rule.Listen,
             fallback: Fallback.Text { value: LISTEN_DEFAULT },
-            doc: "IPv4 address and port the MCP endpoint listens on. Use 127.0.0.1 unless the endpoint must be reachable from other machines: the web UI and /api have no authentication, and MCP tokens are off by default.",
+            doc: "IPv4 address and port the MCP endpoint and web UI listen on. The web UI and /api require a passkey (WebAuthn), which needs a hostname such as localhost, not an IP address. MCP tokens are off by default, so /mcp answers any client unless a token is required.",
         },
         Key {
             name: "allowed_origins",
             kind: Kind.TextList,
             rule: Rule.Origin,
             fallback: Fallback.Empty,
-            doc: "Browser origins allowed to call the endpoint. A request with no Origin header, such as one from a client program, is always allowed.",
+            doc: "Browser origins allowed to call the endpoint and the web UI. A request with no Origin header, such as one from a client program, is always allowed on /mcp; API POSTs require an Origin.",
+        },
+        Key {
+            name: "auth_file",
+            kind: Kind.Text,
+            rule: Rule.NonEmpty,
+            fallback: Fallback.Derived { how: "'itsmine.auth.json' in the directory of this file" },
+            doc: "Passkey state file for the web UI: the credential, session hashes and pending challenges. Owner-only. Delete it and restart to recover from a lost passkey.",
         },
         Key {
             name: "database",
             kind: Kind.Text,
             rule: Rule.NonEmpty,
             fallback: Fallback.Derived { how: "itsmine.mcp.db in the directory of this file" },
-            doc: "SQLite file for the MCP token switch and static tokens. The web UI and /api stay unauthenticated. Relative paths resolve against the directory of this file.",
+            doc: "SQLite file for the MCP token switch and static tokens. Tokens protect /mcp only; the web UI and /api require a passkey session. Relative paths resolve against the directory of this file.",
         },
     ]
 }

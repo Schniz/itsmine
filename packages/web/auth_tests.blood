@@ -1,0 +1,281 @@
+/// Tests for the passkey gate and the auth routes: every protected `/api/*` route needs a
+/// session cookie; auth routes stay reachable; cookie attributes; real HTTP login and logout.
+namespace web;
+
+priv const LOGIN_CLIENT_DATA_JSON: str = "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY2hhbGxlbmdlLWxvZ2luLWVzMjU2Iiwib3JpZ2luIjoiaHR0cDovL2xvY2FsaG9zdDo4NzY1IiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+priv const LOGIN_AUTH_DATA: str = "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAABQ"
+priv const LOGIN_SIGNATURE: str = "MEQCIH2yl7NW6t7uHcRmQuWMWJIGinPKlgZ8ouMyqEU4PFEzAiBOXNkrNdhnWjVk4FDZg-b-aT9TVWsgW-u5CGtVjr3Xtw"
+priv const LOGIN_CHALLENGE: str = "challenge-login-es256"
+priv const CRED_ID: str = "AQIDBAUGBwgJCgsMDQ4PEA"
+priv const CRED_PUBLIC_KEY: str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb1dMR_-kupX-lH_R13JufBfHcDqj23qsb-kevESaFyH1HtyDE12oygDjILbaVutTditxJ0UxwL763BB1VRm4Dg"
+
+/// A state file with the ES256 credential, no sessions and one pending login challenge.
+priv fn state_with_pending(expires_s: i64) -> str {
+    "{\"version\":1,\"credential\":{\"id\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"public_key\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb1dMR_-kupX-lH_R13JufBfHcDqj23qsb-kevESaFyH1HtyDE12oygDjILbaVutTditxJ0UxwL763BB1VRm4Dg\",\"algorithm\":-7,\"sign_count\":0},\"sessions\":[],\"pending\":[{\"challenge\":\"challenge-login-es256\",\"kind\":\"login\",\"expires_s\":${expires_s}}]}"
+}
+
+/// The JSON body of a registration with empty fields (the fake auth layer fails it).
+priv fn register_body() -> str {
+    "{\"id\":\"AQID\",\"client_data_json\":\"e30\",\"authenticator_data\":\"e30\",\"public_key\":\"e30\",\"algorithm\":-7}"
+}
+
+/// The JSON body of a login with the real ES256 vector.
+priv fn login_body() -> str {
+    "{\"id\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"client_data_json\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY2hhbGxlbmdlLWxvZ2luLWVzMjU2Iiwib3JpZ2luIjoiaHR0cDovL2xvY2FsaG9zdDo4NzY1IiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ\",\"authenticator_data\":\"SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAABQ\",\"signature\":\"MEQCIH2yl7NW6t7uHcRmQuWMWJIGinPKlgZ8ouMyqEU4PFEzAiBOXNkrNdhnWjVk4FDZg-b-aT9TVWsgW-u5CGtVjr3Xtw\"}"
+}
+
+/// The session cookie value from response headers, or empty.
+priv fn cookie_value(headers: str) -> str {
+    let marker: str = "Set-Cookie: itsmine_session="
+    let at: u64 = match try headers.find(marker) {
+        .Ok(value) => value,
+        .Err(_) => return "",
+    }
+    let rest: str = headers[at + marker.len()..]
+    let end: u64 = match try rest.find(";") {
+        .Ok(value) => value,
+        .Err(_) => rest.len(),
+    }
+    rest[0..end].clone()
+}
+
+test "every protected API route answers 401 without a session cookie" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, TestAuth, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let want: str = "{\"error\":{\"code\":\"unauthenticated\",\"message\":\"authentication required\"}}"
+        for target in [
+            "/api/sources",
+            "/api/chats?source=wa-main",
+            "/api/contacts?source=wa-main",
+            "/api/messages?source=wa-main",
+            "/api/message?source=wa-main&chat_id=c1&id=m1",
+            "/api/media?source=wa-main&chat_id=c1&message_id=m-img",
+            "/api/accounts?source=bank",
+            "/api/balances?source=bank&account_id=12-345",
+            "/api/transactions?source=bank",
+            "/api/transaction?source=bank&key=7",
+            "/api/changes?source=wa-main",
+            "/api/sync",
+            "/api/unknown",
+        ] {
+            let res = http.call(.Get, target, anon_headers(""))
+            assert res.status == 401
+            assert res.content_type == "application/json"
+            assert res.headers.contains("Cache-Control: no-store")
+            assert body_text(move res) == want
+        }
+        for target in ["/api/sync", "/api/sync/code"] {
+            let res = http.call(.Post, target, anon_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), "{}")
+            assert res.status == 401
+            assert body_text(move res) == want
+        }
+        // A wrong session token is refused too.
+        let wrong = http.call(.Get, "/api/sources", "Host: 127.0.0.1:8765\r\nCookie: itsmine_session=wrong-token\r\n")
+        assert wrong.status == 401
+        assert body_text(move wrong) == want
+        // The SPA document stays public.
+        assert http.call(.Get, "/", anon_headers("")).status == 200
+    }
+}
+
+test "every MCP token API route answers 401 without a session cookie" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, TestAuth, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let want: str = "{\"error\":{\"code\":\"unauthenticated\",\"message\":\"authentication required\"}}"
+        let get_settings = http.call(.Get, "/api/mcp/settings", anon_headers(""))
+        assert get_settings.status == 401
+        assert body_text(move get_settings) == want
+        for target in ["/api/mcp/settings", "/api/mcp/tokens", "/api/mcp/tokens/revoke"] {
+            let res = http.call(.Post, target, anon_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), "{}")
+            assert res.status == 401
+            assert res.content_type == "application/json"
+            assert res.headers.contains("Cache-Control: no-store")
+            assert body_text(move res) == want
+        }
+        // An MCP bearer token is not a session: it never opens /api.
+        let with_token = http.call(.Get, "/api/mcp/settings", anon_headers("Authorization: Bearer itsm_not_a_session\r\n"))
+        assert with_token.status == 401
+        assert body_text(move with_token) == want
+    }
+}
+
+test "percent-encoded and odd API paths never return data without a session cookie" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, TestAuth, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let want: str = "{\"error\":{\"code\":\"unauthenticated\",\"message\":\"authentication required\"}}"
+        for target in [
+            "/api/sources",
+            "/%61pi/sources",
+            "/api/%73ources",
+            "/api//sources",
+            "/api/sources/",
+            "//api/sources",
+            "/api%2Fsources",
+            "/api/./sources",
+        ] {
+            let res = http.call(.Get, target, anon_headers(""))
+            // Only the public SPA document may answer 200 on an odd path, and it holds no data.
+            if res.status == 200 {
+                assert res.content_type == "text/html; charset=utf-8"
+                let text: str = body_text(move res)
+                assert !text.contains("wa-main") && !text.contains("wa-work")
+            } else if res.status == 401 {
+                assert body_text(move res) == want
+            } else {
+                assert res.status == 404 || res.status == 405
+            }
+        }
+        let head = http.call(.Head, "/api/sources", anon_headers(""))
+        assert head.status == 401
+        assert body_text(move head) == want
+        let head_encoded = http.call(.Head, "/api/%73ources", anon_headers(""))
+        assert head_encoded.status == 401
+        assert body_text(move head_encoded) == want
+        // A real session still opens the API.
+        assert http.call(.Get, "/api/sources", app_headers("")).status == 200
+    }
+}
+
+test "auth routes are reachable without a session and answer the contract" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, TestAuth, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let status = http.call(.Get, "/api/auth/status", anon_headers(""))
+        assert status.status == 200
+        assert body_text(move status) == "{\"registered\":true,\"authenticated\":false,\"corrupt\":false}"
+        let status_auth = http.call(.Get, "/api/auth/status", app_headers(""))
+        assert status_auth.status == 200
+        assert body_text(move status_auth) == "{\"registered\":true,\"authenticated\":true,\"corrupt\":false}"
+
+        let reg_opts = http.call(.Post, "/api/auth/register/options", anon_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), "{}")
+        assert reg_opts.status == 409
+        assert body_text(move reg_opts) == "{\"error\":{\"code\":\"already_registered\",\"message\":\"a passkey is already registered\"}}"
+
+        let login_opts = http.call(.Post, "/api/auth/login/options", anon_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), "{}")
+        assert login_opts.status == 409
+        assert body_text(move login_opts) == "{\"error\":{\"code\":\"not_registered\",\"message\":\"no passkey is registered\"}}"
+
+        let reg = http.call(.Post, "/api/auth/register", anon_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), register_body())
+        assert reg.status == 400
+        assert body_text(move reg) == "{\"error\":{\"code\":\"verification_failed\",\"message\":\"verification failed\"}}"
+
+        let login = http.call(.Post, "/api/auth/login", anon_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), login_body())
+        assert login.status == 400
+        assert body_text(move login) == "{\"error\":{\"code\":\"verification_failed\",\"message\":\"verification failed\"}}"
+
+        let logout = http.call(.Post, "/api/auth/logout", anon_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), "{}")
+        assert logout.status == 200
+        assert logout.headers.contains("Set-Cookie: itsmine_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0\r\n")
+        assert !logout.headers.contains("Secure")
+        assert body_text(move logout) == "{}"
+
+        let logout_https = http.call(.Post, "/api/auth/logout", anon_headers("Origin: https://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), "{}")
+        assert logout_https.status == 200
+        assert logout_https.headers.contains("Max-Age=0; Secure")
+    }
+}
+
+test "auth POST routes require JSON and an Origin header" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, TestAuth, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        let no_origin = http.call(.Post, "/api/auth/login/options", anon_headers("Content-Type: application/json\r\n"), "{}")
+        assert no_origin.status == 403
+        assert body_text(move no_origin).contains("origin is required")
+        let evil = http.call(.Post, "/api/auth/login/options", anon_headers("Origin: https://evil.example\r\nContent-Type: application/json\r\n"), "{}")
+        assert evil.status == 403
+        assert body_text(move evil).contains("origin is not allowed")
+        let plain = http.call(.Post, "/api/auth/login/options", anon_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: text/plain\r\n"), "{}")
+        assert plain.status == 415
+        assert body_text(move plain).contains("unsupported_media_type")
+        let bad_json = http.call(.Post, "/api/auth/login/options", anon_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), "[]")
+        assert bad_json.status == 400
+        assert body_text(move bad_json).contains("bad_request")
+        let bad_body = http.call(.Post, "/api/auth/register", anon_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), "{}")
+        assert bad_body.status == 400
+        assert body_text(move bad_body).contains("bad_request")
+        let sync_no_origin = http.call(.Post, "/api/sync", anon_headers("Content-Type: application/json\r\n"), r#"{"source":"bank"}"#)
+        assert sync_no_origin.status == 403
+        assert body_text(move sync_no_origin).contains("origin is required")
+    }
+}
+
+test "session cookie attributes are strict and Secure only on https" {
+    let https = session_cookie("tok", .Some("https://itsmine.example.com"))
+    assert https == "Set-Cookie: itsmine_session=tok; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000; Secure\r\n"
+    let http = session_cookie("tok", .Some("http://localhost:8765"))
+    assert http == "Set-Cookie: itsmine_session=tok; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000\r\n"
+    let expired = expired_cookie(.Some("https://localhost:8765"))
+    assert expired == "Set-Cookie: itsmine_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure\r\n"
+}
+
+test "a real login sets a session cookie, gates the API, and logout clears it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("web-passkey")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.auth.json")?
+        std.sys.Fs.write(path, std.bytes.of_str(state_with_pending(4102444800)))?
+        let store = passkey.Store.open(path)
+        provide { passkey.Store.Auth(store), FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+            let status0 = http.call(.Get, "/api/auth/status", "Host: 127.0.0.1:8765\r\n")
+            assert status0.status == 200
+            assert body_text(move status0) == "{\"registered\":true,\"authenticated\":false,\"corrupt\":false}"
+            // Registration is locked when a passkey exists.
+            let reg_opts = http.call(.Post, "/api/auth/register/options", "Host: 127.0.0.1:8765\r\nOrigin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n", "{}")
+            assert reg_opts.status == 409
+            assert body_text(move reg_opts).contains("already_registered")
+            // Login with the real ES256 vector.
+            let body: str = login_body()
+            let login = http.call(.Post, "/api/auth/login", "Host: localhost:8765\r\nOrigin: http://localhost:8765\r\nContent-Type: application/json\r\n", body)
+            assert login.status == 200
+            let headers: str = login.headers.clone()
+            assert headers.contains("Set-Cookie: itsmine_session=")
+            assert headers.contains("; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000")
+            assert body_text(move login) == "{}"
+            let token: str = cookie_value(headers)
+            assert token.len() > 20
+            // The cookie opens the API.
+            let api = http.call(.Get, "/api/sources", "Host: 127.0.0.1:8765\r\nCookie: itsmine_session=${token}\r\n")
+            assert api.status == 200
+            let status1 = http.call(.Get, "/api/auth/status", "Host: 127.0.0.1:8765\r\nCookie: itsmine_session=${token}\r\n")
+            assert status1.status == 200
+            assert body_text(move status1) == "{\"registered\":true,\"authenticated\":true,\"corrupt\":false}"
+            // Replaying the consumed challenge fails.
+            let replay = http.call(.Post, "/api/auth/login", "Host: localhost:8765\r\nOrigin: http://localhost:8765\r\nContent-Type: application/json\r\n", body)
+            assert replay.status == 400
+            assert body_text(move replay).contains("verification_failed")
+            // A foreign Origin is refused by the Origin gate.
+            let wrong_origin = http.call(.Post, "/api/auth/login", "Host: localhost:8765\r\nOrigin: http://localhost:9999\r\nContent-Type: application/json\r\n", body)
+            assert wrong_origin.status == 403
+            // Logout clears the server session and expires the cookie.
+            let logout = http.call(.Post, "/api/auth/logout", "Host: 127.0.0.1:8765\r\nCookie: itsmine_session=${token}\r\nOrigin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n", "{}")
+            assert logout.status == 200
+            assert logout.headers.contains("Max-Age=0")
+            let after = http.call(.Get, "/api/sources", "Host: 127.0.0.1:8765\r\nCookie: itsmine_session=${token}\r\n")
+            assert after.status == 401
+            assert body_text(move after).contains("unauthenticated")
+        }
+    }
+}
+
+test "an expired challenge and a mismatched origin fail login with 400 verification_failed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("web-passkey-expired")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.auth.json")?
+        std.sys.Fs.write(path, std.bytes.of_str(state_with_pending(1)))?
+        let store = passkey.Store.open(path)
+        provide { passkey.Store.Auth(store), FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+            let res = http.call(.Post, "/api/auth/login", "Host: localhost:8765\r\nOrigin: http://localhost:8765\r\nContent-Type: application/json\r\n", login_body())
+            assert res.status == 400
+            assert body_text(move res) == "{\"error\":{\"code\":\"verification_failed\",\"message\":\"verification failed\"}}"
+        }
+    }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("web-passkey-origin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.auth.json")?
+        std.sys.Fs.write(path, std.bytes.of_str(state_with_pending(4102444800)))?
+        let store = passkey.Store.open(path)
+        provide { passkey.Store.Auth(store), FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+            // Host 127.0.0.1 passes the Host gate and Origin matches it, but clientData says
+            // localhost and the rpIdHash is localhost: both the origin and rpId checks fail.
+            let res = http.call(.Post, "/api/auth/login", "Host: 127.0.0.1:8765\r\nOrigin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n", login_body())
+            assert res.status == 400
+            assert body_text(move res).contains("verification_failed")
+        }
+    }
+}

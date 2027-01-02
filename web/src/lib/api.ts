@@ -1,4 +1,4 @@
-// HTTP client for the read-only API in BRIEF.md. Same-origin only, GET only.
+// HTTP client for the same-origin API. GET (read) and POST (sync, auth, MCP tokens).
 import type {
   Account,
   Balance,
@@ -15,6 +15,19 @@ import type {
   Txn,
   TxnDetail,
 } from './types'
+
+let unauthorizedHandler: (() => void) | null = null
+
+/** Called once for any non-auth /api/* request that answers 401. */
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn
+}
+
+function notifyUnauthorized(path: string, status: number): void {
+  if (status !== 401) return
+  if (path.startsWith('/api/auth/')) return
+  unauthorizedHandler?.()
+}
 
 export class ApiHttpError extends Error {
   status: number
@@ -58,7 +71,10 @@ export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> 
     throw new ApiHttpError(0, 'network', 'Cannot reach itsmine')
   }
   const body = await readJson(res)
-  if (!res.ok) throw errorFrom(res, body)
+  if (!res.ok) {
+    notifyUnauthorized(path, res.status)
+    throw errorFrom(res, body)
+  }
   return body as T
 }
 
@@ -78,7 +94,10 @@ export async function apiPost<T>(path: string, body: unknown, signal?: AbortSign
     throw new ApiHttpError(0, 'network', 'Cannot reach itsmine')
   }
   const parsed = await readJson(res)
-  if (!res.ok) throw errorFrom(res, parsed)
+  if (!res.ok) {
+    notifyUnauthorized(path, res.status)
+    throw errorFrom(res, parsed)
+  }
   return parsed as T
 }
 

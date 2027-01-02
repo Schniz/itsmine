@@ -307,3 +307,8 @@ test "a WhatsApp, a Telegram and a bank config prepares all three stores and lis
         }
     }
 }
+
+test "a bare file name lives in the current directory" {
+    assert parent_dir("itsmine.auth.json") == "."
+    assert parent_dir("data/demo.db") == "data"
+}

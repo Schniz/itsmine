@@ -7,8 +7,17 @@
 
 [mcp]
 # Inside the container, listen on every interface, so Docker can forward the published port. The
-# host publishes it on 127.0.0.1 only. The endpoint has no authentication: see the README, "Security".
+# host publishes it on 127.0.0.1 only. The web UI requires a passkey (WebAuthn), which needs a
+# hostname such as localhost, not an IP address; MCP tokens are off by default. See the README,
+# "Security".
 listen = "0.0.0.0:8765"
+
+# Passkey state for the web UI: the credential, session hashes and pending challenges. Owner-only,
+# in /state with the other session data. Delete it and restart to recover a lost passkey.
+auth_file = "/state/itsmine.auth.json"
+
+# MCP static tokens and the "require token" switch default to itsmine.mcp.db beside this file
+# (/config/itsmine.mcp.db). Tokens protect /mcp only; the web UI and /api require the passkey.
 
 [[whatsapp]]
 name = "personal"

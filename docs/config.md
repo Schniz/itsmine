@@ -8,12 +8,18 @@ See `itsmine.example.toml`. Every key is checked: an unknown key is an error, an
 |---|---|---|---|
 | `listen` | `[mcp]` | no (`127.0.0.1:8765`) | IPv4 address and port 1–65535 |
 | `allowed_origins` | `[mcp]` | no (`[]`) | `http://` or `https://` origins, no path, no duplicates |
-| `database` | `[mcp]` | no (`itsmine.mcp.db` beside the config file) | SQLite file for the token switch and static tokens; owner-only when created |
+| `auth_file` | `[mcp]` | no (`itsmine.auth.json` beside the config) | non-empty path; must not equal any connector or `mcp.database` path |
+| `database` | `[mcp]` | no (`itsmine.mcp.db` beside the config file) | SQLite file for the token switch and static tokens; owner-only when created; must not equal any connector or `mcp.auth_file` path |
 
-`[mcp]` may be left out; the defaults apply.
+`[mcp]` may be left out; the defaults apply. `auth_file` holds the web UI passkey, session hashes
+and pending challenges. It is written with mode `0600` and atomically. A corrupt or unreadable
+file fails closed: registration is refused and no session is accepted. Recovery: delete the auth
+file and restart. `/mcp` does not use it: a passkey session never opens `/mcp`.
 
 The token database holds the "require token" switch and SHA-256 digests of static MCP tokens. It is
-not the archive. The web UI and `/api` stay unauthenticated; tokens protect `/mcp` only. A missing
+not the archive. Tokens protect `/mcp` only: with the switch off (the default) and no token, `/mcp`
+admits any client that can reach it, all sources. Presenting a bad, malformed or revoked token is
+`401`. The web UI and `/api` require a passkey session; an MCP token does not open `/api`. A missing
 file is the default state (switch off, no tokens). An existing file that cannot be read makes `/mcp`
 answer `401` (fail closed).
 

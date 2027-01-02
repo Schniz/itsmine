@@ -227,6 +227,12 @@ function sameSources(a: Source[], b: Source[]): boolean {
 
 let initialized = false
 let pollTimer: ReturnType<typeof setInterval> | null = null
+/** Bumped by resetStore so in-flight work from a previous session cannot mutate state or cache. */
+let epoch = 0
+
+function stale(gen: number): boolean {
+  return gen !== epoch
+}
 
 export function initStore() {
   if (initialized) return
@@ -234,12 +240,29 @@ export function initStore() {
   void boot()
 }
 
+/** Stop polling and drop all in-memory state (sign-out or 401). IndexedDB is cleared separately. */
+export function resetStore() {
+  epoch++
+  if (pollTimer !== null) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+  initialized = false
+  ALL.clear()
+  syncRuntime.clear()
+  legacySources.clear()
+  state = { ready: false, sources: [], sourcesLoaded: false, pollError: null, data: {} }
+  emit()
+}
+
 async function boot() {
+  const gen = epoch
   let cachedSources: Source[] | null = null
   // 1. Paint lists from cache immediately. Do not wait for every cached thread: thread caches are
   //    read on demand by ensureThread, and hydrated in the background after revalidation starts.
   try {
     const cs = await idbGet<Source[]>(sourcesKey)
+    if (stale(gen)) return
     if (cs && Array.isArray(cs)) {
       cachedSources = cs
       const data: Record<string, SourceData> = {}
@@ -258,32 +281,38 @@ async function boot() {
           }
         })
       )
+      if (stale(gen)) return
       setState({ ...state, ready: true, sources: cs, data })
     }
   } catch {
     /* cache is best effort */
   }
+  if (stale(gen)) return
   if (!state.ready) setState({ ...state, ready: true })
 
   // 2. Revalidate with the server right away.
   await refreshSources()
+  if (stale(gen)) return
   // 3. Hydrate cached threads in the background now (never blocks first paint or revalidation).
   if (cachedSources) {
-    const schedule = () => void hydrateCachedThreads(cachedSources!)
+    const sources = cachedSources
+    const schedule = () => void hydrateCachedThreads(sources, gen)
     const w = window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }
     if (typeof w.requestIdleCallback === 'function') w.requestIdleCallback(schedule, { timeout: 800 })
     else window.setTimeout(schedule, 0)
   }
   if (!pollTimer && typeof window !== 'undefined') {
     pollTimer = setInterval(() => {
+      if (stale(gen)) return
       if (typeof document !== 'undefined' && document.hidden) return
       void refreshSources()
     }, 4000)
   }
 }
 
-async function hydrateCachedThreads(sources: Source[]) {
+async function hydrateCachedThreads(sources: Source[], gen: number) {
   for (const s of sources) {
+    if (stale(gen)) return
     if (s.kind !== 'chat') continue
     if (!state.data[s.name]) continue
     const prefix = threadIdbPrefix(s.name)
@@ -293,10 +322,13 @@ async function hydrateCachedThreads(sources: Source[]) {
     } catch {
       continue
     }
+    if (stale(gen)) return
     for (const k of keys) {
+      if (stale(gen)) return
       const chatId = k.slice(prefix.length)
       if (state.data[s.name]?.threads[chatId]?.loadedInitial) continue
       const ct = await idbGet<CachedThread>(k)
+      if (stale(gen)) return
       if (ct && Array.isArray(ct.messages) && ct.messages.length) {
         patchData(s.name, (d) => {
           if (d.threads[chatId]?.loadedInitial) return d
@@ -313,14 +345,17 @@ async function hydrateCachedThreads(sources: Source[]) {
 }
 
 export async function refreshSources(): Promise<void> {
+  const gen = epoch
   let fresh: Source[]
   try {
     fresh = await fetchSources()
   } catch (err) {
+    if (stale(gen)) return
     const msg = (err as Error).message || 'Cannot reach itsmine'
     if (state.pollError !== msg) setState({ ...state, pollError: msg })
     return
   }
+  if (stale(gen)) return
   const prev = state.sources
   if (!sameSources(prev, fresh) || !state.sourcesLoaded || state.pollError !== null) {
     setState({ ...state, sources: fresh, sourcesLoaded: true, pollError: null })
@@ -362,33 +397,40 @@ function requestSync(source: string, kind: 'chat' | 'ledger', targetRevision: st
     return
   }
   rt.running = true
+  const gen = epoch
   void (async () => {
     let rev: string | null = targetRevision
     try {
       while (rev !== null) {
+        if (stale(gen)) break
         rt!.pending = null
         try {
-          await syncSource(source, kind, rev)
+          await syncSource(source, kind, rev, gen)
         } catch (err) {
-          const msg = (err as Error).message || 'Sync failed'
-          patchData(source, (d) => ({ ...d, loadingLists: false, error: msg }))
+          if (!stale(gen)) {
+            const msg = (err as Error).message || 'Sync failed'
+            patchData(source, (d) => ({ ...d, loadingLists: false, error: msg }))
+          }
           break
         }
+        if (stale(gen)) break
         let next = rt!.pending
         // If the poll only re-reported the revision we just applied, no second sync is needed.
         if (next !== null && state.data[source]?.revision === next) next = null
         rev = next
       }
     } finally {
-      rt!.running = false
-      rt!.pending = null
+      if (!stale(gen)) {
+        rt!.running = false
+        rt!.pending = null
+      }
     }
   })()
 }
 
-async function syncSource(source: string, kind: 'chat' | 'ledger', targetRevision: string): Promise<void> {
-  if (kind === 'ledger') return syncLedger(source, targetRevision)
-  return syncChat(source, targetRevision)
+async function syncSource(source: string, kind: 'chat' | 'ledger', targetRevision: string, gen: number): Promise<void> {
+  if (kind === 'ledger') return syncLedger(source, targetRevision, gen)
+  return syncChat(source, targetRevision, gen)
 }
 
 function writeDataCache(source: string, d: SourceData): Promise<void> {
@@ -414,9 +456,9 @@ function writeThreadCache(source: string, chatId: string, cached: CachedThreadDa
 // ---------------------------------------------------------------------------
 // Chat source sync
 
-async function syncChat(source: string, targetRevision: string): Promise<void> {
+async function syncChat(source: string, targetRevision: string, gen: number): Promise<void> {
   const d0 = state.data[source] ?? emptySourceData()
-  if (legacySources.has(source)) return legacyChatSync(source, targetRevision)
+  if (legacySources.has(source)) return legacyChatSync(source, targetRevision, gen)
 
   const initial = d0.chats === null || d0.contacts === null
   const needsCursor = d0.changesCursor === null
@@ -428,12 +470,14 @@ async function syncChat(source: string, targetRevision: string): Promise<void> {
     } catch (err) {
       if (isMissingEndpoint(err)) {
         legacySources.add(source)
-        return legacyChatSync(source, targetRevision)
+        return legacyChatSync(source, targetRevision, gen)
       }
       throw err
     }
+    if (stale(gen)) return
     if (initial) patchData(source, (d) => ({ ...d, loadingLists: true, error: null }))
     const [chatsRaw, contactsRaw] = await Promise.all([fetchChats(source), fetchContacts(source)])
+    if (stale(gen)) return
     patchData(source, (d) => ({
       ...d,
       chats: reconcileList(d.chats, chatsRaw, (c) => c.id, sameChat),
@@ -445,8 +489,9 @@ async function syncChat(source: string, targetRevision: string): Promise<void> {
     }))
     const nd = state.data[source]!
     await writeDataCache(source, nd)
+    if (stale(gen)) return
     // Migrating an old cache (lists existed but no cursor): refresh loaded threads in background.
-    if (!initial) void revalidateLoadedThreads(source)
+    if (!initial) void revalidateLoadedThreads(source, gen)
     idle(() => prefetchTopChats(source), 250)
     return
   }
@@ -457,6 +502,7 @@ async function syncChat(source: string, targetRevision: string): Promise<void> {
   let reset = false
   try {
     for (let i = 0; i < 200 && cursor !== null; i++) {
+      if (stale(gen)) return
       const r = await fetchChanges(source, cursor, 1000)
       if (r.reset) {
         reset = true
@@ -472,21 +518,25 @@ async function syncChat(source: string, targetRevision: string): Promise<void> {
   } catch (err) {
     if (isMissingEndpoint(err)) {
       legacySources.add(source)
-      return legacyChatSync(source, targetRevision)
+      return legacyChatSync(source, targetRevision, gen)
     }
     throw err
   }
-  if (reset) return resetChatSource(source, targetRevision)
+  if (stale(gen)) return
+  if (reset) return resetChatSource(source, targetRevision, gen)
 
   const oldCursor = d0.changesCursor
-  if (changes.length) await applySourceChanges(source, changes)
+  if (changes.length) await applySourceChanges(source, changes, gen)
+  if (stale(gen)) return
   // Advance the cursor in memory and in the cache only after deltas reached memory + IndexedDB.
   if (cursor !== oldCursor) {
     patchData(source, (d) => ({ ...d, changesCursor: cursor }))
     await writeDataCache(source, state.data[source]!)
+    if (stale(gen)) return
   }
   // Lists are refetched in the background and swapped atomically; nothing is blanked.
   const [chatsRaw, contactsRaw] = await Promise.all([fetchChats(source), fetchContacts(source)])
+  if (stale(gen)) return
   patchData(source, (d) => ({
     ...d,
     chats: reconcileList(d.chats, chatsRaw, (c) => c.id, sameChat),
@@ -498,11 +548,12 @@ async function syncChat(source: string, targetRevision: string): Promise<void> {
   }))
   const nd = state.data[source]!
   await writeDataCache(source, nd)
-  void revalidateFilteredThreads(source)
+  if (stale(gen)) return
+  void revalidateFilteredThreads(source, gen)
 }
 
 /** Apply /api/changes messages to loaded threads and IndexedDB-cached threads. */
-async function applySourceChanges(source: string, changes: Message[]): Promise<void> {
+async function applySourceChanges(source: string, changes: Message[], gen: number): Promise<void> {
   const byChat = groupChangesByChat(changes)
   const d0 = state.data[source] ?? emptySourceData()
 
@@ -511,6 +562,7 @@ async function applySourceChanges(source: string, changes: Message[]): Promise<v
   let cachedKeys: Set<string> | null = null
   const idbWrites: Promise<void>[] = []
   for (const [chatId, list] of byChat) {
+    if (stale(gen)) return
     const loaded = d0.threads[chatId]
     if (loaded && !hasChatFilter(loaded.filter)) {
       const next = applyChangesToThread(loaded, list)
@@ -525,9 +577,11 @@ async function applySourceChanges(source: string, changes: Message[]): Promise<v
         cachedKeys = new Set()
       }
     }
+    if (stale(gen)) return
     const cacheKey = threadIdbKey(source, chatId)
     if (!cachedKeys.has(cacheKey)) continue
     const ct = await idbGet<CachedThread>(cacheKey)
+    if (stale(gen)) return
     if (!ct || !Array.isArray(ct.messages)) continue
     const res = applyChangesToCachedThread({ messages: ct.messages, next: ct.next, prev: ct.prev }, list)
     if (res.changed) {
@@ -542,6 +596,7 @@ async function applySourceChanges(source: string, changes: Message[]): Promise<v
     }
   }
   if (idbWrites.length) await Promise.all(idbWrites)
+  if (stale(gen)) return
 
   // Recompute the memory patch against the latest state (threads may have been hydrated meanwhile).
   const updates: Record<string, ChatThread> = {}
@@ -563,7 +618,7 @@ async function applySourceChanges(source: string, changes: Message[]): Promise<v
   })
 }
 
-async function resetChatSource(source: string, targetRevision: string): Promise<void> {
+async function resetChatSource(source: string, targetRevision: string, gen: number): Promise<void> {
   // Cursor is no longer valid. Keep showing the cache while reloading, then swap.
   let head: string | null = null
   try {
@@ -571,12 +626,14 @@ async function resetChatSource(source: string, targetRevision: string): Promise<
   } catch (err) {
     if (isMissingEndpoint(err)) {
       legacySources.add(source)
-      return legacyChatSync(source, targetRevision)
+      return legacyChatSync(source, targetRevision, gen)
     }
     throw err
   }
+  if (stale(gen)) return
   const d0 = state.data[source] ?? emptySourceData()
   const [chatsRaw, contactsRaw] = await Promise.all([fetchChats(source), fetchContacts(source)])
+  if (stale(gen)) return
 
   const loadedUnfiltered = Object.entries(d0.threads).filter(([, t]) => !hasChatFilter(t.filter))
   const loadedChatIds = new Set(loadedUnfiltered.map(([chatId]) => chatId))
@@ -595,6 +652,7 @@ async function resetChatSource(source: string, targetRevision: string): Promise<
       }
     })
   )
+  if (stale(gen)) return
 
   // Drop stale cached threads for chats that are not loaded; refresh the loaded ones.
   const prefix = threadIdbPrefix(source)
@@ -608,10 +666,12 @@ async function resetChatSource(source: string, targetRevision: string): Promise<
   } catch {
     /* best effort */
   }
+  if (stale(gen)) return
   for (const [chatId, t] of Object.entries(replacements)) {
     writes.push(writeThreadCache(source, chatId, toCachedThread(t)))
   }
   if (writes.length) await Promise.all(writes)
+  if (stale(gen)) return
 
   patchData(source, (d) => ({
     ...d,
@@ -625,11 +685,12 @@ async function resetChatSource(source: string, targetRevision: string): Promise<
   }))
   const nd = state.data[source]!
   await writeDataCache(source, nd)
-  void revalidateFilteredThreads(source)
+  if (stale(gen)) return
+  void revalidateFilteredThreads(source, gen)
   idle(() => prefetchTopChats(source), 250)
 }
 
-async function revalidateFilteredThreads(source: string): Promise<void> {
+async function revalidateFilteredThreads(source: string, gen = epoch): Promise<void> {
   const d = state.data[source]
   if (!d) return
   const entries = Object.entries(d.threads).filter(([, t]) => hasChatFilter(t.filter))
@@ -639,6 +700,7 @@ async function revalidateFilteredThreads(source: string): Promise<void> {
       if (!begin(tag)) return
       try {
         const page = await fetchMessages({ ...fetchQueryFor(source, t.chatId ?? '', t.filter), limit: 200 })
+        if (stale(gen)) return
         patchData(source, (dd) => {
           const cur = dd.threads[key]
           if (!cur) return dd
@@ -655,7 +717,7 @@ async function revalidateFilteredThreads(source: string): Promise<void> {
 }
 
 /** Merge the newest page into a loaded thread (used for legacy backends and old-cache migration). */
-async function revalidateLoadedThreads(source: string): Promise<void> {
+async function revalidateLoadedThreads(source: string, gen = epoch): Promise<void> {
   const d = state.data[source]
   if (!d) return
   const entries = Object.entries(d.threads).filter(([, t]) => !hasChatFilter(t.filter))
@@ -665,6 +727,7 @@ async function revalidateLoadedThreads(source: string): Promise<void> {
       if (!begin(tag)) return
       try {
         const page = await fetchMessages({ source, chat_id: chatId, limit: 100 })
+        if (stale(gen)) return
         patchData(source, (dd) => {
           const cur = dd.threads[chatId]
           if (!cur) return dd
@@ -685,10 +748,11 @@ async function revalidateLoadedThreads(source: string): Promise<void> {
 }
 
 /** Backend without /api/changes: background refetch lists + revalidate loaded threads, never blank. */
-async function legacyChatSync(source: string, targetRevision: string): Promise<void> {
+async function legacyChatSync(source: string, targetRevision: string, gen: number): Promise<void> {
   const d0 = state.data[source] ?? emptySourceData()
   if (d0.chats === null || d0.contacts === null) patchData(source, (d) => ({ ...d, loadingLists: true, error: null }))
   const [chatsRaw, contactsRaw] = await Promise.all([fetchChats(source), fetchContacts(source)])
+  if (stale(gen)) return
   patchData(source, (d) => ({
     ...d,
     chats: reconcileList(d.chats, chatsRaw, (c) => c.id, sameChat),
@@ -700,19 +764,21 @@ async function legacyChatSync(source: string, targetRevision: string): Promise<v
   }))
   const nd = state.data[source]!
   await writeDataCache(source, nd)
-  void revalidateLoadedThreads(source)
+  if (stale(gen)) return
+  void revalidateLoadedThreads(source, gen)
   idle(() => prefetchTopChats(source), 250)
 }
 
 // ---------------------------------------------------------------------------
 // Ledger sync
 
-async function syncLedger(source: string, targetRevision: string): Promise<void> {
+async function syncLedger(source: string, targetRevision: string, gen: number): Promise<void> {
   const d0 = state.data[source] ?? emptySourceData()
   if (d0.accounts === null || d0.transactions === null) {
     patchData(source, (d) => ({ ...d, loadingLists: true, error: null }))
   }
   const [accountsRaw, transactionsRaw] = await Promise.all([fetchAccounts(source), fetchTransactions(source)])
+  if (stale(gen)) return
   patchData(source, (d) => ({
     ...d,
     accounts: reconcileList(d.accounts, accountsRaw, (a) => a.id, sameAccount),
@@ -724,14 +790,17 @@ async function syncLedger(source: string, targetRevision: string): Promise<void>
   }))
   const nd = state.data[source]!
   await writeDataCache(source, nd)
+  if (stale(gen)) return
   for (const accountId of Object.keys(nd.balances)) void refreshBalances(source, accountId)
 }
 
 async function refreshBalances(source: string, accountId: string): Promise<void> {
   const tag = `balances:${source}:${accountId}`
   if (!begin(tag)) return
+  const gen = epoch
   try {
     const balances = await fetchBalances(source, accountId)
+    if (stale(gen)) return
     patchData(source, (d) => {
       if (d.balances[accountId] === balances) return d
       return { ...d, balances: { ...d.balances, [accountId]: balances } }
@@ -825,6 +894,7 @@ export async function ensureThread(
   const key = threadKey(chatId, filter)
   const filtered = hasChatFilter(filter)
   const existing = state.data[source]?.threads[key]
+  const gen = epoch
 
   if (existing?.loadedInitial) {
     if (around && !existing.messages.some((m) => m.id === around)) {
@@ -843,6 +913,7 @@ export async function ensureThread(
     if (!filtered) {
       // Try IndexedDB cache first for an instant paint.
       const ct = await idbGet<CachedThread>(threadIdbKey(source, chatId))
+      if (stale(gen)) return
       if (ct && Array.isArray(ct.messages) && ct.messages.length) {
         patchData(source, (d) => {
           if (d.threads[key]?.loadedInitial) return d
@@ -852,6 +923,7 @@ export async function ensureThread(
     }
 
     const page = await fetchMessages({ ...fetchQueryFor(source, chatId, filter), limit: filtered ? 200 : 100 })
+    if (stale(gen)) return
     let incoming = page.messages
     let mergeAllowed = true
     const startCur = state.data[source]?.threads[key]
@@ -864,6 +936,7 @@ export async function ensureThread(
       let pages = 0
       while (!overlap && cursor && pages < 50) {
         const older = await fetchMessages({ ...fetchQueryFor(source, chatId, filter), before: cursor, limit: 100 })
+        if (stale(gen)) return
         if (!older.messages.length) {
           cursor = null
           break
@@ -903,6 +976,7 @@ export async function ensureThread(
       await loadAround(source, chatId, around, filter)
     }
   } catch (err) {
+    if (stale(gen)) return
     patchData(source, (d) => ({
       ...d,
       threadErrors: { ...d.threadErrors, [key]: (err as Error).message || 'Failed to load messages' },
@@ -915,8 +989,10 @@ export async function ensureThread(
 async function revalidateSingleCachedThread(source: string, chatId: string, key: string) {
   const tag = `crev:${source}:${chatId}`
   if (!begin(tag)) return
+  const gen = epoch
   try {
     const page = await fetchMessages({ source, chat_id: chatId, limit: 100 })
+    if (stale(gen)) return
     patchData(source, (d) => {
       const cur = d.threads[key]
       if (!cur) return d
@@ -938,12 +1014,14 @@ export async function loadOlder(source: string, chatId: string, filter?: ChatFil
   if (!t || !t.next || t.loadingOlder || t.exhaustedOlder) return
   const tag = `older:${source}:${key}`
   if (!begin(tag)) return
+  const gen = epoch
   patchData(source, (d) => ({
     ...d,
     threads: { ...d.threads, [key]: { ...t, loadingOlder: true } },
   }))
   try {
     const page = await fetchMessages({ ...fetchQueryFor(source, chatId, filter), before: t.next, limit: 100 })
+    if (stale(gen)) return
     patchData(source, (d) => {
       const cur = d.threads[key]
       if (!cur) return d
@@ -952,6 +1030,7 @@ export async function loadOlder(source: string, chatId: string, filter?: ChatFil
     const nt = state.data[source]?.threads[key]
     if (nt && !hasChatFilter(filter)) void writeThreadCache(source, chatId, toCachedThread(nt))
   } catch (err) {
+    if (stale(gen)) return
     patchData(source, (d) => ({
       ...d,
       threadErrors: { ...d.threadErrors, [key]: (err as Error).message || 'Failed to load older messages' },
@@ -968,9 +1047,11 @@ export async function loadNewer(source: string, chatId: string, filter?: ChatFil
   if (!t || !t.prev || t.loadingNewer || t.exhaustedNewer) return
   const tag = `newer:${source}:${key}`
   if (!begin(tag)) return
+  const gen = epoch
   patchData(source, (d) => ({ ...d, threads: { ...d.threads, [key]: { ...t, loadingNewer: true } } }))
   try {
     const page = await fetchMessages({ ...fetchQueryFor(source, chatId, filter), after: t.prev, limit: 100 })
+    if (stale(gen)) return
     patchData(source, (d) => {
       const cur = d.threads[key]
       if (!cur) return d
@@ -979,6 +1060,7 @@ export async function loadNewer(source: string, chatId: string, filter?: ChatFil
     const nt = state.data[source]?.threads[key]
     if (nt && !hasChatFilter(filter)) void writeThreadCache(source, chatId, toCachedThread(nt))
   } catch (err) {
+    if (stale(gen)) return
     patchData(source, (d) => ({
       ...d,
       threadErrors: { ...d.threadErrors, [key]: (err as Error).message || 'Failed to load newer messages' },
@@ -993,8 +1075,10 @@ export async function loadAround(source: string, chatId: string, messageId: stri
   const key = threadKey(chatId, filter)
   const tag = `around:${source}:${key}:${messageId}`
   if (!begin(tag)) return
+  const gen = epoch
   try {
     const page = await fetchMessages({ ...fetchQueryFor(source, chatId, filter), around: messageId, limit: 80 })
+    if (stale(gen)) return
     patchData(source, (d) => {
       const cur = d.threads[key]
       if (!cur) {
@@ -1006,6 +1090,7 @@ export async function loadAround(source: string, chatId: string, messageId: stri
       return { ...d, threads: { ...d.threads, [key]: applyAroundPage(cur, page) } }
     })
   } catch (err) {
+    if (stale(gen)) return
     patchData(source, (d) => ({
       ...d,
       threadErrors: { ...d.threadErrors, [key]: (err as Error).message || 'Failed to jump to message' },

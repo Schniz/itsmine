@@ -3,6 +3,7 @@ import { Tooltip, TooltipContent, TooltipShortcut, TooltipTrigger, TooltipArrow 
 import { useEffect, useRef } from 'react'
 import { useApp } from '../context'
 import { Icon } from '../icons'
+import { signOut } from '../lib/auth'
 import { defaultUrlForSource, navigate, routeSource, routeToUrl, useRoute } from '../lib/router'
 import { ensureSource, useStoreSelector } from '../lib/store'
 import type { Source } from '../lib/types'
@@ -265,6 +266,9 @@ export function Sidebar({
             <TooltipArrow />
           </TooltipContent>
         </Tooltip>
+        <button className="icon-btn" aria-label="Sign out" title="Sign out" onClick={() => void signOut()}>
+          <Icon name="logOut" size={15} />
+        </button>
       </div>
     </aside>
   )

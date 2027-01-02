@@ -346,6 +346,32 @@ priv layer NoTokens: mcp.TokenStore {
     fn authenticate(_secret: str) -> Option<mcp.Token> { .None }
 }
 
+/// A fake passkey auth layer: admits one fixed session token and never registers or logs in.
+priv const TEST_SESSION_TOKEN: str = "test-session-token"
+
+priv layer TestAuth: passkey.Auth {
+    fn status(token: Option<str>) -> passkey.Status {
+        let authenticated: bool = match token {
+            .Some(t) => t == TEST_SESSION_TOKEN,
+            .None => false,
+        }
+        passkey.Status { registered: true, authenticated, corrupt: false }
+    }
+    fn register_options(_rp_id: str) -> passkey.RegistrationOptions fails { passkey.AuthError } {
+        fail passkey.AuthError.AlreadyRegistered
+    }
+    fn register(_req: passkey.RegisterRequest) -> str fails { passkey.AuthError } {
+        fail passkey.AuthError.VerificationFailed
+    }
+    fn login_options(_rp_id: str) -> passkey.LoginOptions fails { passkey.AuthError } {
+        fail passkey.AuthError.NotRegistered
+    }
+    fn login(_req: passkey.LoginRequest) -> str fails { passkey.AuthError } {
+        fail passkey.AuthError.VerificationFailed
+    }
+    fn logout(_token: Option<str>) {}
+}
+
 priv fn test_config() -> mcp.Config {
     mcp.Config.new()
 }
@@ -357,6 +383,11 @@ priv fn config_with_origin(move origin: str) -> mcp.Config {
 }
 
 priv fn app_headers(extra: str) -> str {
+    "Host: 127.0.0.1:8765\r\nCookie: itsmine_session=${TEST_SESSION_TOKEN}\r\n${extra}"
+}
+
+/// Headers with the Host and no session cookie.
+priv fn anon_headers(extra: str) -> str {
     "Host: 127.0.0.1:8765\r\n${extra}"
 }
 

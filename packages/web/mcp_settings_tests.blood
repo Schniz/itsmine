@@ -1,5 +1,5 @@
-/// The MCP settings and token API: validation, content-type, lifecycle with Auth.Tokens and the
-/// web UI/API staying unauthenticated.
+/// The MCP settings and token API: validation, content-type, and lifecycle with `Auth.Tokens`.
+/// API requests carry a passkey session cookie; `/mcp` keeps its token rules.
 namespace web;
 
 @derive(std.Json)
@@ -27,7 +27,7 @@ priv fn get_settings() -> http.Response needs { http.App } {
 }
 
 priv fn mcp_post_json(target: str, body: str) -> http.Response needs { http.App } {
-    http.call(.Post, target, app_headers("Content-Type: application/json\r\n"), body)
+    http.call(.Post, target, app_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json\r\n"), body)
 }
 
 priv fn mcp_call(extra: str, body: str) -> http.Response needs { http.App } {
@@ -39,18 +39,18 @@ priv fn list_sources_body() -> str {
 }
 
 test "token API content-type, malformed bodies and input validation" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, TestAuth, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         // Writes need application/json, else 415 for a foreign page's preflight to block it.
         for target in ["/api/mcp/settings", "/api/mcp/tokens", "/api/mcp/tokens/revoke"] {
-            let missing = http.call(.Post, target.clone(), app_headers(""), "{}")
+            let missing = http.call(.Post, target.clone(), app_headers("Origin: http://127.0.0.1:8765\r\n"), "{}")
             assert missing.status == 415
             assert missing.content_type == "application/json"
             assert body_text(move missing).contains("\"code\":\"unsupported_media_type\"")
-            let plain = http.call(.Post, target.clone(), app_headers("Content-Type: text/plain\r\n"), "{}")
+            let plain = http.call(.Post, target.clone(), app_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: text/plain\r\n"), "{}")
             assert plain.status == 415
         }
         // A media type with parameters is accepted as JSON.
-        let charset = http.call(.Post, "/api/mcp/settings", app_headers("Content-Type: application/json; charset=utf-8\r\n"), "{}")
+        let charset = http.call(.Post, "/api/mcp/settings", app_headers("Origin: http://127.0.0.1:8765\r\nContent-Type: application/json; charset=utf-8\r\n"), "{}")
         assert charset.status == 400
         assert body_text(move charset).contains("\"code\":\"bad_request\"")
 
@@ -112,7 +112,7 @@ test "token lifecycle: create, scope, require switch, revoke, and the web API un
         let dir = std.r#test.TempDir.with_prefix("web-tokens")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "mcp.db")
-        provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, token_store.Store(path.clone()), mcp.Auth.Tokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, token_store.Store(path.clone()), mcp.Auth.Tokens, TestAuth, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
             let initial = get_settings()
             assert initial.status == 200
             assert body_text(move initial) == "{\"require_token\":false,\"tokens\":[]}"
@@ -162,9 +162,11 @@ test "token lifecycle: create, scope, require switch, revoke, and the web API un
             assert required_text.contains("\"require_token\":true")
             assert required_text.contains(token_id)
 
-            // Web UI and /api stay unauthenticated while /mcp requires a token.
+            // The web UI and /api need the passkey session, not an MCP token, while /mcp requires a token.
             let api_sources = http.call(.Get, "/api/sources", app_headers(""))
             assert api_sources.status == 200
+            let no_session = http.call(.Get, "/api/sources", anon_headers(""))
+            assert no_session.status == 401
             assert body_text(move api_sources).contains("wa-main")
             let ui = http.call(.Get, "/", app_headers(""))
             assert ui.status == 200
@@ -210,7 +212,7 @@ test "the API accepts a 100-byte name and refuses a 101st token" {
         let dir = std.r#test.TempDir.with_prefix("web-token-max")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "mcp.db")
-        provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, token_store.Store(path.clone()), mcp.Auth.Tokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, token_store.Store(path.clone()), mcp.Auth.Tokens, TestAuth, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
             let hundred: str = ""
             for _i in 0..100 {
                 hundred.push("a")

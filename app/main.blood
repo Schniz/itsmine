@@ -24,7 +24,7 @@ priv enum Command {
 
 /// The process entry point. Host services, the task layer and the TLS configuration are provided
 /// here, once. The MCP token store and token auth layer are provided once the config names the
-/// token database.
+/// token database. The web UI has its own passkey (WebAuthn) gate in `packages/web`.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         run(std.os.args())
@@ -318,21 +318,27 @@ priv fn connectors_task(desk: bank.Desk, connectors: Vec<ConnectorConfig>, no_co
 
 /// Serves the MCP endpoint, the JSON API and the web UI until `shutdown` is cancelled. Fails when
 /// it cannot start or stops with an error. A listen address that is not loopback gets a warning
-/// first: the endpoint has no authentication, so every client that can reach it reads every
-/// archived message.
-priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, ledger.LedgerSync, mcp.Auth, mcp.TokenStore, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { AppError } {
+/// first: MCP tokens are off by default, so every client that can reach it reads every archived
+/// message through /mcp unless a token is required.
+priv fn serve_mcp(settings: McpSettings, shutdown: std.tasks.CancelToken) -> () needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, ledger.LedgerSync, mcp.Auth, mcp.TokenStore, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { AppError } {
     let addr: str = format_addr(settings.addr)
     let port: u16 = settings.port
     let config: mcp.Config = mcp_config(settings)
-    if !mcp.Config.binds_loopback(config) {
-        std.sys.Stdio.eprintln("itsmine: WARNING: MCP and the web UI listen on ${addr}:${port}, which is not loopback. The web UI and API have no authentication, and MCP tokens are off by default, so any client that can reach that address can read every archived message and bank transaction.")
+    let loopback: bool = mcp.Config.binds_loopback(config)
+    if !loopback {
+        std.sys.Stdio.eprintln("itsmine: WARNING: MCP and the web UI listen on ${addr}:${port}, which is not loopback. MCP tokens are off by default, so any client that can reach that address can read every archived message and bank transaction through /mcp. The web UI and /api require a passkey (WebAuthn), which does not work on an IP address: use a hostname.")
     }
     std.sys.Stdio.eprintln("itsmine: MCP on http://${addr}:${port}/mcp")
-    std.sys.Stdio.eprintln("itsmine: web UI on http://${addr}:${port}/")
+    let web_addr: str = if loopback { "localhost" } else { addr.clone() }
+    std.sys.Stdio.eprintln("itsmine: web UI on http://${web_addr}:${port}/")
+    make_dir(parent_dir(settings.auth_file))?
+    if web.auth_file_corrupt(settings.auth_file) {
+        std.sys.Stdio.eprintln("itsmine: WARNING: the passkey auth state file ${settings.auth_file} is corrupt or unreadable. Delete it and restart itsmine to register a new passkey.")
+    }
     let gzip: Vec<u8> = web.index_gzip()
     let etag: str = web.ETAG
     try {
-        web.serve(move config, move gzip, move etag, shutdown)?
+        web.serve(move config, move gzip, move etag, settings.auth_file, shutdown)?
     } catch {
         mcp.ConfigError.ZeroLimit { field } => fail AppError { message: "mcp: ${field} must be above zero" },
         std.sys.IoError { .. } => fail AppError { message: "mcp: cannot serve on ${addr}:${port} (is the port already in use?)" },
