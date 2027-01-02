@@ -28,7 +28,13 @@ priv const ROUTE_MCP_SETTINGS_GET: u32 = 15
 priv const ROUTE_MCP_SETTINGS_POST: u32 = 16
 priv const ROUTE_MCP_TOKENS_CREATE: u32 = 17
 priv const ROUTE_MCP_TOKENS_REVOKE: u32 = 18
-priv const ROUTE_FALLBACK: u32 = 19
+priv const ROUTE_AUTH_STATUS: u32 = 19
+priv const ROUTE_AUTH_REGISTER_OPTIONS: u32 = 20
+priv const ROUTE_AUTH_REGISTER: u32 = 21
+priv const ROUTE_AUTH_LOGIN_OPTIONS: u32 = 22
+priv const ROUTE_AUTH_LOGIN: u32 = 23
+priv const ROUTE_AUTH_LOGOUT: u32 = 24
+priv const ROUTE_FALLBACK: u32 = 25
 
 /// Whether `origin` may call the API. No `Origin` came from a client program and passes. A listed
 /// origin passes. `http://<host>` and `https://<host>` pass when `<host>` is the request's own
@@ -330,8 +336,9 @@ priv fn is_api_request_path(req: http.Request) -> bool {
 }
 
 /// The combined app as an `http.App`. It holds the MCP config, the embedded gzip bundle and its
-/// ETag, and reads the catalogs, browser services, sync service and token store per request.
-priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): http.App needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, ledger.LedgerSync, mcp.TokenStore } {
+/// ETag, and reads the catalogs, browser services, sync service, token store and passkey auth per
+/// request.
+priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): http.App needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, ledger.LedgerSync, mcp.TokenStore, passkey.Auth } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Post, mcp.ENDPOINT, ROUTE_MCP)?
         b.add(http.Method.Get, "/api/sources", ROUTE_SOURCES)?
@@ -352,6 +359,12 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
         b.add(http.Method.Post, "/api/mcp/settings", ROUTE_MCP_SETTINGS_POST)?
         b.add(http.Method.Post, "/api/mcp/tokens", ROUTE_MCP_TOKENS_CREATE)?
         b.add(http.Method.Post, "/api/mcp/tokens/revoke", ROUTE_MCP_TOKENS_REVOKE)?
+        b.add(http.Method.Get, "/api/auth/status", ROUTE_AUTH_STATUS)?
+        b.add(http.Method.Post, "/api/auth/register/options", ROUTE_AUTH_REGISTER_OPTIONS)?
+        b.add(http.Method.Post, "/api/auth/register", ROUTE_AUTH_REGISTER)?
+        b.add(http.Method.Post, "/api/auth/login/options", ROUTE_AUTH_LOGIN_OPTIONS)?
+        b.add(http.Method.Post, "/api/auth/login", ROUTE_AUTH_LOGIN)?
+        b.add(http.Method.Post, "/api/auth/logout", ROUTE_AUTH_LOGOUT)?
         b.add(http.Method.Get, "/*rest", ROUTE_FALLBACK)?
     }
 
@@ -371,7 +384,8 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
             }
             return mcp.respond(config, transport, req.body_bytes())
         }
-        let is_api: bool = route >= ROUTE_SOURCES && route <= ROUTE_MCP_TOKENS_REVOKE
+        let is_api: bool = route >= ROUTE_SOURCES && route <= ROUTE_AUTH_LOGOUT
+        let api_path: bool = is_api_request_path(req)
         let host: Option<str> = req.header("host")
         let origin: Option<str> = req.header("origin")
         if web_host_refusal(config, host) is .Some(status) {
@@ -379,6 +393,11 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
         }
         if !web_origin_allowed(config, origin, host) {
             return if is_api { json_error(403, "forbidden", "origin is not allowed") } else { http.Response.empty(403) }
+        }
+        // Every API POST needs an Origin header: a browser sends it, and a cross-origin page cannot
+        // forge it. The bundled UI sends its own origin, which the rule above accepts.
+        if is_api && req.method() == http.Method.Post && origin is .None {
+            return json_error(403, "forbidden", "origin is required")
         }
         let _principal: mcp.Principal = try {
             mcp.Auth.authenticate(mcp.AuthRequest {
@@ -390,6 +409,21 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
             })?
         } catch {
             mcp.Unauthorized { challenge } => return unauthorized_response(challenge),
+        }
+        // Registration, login, status and logout are reachable without a session. Every other API
+        // path, including an unknown one, needs a live session cookie.
+        let auth_route: bool = route == ROUTE_AUTH_STATUS
+            || route == ROUTE_AUTH_REGISTER_OPTIONS
+            || route == ROUTE_AUTH_REGISTER
+            || route == ROUTE_AUTH_LOGIN_OPTIONS
+            || route == ROUTE_AUTH_LOGIN
+            || route == ROUTE_AUTH_LOGOUT
+        // Gate on the matched route as well as the raw path: a route match must never skip the check.
+        if (is_api || api_path) && !auth_route {
+            let token: Option<str> = cookie_token(req)
+            if !passkey.Auth.status(token).authenticated {
+                return json_error(401, "unauthenticated", "authentication required")
+            }
         }
         match route {
             ROUTE_SOURCES => handle_sources(),
@@ -410,6 +444,12 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
             ROUTE_MCP_SETTINGS_POST => handle_mcp_settings_post(req),
             ROUTE_MCP_TOKENS_CREATE => handle_mcp_token_create(req),
             ROUTE_MCP_TOKENS_REVOKE => handle_mcp_token_revoke(req),
+            ROUTE_AUTH_STATUS => handle_auth_status(req),
+            ROUTE_AUTH_REGISTER_OPTIONS => handle_auth_register_options(req, config),
+            ROUTE_AUTH_REGISTER => handle_auth_register(req, config),
+            ROUTE_AUTH_LOGIN_OPTIONS => handle_auth_login_options(req, config),
+            ROUTE_AUTH_LOGIN => handle_auth_login(req, config),
+            ROUTE_AUTH_LOGOUT => handle_auth_logout(req, config),
             ROUTE_FALLBACK => {
                 if is_api_request_path(req) {
                     json_error(404, "not_found", "not found")
@@ -424,7 +464,7 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
 
 /// Serves the web UI, the JSON API and `/mcp` on `config`'s address until `shutdown` is cancelled.
 /// It does not drain. Refuses to start on an invalid config. The caller provides [[mcp.Auth]].
-pub fn serve(move config: mcp.Config, move gzip: Vec<u8>, move etag: str, shutdown: std.tasks.CancelToken) needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, ledger.LedgerSync, mcp.TokenStore, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { mcp.ConfigError, std.sys.IoError, http.RouteConflict } {
+pub fn serve(move config: mcp.Config, move gzip: Vec<u8>, move etag: str, auth_file: str, shutdown: std.tasks.CancelToken) needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, ledger.LedgerSync, mcp.TokenStore, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { mcp.ConfigError, std.sys.IoError, http.RouteConflict } {
     mcp.Config.validate(config)?
     let port: u16 = config.port
     let options: http.ServeOptions = http.ServeOptions {
@@ -437,7 +477,10 @@ pub fn serve(move config: mcp.Config, move gzip: Vec<u8>, move etag: str, shutdo
         max_conns: config.max_connections,
         tick_ms: .Some(TICK_MS),
     }
-    provide { WebApp(move config, move gzip, move etag) } {
-        http.serve_with(port, options, { _ => if shutdown.is_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue } })?
+    let store: passkey.Store = passkey.Store.open(auth_file)
+    provide { passkey.Store.Auth(store) } {
+        provide { WebApp(move config, move gzip, move etag) } {
+            http.serve_with(port, options, { _ => if shutdown.is_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue } })?
+        }
     }
 }

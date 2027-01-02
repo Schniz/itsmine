@@ -23,6 +23,8 @@ pub struct McpSettings {
     pub allowed_origins: Vec<str>,
     /// SQLite file of the MCP token switch and static tokens, resolved against the config directory.
     pub database: str,
+    /// Passkey state file of the web UI, resolved against the config directory.
+    pub auth_file: str,
 }
 
 /// One WhatsApp connector instance. Paths are already resolved against the config directory.
@@ -119,7 +121,7 @@ pub fn parse(text: str, dir: str) -> Config fails { ConfigError } {
     check_root(root)?
     let settings: McpSettings = parse_mcp(root, dir)?
     let connectors: Vec<ConnectorConfig> = parse_connectors(root, dir)?
-    check_unique(connectors)?
+    check_unique(connectors, settings.auth_file, settings.database)?
     Config { mcp: settings, connectors }
 }
 
@@ -441,7 +443,11 @@ priv fn parse_mcp(root: Vec<toml.Entry>, dir: str) -> McpSettings fails { Config
     }
     let allowed_origins: Vec<str> = origins_value(entries)?
     let database: str = resolve(dir, str_value(entries, "mcp", "database")? ?? MCP_DATABASE_DEFAULT)
-    McpSettings { addr: listen.addr, port: listen.port, allowed_origins, database }
+    let auth_file_text: str = match str_value(entries, "mcp", "auth_file")? {
+        .Some(v) => v,
+        .None => AUTH_FILE_DEFAULT,
+    }
+    McpSettings { addr: listen.addr, port: listen.port, allowed_origins, database, auth_file: resolve(dir, auth_file_text) }
 }
 
 /// `mcp.allowed_origins`, in order. Each one already passed its rule; this refuses a repeat.
@@ -646,7 +652,7 @@ priv fn resolve(dir: str, path: str) -> str {
 /// every connector: a session may not equal its own database, and a media directory may not equal
 /// any database or session path. Media directories may not nest either. Each error names the later
 /// key and the earlier one it clashes with.
-priv fn check_unique(connectors: Vec<ConnectorConfig>) -> () fails { ConfigError } {
+priv fn check_unique(connectors: Vec<ConnectorConfig>, auth_file: str, mcp_database: str) -> () fails { ConfigError } {
     let names: Vec<Claim> = []
     let paths: Vec<Claim> = []
     let media: Vec<Claim> = []
@@ -667,6 +673,8 @@ priv fn check_unique(connectors: Vec<ConnectorConfig>) -> () fails { ConfigError
             paths.push(Claim { key: "${section}.login.lock", value: "${state}.lock" })
         }
     }
+    paths.push(Claim { key: "mcp.auth_file", value: auth_file.clone() })
+    paths.push(Claim { key: "mcp.database", value: mcp_database.clone() })
     check_claims(names, "name")?
     check_claims(paths, "path")?
     check_nesting(media)?

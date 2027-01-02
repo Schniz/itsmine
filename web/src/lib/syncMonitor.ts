@@ -37,6 +37,10 @@ let initialized = false
 let timer: number | null = null
 let pollPromise: Promise<void> | null = null
 let queued = false
+/** Bumped on reset so in-flight polls cannot touch state, schedule timers or emit. */
+let epoch = 0
+let onVisibility: (() => void) | null = null
+let onFocus: (() => void) | null = null
 
 function isHidden(): boolean {
   return typeof document !== 'undefined' && document.hidden
@@ -58,9 +62,10 @@ function schedule() {
   }, pollDelayMs(state.statuses))
 }
 
-async function fetchOnce(): Promise<void> {
+async function fetchOnce(gen: number): Promise<void> {
   try {
     const next = await fetchSyncStatus()
+    if (gen !== epoch) return
     if (next === null) {
       setState({ supported: false, statuses: [], error: null })
       return
@@ -73,6 +78,7 @@ async function fetchOnce(): Promise<void> {
     }
     if (finished.length) void refreshSources()
   } catch (err) {
+    if (gen !== epoch) return
     const message = (err as Error)?.message || 'Cannot reach itsmine'
     if (state.error !== message) setState({ ...state, error: message })
   }
@@ -80,38 +86,69 @@ async function fetchOnce(): Promise<void> {
 
 /** Poll now. The promise resolves after a status response newer than this call arrived. */
 export function refreshSyncNow(): Promise<void> {
-  if (!state.supported) return Promise.resolve()
+  if (!initialized || !state.supported) return Promise.resolve()
   clearTimer()
   if (isHidden()) return Promise.resolve()
   if (pollPromise) {
     queued = true
     return pollPromise
   }
-  pollPromise = (async () => {
+  const gen = epoch
+  const p = (async () => {
     try {
       do {
         queued = false
-        await fetchOnce()
+        await fetchOnce(gen)
+        if (gen !== epoch) return
       } while (queued && state.supported && !isHidden())
     } finally {
-      pollPromise = null
-      schedule()
+      if (gen === epoch) {
+        pollPromise = null
+        schedule()
+      }
     }
   })()
-  return pollPromise
+  pollPromise = p
+  return p
+}
+
+function bindListeners() {
+  if (typeof window === 'undefined' || onVisibility) return
+  onVisibility = () => {
+    if (document.hidden) clearTimer()
+    else void refreshSyncNow()
+  }
+  onFocus = () => {
+    if (!document.hidden) void refreshSyncNow()
+  }
+  document.addEventListener('visibilitychange', onVisibility)
+  window.addEventListener('focus', onFocus)
+}
+
+function unbindListeners() {
+  if (onVisibility) document.removeEventListener('visibilitychange', onVisibility)
+  if (onFocus && typeof window !== 'undefined') window.removeEventListener('focus', onFocus)
+  onVisibility = null
+  onFocus = null
 }
 
 export function initSyncMonitor(): void {
   if (initialized || typeof window === 'undefined') return
   initialized = true
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) clearTimer()
-    else void refreshSyncNow()
-  })
-  window.addEventListener('focus', () => {
-    if (!document.hidden) void refreshSyncNow()
-  })
+  bindListeners()
   void refreshSyncNow()
+}
+
+/** Stop polling, forget statuses and drop all listeners (sign-out or 401). */
+export function resetSyncMonitor(): void {
+  epoch++
+  clearTimer()
+  unbindListeners()
+  initialized = false
+  pollPromise = null
+  queued = false
+  state = { supported: true, statuses: [], error: null }
+  for (const l of listeners) l()
 }
 
 export async function triggerSyncNow(source: string): Promise<void> {

@@ -1,0 +1,290 @@
+/// The passkey (WebAuthn) routes and session cookie gate. Registration is allowed only when no
+/// passkey exists. Every other `/api/*` route requires a live session cookie and answers
+/// `401 {"error":{"code":"unauthenticated","message":"authentication required"}}` without one.
+namespace web;
+
+/// Whether the auth state file at `path` is corrupt or unreadable. A missing file is not corrupt.
+pub fn auth_file_corrupt(path: str) -> bool needs { std.sys.Fs } {
+    passkey.Store.file_corrupt(path)
+}
+
+/// Name of the session cookie.
+pub const SESSION_COOKIE: str = "itsmine_session"
+
+/// Cookie lifetime in seconds: 30 days.
+priv const SESSION_MAX_AGE_S: u64 = 2592000
+
+/// Longest `Cookie` header parsed.
+priv const MAX_COOKIE_HEADER: u64 = 4096
+
+/// Longest cookie value accepted.
+priv const MAX_COOKIE_VALUE: u64 = 128
+
+@derive(std.Json, Copy)
+priv struct AuthStatusOut {
+    registered: bool,
+    authenticated: bool,
+    corrupt: bool,
+}
+
+@derive(std.Json)
+priv struct RegisterOptionsOut {
+    challenge: str,
+    rp_id: str,
+    rp_name: str,
+    user_id: str,
+    user_name: str,
+    algorithms: Vec<i64>,
+}
+
+@derive(std.Json)
+priv struct LoginOptionsOut {
+    challenge: str,
+    rp_id: str,
+    allow_credentials: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct RegisterBody {
+    id: str,
+    client_data_json: str,
+    authenticator_data: str,
+    public_key: str,
+    algorithm: i64,
+}
+
+@derive(std.Json)
+priv struct LoginBody {
+    id: str,
+    client_data_json: str,
+    authenticator_data: str,
+    signature: str,
+}
+
+/// Extracts the session token from the `Cookie` header, or `.None`.
+pub fn cookie_token(req: http.Request) -> Option<str> {
+    match req.header("cookie") {
+        .Some(header) => parse_cookie(header, SESSION_COOKIE),
+        .None => .None,
+    }
+}
+
+/// Finds one cookie value in a `Cookie` header, bounded and trimmed.
+priv fn parse_cookie(header: str, name: str) -> Option<str> {
+    if header.len() == 0 || header.len() > MAX_COOKIE_HEADER {
+        return .None
+    }
+    for part in header.split(";") {
+        let piece: str = part.trim()
+        let eq: u64 = try { piece.find("=")? } catch { std.NotFound => continue }
+        let key: str = piece[0..eq].trim()
+        let value: str = piece[eq + 1..piece.len()].trim()
+        if key == name && value.len() > 0 && value.len() <= MAX_COOKIE_VALUE {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+/// The `Set-Cookie` header value. `Secure` only for an `https` origin.
+priv fn session_cookie(token: str, origin: Option<str>) -> str {
+    let secure: bool = match origin {
+        .Some(o) => o.starts_with("https://"),
+        .None => false,
+    }
+    let suffix: str = if secure { "; Secure" } else { "" }
+    "Set-Cookie: ${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MAX_AGE_S}${suffix}\r\n"
+}
+
+/// The expired cookie for logout.
+priv fn expired_cookie(origin: Option<str>) -> str {
+    let secure: bool = match origin {
+        .Some(o) => o.starts_with("https://"),
+        .None => false,
+    }
+    let suffix: str = if secure { "; Secure" } else { "" }
+    "Set-Cookie: ${SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${suffix}\r\n"
+}
+
+/// A `200 {}` JSON answer with a `Set-Cookie` header.
+priv fn cookie_response(set_cookie: str) -> http.Response {
+    http.Response {
+        status: 200,
+        content_type: "application/json",
+        headers: "Cache-Control: no-store\r\n${set_cookie}",
+        body: http.Body.Text("{}"),
+    }
+}
+
+/// The `Host` header's host part, which is the WebAuthn relying party id.
+priv fn request_rp_id(req: http.Request) -> Option<str> {
+    match req.header("host") {
+        .Some(header) => parse_host_header(header),
+        .None => .None,
+    }
+}
+
+/// Refuses a POST body that is not a JSON object (the options and logout routes take `{}`).
+priv fn object_body_refusal(req: http.Request, config: mcp.Config) -> Option<http.Response> {
+    if json_body_refusal(req, config) is .Some(answer) {
+        return .Some(answer)
+    }
+    let body: [u8] = req.body_bytes()
+    if body.len() == 0 {
+        return .Some(json_error(400, "bad_request", "request body must be a JSON object"))
+    }
+    let c = std.json.Cursor.new(body)
+    let kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Some(json_error(400, "bad_request", "request body must be a JSON object")),
+    }
+    if kind != std.json.Kind.Object {
+        return .Some(json_error(400, "bad_request", "request body must be a JSON object"))
+    }
+    .None
+}
+
+/// Maps an `AuthError` to its HTTP answer. Verification failures never leak a reason.
+priv fn auth_failure(error: passkey.AuthError) -> http.Response {
+    match error {
+        passkey.AuthError.AlreadyRegistered => json_error(409, "already_registered", "a passkey is already registered"),
+        passkey.AuthError.NotRegistered => json_error(409, "not_registered", "no passkey is registered"),
+        passkey.AuthError.VerificationFailed => json_error(400, "verification_failed", "verification failed"),
+        passkey.AuthError.Storage => json_error(500, "internal", "cannot save the authentication state"),
+    }
+}
+
+/// `GET /api/auth/status` answers whether a passkey exists and whether this cookie is live.
+pub fn handle_auth_status(req: http.Request) -> http.Response needs { passkey.Auth } {
+    let status: passkey.Status = passkey.Auth.status(cookie_token(req))
+    json_response<AuthStatusOut>(200, AuthStatusOut {
+        registered: status.registered,
+        authenticated: status.authenticated,
+        corrupt: status.corrupt,
+    })
+}
+
+/// `POST /api/auth/register/options` issues a registration challenge.
+pub fn handle_auth_register_options(req: http.Request, config: mcp.Config) -> http.Response needs { passkey.Auth } {
+    if object_body_refusal(req, config) is .Some(answer) {
+        return answer
+    }
+    let rp_id: str = match request_rp_id(req) {
+        .Some(id) => id,
+        .None => return json_error(400, "bad_request", "host is required"),
+    }
+    let opts: passkey.RegistrationOptions = try {
+        passkey.Auth.register_options(rp_id)?
+    } catch {
+        error => return auth_failure(error),
+    }
+    let algorithms: Vec<i64> = [passkey.ALG_ES256, passkey.ALG_RS256]
+    json_response<RegisterOptionsOut>(200, RegisterOptionsOut {
+        challenge: opts.challenge,
+        rp_id: opts.rp_id,
+        rp_name: passkey.RP_NAME,
+        user_id: opts.user_id,
+        user_name: passkey.USER_NAME,
+        algorithms,
+    })
+}
+
+/// `POST /api/auth/register` verifies the first passkey and sets a session cookie.
+pub fn handle_auth_register(req: http.Request, config: mcp.Config) -> http.Response needs { passkey.Auth } {
+    if json_body_refusal(req, config) is .Some(answer) {
+        return answer
+    }
+    let rp_id: str = match request_rp_id(req) {
+        .Some(id) => id,
+        .None => return json_error(400, "bad_request", "host is required"),
+    }
+    let origin: str = match req.header("origin") {
+        .Some(o) => o,
+        .None => return json_error(403, "forbidden", "origin is required"),
+    }
+    let parsed: RegisterBody = try {
+        std.json.decode_bytes<RegisterBody>(req.body_bytes())?
+    } catch {
+        std.json.Bad { .. } => return json_error(400, "bad_request", "request body must be a JSON object with the registration fields"),
+    }
+    let token: str = try {
+        passkey.Auth.register(passkey.RegisterRequest {
+            id: parsed.id,
+            client_data_json: parsed.client_data_json,
+            authenticator_data: parsed.authenticator_data,
+            public_key: parsed.public_key,
+            algorithm: parsed.algorithm,
+            rp_id,
+            origin: origin.clone(),
+        })?
+    } catch {
+        error => return auth_failure(error),
+    }
+    cookie_response(session_cookie(token, .Some(origin)))
+}
+
+/// `POST /api/auth/login/options` issues a login challenge for the registered credential.
+pub fn handle_auth_login_options(req: http.Request, config: mcp.Config) -> http.Response needs { passkey.Auth } {
+    if object_body_refusal(req, config) is .Some(answer) {
+        return answer
+    }
+    let rp_id: str = match request_rp_id(req) {
+        .Some(id) => id,
+        .None => return json_error(400, "bad_request", "host is required"),
+    }
+    let opts: passkey.LoginOptions = try {
+        passkey.Auth.login_options(rp_id)?
+    } catch {
+        error => return auth_failure(error),
+    }
+    let allow: Vec<str> = [opts.allow_credential]
+    json_response<LoginOptionsOut>(200, LoginOptionsOut {
+        challenge: opts.challenge,
+        rp_id: opts.rp_id,
+        allow_credentials: allow,
+    })
+}
+
+/// `POST /api/auth/login` verifies an assertion and sets a session cookie.
+pub fn handle_auth_login(req: http.Request, config: mcp.Config) -> http.Response needs { passkey.Auth } {
+    if json_body_refusal(req, config) is .Some(answer) {
+        return answer
+    }
+    let rp_id: str = match request_rp_id(req) {
+        .Some(id) => id,
+        .None => return json_error(400, "bad_request", "host is required"),
+    }
+    let origin: str = match req.header("origin") {
+        .Some(o) => o,
+        .None => return json_error(403, "forbidden", "origin is required"),
+    }
+    let parsed: LoginBody = try {
+        std.json.decode_bytes<LoginBody>(req.body_bytes())?
+    } catch {
+        std.json.Bad { .. } => return json_error(400, "bad_request", "request body must be a JSON object with the assertion fields"),
+    }
+    let token: str = try {
+        passkey.Auth.login(passkey.LoginRequest {
+            id: parsed.id,
+            client_data_json: parsed.client_data_json,
+            authenticator_data: parsed.authenticator_data,
+            signature: parsed.signature,
+            rp_id,
+            origin: origin.clone(),
+        })?
+    } catch {
+        error => return auth_failure(error),
+    }
+    cookie_response(session_cookie(token, .Some(origin)))
+}
+
+/// `POST /api/auth/logout` removes the server session and expires the cookie.
+pub fn handle_auth_logout(req: http.Request, config: mcp.Config) -> http.Response needs { passkey.Auth } {
+    if object_body_refusal(req, config) is .Some(answer) {
+        return answer
+    }
+    let origin: Option<str> = req.header("origin")
+    passkey.Auth.logout(cookie_token(req))
+    cookie_response(expired_cookie(origin))
+}

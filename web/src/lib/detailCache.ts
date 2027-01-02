@@ -40,3 +40,9 @@ export function prefetchTxnDetail(source: string, key: string) {
   if (txnCache.has(`${source}\x00${key}`)) return
   void getTxnDetail(source, key).catch(() => {})
 }
+
+/** Drop every cached detail response (on sign-out or 401). */
+export function clearDetailCaches() {
+  messageCache.clear()
+  txnCache.clear()
+}

@@ -4,6 +4,8 @@ const DB_NAME = 'itsmine-web'
 const STORE = 'kv'
 const memory = new Map<string, unknown>()
 let dbPromise: Promise<IDBDatabase | null> | null = null
+/** Bumped on clear so in-flight writes from a previous session cannot land after the wipe. */
+let generation = 0
 
 function openDb(): Promise<IDBDatabase | null> {
   if (dbPromise) return dbPromise
@@ -41,9 +43,10 @@ export async function idbGet<T>(key: string): Promise<T | undefined> {
 }
 
 export async function idbSet(key: string, value: unknown): Promise<void> {
+  const gen = generation
   memory.set(key, value)
   const db = await openDb()
-  if (!db) return
+  if (gen !== generation || !db) return
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE, 'readwrite')
@@ -67,6 +70,25 @@ export async function idbDel(key: string): Promise<void> {
       tx.objectStore(STORE).delete(key)
       tx.oncomplete = () => resolve()
       tx.onerror = () => resolve()
+    } catch {
+      resolve()
+    }
+  })
+}
+
+/** Drop every cached value (in memory and in IndexedDB). */
+export async function idbClearAll(): Promise<void> {
+  generation++
+  memory.clear()
+  const db = await openDb()
+  if (!db) return
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE, 'readwrite')
+      tx.objectStore(STORE).clear()
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+      tx.onabort = () => resolve()
     } catch {
       resolve()
     }

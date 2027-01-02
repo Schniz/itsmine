@@ -1,0 +1,6 @@
+Package {
+    name: "passkey"
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

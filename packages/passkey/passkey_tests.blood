@@ -1,0 +1,463 @@
+/// Passkey protocol and store tests: real WebCrypto vectors (ES256 and RS256), challenge replay
+/// and expiry, sign counter rules, registration lockout, logout, session expiry and persistence.
+namespace passkey;
+
+/// A deterministic 32-byte token (base64url) for tests.
+priv fn token_for(label: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(label).view_of())
+    encode_b64url(digest)
+}
+
+/// Parameters for a vector challenge at `localhost`.
+priv fn params(challenge: str) -> VerifyParams {
+    VerifyParams { challenge: challenge.clone(), rp_id: "localhost", origin: "http://localhost:8765" }
+}
+
+/// The registration input of the ES256 real vector.
+priv fn es256_register_input() -> RegisterInput {
+    RegisterInput {
+        id: ES256_REG_ID.clone(),
+        client_data_json: ES256_REG_CLIENT_DATA_JSON.clone(),
+        authenticator_data: ES256_REG_AUTHENTICATOR_DATA.clone(),
+        public_key: ES256_REG_PUBLIC_KEY.clone(),
+        algorithm: ALG_ES256,
+    }
+}
+
+/// The registration request of the ES256 real vector.
+priv fn es256_register_request() -> RegisterRequest {
+    RegisterRequest {
+        id: ES256_REG_ID.clone(),
+        client_data_json: ES256_REG_CLIENT_DATA_JSON.clone(),
+        authenticator_data: ES256_REG_AUTHENTICATOR_DATA.clone(),
+        public_key: ES256_REG_PUBLIC_KEY.clone(),
+        algorithm: ALG_ES256,
+        rp_id: "localhost",
+        origin: "http://localhost:8765",
+    }
+}
+
+/// The login input of the ES256 real vector (sign count 5).
+priv fn es256_login_input() -> LoginInput {
+    LoginInput {
+        id: ES256_LOGIN_ID.clone(),
+        client_data_json: ES256_LOGIN_CLIENT_DATA_JSON.clone(),
+        authenticator_data: ES256_LOGIN_AUTHENTICATOR_DATA.clone(),
+        signature: ES256_LOGIN_SIGNATURE.clone(),
+    }
+}
+
+/// The login request of the ES256 real vector (sign count 5).
+priv fn es256_login_request() -> LoginRequest {
+    LoginRequest {
+        id: ES256_LOGIN_ID.clone(),
+        client_data_json: ES256_LOGIN_CLIENT_DATA_JSON.clone(),
+        authenticator_data: ES256_LOGIN_AUTHENTICATOR_DATA.clone(),
+        signature: ES256_LOGIN_SIGNATURE.clone(),
+        rp_id: "localhost",
+        origin: "http://localhost:8765",
+    }
+}
+
+/// Whether registration is refused.
+priv fn registration_refused(input: RegisterInput, p: VerifyParams) -> bool {
+    try {
+        let _ = verify_registration(input, p)?
+        false
+    } catch {
+        VerifyError.Failed => true,
+    }
+}
+
+/// Whether login is refused.
+priv fn login_refused(input: LoginInput, p: VerifyParams, cred: Credential) -> bool {
+    try {
+        let _ = verify_login(input, p, cred)?
+        false
+    } catch {
+        VerifyError.Failed => true,
+    }
+}
+
+test "ES256 registration verifies a real WebCrypto vector" {
+    let cred: Credential = verify_registration(es256_register_input(), params(ES256_REG_CHALLENGE))?
+    assert cred.id == ES256_REG_ID
+    assert cred.public_key == ES256_REG_PUBLIC_KEY
+    assert cred.algorithm == ALG_ES256
+    assert cred.sign_count == 0
+}
+
+test "ES256 login verifies real vectors and enforces the sign counter" {
+    let cred: Credential = verify_registration(es256_register_input(), params(ES256_REG_CHALLENGE))?
+    let first = verify_login(es256_login_input(), params(ES256_LOGIN_CHALLENGE), cred)?
+    assert first == 5
+    let stored = Credential { sign_count: 5, ..cred.clone() }
+    // A zero counter is accepted and does not lower the stored value.
+    let zero = LoginInput {
+        id: ES256_LOGIN_ZERO_ID.clone(),
+        client_data_json: ES256_LOGIN_ZERO_CLIENT_DATA_JSON.clone(),
+        authenticator_data: ES256_LOGIN_ZERO_AUTHENTICATOR_DATA.clone(),
+        signature: ES256_LOGIN_ZERO_SIGNATURE.clone(),
+    }
+    assert verify_login(zero, params(ES256_LOGIN_ZERO_CHALLENGE), stored)? == 5
+    // A higher counter is accepted.
+    let inc = LoginInput {
+        id: ES256_LOGIN_INC_ID.clone(),
+        client_data_json: ES256_LOGIN_INC_CLIENT_DATA_JSON.clone(),
+        authenticator_data: ES256_LOGIN_INC_AUTHENTICATOR_DATA.clone(),
+        signature: ES256_LOGIN_INC_SIGNATURE.clone(),
+    }
+    assert verify_login(inc, params(ES256_LOGIN_INC_CHALLENGE), stored)? == 9
+    // A non-zero counter not above the stored one is refused.
+    assert login_refused(es256_login_input(), params(ES256_LOGIN_CHALLENGE), stored)
+    let higher = Credential { sign_count: 9, ..cred.clone() }
+    assert login_refused(es256_login_input(), params(ES256_LOGIN_CHALLENGE), higher)
+}
+
+test "RS256 registration and login verify real WebCrypto vectors" {
+    let reg = RegisterInput {
+        id: RS256_REG_ID.clone(),
+        client_data_json: RS256_REG_CLIENT_DATA_JSON.clone(),
+        authenticator_data: RS256_REG_AUTHENTICATOR_DATA.clone(),
+        public_key: RS256_REG_PUBLIC_KEY.clone(),
+        algorithm: ALG_RS256,
+    }
+    let cred: Credential = verify_registration(reg, params(RS256_REG_CHALLENGE))?
+    assert cred.algorithm == ALG_RS256
+    let login = LoginInput {
+        id: RS256_LOGIN_ID.clone(),
+        client_data_json: RS256_LOGIN_CLIENT_DATA_JSON.clone(),
+        authenticator_data: RS256_LOGIN_AUTHENTICATOR_DATA.clone(),
+        signature: RS256_LOGIN_SIGNATURE.clone(),
+    }
+    assert verify_login(login, params(RS256_LOGIN_CHALLENGE), cred)? == 7
+    let inc = LoginInput {
+        id: RS256_LOGIN_INC_ID.clone(),
+        client_data_json: RS256_LOGIN_INC_CLIENT_DATA_JSON.clone(),
+        authenticator_data: RS256_LOGIN_INC_AUTHENTICATOR_DATA.clone(),
+        signature: RS256_LOGIN_INC_SIGNATURE.clone(),
+    }
+    assert verify_login(inc, params(RS256_LOGIN_INC_CHALLENGE), cred)? == 8
+}
+
+test "registration refuses wrong origin, rpId, type, challenge, flags, algorithm and key" {
+    let base = es256_register_input()
+    let p = params(ES256_REG_CHALLENGE)
+    assert registration_refused(es256_register_input(), VerifyParams { challenge: ES256_REG_CHALLENGE.clone(), rp_id: "localhost", origin: "https://evil.example" })
+    assert registration_refused(es256_register_input(), VerifyParams { challenge: ES256_REG_CHALLENGE.clone(), rp_id: "127.0.0.1", origin: "http://localhost:8765" })
+    assert registration_refused(es256_register_input(), VerifyParams { challenge: "other", rp_id: "localhost", origin: "http://localhost:8765" })
+    let wrong_alg = base.clone()
+    wrong_alg.algorithm = -8
+    assert registration_refused(wrong_alg, p)
+    // Missing UP or UV in the authenticator data flags.
+    let auth_bytes: Vec<u8> = decode_b64url(ES256_REG_AUTHENTICATOR_DATA.clone(), 4096) ?? fail VerifyError.Failed
+    auth_bytes[32] = 0x01
+    let up_only = encode_b64url(auth_bytes.view_of())
+    let flags = base.clone()
+    flags.authenticator_data = up_only
+    assert registration_refused(flags, p)
+    auth_bytes[32] = 0x04
+    let uv_only = encode_b64url(auth_bytes.view_of())
+    let flags2 = base.clone()
+    flags2.authenticator_data = uv_only
+    assert registration_refused(flags2, p)
+    // A login-shaped clientDataJSON is refused for registration.
+    let wrong_type = base.clone()
+    wrong_type.client_data_json = ES256_LOGIN_CLIENT_DATA_JSON.clone()
+    assert registration_refused(wrong_type, params(ES256_LOGIN_CHALLENGE))
+    // Malformed base64url, and an SPKI point not on the curve.
+    let bad_b64 = base.clone()
+    bad_b64.id = "!!!"
+    assert registration_refused(bad_b64, p)
+    let bad_key = base.clone()
+    bad_key.public_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert registration_refused(bad_key, p)
+}
+
+test "login refuses a bad signature, wrong origin, rpId, type and credential id" {
+    let cred: Credential = verify_registration(es256_register_input(), params(ES256_REG_CHALLENGE))?
+    let p = params(ES256_LOGIN_CHALLENGE)
+    // The matching signature and parameters pass.
+    assert verify_login(es256_login_input(), p, cred)? == 5
+    // Replace the signature with a different valid signature (registration message).
+    let bad_sig = es256_login_input()
+    bad_sig.signature = ES256_REG_SIGNATURE.clone()
+    assert login_refused(bad_sig, p, cred)
+    assert login_refused(es256_login_input(), VerifyParams { challenge: ES256_LOGIN_CHALLENGE.clone(), rp_id: "localhost", origin: "http://127.0.0.1:8765" }, cred)
+    assert login_refused(es256_login_input(), VerifyParams { challenge: ES256_LOGIN_CHALLENGE.clone(), rp_id: "127.0.0.1", origin: "http://localhost:8765" }, cred)
+    assert login_refused(es256_login_input(), VerifyParams { challenge: "stale", rp_id: "localhost", origin: "http://localhost:8765" }, cred)
+    let wrong_id = es256_login_input()
+    wrong_id.id = "lightning"
+    assert login_refused(wrong_id, p, cred)
+    let wrong_type = es256_login_input()
+    wrong_type.client_data_json = ES256_REG_CLIENT_DATA_JSON.clone()
+    assert login_refused(wrong_type, p, cred)
+}
+
+test "the store registers once, creates sessions, logs out and persists" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("passkey-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.auth.json")?
+        let store = Store.open(path)
+        defer Store.release(move store)
+        let first = token_for("session-one")
+        seed_pending(store, ES256_REG_CHALLENGE, "register", 1000)
+        Store.register(store, es256_register_request(), first, 900)?
+        assert Store.status(store, .Some(first.clone()), 901).registered
+        assert Store.status(store, .Some(first.clone()), 901).authenticated
+        assert !Store.status(store, .None, 901).authenticated
+        // Owner-only file.
+        let mode: u16 = std.sys.Fs.stat(path)?.mode
+        assert (mode & 511u16) == 384u16
+        // Registration is locked after the first passkey.
+        let again = try {
+            Store.register_options(store, "new-challenge", 901)?
+            false
+        } catch {
+            error => error == AuthError.AlreadyRegistered,
+        }
+        assert again
+        // Logout removes the session on the server.
+        Store.logout(store, .Some(first.clone()), 902)
+        assert !Store.status(store, .Some(first.clone()), 903).authenticated
+        // Login creates another session.
+        let second = token_for("session-two")
+        seed_pending(store, ES256_LOGIN_CHALLENGE, "login", 1200)
+        Store.login(store, es256_login_request(), second, 1000)?
+        assert Store.status(store, .Some(second.clone()), 1001).authenticated
+        // Session expiry: 30 days later it is gone.
+        assert !Store.status(store, .Some(second.clone()), 1000 + SESSION_TTL_S + 1).authenticated
+        // Logout persisted too: after reopening, the logged-out token is still invalid.
+        let reopened = Store.open(path)
+        defer Store.release(move reopened)
+        assert Store.status(reopened, .Some(second.clone()), 1001).authenticated
+        assert !Store.status(reopened, .Some(first), 1001).authenticated
+        assert Store.status(reopened, .None, 1001).registered
+        let locked = try {
+            Store.register_options(reopened, "new-challenge", 1002)?
+            false
+        } catch {
+            error => error == AuthError.AlreadyRegistered,
+        }
+        assert locked
+    }
+}
+
+test "the store consumes a challenge once, even when verification fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("passkey-replay")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.auth.json")?
+        let store = Store.open(path)
+        defer Store.release(move store)
+        seed_pending(store, ES256_REG_CHALLENGE, "register", 1000)
+        let bad = es256_register_request()
+        bad.origin = "https://evil.example"
+        let failed = try {
+            Store.register(store, bad, token_for("bad"), 900)?
+            false
+        } catch {
+            error => error == AuthError.VerificationFailed,
+        }
+        assert failed
+        // The same challenge is gone, even though registration never happened.
+        let replay = try {
+            Store.register(store, es256_register_request(), token_for("good"), 900)?
+            false
+        } catch {
+            error => error == AuthError.VerificationFailed,
+        }
+        assert replay
+        assert !Store.status(store, .None, 901).registered
+        // A fresh challenge registers.
+        seed_pending(store, ES256_REG_CHALLENGE, "register", 1001)
+        Store.register(store, es256_register_request(), token_for("good"), 900)?
+        assert Store.status(store, .None, 901).registered
+    }
+}
+
+test "challenges and sessions expire, and the sign counter survives a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("passkey-expiry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.auth.json")?
+        let store = Store.open(path)
+        defer Store.release(move store)
+        // An expired registration challenge is refused.
+        seed_pending(store, ES256_REG_CHALLENGE, "register", 1000)
+        let expired = try {
+            Store.register(store, es256_register_request(), token_for("one"), 1001)?
+            false
+        } catch {
+            error => error == AuthError.VerificationFailed,
+        }
+        assert expired
+        seed_pending(store, ES256_REG_CHALLENGE, "register", 1001)
+        Store.register(store, es256_register_request(), token_for("one"), 1000)?
+        // An expired login challenge is refused.
+        seed_pending(store, ES256_LOGIN_CHALLENGE, "login", 2000)
+        let expired_login = try {
+            Store.login(store, es256_login_request(), token_for("two"), 2001)?
+            false
+        } catch {
+            error => error == AuthError.VerificationFailed,
+        }
+        assert expired_login
+        seed_pending(store, ES256_LOGIN_CHALLENGE, "login", 2001)
+        Store.login(store, es256_login_request(), token_for("two"), 2000)?
+        // The credential and its sign count (5) persisted: a replay with count 5 fails, 9 works.
+        let reopened = Store.open(path)
+        defer Store.release(move reopened)
+        seed_pending(reopened, ES256_LOGIN_CHALLENGE, "login", 3001)
+        let not_increasing = try {
+            Store.login(reopened, es256_login_request(), token_for("three"), 3000)?
+            false
+        } catch {
+            error => error == AuthError.VerificationFailed,
+        }
+        assert not_increasing
+        seed_pending(reopened, ES256_LOGIN_INC_CHALLENGE, "login", 3002)
+        let inc = LoginRequest {
+            id: ES256_LOGIN_INC_ID.clone(),
+            client_data_json: ES256_LOGIN_INC_CLIENT_DATA_JSON.clone(),
+            authenticator_data: ES256_LOGIN_INC_AUTHENTICATOR_DATA.clone(),
+            signature: ES256_LOGIN_INC_SIGNATURE.clone(),
+            rp_id: "localhost",
+            origin: "http://localhost:8765",
+        }
+        Store.login(reopened, inc, token_for("four"), 3000)?
+        assert Store.status(reopened, .Some(token_for("four")), 3001).authenticated
+    }
+}
+
+test "a corrupt or unreadable state file fails closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("passkey-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.auth.json")?
+        std.sys.Fs.write(path, std.bytes.of_str("not json at all"))?
+        assert Store.file_corrupt(path)
+        assert !Store.file_corrupt(dir.join("missing.json")?)
+        let store = Store.open(path)
+        defer Store.release(move store)
+        assert Store.status(store, .None, 100).registered
+        assert Store.status(store, .None, 100).corrupt
+        assert !Store.status(store, .Some(token_for("any")), 100).authenticated
+        let locked = try {
+            Store.register_options(store, "challenge", 100)?
+            false
+        } catch {
+            error => error == AuthError.AlreadyRegistered,
+        }
+        assert locked
+        let no_login = try {
+            Store.login_options(store, "challenge", 100)?
+            false
+        } catch {
+            error => error == AuthError.NotRegistered,
+        }
+        assert no_login
+        // A directory in place of the file is unreadable, and also fails closed.
+        let other: str = dir.join("auth-dir")?
+        std.sys.Fs.make_dir_all(other)?
+        let unreadable = Store.open(other)
+        defer Store.release(move unreadable)
+        assert Store.status(unreadable, .None, 100).registered
+        let locked2 = try {
+            Store.register_options(unreadable, "challenge", 100)?
+            false
+        } catch {
+            error => error == AuthError.AlreadyRegistered,
+        }
+        assert locked2
+    }
+}
+
+test "pending challenges and sessions are bounded" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("passkey-bounds")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.auth.json")?
+        let store = Store.open(path)
+        defer Store.release(move store)
+        // The oldest pending challenge is dropped after MAX_PENDING newer ones.
+        seed_pending(store, ES256_REG_CHALLENGE, "register", 1000)
+        for i in 0..MAX_PENDING {
+            Store.register_options(store, "challenge-${i}", 900)?
+        }
+        let evicted = try {
+            Store.register(store, es256_register_request(), token_for("evicted"), 900)?
+            false
+        } catch {
+            error => error == AuthError.VerificationFailed,
+        }
+        assert evicted
+        // Registration still works with a fresh challenge.
+        seed_pending(store, ES256_REG_CHALLENGE, "register", 1001)
+        Store.register(store, es256_register_request(), token_for("base"), 1000)?
+        // Sessions older than the newest MAX_SESSIONS are dropped. Login zero keeps the sign
+        // counter and is accepted repeatedly.
+        let zero_body: str = ES256_LOGIN_ZERO_CLIENT_DATA_JSON.clone()
+        let zero_auth: str = ES256_LOGIN_ZERO_AUTHENTICATOR_DATA.clone()
+        let zero_sig: str = ES256_LOGIN_ZERO_SIGNATURE.clone()
+        for i in 0..MAX_SESSIONS + 8 {
+            seed_pending(store, ES256_LOGIN_ZERO_CHALLENGE, "login", 1001)
+            Store.login(store, LoginRequest {
+                id: ES256_LOGIN_ZERO_ID.clone(),
+                client_data_json: zero_body.clone(),
+                authenticator_data: zero_auth.clone(),
+                signature: zero_sig.clone(),
+                rp_id: "localhost",
+                origin: "http://localhost:8765",
+            }, token_for("session-${i}"), 1000)?
+        }
+        assert !Store.status(store, .Some(token_for("session-0")), 1001).authenticated
+        assert Store.status(store, .Some(token_for("session-39")), 1001).authenticated
+    }
+}
+
+test "the Auth service issues options and refuses login before registration" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("passkey-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("itsmine.auth.json")?
+        let store = Store.open(path)
+        defer Store.release(move store)
+        provide { Store.Auth(Store.share(store)) } {
+            let status: Status = Auth.status(.None)
+            assert !status.registered && !status.authenticated
+            let opts: RegistrationOptions = Auth.register_options("localhost")?
+            assert opts.rp_id == "localhost"
+            assert opts.challenge.len() > 0
+            assert opts.user_id.len() > 0
+            let refused = try {
+                Auth.login_options("localhost")?
+                false
+            } catch {
+                error => error == AuthError.NotRegistered,
+            }
+            assert refused
+        }
+        let now_s: i64 = std.sys.Clock.wall().ns / 1000000000i64
+        seed_pending(store, ES256_REG_CHALLENGE, "register", now_s + 300)
+        let token = token_for("auth-session")
+        Store.register(store, es256_register_request(), token, now_s)?
+        provide { Store.Auth(Store.share(store)) } {
+            let status: Status = Auth.status(.Some(token.clone()))
+            assert status.registered && status.authenticated
+            let locked = try {
+                Auth.register_options("localhost")?
+                false
+            } catch {
+                error => error == AuthError.AlreadyRegistered,
+            }
+            assert locked
+            let opts: LoginOptions = Auth.login_options("localhost")?
+            assert opts.rp_id == "localhost"
+            assert opts.allow_credential == ES256_REG_ID
+            Auth.logout(.Some(token.clone()))
+            assert !Auth.status(.Some(token)).authenticated
+        }
+    }
+}

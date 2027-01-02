@@ -23,7 +23,7 @@ docker pull ghcr.io/schniz/itsmine:main
 |---|---|
 | `/config` | `itsmine.toml`, written on first start and never overwritten. `itsmine.schema.json`, rewritten on every start so it matches the binary. |
 | `/data` | Archive databases, media, bank ledgers and their `.login` and `.login.lock` files. |
-| `/state` | WhatsApp and Telegram session state. It holds keys, so it is owner-only. |
+| `/state` | WhatsApp and Telegram session state and the web UI passkey state (`itsmine.auth.json`). It holds keys, so it is owner-only. |
 
 `compose.yaml` in this repository:
 
@@ -87,10 +87,10 @@ docker run -d --name=itsmine \
 
 | Parameter | Function |
 |---|---|
-| `-p 127.0.0.1:8765:8765` | The MCP endpoint, web UI and API. Keep it on loopback: the web UI and API have no authentication, and MCP tokens are off by default. See [Security](../README.md#security). |
-| `-v /config` | `itsmine.toml` and `itsmine.schema.json`. |
+| `-p 127.0.0.1:8765:8765` | The MCP endpoint, web UI and API. Keep it on loopback: MCP tokens are off by default, so `/mcp` is open, and the web UI requires a passkey (WebAuthn), which needs a hostname, not an IP address. See [Security](../README.md#security). |
+| `-v /config` | `itsmine.toml`, `itsmine.schema.json` and, by default, the MCP token database (`itsmine.mcp.db`). |
 | `-v /data` | Archive databases and media. |
-| `-v /state` | WhatsApp and Telegram session state (keys). |
+| `-v /state` | WhatsApp and Telegram session state (keys) and the web UI passkey state. |
 | `-e PUID=911` | The user id that owns the volumes and runs itsmine. Default `911`. |
 | `-e PGID=911` | The group id that owns the volumes and runs itsmine. Default `911`. |
 | `-e UMASK=022` | The umask for files itsmine creates. Session files are `0600` whatever the umask. |
@@ -102,7 +102,7 @@ docker run -d --name=itsmine \
 
 **Another user.** If the container starts as a non-root user (`user:` in compose, or `--user`), the entrypoint changes no ownership and ignores `PUID` and `PGID`. The volumes must already be writable by that user. The capabilities are then not needed, so `cap_drop: ALL` with no `cap_add` works.
 
-**Config.** The entrypoint creates `config/itsmine.toml` with mode `600`, because you add secrets to it. Set `PUID` and `PGID` to your own ids (`id -u`, `id -g`) to edit it on a Linux host without `sudo`. A config file that you made yourself needs `chmod 600` if it holds a secret. Edit `config/itsmine.toml` on the host. Its paths are absolute and point into the volumes: `/data` for the archive and media, `/state` for the session. The first line, `#:schema ./itsmine.schema.json`, lets editors that support TOML schemas complete the keys.
+**Config.** The entrypoint creates `config/itsmine.toml` with mode `600`, because you add secrets to it. Set `PUID` and `PGID` to your own ids (`id -u`, `id -g`) to edit it on a Linux host without `sudo`. A config file that you made yourself needs `chmod 600` if it holds a secret. Edit `config/itsmine.toml` on the host. Its paths are absolute and point into the volumes: `/data` for the archive and media, `/state` for the session and passkey state. The first line, `#:schema ./itsmine.schema.json`, lets editors that support TOML schemas complete the keys.
 
 **Pairing.** An account without a session prints a QR code to stdout. It shows in `docker compose logs` and `docker logs`; `docker compose logs -f --no-log-prefix itsmine` shows it without the service name. The line above each code names the account. Scan the last block of that account:
 
@@ -153,7 +153,7 @@ The services are in [`docker/compose.browser.yaml`](../docker/compose.browser.ya
 
 **Networks.** The app reaches `chrome-gate`, and `chrome-gate` reaches `chrome`. The app and `chrome` share no network. On Docker Engine, `chrome` therefore cannot open the app at its container address.
 
-> **Warning. The separate networks do not protect a published MCP port.** `chrome` has a route out. If you publish MCP on a host address that is not loopback, such as `192.168.1.10:8765:8765` or `8765:8765`, `chrome` can open it at that address. The web UI and API have no authentication (and MCP tokens are off by default), and `chrome` runs without its own sandbox, so a page that takes it over can read the archive. A port published on `127.0.0.1`, as in `compose.yaml`, was not reachable from `chrome`. Tested on Docker Engine 29.10.
+> **Warning. The separate networks do not protect a published MCP port.** `chrome` has a route out. If you publish MCP on a host address that is not loopback, such as `192.168.1.10:8765:8765` or `8765:8765`, `chrome` can open it at that address. MCP tokens are off by default, and `chrome` runs without its own sandbox, so a page that takes it over can read the archive through `/mcp`. The web UI and `/api` require a passkey, which such a page does not have. A port published on `127.0.0.1`, as in `compose.yaml`, was not reachable from `chrome`. Tested on Docker Engine 29.10.
 >
 > **OrbStack does not keep bridge networks apart.** There, `chrome` can also open the app at its container address. Docker Desktop is not tested.
 

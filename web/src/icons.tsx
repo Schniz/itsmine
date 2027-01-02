@@ -246,6 +246,12 @@ const paths: Record<string, ReactNode> = {
       <path d="m21 2-9.6 9.6M15.5 7.5l3 3" />
     </>
   ),
+  logOut: (
+    <>
+      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+      <path d="m16 17 5-5-5-5M21 12H9" />
+    </>
+  ),
 }
 
 export type IconName = keyof typeof paths

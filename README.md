@@ -26,14 +26,14 @@ blood build app -o build/itsmine
 
 Scan the QR code on your phone, in WhatsApp: **Linked devices → Link a device**.
 
-MCP and the web UI listen on `127.0.0.1:8765` by default. Open <http://127.0.0.1:8765/> for the web UI, or connect MCP at `/mcp`. Change the listen hostname and port in `itsmine.toml`:
+MCP and the web UI listen on `127.0.0.1:8765` by default. Open <http://localhost:8765/> for the web UI, or connect MCP at `/mcp`. Change the listen hostname and port in `itsmine.toml`:
 
 ```toml
 [mcp]
 listen = "127.0.0.1:8765" # or "0.0.0.0:8765" to accept connections from other machines
 ```
 
-The web UI and JSON API have no authentication. `/mcp` uses optional static bearer tokens, off by default: open **Settings** in the web UI to require a token and create scoped tokens. A non-loopback `listen` prints a warning at start-up, and while tokens are off any client that can reach it (or the web UI/API) can read every archived message and bank transaction.
+The web UI and JSON API require a passkey (WebAuthn) session. WebAuthn does not work on an IP address, so open the UI on a hostname such as `http://localhost:8765/`. Registration is allowed only while no passkey exists; to recover a lost passkey, delete the auth file (`itsmine.auth.json` beside the config, or `/state/itsmine.auth.json` in the container) and restart. `/mcp` uses optional static bearer tokens, off by default: open **Settings** in the web UI to require a token and create scoped tokens. A passkey session never opens `/mcp`, and an MCP token never opens `/api`. A non-loopback `listen` prints a warning at start-up, and while tokens are off any client that can reach `/mcp` can read every archived message and bank transaction through it.
 
 ### Telegram
 
@@ -110,16 +110,18 @@ Each package has a README with its contract, main API and limits. The app has on
 **Server and support**
 
 - [mcp](packages/mcp/README.md): remote MCP server over Streamable HTTP, `Auth` service and tools.
-- [web](packages/web/README.md): combined HTTP app with the embedded web UI, JSON API and `/mcp` routing.
+- [web](packages/web/README.md): combined HTTP app with the embedded web UI, JSON API, passkey gate and `/mcp` routing.
+- [passkey](packages/passkey/README.md): WebAuthn verification (ES256 and RS256) and the passkey state file.
 - [qr](packages/qr/README.md): QR code encoder and terminal renderer.
 - [app](app/README.md): TOML config, connector wiring and `main`.
 
 ## Security
 
-- **The web UI and `/api` have no authentication.** Any client that can open a connection to the listen address can read every archived message and bank transaction through them. `/mcp` has static bearer tokens, scoped to explicit sources, and a persisted "require token" switch that is **off by default**. A presented token is always checked (valid, bad or revoked); an unreadable token database makes `/mcp` answer `401`. Manage tokens in the web UI or `/api/mcp/*`. Only loopback is safe by default. A non-loopback `listen` prints a `WARNING` at start-up.
+- **The web UI and `/api` require a passkey (WebAuthn) session.** The SPA and `/api/auth/*` are public; every other `/api/*` route, including the MCP token settings, needs a session cookie. Cookie tokens live only as SHA-256 hashes in the auth file (mode `0600`), with 30-day expiry and `HttpOnly; SameSite=Strict` (`Secure` on https origins). WebAuthn needs a hostname such as `localhost`, not an IP address. One passkey per state file; delete the file and restart to register again. A corrupt or unreadable auth file fails closed. The `Origin` and `Host` checks still run first.
+- **`/mcp` has static bearer tokens, scoped to explicit sources, and a persisted "require token" switch that is off by default.** With no token and the switch off, `/mcp` admits any client that can reach it (all sources). A presented token is always checked (valid, bad or revoked); an unreadable token database makes `/mcp` answer `401`. A passkey session cookie does not authenticate `/mcp`, and an MCP token does not authenticate `/api`. Manage tokens in the web UI or `/api/mcp/*`. Only loopback is safe by default. A non-loopback `listen` prints a `WARNING` at start-up.
+- **Token storage.** The token database (`[mcp] database`, default `itsmine.mcp.db` beside the config file) is owner-only (`0600`, with its WAL and shared memory files). Only SHA-256 digests of secrets are stored; a secret is shown once at creation.
 - **Loopback is the default**, and it is the boundary. Any process on the machine, under any user account, can reach it.
 - **The `Origin` and `Host` checks are what stop a browser page.** A page on another site cannot read responses from a loopback server, but it can send a request. `Origin` refuses a foreign page, and `Host` refuses DNS rebinding, where a foreign name resolves to 127.0.0.1. Neither check stops a local program.
-- **Token storage.** The token database (`[mcp] database`, default `itsmine.mcp.db` beside the config file) is owner-only (`0600`, with its WAL and shared memory files). Only SHA-256 digests of secrets are stored; a secret is shown once at creation.
 - **The files are not encrypted.** A session database holds your login keys. Treat it like a logged-in WhatsApp Web or Telegram Desktop. The config file holds Telegram and bank credentials in plain text. The message database is currently readable by other users of the machine.
 
 ## Development

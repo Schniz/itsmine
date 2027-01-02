@@ -3,13 +3,20 @@
 # Relative paths are resolved against the directory of this file.
 
 [mcp]
-# IPv4 address and port the MCP endpoint listens on. Optional. Default: 127.0.0.1:8765
-# The web UI and /api have no authentication. /mcp tokens are off by default.
+# IPv4 address and port the MCP endpoint and web UI listen on. Optional. Default: 127.0.0.1:8765
+# The web UI and /api require a passkey (WebAuthn), which needs a hostname such as localhost, not
+# an IP address. /mcp tokens are off by default: any client that can reach /mcp reads messages and
+# bank data unless a token is required in the web UI.
 listen = "127.0.0.1:8765"
 
-# Browser origins allowed to call the endpoint. Optional. Default: []
-# A request without an Origin header (a client, not a browser page) is always allowed.
+# Browser origins allowed to call the endpoint and the web UI. Optional. Default: []
+# A request without an Origin header (a client, not a browser page) is always allowed on /mcp; API
+# POSTs require an Origin header.
 allowed_origins = []
+
+# Passkey state file for the web UI. Optional. Default: itsmine.auth.json beside this file.
+# Owner-only. Delete it and restart to recover a lost passkey. Not shared with MCP.
+# auth_file = "itsmine.auth.json"
 
 # SQLite file for the MCP token switch and static tokens, owner-only when created.
 # Optional. Default: itsmine.mcp.db in the directory of this file.

@@ -2,19 +2,23 @@
 
 `POST /mcp`, JSON-RPC 2.0, MCP protocol version `2025-06-18`, Streamable HTTP without SSE.
 
-The endpoint checks, in this order:
+Tokens are optional and off by default. The web UI on the same listener has its own passkey (WebAuthn) gate; `/mcp` never reads its cookie, and a passkey session does not authenticate `/mcp`. The endpoint checks, in this order:
 
 1. The method must be `POST`. Otherwise `405`.
 2. The `Host` header, when the server binds loopback: `localhost` or an IPv4 address in `127.0.0.0/8`, with or without the server's port. Another name gets `403`; no `Host` gets `400`. A server on another address does not check `Host`.
 3. The `Origin` header, when one is sent: it must be in `allowed_origins`, exactly. Otherwise `403`. A request with no `Origin` (a client program) passes.
-4. Authentication: the `mcp.Auth` service. `Auth.Open` admits every request. A layer that refuses gets `401`, before any body is read.
+4. Authentication: the `mcp.Auth` service. `app` provides `Auth.Tokens`; a layer that refuses gets `401`, before any body is read.
 5. The protocol version header, the `application/json` media type, and the body size (`413`).
 
 ## Tokens
 
 `app` uses `mcp.Auth.Tokens`, backed by the SQLite file in `[mcp] database` (default
-`itsmine.mcp.db` beside the config file). The web UI and `/api` stay unauthenticated; tokens protect
-`/mcp` only.
+`itsmine.mcp.db` beside the config file). Tokens protect `/mcp` only. `Auth.Tokens` admits web
+requests without a token; `/api` is protected by the passkey session gate in `packages/web`, and an
+MCP token never opens `/api`.
+
+When no token exists and the switch is off (the default), `/mcp` answers any client that can reach
+it, with all sources.
 
 - The persisted **require token** switch is off by default, so an existing setup keeps working.
 - Off + no `Authorization` header: all sources, as before.

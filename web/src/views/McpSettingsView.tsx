@@ -411,7 +411,7 @@ export function McpSettingsView() {
             <p className="settings-note">
               <Icon name="info" size={13} />
               <span>
-                The web UI and its API are not protected by tokens. Tokens guard only <code>/mcp</code>.
+                The web UI and its API require a passkey session and are not protected by MCP tokens. Tokens guard only <code>/mcp</code>.
               </span>
             </p>
           </header>
