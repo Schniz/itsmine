@@ -90,6 +90,7 @@ COPY packages/connector/package.blood packages/connector/
 COPY packages/ledger/package.blood packages/ledger/
 COPY packages/ledger_archive/package.blood packages/ledger_archive/
 COPY packages/mcp/package.blood packages/mcp/
+COPY packages/passkey/package.blood packages/passkey/
 COPY packages/qr/package.blood packages/qr/
 COPY packages/telegram/package.blood packages/telegram/
 COPY packages/tg_crypto/package.blood packages/tg_crypto/
