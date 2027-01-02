@@ -18,8 +18,8 @@ import { useMemo, useRef, useState, type ReactNode } from 'react'
 import { useApp } from '../context'
 import { getFocus } from '../lib/focus'
 import { downloadMedia } from '../lib/media'
-import { navigate, routeToUrl, defaultUrlForSource, useRoute, EMPTY_CHAT_FILTER } from '../lib/router'
-import { ensureSource, useStoreSelector } from '../lib/store'
+import { navigate, routeToUrl, useRoute, EMPTY_CHAT_FILTER } from '../lib/router'
+import { useStoreSelector } from '../lib/store'
 import { categoryLabel, EMPTY_FILTERS, type GroupBy } from '../lib/transactions'
 import { formatDateString } from '../lib/format'
 import { formatMoney } from '../lib/decimal'
@@ -142,10 +142,8 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
       return
     }
     if (value.startsWith('view:')) {
-      const view = value.slice('view:'.length)
-      if (sourceName) {
-        act(() => navigate(`/s/${encodeURIComponent(sourceName)}/${view}`))
-      }
+      const [, view, ...rest] = value.split(':')
+      act(() => navigate(`/s/${encodeURIComponent(rest.join(':'))}/${view}`))
       return
     }
     if (value.startsWith('sync:')) {
@@ -155,15 +153,6 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
           triggerSyncNow(name).catch((err) => showToast('Sync failed', (err as Error)?.message))
         })
       }
-      return
-    }
-    if (value.startsWith('switch:')) {
-      const name = value.slice('switch:'.length)
-      const s = sources.find((x) => x.name === name)
-      if (s) act(() => {
-        ensureSource(s.name)
-        navigate(defaultUrlForSource(s))
-      })
       return
     }
     if (value.startsWith('theme:')) {
@@ -463,7 +452,6 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
           <CommandGroup>
             <CommandGroupLabel>Navigate</CommandGroupLabel>
             <Item value="nav-go-to" label="Go to…" icon="arrowRight" page="go-to" />
-            <Item value="nav-switch" label="Switch source…" icon="layers" page="switch-source" />
             {sourceKind === 'chat' && chats.length > 0 && (
               <Item value="nav-open-chat" label="Open chat…" icon="messageSquare" page="open-chat" />
             )}
@@ -522,28 +510,21 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
         </CommandPage>
 
         <CommandPage value="go-to">
-          <CommandGroup>
-            <CommandGroupLabel>Go to</CommandGroupLabel>
-            {(sourceKind === 'chat' ? CHAT_VIEW_OPTIONS : LEDGER_VIEW_OPTIONS).map((v) => (
-              <Item key={v.page} value={`view:${v.view}`} label={v.label} icon={v.icon} />
-            ))}
-          </CommandGroup>
-          {backItem}
-        </CommandPage>
-
-        <CommandPage value="switch-source">
-          <CommandGroup>
-            <CommandGroupLabel>Sources</CommandGroupLabel>
-            {sources.map((s) => (
-              <Item
-                key={s.name}
-                value={`switch:${s.name}`}
-                label={s.name}
-                icon={s.kind === 'chat' ? 'messageSquare' : 'landmark'}
-                flag={<span className="cmd-meta">{s.kind}</span>}
-              />
-            ))}
-          </CommandGroup>
+          {sources.map((s) => (
+            <CommandGroup key={s.name}>
+              <CommandGroupLabel>{s.name}</CommandGroupLabel>
+              {(s.kind === 'chat' ? CHAT_VIEW_OPTIONS : LEDGER_VIEW_OPTIONS).map((v) => (
+                <Item
+                  key={v.page}
+                  value={`view:${v.view}:${s.name}`}
+                  label={v.label}
+                  icon={v.icon}
+                  keywords={[s.name]}
+                  flag={<span className="cmd-meta">{s.name}</span>}
+                />
+              ))}
+            </CommandGroup>
+          ))}
           {backItem}
         </CommandPage>
 

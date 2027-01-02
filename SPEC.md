@@ -395,6 +395,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
   `application/octet-stream` attachment with `nosniff`. ✅
 - UI source in `web/`; `just web` builds and embeds it into `packages/web/embedded_html.blood`
   (committed). `blood build app` needs no bun. ✅
+- The sidebar lists every source with its views and favorites. There is no source switcher. ✅
 - The UI works on phones (single column, drawer sidebar, full-screen detail views, safe areas,
   16px inputs so iOS does not zoom on focus) and on desktop with resizable, persisted panes. ✅
 - `--no-connect` serves the archives, MCP and UI without starting connectors. ✅
