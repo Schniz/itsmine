@@ -1,0 +1,194 @@
+/// The MCP settings and static token API: same Host, Origin and Auth gates as the rest of `/api`.
+/// Writes require `Content-Type: application/json` (otherwise `415`), so a foreign browser page
+/// needs a preflight. Errors use the shared `{"error":{"code","message"}}` shape.
+namespace web;
+
+@derive(std.Json)
+priv struct TokenOut {
+    id: str,
+    name: str,
+    sources: Vec<str>,
+    created_s: i64,
+}
+
+@derive(std.Json)
+priv struct SettingsOut {
+    require_token: bool,
+    tokens: Vec<TokenOut>,
+}
+
+@derive(std.Json)
+priv struct CreatedOut {
+    token: TokenOut,
+    secret: str,
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+priv struct SettingsBody {
+    require_token: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct CreateTokenBody {
+    name: str,
+    sources: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RevokeBody {
+    id: str,
+}
+
+/// A request body that is not valid JSON in the expected shape.
+priv struct BadBody {
+    message: str,
+}
+
+priv fn json_content_type(req: http.Request) -> bool {
+    match req.header("content-type") {
+        .None => false,
+        .Some(ct) => ct.split(";")[0].trim() == "application/json",
+    }
+}
+
+priv fn json_body<T: std.Json>(req: http.Request) -> T fails { BadBody } {
+    let text: str = try {
+        let raw: Vec<u8> = []
+        raw.push_bytes(req.body_bytes())
+        std.text.from_utf8(raw)?
+    } catch {
+        _ => fail BadBody { message: "body must be valid UTF-8 JSON" },
+    }
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        _ => fail BadBody { message: "body must be JSON in the expected shape" },
+    }
+}
+
+priv fn token_out(move token: mcp.Token) -> TokenOut {
+    let mcp.Token { id, name, sources, created_s } = move token
+    TokenOut { id, name, sources, created_s }
+}
+
+priv fn settings_out(move settings: mcp.Settings) -> SettingsOut {
+    let mcp.Settings { require_token, tokens } = move settings
+    let out: Vec<TokenOut> = []
+    for token in move tokens {
+        out.push(token_out(move token))
+    }
+    SettingsOut { require_token, tokens: out }
+}
+
+/// Maps a token-store failure to the API's error envelope. Store text never leaves the server.
+priv fn token_error_response(err: mcp.TokenError) -> http.Response {
+    match err {
+        mcp.TokenError.NameEmpty => json_error(400, "bad_request", "name must not be empty"),
+        mcp.TokenError.NameTooLong => json_error(400, "bad_request", "name must be at most ${mcp.MAX_NAME_BYTES} bytes"),
+        mcp.TokenError.NoSources => json_error(400, "bad_request", "sources must not be empty"),
+        mcp.TokenError.TooManyTokens => json_error(400, "bad_request", "at most ${mcp.MAX_TOKENS} tokens are allowed"),
+        mcp.TokenError.NotFound => json_error(404, "not_found", "token not found"),
+        mcp.TokenError.Storage => json_error(500, "internal", "cannot read the token store"),
+    }
+}
+
+priv fn handle_mcp_settings_get() -> http.Response needs { mcp.TokenStore } {
+    let settings: mcp.Settings = try {
+        mcp.TokenStore.settings()?
+    } catch {
+        err => return token_error_response(err),
+    }
+    json_response<SettingsOut>(200, settings_out(move settings))
+}
+
+priv fn handle_mcp_settings_post(req: http.Request) -> http.Response needs { mcp.TokenStore } {
+    if !json_content_type(req) {
+        return json_error(415, "unsupported_media_type", "Content-Type must be application/json")
+    }
+    let body: SettingsBody = try {
+        json_body<SettingsBody>(req)?
+    } catch {
+        BadBody { .. } => return json_error(400, "bad_request", "body must be JSON with require_token"),
+    }
+    let settings: mcp.Settings = try {
+        mcp.TokenStore.set_require_token(body.require_token)?
+    } catch {
+        err => return token_error_response(err),
+    }
+    json_response<SettingsOut>(200, settings_out(move settings))
+}
+
+/// Every source name currently configured, chat and ledger. A catalog failure is `.None`, which
+/// the handler turns into a 500 and never into database text.
+priv fn known_sources() -> Option<Vec<str>> needs { connector.Catalog, ledger.LedgerCatalog } {
+    let known: Vec<str> = []
+    try {
+        for source in connector.Catalog.sources()? {
+            known.push(source.clone())
+        }
+    } catch {
+        connector.CatalogError { .. } => return .None,
+    }
+    try {
+        for source in ledger.LedgerCatalog.sources()? {
+            known.push(source.clone())
+        }
+    } catch {
+        ledger.CatalogError { .. } => return .None,
+    }
+    .Some(known)
+}
+
+priv fn handle_mcp_token_create(req: http.Request) -> http.Response needs { connector.Catalog, ledger.LedgerCatalog, mcp.TokenStore } {
+    if !json_content_type(req) {
+        return json_error(415, "unsupported_media_type", "Content-Type must be application/json")
+    }
+    let body: CreateTokenBody = try {
+        json_body<CreateTokenBody>(req)?
+    } catch {
+        BadBody { .. } => return json_error(400, "bad_request", "body must be JSON with name and sources"),
+    }
+    let CreateTokenBody { name, sources } = move body
+    try {
+        mcp.validate_name(name)?
+        mcp.validate_sources(sources.view_of())?
+    } catch {
+        err => return token_error_response(err),
+    }
+    let known: Vec<str> = match known_sources() {
+        .Some(value) => value,
+        .None => return json_error(500, "internal", "cannot read sources"),
+    }
+    for source in sources {
+        if !known.contains(source) {
+            return json_error(400, "bad_request", "unknown source: ${source}")
+        }
+    }
+    let created: mcp.Created = try {
+        mcp.TokenStore.create(name, sources.view_of())?
+    } catch {
+        err => return token_error_response(err),
+    }
+    let mcp.Created { token, secret } = move created
+    json_response<CreatedOut>(201, CreatedOut { token: token_out(move token), secret })
+}
+
+priv fn handle_mcp_token_revoke(req: http.Request) -> http.Response needs { mcp.TokenStore } {
+    if !json_content_type(req) {
+        return json_error(415, "unsupported_media_type", "Content-Type must be application/json")
+    }
+    let body: RevokeBody = try {
+        json_body<RevokeBody>(req)?
+    } catch {
+        BadBody { .. } => return json_error(400, "bad_request", "body must be JSON with id"),
+    }
+    let settings: mcp.Settings = try {
+        mcp.TokenStore.revoke(body.id)?
+    } catch {
+        err => return token_error_response(err),
+    }
+    json_response<SettingsOut>(200, settings_out(move settings))
+}

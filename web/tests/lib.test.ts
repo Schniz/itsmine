@@ -139,8 +139,9 @@ describe('format', () => {
     expect(truncate('hello world', 6)).toBe('hello…')
     expect(monthLabel('2026-12')).toBe('December 2026')
     expect(monthLabel('bad')).toBe('bad')
-    expect(formatDateString('2026-12-27')).toBe('Dec 27')
-    expect(formatDateString('2020-01-05')).toBe('Jan 5, 2020')
+    const thisYear = new Date().getFullYear()
+    expect(formatDateString(`${thisYear}-12-27`)).toBe('Dec 27')
+    expect(formatDateString(`${thisYear - 1}-01-05`)).toBe(`Jan 5, ${thisYear - 1}`)
     expect(formatRelative(now - 30, now)).toBe('just now')
     expect(formatRelative(now - 300, now)).toBe('5m ago')
     expect(formatRelative(at(27), now)).toBe('yesterday')
@@ -317,6 +318,7 @@ describe('router', () => {
   test('roundtrips every route', () => {
     const routes = [
       { view: 'root' as const },
+      { view: 'mcp-settings' as const },
       { view: 'chats' as const, source: 'whatsapp' },
       { view: 'chat' as const, source: 'whatsapp', chatId: '120363001@g.us', messageId: 'm1', filter: { q: 'hi', kind: 'image', sender: 's1' }, jump: 't1' },
       { view: 'contacts' as const, source: 'whatsapp', contactId: '97250@s.whatsapp.net', q: 'dan' },
@@ -346,6 +348,9 @@ describe('router', () => {
     expect(defaultUrlForSource({ name: 'a', kind: 'chat' })).toBe('/s/a/chats')
     expect(defaultUrlForSource({ name: 'b c', kind: 'ledger' })).toBe('/s/b%20c/transactions')
     expect(parseRoute('/s/whatsapp/search', '?q=%D7%97').view).toBe('search')
+    expect(parseRoute('/settings/mcp', '')).toEqual({ view: 'mcp-settings' })
+    expect(parseRoute('/settings', '')).toEqual({ view: 'mcp-settings' })
+    expect(parseRoute('/settings/other', '')).toEqual({ view: 'root' })
   })
 })
 

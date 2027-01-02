@@ -329,11 +329,21 @@ priv layer HeaderGate: mcp.Auth {
     fn authenticate(req: mcp.AuthRequest) -> mcp.Principal fails { mcp.Unauthorized } {
         if req.authorization is .Some(v) {
             if v == "Bearer good" {
-                return mcp.Principal { subject: "tester" }
+                return mcp.Principal { subject: "tester", sources: .None }
             }
         }
         fail mcp.Unauthorized { challenge: "Bearer" }
     }
+}
+
+/// A token store that admits nothing. Existing web tests do not call the token API; it only
+/// satisfies the WebApp layer's `TokenStore` dependency.
+priv layer NoTokens: mcp.TokenStore {
+    fn settings() -> mcp.Settings { mcp.Settings { require_token: false, tokens: [] } }
+    fn set_require_token(_require: bool) -> mcp.Settings fails { mcp.TokenError } { fail mcp.TokenError.Storage }
+    fn create(_name: str, _sources: [str]) -> mcp.Created fails { mcp.TokenError } { fail mcp.TokenError.Storage }
+    fn revoke(_id: str) -> mcp.Settings fails { mcp.TokenError } { fail mcp.TokenError.NotFound }
+    fn authenticate(_secret: str) -> Option<mcp.Token> { .None }
 }
 
 priv fn test_config() -> mcp.Config {

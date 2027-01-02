@@ -87,7 +87,7 @@ docker run -d --name=itsmine \
 
 | Parameter | Function |
 |---|---|
-| `-p 127.0.0.1:8765:8765` | The MCP endpoint. Keep it on loopback: it has no authentication. See [Security](../README.md#security). |
+| `-p 127.0.0.1:8765:8765` | The MCP endpoint, web UI and API. Keep it on loopback: the web UI and API have no authentication, and MCP tokens are off by default. See [Security](../README.md#security). |
 | `-v /config` | `itsmine.toml` and `itsmine.schema.json`. |
 | `-v /data` | Archive databases and media. |
 | `-v /state` | WhatsApp and Telegram session state (keys). |
@@ -153,7 +153,7 @@ The services are in [`docker/compose.browser.yaml`](../docker/compose.browser.ya
 
 **Networks.** The app reaches `chrome-gate`, and `chrome-gate` reaches `chrome`. The app and `chrome` share no network. On Docker Engine, `chrome` therefore cannot open the app at its container address.
 
-> **Warning. The separate networks do not protect a published MCP port.** `chrome` has a route out. If you publish MCP on a host address that is not loopback, such as `192.168.1.10:8765:8765` or `8765:8765`, `chrome` can open it at that address. MCP has no authentication, and `chrome` runs without its own sandbox, so a page that takes it over can read the archive. A port published on `127.0.0.1`, as in `compose.yaml`, was not reachable from `chrome`. Tested on Docker Engine 29.10.
+> **Warning. The separate networks do not protect a published MCP port.** `chrome` has a route out. If you publish MCP on a host address that is not loopback, such as `192.168.1.10:8765:8765` or `8765:8765`, `chrome` can open it at that address. The web UI and API have no authentication (and MCP tokens are off by default), and `chrome` runs without its own sandbox, so a page that takes it over can read the archive. A port published on `127.0.0.1`, as in `compose.yaml`, was not reachable from `chrome`. Tested on Docker Engine 29.10.
 >
 > **OrbStack does not keep bridge networks apart.** There, `chrome` can also open the app at its container address. Docker Desktop is not tested.
 

@@ -1,0 +1,233 @@
+/// The MCP settings and token API: validation, content-type, lifecycle with Auth.Tokens and the
+/// web UI/API staying unauthenticated.
+namespace web;
+
+@derive(std.Json)
+priv struct TestToken {
+    id: str,
+    name: str,
+    sources: Vec<str>,
+    created_s: i64,
+}
+
+@derive(std.Json)
+priv struct TestSettings {
+    require_token: bool,
+    tokens: Vec<TestToken>,
+}
+
+@derive(std.Json)
+priv struct TestCreated {
+    token: TestToken,
+    secret: str,
+}
+
+priv fn get_settings() -> http.Response needs { http.App } {
+    http.call(.Get, "/api/mcp/settings", app_headers(""))
+}
+
+priv fn mcp_post_json(target: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, target, app_headers("Content-Type: application/json\r\n"), body)
+}
+
+priv fn mcp_call(extra: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, "/mcp", app_headers("Content-Type: application/json\r\n${extra}"), body)
+}
+
+priv fn list_sources_body() -> str {
+    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sources","arguments":{}}}"#
+}
+
+test "token API content-type, malformed bodies and input validation" {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+        // Writes need application/json, else 415 for a foreign page's preflight to block it.
+        for target in ["/api/mcp/settings", "/api/mcp/tokens", "/api/mcp/tokens/revoke"] {
+            let missing = http.call(.Post, target.clone(), app_headers(""), "{}")
+            assert missing.status == 415
+            assert missing.content_type == "application/json"
+            assert body_text(move missing).contains("\"code\":\"unsupported_media_type\"")
+            let plain = http.call(.Post, target.clone(), app_headers("Content-Type: text/plain\r\n"), "{}")
+            assert plain.status == 415
+        }
+        // A media type with parameters is accepted as JSON.
+        let charset = http.call(.Post, "/api/mcp/settings", app_headers("Content-Type: application/json; charset=utf-8\r\n"), "{}")
+        assert charset.status == 400
+        assert body_text(move charset).contains("\"code\":\"bad_request\"")
+
+        // Malformed or wrongly shaped bodies are 400.
+        let bad_settings: Vec<str> = [
+            "{not json",
+            "{}",
+            r#"{"require_token":"yes"}"#,
+            r#"{"require_token":true,"extra":1}"#,
+        ]
+        for body in bad_settings {
+            let res = mcp_post_json("/api/mcp/settings", body)
+            assert res.status == 400
+            assert body_text(move res).contains("\"code\":\"bad_request\"")
+        }
+        let bad_create: Vec<str> = [
+            "{not json",
+            "{}",
+            r#"{"name":"claude"}"#,
+            r#"{"name":"claude","sources":"wa-main"}"#,
+            r#"{"name":"claude","sources":["wa-main"],"extra":1}"#,
+        ]
+        for body in bad_create {
+            let res = mcp_post_json("/api/mcp/tokens", body)
+            assert res.status == 400
+            assert body_text(move res).contains("\"code\":\"bad_request\"")
+        }
+        let bad_revoke: Vec<str> = ["{not json", "{}", r#"{"id":"x","extra":1}"#]
+        for body in bad_revoke {
+            let res = mcp_post_json("/api/mcp/tokens/revoke", body)
+            assert res.status == 400
+        }
+
+        // Input rules.
+        let empty_name = mcp_post_json("/api/mcp/tokens", r#"{"name":"","sources":["wa-main"]}"#)
+        assert empty_name.status == 400
+        assert body_text(move empty_name).contains("name must not be empty")
+
+        let too_long: str = ""
+        for _i in 0..101 {
+            too_long.push("a")
+        }
+        let long_name = mcp_post_json("/api/mcp/tokens", "{\"name\":\"${too_long}\",\"sources\":[\"wa-main\"]}")
+        assert long_name.status == 400
+        assert body_text(move long_name).contains("name must be at most 100 bytes")
+
+        let no_sources = mcp_post_json("/api/mcp/tokens", r#"{"name":"claude","sources":[]}"#)
+        assert no_sources.status == 400
+        assert body_text(move no_sources).contains("sources must not be empty")
+
+        let unknown = mcp_post_json("/api/mcp/tokens", r#"{"name":"claude","sources":["nope"]}"#)
+        assert unknown.status == 400
+        assert body_text(move unknown).contains("unknown source: nope")
+    }
+}
+
+test "token lifecycle: create, scope, require switch, revoke, and the web API unchanged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("web-tokens")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "mcp.db")
+        provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, token_store.Store(path.clone()), mcp.Auth.Tokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+            let initial = get_settings()
+            assert initial.status == 200
+            assert body_text(move initial) == "{\"require_token\":false,\"tokens\":[]}"
+
+            let created_res = mcp_post_json("/api/mcp/tokens", r#"{"name":"claude","sources":["wa-main"]}"#)
+            assert created_res.status == 201
+            let created_text = body_text(move created_res)
+            let created: TestCreated = std.json.decode<TestCreated>(created_text.clone())?
+            assert created.token.name == "claude"
+            assert created.token.sources.len() == 1
+            assert created.token.sources[0] == "wa-main"
+            assert created.token.created_s > 0i64
+            assert created.secret.starts_with("itsm_")
+            assert created.secret.len() == 69u64
+            let token_id: str = created.token.id.clone()
+            let secret: str = created.secret.clone()
+
+            let listed = get_settings()
+            let listed_text = body_text(move listed)
+            assert listed_text.contains("\"require_token\":false")
+            assert listed_text.contains(token_id)
+            assert listed_text.contains("claude")
+            assert !listed_text.contains(secret)
+
+            // Switch off, no token: all sources.
+            let open = mcp_call("", list_sources_body())
+            assert open.status == 200
+            let open_text = body_text(move open)
+            assert open_text.contains("wa-main") && open_text.contains("wa-work") && open_text.contains("bank")
+
+            // The presented token is checked and scoped even while the switch is off.
+            let scoped = mcp_call("Authorization: Bearer ${secret}\r\n", list_sources_body())
+            assert scoped.status == 200
+            let scoped_text = body_text(move scoped)
+            assert scoped_text.contains("\"sources\":[\"wa-main\"]")
+            assert !scoped_text.contains("wa-work")
+            assert !scoped_text.contains("bank")
+
+            let bad = mcp_call("Authorization: Bearer itsm_wrong\r\n", list_sources_body())
+            assert bad.status == 401
+            assert bad.headers.contains("WWW-Authenticate: Bearer realm=\"itsmine\"")
+
+            // Turn the switch on.
+            let required = mcp_post_json("/api/mcp/settings", r#"{"require_token":true}"#)
+            assert required.status == 200
+            let required_text = body_text(move required)
+            assert required_text.contains("\"require_token\":true")
+            assert required_text.contains(token_id)
+
+            // Web UI and /api stay unauthenticated while /mcp requires a token.
+            let api_sources = http.call(.Get, "/api/sources", app_headers(""))
+            assert api_sources.status == 200
+            assert body_text(move api_sources).contains("wa-main")
+            let ui = http.call(.Get, "/", app_headers(""))
+            assert ui.status == 200
+
+            let refused = mcp_call("", list_sources_body())
+            assert refused.status == 401
+            assert refused.headers.contains("WWW-Authenticate: Bearer realm=\"itsmine\"")
+            assert body_text(move refused) == ""
+            let wrong = mcp_call("Authorization: Bearer itsm_wrong\r\n", list_sources_body())
+            assert wrong.status == 401
+            let good = mcp_call("Authorization: Bearer ${secret}\r\n", list_sources_body())
+            assert good.status == 200
+            assert body_text(move good).contains("\"sources\":[\"wa-main\"]")
+
+            // Revoke removes the token; it stays 401 even after the switch is turned off.
+            let revoked = mcp_post_json("/api/mcp/tokens/revoke", "{\"id\":\"${token_id}\"}")
+            assert revoked.status == 200
+            let revoked_text = body_text(move revoked)
+            assert revoked_text.contains("\"tokens\":[]")
+            assert revoked_text.contains("\"require_token\":true")
+            let after_revoke = mcp_call("Authorization: Bearer ${secret}\r\n", list_sources_body())
+            assert after_revoke.status == 401
+            assert body_text(move after_revoke) == ""
+
+            let missing = mcp_post_json("/api/mcp/tokens/revoke", r#"{"id":"nope"}"#)
+            assert missing.status == 404
+            assert body_text(move missing).contains("\"code\":\"not_found\"")
+
+            let off = mcp_post_json("/api/mcp/settings", r#"{"require_token":false}"#)
+            assert off.status == 200
+            assert body_text(move off).contains("\"require_token\":false")
+            let revoked_off = mcp_call("Authorization: Bearer ${secret}\r\n", list_sources_body())
+            assert revoked_off.status == 401
+            let open_again = mcp_call("", list_sources_body())
+            assert open_again.status == 200
+            assert body_text(move open_again).contains("\"sources\":[\"wa-main\",\"wa-work\",\"bank\"]")
+        }
+    }
+}
+
+test "the API accepts a 100-byte name and refuses a 101st token" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("web-token-max")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "mcp.db")
+        provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, token_store.Store(path.clone()), mcp.Auth.Tokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+            let hundred: str = ""
+            for _i in 0..100 {
+                hundred.push("a")
+            }
+            let accepted = mcp_post_json("/api/mcp/tokens", "{\"name\":\"${hundred}\",\"sources\":[\"wa-main\"]}")
+            assert accepted.status == 201
+            let accepted_text = body_text(move accepted)
+            let parsed: TestCreated = std.json.decode<TestCreated>(accepted_text)?
+            assert parsed.token.name.len() == 100u64
+            let _ = mcp_post_json("/api/mcp/tokens/revoke", "{\"id\":\"${parsed.token.id}\"}")
+
+            for i in 0..100 {
+                let _ = mcp.TokenStore.create("t${i}", ["wa-main"])?
+            }
+            let full = mcp_post_json("/api/mcp/tokens", r#"{"name":"extra","sources":["wa-main"]}"#)
+            assert full.status == 400
+            assert body_text(move full).contains("at most 100 tokens")
+        }
+    }
+}

@@ -39,12 +39,13 @@ pub fn respond(config: Config, req: Request, body: [u8]) -> http.Response needs 
     if !origin_allowed(config, req.origin) {
         return http.Response.empty(403)
     }
-    let _principal: Principal = try {
+    let principal: Principal = try {
         Auth.authenticate(AuthRequest {
             method: req.method,
             host: req.host.clone(),
             origin: req.origin.clone(),
             authorization: req.authorization.clone(),
+            endpoint: Endpoint.Mcp,
         })?
     } catch {
         Unauthorized { challenge } => return unauthorized(challenge),
@@ -64,7 +65,7 @@ pub fn respond(config: Config, req: Request, body: [u8]) -> http.Response needs 
     } catch {
         err => return parse_failure(err),
     }
-    handle_incoming(move incoming)
+    handle_incoming(move incoming, principal.sources)
 }
 
 /// The status that refuses a `Host` header, or `.None` when the request may proceed. Checked only when
@@ -166,16 +167,16 @@ priv fn json(status: u16, move body: str) -> http.Response {
     http.Response { status, content_type: "application/json", headers: "", body: http.Body.Text(body) }
 }
 
-priv fn handle_incoming(move incoming: jsonrpc.Incoming) -> http.Response needs { connector.Catalog, ledger.LedgerCatalog } {
+priv fn handle_incoming(move incoming: jsonrpc.Incoming, move allowed: Option<Vec<str>>) -> http.Response needs { connector.Catalog, ledger.LedgerCatalog } {
     match move incoming {
-        .Single { item } => handle_item(move item),
+        .Single { item } => handle_item(move item, move allowed),
         .Batch { .. } => json(400, rpc_error(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("batches are not allowed by protocol 2025-06-18"))),
     }
 }
 
-priv fn handle_item(move item: jsonrpc.IncomingItem) -> http.Response needs { connector.Catalog, ledger.LedgerCatalog } {
+priv fn handle_item(move item: jsonrpc.IncomingItem, move allowed: Option<Vec<str>>) -> http.Response needs { connector.Catalog, ledger.LedgerCatalog } {
     match move item {
-        .Request { request } => json(200, encode_reply(dispatch_request(move request))),
+        .Request { request } => json(200, encode_reply(dispatch_request(move request, move allowed))),
         .Notification { .. } => http.Response.empty(202),
         .Invalid { id, error } => json(400, rpc_error(id, error)),
     }
@@ -198,15 +199,15 @@ priv fn encode_reply(resp: jsonrpc.Response) -> str {
     }
 }
 
-priv fn dispatch_request(move request: jsonrpc.Request) -> jsonrpc.Response needs { connector.Catalog, ledger.LedgerCatalog } {
+priv fn dispatch_request(move request: jsonrpc.Request, move allowed: Option<Vec<str>>) -> jsonrpc.Response needs { connector.Catalog, ledger.LedgerCatalog } {
     let jsonrpc.Request { id, method, params } = move request
-    match dispatch(method, params) {
+    match dispatch(method, params, move allowed) {
         .Ok(raw) => jsonrpc.Response { id, outcome: jsonrpc.Outcome.Result { raw } },
         .Err(error) => jsonrpc.Response { id, outcome: jsonrpc.Outcome.Error { error } },
     }
 }
 
-priv fn dispatch(method: str, params: Option<str>) -> Result<str, jsonrpc.RpcError> needs { connector.Catalog, ledger.LedgerCatalog } {
+priv fn dispatch(method: str, params: Option<str>, move allowed: Option<Vec<str>>) -> Result<str, jsonrpc.RpcError> needs { connector.Catalog, ledger.LedgerCatalog } {
     if method == "initialize" {
         return initialize(params)
     }
@@ -217,7 +218,7 @@ priv fn dispatch(method: str, params: Option<str>) -> Result<str, jsonrpc.RpcErr
         return .Ok(TOOLS_RESULT)
     }
     if method == "tools/call" {
-        return call_tool(params)
+        return call_tool(params, move allowed)
     }
     .Err(jsonrpc.RpcError.method_not_found_name(method))
 }

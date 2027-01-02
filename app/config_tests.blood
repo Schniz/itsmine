@@ -53,6 +53,16 @@ test "the listen default in the spec is a valid listen address" {
     assert cfg.mcp.port == 8765
 }
 
+test "the MCP token database defaults beside the config file and resolves relative paths" {
+    let cfg: Config = parse(minimal(), "/cfg")?
+    assert cfg.mcp.database == "/cfg/itsmine.mcp.db"
+    let explicit: Config = parse(with_mcp("database = 'state/mcp-tokens.db'"), "/cfg")?
+    assert explicit.mcp.database == "/cfg/state/mcp-tokens.db"
+    let absolute: Config = parse(with_mcp("database = '/var/lib/itsmine/mcp.db'"), "/cfg")?
+    assert absolute.mcp.database == "/var/lib/itsmine/mcp.db"
+    assert error_of(with_mcp("database = ''")) == "mcp.database must not be empty"
+}
+
 test "listen parses an explicit IPv4 address and port" {
     let cfg: Config = parse(with_mcp("listen = '0.0.0.0:9000'"), "/cfg")?
     let any: u32 = 0

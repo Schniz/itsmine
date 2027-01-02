@@ -1,9 +1,9 @@
 import { Menu, MenuContent, MenuGroupLabel, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuTrigger } from '@ui-sdk/react/menu'
 import { Tooltip, TooltipContent, TooltipShortcut, TooltipTrigger, TooltipArrow } from '@ui-sdk/react/tooltip'
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { useApp } from '../context'
 import { Icon } from '../icons'
-import { navigate, routeToUrl, useRoute } from '../lib/router'
+import { defaultUrlForSource, navigate, routeSource, routeToUrl, useRoute } from '../lib/router'
 import { ensureSource, useStoreSelector } from '../lib/store'
 import type { Source } from '../lib/types'
 import { Avatar } from './Avatar'
@@ -20,7 +20,7 @@ function SourceSection({ source, go }: { source: Source; go: (url: string) => vo
   const transactions = useStoreSelector((s) => s.data[name]?.transactions ?? null)
 
   const base = `/s/${encodeURIComponent(name)}`
-  const current = route.view !== 'root' && route.source === name
+  const current = routeSource(route) === name
   const isActive = (view: string) => {
     if (!current) return false
     if (view === 'chats') return route.view === 'chats' || route.view === 'chat'
@@ -125,7 +125,8 @@ export function Sidebar({
   const route = useRoute()
   const sources = useStoreSelector((s) => s.sources)
   const sourcesLoaded = useStoreSelector((s) => s.sourcesLoaded)
-  const activeSource = route.view === 'root' ? null : sources.find((s) => s.name === route.source) ?? null
+  const activeSourceName = routeSource(route)
+  const activeSource = activeSourceName ? sources.find((s) => s.name === activeSourceName) ?? null : null
 
   const go = (url: string) => {
     onNavigate?.()
@@ -134,6 +135,19 @@ export function Sidebar({
   }
 
   const searchActive = route.view === 'search'
+  const isSettings = route.view === 'mcp-settings'
+  const lastAppRoute = useRef<string | null>(null)
+  const appUrl = route.view === 'root' || isSettings ? null : routeToUrl(route)
+
+  useEffect(() => {
+    if (appUrl) lastAppRoute.current = appUrl
+  }, [appUrl])
+
+  const backToApp = () => {
+    onNavigate?.()
+    const fallback = sources[0] ? defaultUrlForSource(sources[0]) : '/'
+    navigate(lastAppRoute.current ?? fallback)
+  }
 
   return (
     <aside className={`sidebar${mobileOpen ? ' open' : ''}`} aria-label="Sidebar">
@@ -141,42 +155,70 @@ export function Sidebar({
         <Icon name="x" size={16} />
       </button>
       <div className="sidebar-top">
-        <div className="ws-brand">
-          <span className="ws-logo" aria-hidden="true">
-            im
-          </span>
-          <span className="ws-name">itsmine</span>
-        </div>
+        {isSettings ? (
+          <button className="side-back" onClick={backToApp}>
+            <Icon name="chevronLeft" size={14} />
+            <span className="side-label">Back to app</span>
+          </button>
+        ) : (
+          <>
+            <div className="ws-brand">
+              <span className="ws-logo" aria-hidden="true">
+                im
+              </span>
+              <span className="ws-name">itsmine</span>
+            </div>
 
-        <Tooltip shortcut="/">
-          <TooltipTrigger
-            className={`side-item side-search${searchActive ? ' active' : ''}`}
-            onClick={() => {
-              if (activeSource) {
-                onNavigate?.()
-                navigate(`/s/${encodeURIComponent(activeSource.name)}/search`)
-              }
-            }}
-            aria-label="Search"
-          >
-            <Icon name="search" size={14} />
-            <span className="side-label">Search</span>
-            <Kbd keys="/" />
-          </TooltipTrigger>
-          <TooltipContent side="right">
-            Search messages
-            <TooltipShortcut />
-          </TooltipContent>
-        </Tooltip>
+            <Tooltip shortcut="/">
+              <TooltipTrigger
+                className={`side-item side-search${searchActive ? ' active' : ''}`}
+                onClick={() => {
+                  if (activeSource) {
+                    onNavigate?.()
+                    navigate(`/s/${encodeURIComponent(activeSource.name)}/search`)
+                  }
+                }}
+                aria-label="Search"
+              >
+                <Icon name="search" size={14} />
+                <span className="side-label">Search</span>
+                <Kbd keys="/" />
+              </TooltipTrigger>
+              <TooltipContent side="right">
+                Search messages
+                <TooltipShortcut />
+              </TooltipContent>
+            </Tooltip>
+          </>
+        )}
       </div>
 
       <nav className="sidebar-scroll" aria-label="Views">
-        {sources.map((s) => (
-          <SourceSection key={s.name} source={s} go={go} />
-        ))}
+        {isSettings ? (
+          <div className="side-section side-section-first">
+            <div className="side-heading">Settings</div>
+            <button className="side-item side-link active" onClick={() => go('/settings/mcp')}>
+              <Icon name="plug" size={14} />
+              <span className="side-label">MCP settings</span>
+            </button>
+          </div>
+        ) : (
+          <>
+            {sources.map((s) => (
+              <SourceSection key={s.name} source={s} go={go} />
+            ))}
 
-        {sourcesLoaded && sources.length === 0 && (
-          <div className="side-empty">No sources configured yet.</div>
+            {sourcesLoaded && sources.length === 0 && (
+              <div className="side-empty">No sources configured yet.</div>
+            )}
+
+            <div className="side-settings-entry">
+              <button className="side-item side-link" onClick={() => go('/settings/mcp')}>
+                <Icon name="plug" size={14} />
+                <span className="side-label">MCP settings</span>
+              </button>
+            </div>
+          </>
         )}
       </nav>
 

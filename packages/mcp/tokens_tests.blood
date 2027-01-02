@@ -1,0 +1,215 @@
+/// Static bearer tokens: the switch, scoped callers, fail-closed store errors and the web endpoint.
+namespace mcp;
+
+/// A fixed token store: one switch value and one live secret. Writes fail, so auth tests stay
+/// focused on the read and check path.
+priv layer FixedStore(move require_token: bool, move valid: str, move token: Token): TokenStore {
+    fn settings() -> Settings {
+        Settings { require_token, tokens: [token.clone()] }
+    }
+
+    fn set_require_token(_require: bool) -> Settings fails { TokenError } {
+        fail TokenError.Storage
+    }
+
+    fn create(_name: str, _sources: [str]) -> Created fails { TokenError } {
+        fail TokenError.Storage
+    }
+
+    fn revoke(_id: str) -> Settings fails { TokenError } {
+        fail TokenError.NotFound
+    }
+
+    fn authenticate(secret: str) -> Option<Token> {
+        if secret == valid {
+            .Some(token.clone())
+        } else {
+            .None
+        }
+    }
+}
+
+/// A token store that cannot be read. Every operation fails `Storage`, so callers must fail closed.
+priv layer BrokenStore: TokenStore {
+    fn settings() -> Settings fails { TokenError } { fail TokenError.Storage }
+    fn set_require_token(_require: bool) -> Settings fails { TokenError } { fail TokenError.Storage }
+    fn create(_name: str, _sources: [str]) -> Created fails { TokenError } { fail TokenError.Storage }
+    fn revoke(_id: str) -> Settings fails { TokenError } { fail TokenError.Storage }
+    fn authenticate(_secret: str) -> Option<Token> fails { TokenError } { fail TokenError.Storage }
+}
+
+/// A ledger catalog for the scope tests: one source, `bank`.
+priv layer ScopedLedger: ledger.LedgerCatalog {
+    fn sources() -> Vec<str> fails { ledger.CatalogError } {
+        ["bank"]
+    }
+
+    fn accounts(source: str) -> Vec<ledger.Account> fails { ledger.CatalogError } {
+        if source != "bank" {
+            fail ledger.CatalogError { message: "unknown source: ${source}" }
+        }
+        [ledger.Account { id: "12-345", institution: "testbank", currency: "ILS", balance: .None }]
+    }
+
+    fn transactions(source: str, _query: ledger.TransactionQuery) -> Vec<ledger.StoredTransaction> fails { ledger.CatalogError } {
+        if source != "bank" {
+            fail ledger.CatalogError { message: "unknown source: ${source}" }
+        }
+        []
+    }
+
+    fn balances(source: str, _account_id: str, _limit: u64) -> Vec<ledger.Balance> fails { ledger.CatalogError } {
+        if source != "bank" {
+            fail ledger.CatalogError { message: "unknown source: ${source}" }
+        }
+        []
+    }
+}
+
+priv fn claude_token() -> Token {
+    Token { id: "t1", name: "claude", sources: ["wa-main"], created_s: 1700000000 }
+}
+
+priv fn bank_token() -> Token {
+    Token { id: "t2", name: "books", sources: ["bank"], created_s: 1700000001 }
+}
+
+priv fn secret() -> str {
+    "itsm_good"
+}
+
+priv fn with_bearer(value: str, body: str) -> http.Response needs { connector.Catalog, ledger.LedgerCatalog, Auth } {
+    reply(test_config(), request(.None, local_host(), .Some(value.clone())), body)
+}
+
+test "no token is allowed with all sources while the switch is off" {
+    provide { FakeCatalog, ScopedLedger, FixedStore(false, secret(), claude_token()), Auth.Tokens } {
+        let body = call_tool_body("list_sources", "{}")
+        let res = reply(test_config(), request(.None, local_host(), .None), body)
+        assert res.status == 200
+        let text = body_of(res)
+        assert text.contains("\"sources\":[\"wa-main\",\"wa-work\",\"bank\"]")
+        assert text.contains("\"isError\":false")
+    }
+}
+
+test "the switch on refuses a request with no token, and admits a valid one" {
+    provide { FakeCatalog, ScopedLedger, FixedStore(true, secret(), claude_token()), Auth.Tokens } {
+        let body = call_tool_body("list_sources", "{}")
+        let none = reply(test_config(), request(.None, local_host(), .None), body)
+        assert none.status == 401
+        assert none.headers.contains("WWW-Authenticate: Bearer realm=\"itsmine\"")
+        assert body_of(none) == ""
+        let ok = with_bearer("Bearer itsm_good", body)
+        assert ok.status == 200
+        assert body_of(ok).contains("\"sources\":[\"wa-main\"]")
+    }
+}
+
+test "a presented Bearer token is always checked, even when the switch is off" {
+    provide { FakeCatalog, ScopedLedger, FixedStore(false, secret(), claude_token()), Auth.Tokens } {
+        let body = call_tool_body("list_sources", "{}")
+        let good = with_bearer("Bearer itsm_good", body)
+        assert good.status == 200
+        assert body_of(good).contains("\"sources\":[\"wa-main\"]")
+        let lower = with_bearer("bearer itsm_good", body)
+        assert lower.status == 200
+        for bad in ["Bearer nope", "Bearer itsm_good ", "Basic itsm_good", "Bearer ", "itsm_good"] {
+            let res = with_bearer(bad, body)
+            assert res.status == 401
+            assert res.headers.contains("WWW-Authenticate: Bearer realm=\"itsmine\"")
+            assert body_of(res) == ""
+        }
+    }
+}
+
+test "a scoped token sees only its sources in list_sources and can read them" {
+    provide { FakeCatalog, ScopedLedger, FixedStore(false, secret(), claude_token()), Auth.Tokens } {
+        let text = body_of(with_bearer("Bearer itsm_good", call_tool_body("list_sources", "{}")))
+        assert text.contains("\"structuredContent\":{\"sources\":[\"wa-main\"],\"details\":[{\"name\":\"wa-main\",\"kind\":\"chat\"}]}")
+        assert !text.contains("wa-work")
+        assert !text.contains("bank")
+        let chats = body_of(with_bearer("Bearer itsm_good", call_tool_body("list_chats", r#"{"source":"wa-main"}"#)))
+        assert chats.contains("\"isError\":false")
+        assert chats.contains("\"name\":\"limit 50 contains \"")
+    }
+}
+
+test "a ledger-scoped token sees and reads only its ledger source" {
+    provide { FakeCatalog, ScopedLedger, FixedStore(false, secret(), bank_token()), Auth.Tokens } {
+        let text = body_of(with_bearer("Bearer itsm_good", call_tool_body("list_sources", "{}")))
+        assert text.contains("\"structuredContent\":{\"sources\":[\"bank\"],\"details\":[{\"name\":\"bank\",\"kind\":\"ledger\"}]}")
+        assert !text.contains("wa-main")
+        let accounts = body_of(with_bearer("Bearer itsm_good", call_tool_body("list_accounts", r#"{"source":"bank"}"#)))
+        assert accounts.contains("\"isError\":false")
+        assert accounts.contains("12-345")
+    }
+}
+
+/// A tool call under the valid scoped token. `source` is the only argument, so cases compare cleanly.
+priv fn scoped_tool(name: str, source: str) -> str needs { connector.Catalog, ledger.LedgerCatalog, Auth } {
+    let args = "{\"source\":\"${source}\"}"
+    body_of(with_bearer("Bearer itsm_good", call_tool_body(name, args)))
+}
+
+test "every tool answers an out-of-scope source exactly as an unknown source" {
+    provide { FakeCatalog, ScopedLedger, FixedStore(false, secret(), claude_token()), Auth.Tokens } {
+        let cases: Vec<(str, str)> = [
+            ("list_chats", "wa-work"),
+            ("list_contacts", "wa-work"),
+            ("search_messages", "wa-work"),
+            ("list_chats", "bank"),
+            ("list_contacts", "bank"),
+            ("search_messages", "bank"),
+            ("list_accounts", "bank"),
+            ("search_transactions", "bank"),
+            ("list_accounts", "wa-work"),
+            ("search_transactions", "wa-work"),
+        ]
+        for case in cases {
+            let name: str = case.0.clone()
+            let source: str = case.1.clone()
+            let out = scoped_tool(name.clone(), source.clone())
+            let unknown = scoped_tool(name.clone(), "nope")
+            assert out.contains("unknown source: ${source}")
+            assert !out.contains("ledger source")
+            assert !out.contains("chat source")
+            assert out == unknown.replace("nope", source)
+        }
+    }
+}
+
+test "an unreadable token store fails closed for every /mcp request" {
+    provide { FakeCatalog, ScopedLedger, BrokenStore, Auth.Tokens } {
+        let body = call_tool_body("list_sources", "{}")
+        let none = reply(test_config(), request(.None, local_host(), .None), body)
+        assert none.status == 401
+        assert none.headers.contains("WWW-Authenticate: Bearer realm=\"itsmine\"")
+        assert body_of(none) == ""
+        let token = with_bearer("Bearer itsm_good", body)
+        assert token.status == 401
+        assert body_of(token) == ""
+    }
+}
+
+test "the web endpoint is admitted by Auth.Tokens even with the switch on or a bad token" {
+    provide { FixedStore(true, secret(), claude_token()), Auth.Tokens } {
+        let headers: Vec<Option<str>> = [.None, .Some("Bearer nope")]
+        for header in move headers {
+            let req = AuthRequest {
+                method: http.Method.Get,
+                host: local_host(),
+                origin: .None,
+                authorization: header,
+                endpoint: Endpoint.Web,
+            }
+            let principal: Principal = try {
+                Auth.authenticate(req)?
+            } catch {
+                Unauthorized { .. } => Principal { subject: "denied", sources: .Some([]) },
+            }
+            assert principal.subject == "web"
+            assert principal.sources is .None
+        }
+    }
+}

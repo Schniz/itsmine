@@ -18,10 +18,11 @@ import { MediaView } from './views/MediaView'
 import { SearchView } from './views/SearchView'
 import { AccountsView } from './views/AccountsView'
 import { TransactionsView } from './views/TransactionsView'
+import { McpSettingsView } from './views/McpSettingsView'
 import { useIsPhone, useNow } from './lib/hooks'
 import { getFocus } from './lib/focus'
 import { openFocusedNow } from './lib/chords'
-import { defaultUrlForSource, navigate, parseRoute, routeToUrl, useLocation } from './lib/router'
+import { defaultUrlForSource, navigate, parseRoute, routeSource, routeToUrl, useLocation } from './lib/router'
 import { ensureSource, initStore, useStoreSelector } from './lib/store'
 import { initSyncMonitor } from './lib/syncMonitor'
 
@@ -376,7 +377,7 @@ export default function App() {
   }, [route.view, sourcesLoaded, sources])
 
   // Make sure the active source's lists are loaded.
-  const activeSourceName = route.view === 'root' ? null : route.source
+  const activeSourceName = routeSource(route)
   useEffect(() => {
     if (activeSourceName) ensureSource(activeSourceName)
   }, [activeSourceName, sourcesLoaded, sources])
@@ -679,11 +680,16 @@ export default function App() {
         return <AccountsView key={route.source} route={route} />
       case 'transactions':
         return <TransactionsView key={route.source} route={route} />
+      case 'mcp-settings':
+        return <McpSettingsView />
     }
   }
 
   const unknownSource =
-    route.view !== 'root' && sourcesLoaded && !sources.some((s) => s.name === route.source)
+    route.view !== 'root' &&
+    route.view !== 'mcp-settings' &&
+    sourcesLoaded &&
+    !sources.some((s) => s.name === route.source)
 
   // On phones, detail views and the chat thread replace the global top bar with their own header
   // (back, title, actions) so there is only one header row.

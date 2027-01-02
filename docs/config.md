@@ -8,8 +8,14 @@ See `itsmine.example.toml`. Every key is checked: an unknown key is an error, an
 |---|---|---|---|
 | `listen` | `[mcp]` | no (`127.0.0.1:8765`) | IPv4 address and port 1–65535 |
 | `allowed_origins` | `[mcp]` | no (`[]`) | `http://` or `https://` origins, no path, no duplicates |
+| `database` | `[mcp]` | no (`itsmine.mcp.db` beside the config file) | SQLite file for the token switch and static tokens; owner-only when created |
 
 `[mcp]` may be left out; the defaults apply.
+
+The token database holds the "require token" switch and SHA-256 digests of static MCP tokens. It is
+not the archive. The web UI and `/api` stay unauthenticated; tokens protect `/mcp` only. A missing
+file is the default state (switch off, no tokens). An existing file that cannot be read makes `/mcp`
+answer `401` (fail closed).
 
 Each account is one `[[whatsapp]]`, `[[telegram]]` or `[[bank]]` table. The file must hold at least one, of any kind.
 

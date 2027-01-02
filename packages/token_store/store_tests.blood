@@ -1,0 +1,204 @@
+/// The SQLite token store: persistence, validation, revocation, owner-only files and failing
+/// closed on unreadable state.
+namespace token_store;
+
+priv fn mode_bits(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    st.mode & 511u16
+}
+
+priv fn open_options_for_test() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions { trusted: true }
+}
+
+/// Runs `create` and names the failure variant, or `"ok"` when it accepted the input.
+priv fn create_failure(name: str, sources: [str]) -> str needs { mcp.TokenStore } {
+    try {
+        let _ = mcp.TokenStore.create(name, sources)?
+        "ok"
+    } catch {
+        mcp.TokenError.NameEmpty => "empty",
+        mcp.TokenError.NameTooLong => "long",
+        mcp.TokenError.NoSources => "none",
+        mcp.TokenError.TooManyTokens => "too_many",
+        mcp.TokenError.NotFound => "not_found",
+        mcp.TokenError.Storage => "storage",
+    }
+}
+
+test "tokens, sources and the switch persist across reopens and only hashes are stored" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("token-persist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "mcp.db")
+        let secret: str = ""
+        let id: str = ""
+        provide { Store(path.clone()) } {
+            let empty = mcp.TokenStore.settings()?
+            assert !empty.require_token
+            assert empty.tokens.is_empty()
+            assert (mcp.TokenStore.authenticate("itsm_unknown")?).is_none()
+
+            let created = mcp.TokenStore.create("claude", ["wa-main", "bank"])?
+            assert created.secret.starts_with("itsm_")
+            assert created.secret.len() == 69u64
+            assert created.token.id.len() == 32u64
+            assert created.token.name == "claude"
+            assert created.token.sources.len() == 2
+            assert created.token.sources[0] == "wa-main"
+            assert created.token.sources[1] == "bank"
+            assert created.token.created_s > 0i64
+            secret = created.secret.clone()
+            id = created.token.id.clone()
+
+            let listed = mcp.TokenStore.settings()?
+            assert listed.tokens.len() == 1
+            assert listed.tokens[0].name == "claude"
+            assert listed.tokens[0].sources.len() == 2
+            assert !listed.require_token
+            assert (mcp.TokenStore.set_require_token(true)?).require_token
+        }
+        // Only the SHA-256 digest is in the database.
+        let stored_hash: str = provide { sql.ReadOnly, sql.sqlite.Open(path.clone(), open_options_for_test()) } {
+            sql"SELECT secret_hash FROM tokens".scalar<str>()?
+        }
+        assert stored_hash == mcp.hash_secret(secret.clone())
+        assert stored_hash != secret
+        assert stored_hash.len() == 64u64
+
+        provide { Store(path.clone()) } {
+            let settings = mcp.TokenStore.settings()?
+            assert settings.require_token
+            assert settings.tokens.len() == 1
+            assert settings.tokens[0].id == id
+            let found = mcp.TokenStore.authenticate(secret.clone())?
+            match found {
+                .Some(token) => {
+                    assert token.id == id
+                    assert token.name == "claude"
+                    assert token.sources.len() == 2
+                    assert token.sources[0] == "wa-main"
+                    assert token.sources[1] == "bank"
+                },
+                .None => assert false,
+            }
+            assert (mcp.TokenStore.authenticate("itsm_wrong")?).is_none()
+
+            let after = mcp.TokenStore.revoke(id.clone())?
+            assert after.tokens.is_empty()
+            assert after.require_token
+            assert (mcp.TokenStore.authenticate(secret.clone())?).is_none()
+            let missing: Result<mcp.Settings, mcp.TokenError> = try mcp.TokenStore.revoke("nope")
+            assert missing is .Err(mcp.TokenError.NotFound)
+        }
+    }
+}
+
+test "a missing file is the default state and stays absent until a write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("token-missing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let nested = std.path.join(std.r#test.TempDir.path(dir), "nested")
+        let path = std.path.join(nested, "mcp.db")
+        provide { Store(path.clone()) } {
+            let settings = mcp.TokenStore.settings()?
+            assert !settings.require_token
+            assert settings.tokens.is_empty()
+            assert (mcp.TokenStore.authenticate("itsm_anything")?).is_none()
+            let missing: Result<mcp.Settings, mcp.TokenError> = try mcp.TokenStore.revoke("nope")
+            assert missing is .Err(mcp.TokenError.NotFound)
+        }
+        assert !(std.sys.Fs.exists(path)?)
+        provide { Store(path.clone()) } {
+            let _ = mcp.TokenStore.set_require_token(true)?
+        }
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "token names and sources are validated" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("token-valid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "mcp.db")
+        let hundred: str = ""
+        for _i in 0..100 {
+            hundred.push("a")
+        }
+        let too_long: str = "${hundred}b"
+        provide { Store(path.clone()) } {
+            assert create_failure("", ["wa-main"]) == "empty"
+            assert create_failure(too_long.clone(), ["wa-main"]) == "long"
+            assert create_failure("claude", []) == "none"
+            let ok = mcp.TokenStore.create(hundred.clone(), ["wa-main"])?
+            assert ok.token.name.len() == 100u64
+        }
+    }
+}
+
+test "at most 100 tokens are stored, and revoking one makes room" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("token-limit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "mcp.db")
+        provide { Store(path.clone()) } {
+            let first_id: str = ""
+            for i in 0..100 {
+                let created = mcp.TokenStore.create("t${i}", ["wa-main"])?
+                if i == 0 {
+                    first_id = created.token.id.clone()
+                }
+            }
+            assert create_failure("extra", ["wa-main"]) == "too_many"
+            let after = mcp.TokenStore.revoke(first_id.clone())?
+            assert after.tokens.len() == 99
+            let created = mcp.TokenStore.create("extra", ["wa-main"])?
+            assert created.token.name == "extra"
+            assert (mcp.TokenStore.settings()?).tokens.len() == 100u64
+        }
+    }
+}
+
+test "the database, WAL and shared memory are owner-only and a loose file is tightened" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("token-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "mcp.db")
+        provide { Store(path.clone()) } {
+            let _ = mcp.TokenStore.create("claude", ["wa-main"])?
+        }
+        assert mode_bits(path.clone())? == 384u16
+        create_side_files(path.clone())?
+        assert mode_bits("${path}-wal")? == 384u16
+        assert mode_bits("${path}-shm")? == 384u16
+
+        let loose = std.path.join(std.r#test.TempDir.path(dir), "loose.db")
+        let fd: std.os.Fd = std.sys.Fs.open(loose.clone(), std.sys.OpenHow.ReadWriteCreate)?
+        std.sys.Fs.close_quiet(move fd)
+        assert mode_bits(loose.clone())? != 384u16
+        provide { Store(loose.clone()) } {
+            let _ = mcp.TokenStore.set_require_token(true)?
+        }
+        assert mode_bits(loose.clone())? == 384u16
+    }
+}
+
+test "an unreadable existing file fails Storage instead of reading as defaults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("token-broken")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "broken.db")
+        std.sys.write_text(path.clone(), "not a sqlite database")?
+        provide { Store(path.clone()) } {
+            let settings: Result<mcp.Settings, mcp.TokenError> = try mcp.TokenStore.settings()
+            assert settings is .Err(mcp.TokenError.Storage)
+            let auth: Result<Option<mcp.Token>, mcp.TokenError> = try mcp.TokenStore.authenticate("itsm_x")
+            assert auth is .Err(mcp.TokenError.Storage)
+        }
+    }
+}
+
+test "the parent of a bare file name is the current directory" {
+    assert parent_dir("itsmine.mcp.db") == "."
+    assert parent_dir("/a/itsmine.mcp.db") == "/a"
+}

@@ -24,7 +24,11 @@ priv const ROUTE_CHANGES: u32 = 11
 priv const ROUTE_SYNC: u32 = 12
 priv const ROUTE_SYNC_NOW: u32 = 13
 priv const ROUTE_SYNC_CODE: u32 = 14
-priv const ROUTE_FALLBACK: u32 = 15
+priv const ROUTE_MCP_SETTINGS_GET: u32 = 15
+priv const ROUTE_MCP_SETTINGS_POST: u32 = 16
+priv const ROUTE_MCP_TOKENS_CREATE: u32 = 17
+priv const ROUTE_MCP_TOKENS_REVOKE: u32 = 18
+priv const ROUTE_FALLBACK: u32 = 19
 
 /// Whether `origin` may call the API. No `Origin` came from a client program and passes. A listed
 /// origin passes. `http://<host>` and `https://<host>` pass when `<host>` is the request's own
@@ -326,8 +330,8 @@ priv fn is_api_request_path(req: http.Request) -> bool {
 }
 
 /// The combined app as an `http.App`. It holds the MCP config, the embedded gzip bundle and its
-/// ETag, and reads the catalogs, browser services and sync service per request.
-priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): http.App needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, ledger.LedgerSync } {
+/// ETag, and reads the catalogs, browser services, sync service and token store per request.
+priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): http.App needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, ledger.LedgerSync, mcp.TokenStore } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Post, mcp.ENDPOINT, ROUTE_MCP)?
         b.add(http.Method.Get, "/api/sources", ROUTE_SOURCES)?
@@ -344,6 +348,10 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
         b.add(http.Method.Get, "/api/sync", ROUTE_SYNC)?
         b.add(http.Method.Post, "/api/sync", ROUTE_SYNC_NOW)?
         b.add(http.Method.Post, "/api/sync/code", ROUTE_SYNC_CODE)?
+        b.add(http.Method.Get, "/api/mcp/settings", ROUTE_MCP_SETTINGS_GET)?
+        b.add(http.Method.Post, "/api/mcp/settings", ROUTE_MCP_SETTINGS_POST)?
+        b.add(http.Method.Post, "/api/mcp/tokens", ROUTE_MCP_TOKENS_CREATE)?
+        b.add(http.Method.Post, "/api/mcp/tokens/revoke", ROUTE_MCP_TOKENS_REVOKE)?
         b.add(http.Method.Get, "/*rest", ROUTE_FALLBACK)?
     }
 
@@ -363,7 +371,7 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
             }
             return mcp.respond(config, transport, req.body_bytes())
         }
-        let is_api: bool = route >= ROUTE_SOURCES && route <= ROUTE_SYNC_CODE
+        let is_api: bool = route >= ROUTE_SOURCES && route <= ROUTE_MCP_TOKENS_REVOKE
         let host: Option<str> = req.header("host")
         let origin: Option<str> = req.header("origin")
         if web_host_refusal(config, host) is .Some(status) {
@@ -378,6 +386,7 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
                 host: host.clone(),
                 origin: origin.clone(),
                 authorization: req.header("authorization"),
+                endpoint: mcp.Endpoint.Web,
             })?
         } catch {
             mcp.Unauthorized { challenge } => return unauthorized_response(challenge),
@@ -397,6 +406,10 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
             ROUTE_SYNC => handle_sync_status(),
             ROUTE_SYNC_NOW => handle_sync_now(req, config),
             ROUTE_SYNC_CODE => handle_sync_code(req, config),
+            ROUTE_MCP_SETTINGS_GET => handle_mcp_settings_get(),
+            ROUTE_MCP_SETTINGS_POST => handle_mcp_settings_post(req),
+            ROUTE_MCP_TOKENS_CREATE => handle_mcp_token_create(req),
+            ROUTE_MCP_TOKENS_REVOKE => handle_mcp_token_revoke(req),
             ROUTE_FALLBACK => {
                 if is_api_request_path(req) {
                     json_error(404, "not_found", "not found")
@@ -411,7 +424,7 @@ priv layer WebApp(move config: mcp.Config, move gzip: Vec<u8>, move etag: str): 
 
 /// Serves the web UI, the JSON API and `/mcp` on `config`'s address until `shutdown` is cancelled.
 /// It does not drain. Refuses to start on an invalid config. The caller provides [[mcp.Auth]].
-pub fn serve(move config: mcp.Config, move gzip: Vec<u8>, move etag: str, shutdown: std.tasks.CancelToken) needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, ledger.LedgerSync, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { mcp.ConfigError, std.sys.IoError, http.RouteConflict } {
+pub fn serve(move config: mcp.Config, move gzip: Vec<u8>, move etag: str, shutdown: std.tasks.CancelToken) needs { connector.Catalog, ledger.LedgerCatalog, connector.Browser, ledger.LedgerBrowser, mcp.Auth, ledger.LedgerSync, mcp.TokenStore, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { mcp.ConfigError, std.sys.IoError, http.RouteConflict } {
     mcp.Config.validate(config)?
     let port: u16 = config.port
     let options: http.ServeOptions = http.ServeOptions {

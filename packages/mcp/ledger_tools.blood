@@ -68,7 +68,7 @@ priv struct TransactionsOut {
     transactions: Vec<TransactionOut>,
 }
 
-priv fn call_ledger_tool(name: str, params: str) -> Result<str, jsonrpc.RpcError> needs { connector.Catalog, ledger.LedgerCatalog } {
+priv fn call_ledger_tool(name: str, params: str, move allowed: Option<Vec<str>>) -> Result<str, jsonrpc.RpcError> needs { connector.Catalog, ledger.LedgerCatalog } {
     let call: LedgerCallParams = try {
         std.json.decode<LedgerCallParams>(params)?
     } catch {
@@ -80,6 +80,9 @@ priv fn call_ledger_tool(name: str, params: str) -> Result<str, jsonrpc.RpcError
         .None => LedgerArgs {},
     }
     let source: str = required(args.source.clone(), "source")?
+    if !in_scope(allowed, source) {
+        return .Ok(tool_error("unknown source: ${source}"))
+    }
     if chat_only(source) {
         return .Ok(tool_error("${source} is a chat source: use list_chats, list_contacts or search_messages"))
     }

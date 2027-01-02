@@ -1,0 +1,25 @@
+/// Forward-only schema of one MCP settings file. Append new versions; never edit an applied one.
+namespace token_store;
+
+priv fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1,
+            name: "initial",
+            up: """
+            CREATE TABLE settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                require_token INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO settings (id, require_token) VALUES (1, 0);
+            CREATE TABLE tokens (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                secret_hash TEXT NOT NULL UNIQUE,
+                sources TEXT NOT NULL,
+                created_s INTEGER NOT NULL
+            );
+            """,
+        },
+    ]
+}

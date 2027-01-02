@@ -7,7 +7,7 @@ priv fn post_json(target: str, body: str) -> http.Response needs { http.App } {
 }
 
 test "GET /api/sync lists every source state and nullable timestamps" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let res = get("/api/sync")
         assert res.status == 200
         assert res.content_type == "application/json"
@@ -19,7 +19,7 @@ test "GET /api/sync lists every source state and nullable timestamps" {
 }
 
 test "POST /api/sync starts a scrape and answers 202 with an empty JSON object" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let res = post_json("/api/sync", r#"{"source":"bank"}"#)
         assert res.status == 202
         assert res.content_type == "application/json"
@@ -36,7 +36,7 @@ test "POST /api/sync starts a scrape and answers 202 with an empty JSON object" 
 }
 
 test "POST /api/sync maps unknown source and busy to their errors" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let unknown = post_json("/api/sync", r#"{"source":"nope"}"#)
         assert unknown.status == 404
         assert body_text(move unknown) == "{\"error\":{\"code\":\"unknown_source\",\"message\":\"unknown source\"}}"
@@ -48,7 +48,7 @@ test "POST /api/sync maps unknown source and busy to their errors" {
 }
 
 test "POST /api/sync/code passes a valid code and maps not_waiting, bad_code and unknown_source" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let ok = post_json("/api/sync/code", r#"{"source":"waiting","code":"123456"}"#)
         assert ok.status == 202
         assert ok.content_type == "application/json"
@@ -80,7 +80,7 @@ test "POST /api/sync/code passes a valid code and maps not_waiting, bad_code and
 test "POST bodies require application/json (parameters allowed) and bounded size" {
     let base = test_config()
     let tiny = mcp.Config { max_body_bytes: 16, ..base }
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(tiny, index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(tiny, index_gzip(), ETAG.clone()) } {
         for headers in [
             "",
             "Content-Type: text/plain\r\n",
@@ -108,14 +108,14 @@ test "POST bodies require application/json (parameters allowed) and bounded size
     // At the limit exactly, the body is parsed.
     let exact_base = test_config()
     let exact = mcp.Config { max_body_bytes: 17, ..exact_base }
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(exact, index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(exact, index_gzip(), ETAG.clone()) } {
         let res = http.call(.Post, "/api/sync", app_headers("Content-Type: application/json\r\n"), r#"{"source":"bank"}"#)
         assert res.status == 202
     }
 }
 
 test "malformed or incomplete POST bodies are bad_request" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         for body in ["", "not json", "{}", "[]", "\"bank\"", r#"{"source":123}"#, r#"{"source":null}"#, r#"{"source":""}"#] {
             let res = post_json("/api/sync", body)
             assert res.status == 400
@@ -135,7 +135,7 @@ test "malformed or incomplete POST bodies are bad_request" {
 }
 
 test "sync routes keep their methods and never answer a CORS preflight" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let get_code = get("/api/sync/code")
         assert get_code.status == 405
         assert get_code.headers.contains("Allow: POST")
@@ -155,7 +155,7 @@ test "sync routes keep their methods and never answer a CORS preflight" {
 }
 
 test "POST sync routes run the Host, Origin and Auth gates before the body" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let body = r#"{"source":"bank"}"#
 
         // `http.call` injects a Host when absent, so the missing-Host gate is checked directly.
@@ -192,7 +192,7 @@ test "POST sync routes run the Host, Origin and Auth gates before the body" {
 }
 
 test "a refusing Auth layer answers 401 on sync commands, and a gate layer sees Authorization" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, DenyAll, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, DenyAll, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let res = post_json("/api/sync", r#"{"source":"bank"}"#)
         assert res.status == 401
         assert res.headers.contains("WWW-Authenticate: Bearer realm=\"itsmine\"")
@@ -205,7 +205,7 @@ test "a refusing Auth layer answers 401 on sync commands, and a gate layer sees 
         let status = get("/api/sync")
         assert status.status == 401
     }
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, HeaderGate, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, HeaderGate, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let denied = post_json("/api/sync", r#"{"source":"bank"}"#)
         assert denied.status == 401
         let allowed = http.call(.Post, "/api/sync", app_headers("Authorization: Bearer good\r\nContent-Type: application/json\r\n"), r#"{"source":"bank"}"#)
@@ -222,7 +222,7 @@ test "off loopback POST sync routes follow the Host gate" {
         .Some(status) => assert status == 400u16,
         .None => assert false,
     }
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(any, index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(any, index_gzip(), ETAG.clone()) } {
         let body = r#"{"source":"bank"}"#
         let rebound = http.call(.Post, "/api/sync", "Host: evil.example\r\nContent-Type: application/json\r\n", body)
         assert rebound.status == 403

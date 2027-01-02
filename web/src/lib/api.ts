@@ -5,6 +5,8 @@ import type {
   ChangesResponse,
   Chat,
   Contact,
+  McpSettings,
+  McpTokenCreated,
   MessageDetail,
   MessagesResponse,
   Source,
@@ -34,6 +36,19 @@ function qs(params: Record<string, string | number | null | undefined>): string 
   return s ? '?' + s : ''
 }
 
+async function readJson(res: Response): Promise<unknown> {
+  try {
+    return await res.json()
+  } catch {
+    return null
+  }
+}
+
+function errorFrom(res: Response, body: unknown): ApiHttpError {
+  const e = (body as { error?: { code?: string; message?: string } } | null)?.error
+  return new ApiHttpError(res.status, e?.code ?? String(res.status), e?.message ?? res.statusText ?? 'Request failed')
+}
+
 export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   let res: Response
   try {
@@ -42,19 +57,12 @@ export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> 
     if ((err as Error)?.name === 'AbortError') throw err
     throw new ApiHttpError(0, 'network', 'Cannot reach itsmine')
   }
-  let body: unknown = null
-  try {
-    body = await res.json()
-  } catch {
-    body = null
-  }
-  if (!res.ok) {
-    const e = (body as { error?: { code?: string; message?: string } } | null)?.error
-    throw new ApiHttpError(res.status, e?.code ?? String(res.status), e?.message ?? res.statusText ?? 'Request failed')
-  }
+  const body = await readJson(res)
+  if (!res.ok) throw errorFrom(res, body)
   return body as T
 }
 
+/** Same-origin JSON POST. The API requires `Content-Type: application/json` on writes. */
 export async function apiPost<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   let res: Response
   try {
@@ -69,17 +77,25 @@ export async function apiPost<T>(path: string, body: unknown, signal?: AbortSign
     if ((err as Error)?.name === 'AbortError') throw err
     throw new ApiHttpError(0, 'network', 'Cannot reach itsmine')
   }
-  let parsed: unknown = null
-  try {
-    parsed = await res.json()
-  } catch {
-    parsed = null
-  }
-  if (!res.ok) {
-    const e = (parsed as { error?: { code?: string; message?: string } } | null)?.error
-    throw new ApiHttpError(res.status, e?.code ?? String(res.status), e?.message ?? res.statusText ?? 'Request failed')
-  }
+  const parsed = await readJson(res)
+  if (!res.ok) throw errorFrom(res, parsed)
   return parsed as T
+}
+
+export async function fetchMcpSettings(signal?: AbortSignal): Promise<McpSettings> {
+  return apiGet<McpSettings>('/api/mcp/settings', signal)
+}
+
+export async function setMcpRequireToken(requireToken: boolean, signal?: AbortSignal): Promise<McpSettings> {
+  return apiPost<McpSettings>('/api/mcp/settings', { require_token: requireToken }, signal)
+}
+
+export async function createMcpToken(name: string, sources: string[], signal?: AbortSignal): Promise<McpTokenCreated> {
+  return apiPost<McpTokenCreated>('/api/mcp/tokens', { name, sources }, signal)
+}
+
+export async function revokeMcpToken(id: string, signal?: AbortSignal): Promise<McpSettings> {
+  return apiPost<McpSettings>('/api/mcp/tokens/revoke', { id }, signal)
 }
 
 export async function fetchSources(signal?: AbortSignal): Promise<Source[]> {

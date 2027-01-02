@@ -1,13 +1,14 @@
 /// Who may call the endpoint. `Auth` is the one place that decides it: the MCP handlers declare it in
-/// `needs` and never read a credential themselves. `Auth.Open` admits every caller. A layer that
-/// checks credentials provides the same service and fails with [[Unauthorized]], which becomes `401`.
+/// `needs` and never read a credential themselves. `Auth.Open` admits every caller. `Auth.Tokens`
+/// admits the web UI and `/api` and checks static bearer tokens on `/mcp`. A layer that refuses
+/// fails with [[Unauthorized]], which becomes `401`.
 ///
 /// The `Host` and `Origin` checks are not here. [[respond]] runs them before `Auth`, so no layer can
 /// skip them.
 namespace mcp;
 
 /// What an authentication layer reads from the request head. A scheme that needs another header adds
-/// a field here and fills it in `serve`.
+/// a field here and fills it in `serve` and `web`.
 pub struct AuthRequest {
     /// HTTP method of the request.
     pub method: http.Method,
@@ -17,12 +18,16 @@ pub struct AuthRequest {
     pub origin: Option<str>,
     /// The `Authorization` header. `.None` when the request has none.
     pub authorization: Option<str>,
+    /// The listener path the request came through. Tokens protect `/mcp` only.
+    pub endpoint: Endpoint,
 }
 
 /// The caller of an admitted request.
 pub struct Principal {
     /// Identity chosen by the layer. The server does not use it after `authenticate` returns.
     pub subject: str,
+    /// Source names this caller may read, or `.None` for all sources. An empty list grants nothing.
+    pub sources: Option<Vec<str>>,
 }
 
 /// The request is not admitted. `challenge` is the value of the `WWW-Authenticate` header that the
@@ -40,6 +45,77 @@ pub service Auth {
 /// address reads every archived message and transaction. Only loopback is safe with this layer; `app` warns otherwise.
 pub layer Auth.Open: Auth {
     fn authenticate(_req: AuthRequest) -> Principal fails { Unauthorized } {
-        Principal { subject: "anonymous" }
+        Principal { subject: "anonymous", sources: .None }
     }
+}
+
+/// Admits every web UI and `/api` request. On `/mcp`:
+///
+/// - No `Authorization` header: allowed with all sources when the persisted switch is off, `401`
+///   when it is on. A store that cannot be read is `401` (fail closed).
+/// - Any `Authorization` header: the value must be `Bearer <secret>` for a live token. Its source
+///   list scopes the caller. A malformed, unknown or revoked token is `401`, also when the switch
+///   is off. A store that cannot be read is `401`.
+pub layer Auth.Tokens: Auth needs { TokenStore } {
+    fn authenticate(req: AuthRequest) -> Principal fails { Unauthorized } {
+        if req.endpoint == Endpoint.Web {
+            return Principal { subject: "web", sources: .None }
+        }
+        match req.authorization {
+            .Some(header) => {
+                let secret: str = match bearer_value(header) {
+                    .Some(value) => value,
+                    .None => fail Unauthorized { challenge: CHALLENGE },
+                }
+                let token: Option<Token> = try {
+                    TokenStore.authenticate(secret)?
+                } catch {
+                    _ => fail Unauthorized { challenge: CHALLENGE },
+                }
+                match token {
+                    .Some(found) => Principal { subject: found.id.clone(), sources: .Some(found.sources.clone()) },
+                    .None => fail Unauthorized { challenge: CHALLENGE },
+                }
+            },
+            .None => {
+                let settings: Settings = try {
+                    TokenStore.settings()?
+                } catch {
+                    _ => fail Unauthorized { challenge: CHALLENGE },
+                }
+                if settings.require_token {
+                    fail Unauthorized { challenge: CHALLENGE }
+                }
+                Principal { subject: "anonymous", sources: .None }
+            },
+        }
+    }
+}
+
+/// The bearer credential in an `Authorization` header, or `.None` when it is not `Bearer <value>`
+/// with a non-empty value. The scheme is matched without regard to ASCII case.
+priv fn bearer_value(header: str) -> Option<str> {
+    if header.len() < 8u64 {
+        return .None
+    }
+    if !eq_ignore_ascii_case(header[0..6], "bearer") {
+        return .None
+    }
+    if header.byte(6) != 32u8 {
+        return .None
+    }
+    let value: str = header[7..].clone()
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
 }

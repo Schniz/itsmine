@@ -233,6 +233,13 @@ const paths: Record<string, ReactNode> = {
       <path d="m8 12 3 3 5-6" />
     </>
   ),
+  plug: (
+    <>
+      <path d="M12 22v-5" />
+      <path d="M9 8V2M15 8V2" />
+      <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+    </>
+  ),
   key: (
     <>
       <circle cx="7.5" cy="15.5" r="5.5" />

@@ -33,7 +33,7 @@ MCP and the web UI listen on `127.0.0.1:8765` by default. Open <http://127.0.0.1
 listen = "127.0.0.1:8765" # or "0.0.0.0:8765" to accept connections from other machines
 ```
 
-The listener has no authentication. A non-loopback `listen` prints a warning at start-up, and any client that can reach it can read every archived message and bank transaction.
+The web UI and JSON API have no authentication. `/mcp` uses optional static bearer tokens, off by default: open **Settings** in the web UI to require a token and create scoped tokens. A non-loopback `listen` prints a warning at start-up, and while tokens are off any client that can reach it (or the web UI/API) can read every archived message and bank transaction.
 
 ### Telegram
 
@@ -78,6 +78,7 @@ Each package has a README with its contract, main API and limits. The app has on
 
 - [archive](packages/archive/README.md): SQLite `Writer`, `Reader` and paged `Browser` for connector events and media files.
 - [ledger_archive](packages/ledger_archive/README.md): SQLite `Writer`, `Reader` and paged `Browser` for one bank login.
+- [token_store](packages/token_store/README.md): SQLite store of the MCP token switch and static tokens.
 - [wa_store](packages/wa_store/README.md): WhatsApp keys, Signal sessions and the download job queue.
 - [tg_store](packages/tg_store/README.md): Telegram keys, update positions, backfill and media jobs.
 
@@ -115,10 +116,10 @@ Each package has a README with its contract, main API and limits. The app has on
 
 ## Security
 
-- **There is no authentication.** `Auth.Open` admits every request. Any client that can open a connection to the listen address reads every archived message and bank transaction. Only loopback is safe with it. A non-loopback `listen` prints a `WARNING` at start-up.
+- **The web UI and `/api` have no authentication.** Any client that can open a connection to the listen address can read every archived message and bank transaction through them. `/mcp` has static bearer tokens, scoped to explicit sources, and a persisted "require token" switch that is **off by default**. A presented token is always checked (valid, bad or revoked); an unreadable token database makes `/mcp` answer `401`. Manage tokens in the web UI or `/api/mcp/*`. Only loopback is safe by default. A non-loopback `listen` prints a `WARNING` at start-up.
 - **Loopback is the default**, and it is the boundary. Any process on the machine, under any user account, can reach it.
 - **The `Origin` and `Host` checks are what stop a browser page.** A page on another site cannot read responses from a loopback server, but it can send a request. `Origin` refuses a foreign page, and `Host` refuses DNS rebinding, where a foreign name resolves to 127.0.0.1. Neither check stops a local program.
-- **To require credentials**, write a layer for `mcp.Auth` that reads the `AuthRequest` and fails with `Unauthorized` when the request is not admitted, then provide it in `app/main.blood` in place of `mcp.Auth.Open`. The `Origin` and `Host` checks run before the layer, so it cannot skip them.
+- **Token storage.** The token database (`[mcp] database`, default `itsmine.mcp.db` beside the config file) is owner-only (`0600`, with its WAL and shared memory files). Only SHA-256 digests of secrets are stored; a secret is shown once at creation.
 - **The files are not encrypted.** A session database holds your login keys. Treat it like a logged-in WhatsApp Web or Telegram Desktop. The config file holds Telegram and bank credentials in plain text. The message database is currently readable by other users of the machine.
 
 ## Development
