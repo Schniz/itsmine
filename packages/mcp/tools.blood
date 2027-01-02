@@ -92,8 +92,10 @@ priv struct MessagesOut {
     messages: Vec<MessageOut>,
 }
 
-/// Runs the tool named by a `tools/call` params object.
-pub fn call_tool(params: Option<str>) -> Result<str, jsonrpc.RpcError> needs { connector.Catalog, ledger.LedgerCatalog } {
+/// Runs the tool named by a `tools/call` params object. `allowed` is the caller's source scope, or
+/// `.None` for all sources. A scoped caller gets the same answer for an out-of-scope source as for
+/// an unknown one, before any kind check or catalog read.
+pub fn call_tool(params: Option<str>, move allowed: Option<Vec<str>>) -> Result<str, jsonrpc.RpcError> needs { connector.Catalog, ledger.LedgerCatalog } {
     let text: str = match params {
         .Some(t) => t,
         .None => return .Err(jsonrpc.RpcError.invalid_params("tools/call needs params")),
@@ -104,7 +106,7 @@ pub fn call_tool(params: Option<str>) -> Result<str, jsonrpc.RpcError> needs { c
         _ => return .Err(invalid_call()),
     }
     if name == "list_accounts" || name == "search_transactions" {
-        return call_ledger_tool(name, text)
+        return call_ledger_tool(name, text, move allowed)
     }
     let call: CallParams = try {
         std.json.decode<CallParams>(text)?
@@ -117,10 +119,13 @@ pub fn call_tool(params: Option<str>) -> Result<str, jsonrpc.RpcError> needs { c
         .None => ToolArgs {},
     }
     if name == "list_sources" {
-        return list_sources()
+        return list_sources(move allowed)
     }
     if name == "list_chats" || name == "list_contacts" || name == "search_messages" {
         if args.source is .Some(source) {
+            if !in_scope(allowed, source) {
+                return .Ok(tool_error("unknown source: ${source}"))
+            }
             if ledger_only(source) {
                 return .Ok(tool_error("${source} is a ledger source: use list_accounts or search_transactions"))
             }
@@ -138,6 +143,14 @@ pub fn call_tool(params: Option<str>) -> Result<str, jsonrpc.RpcError> needs { c
     .Err(jsonrpc.RpcError.invalid_params("Unknown tool: ${name}"))
 }
 
+/// Whether a caller with scope `allowed` may read `source`. `.None` means all sources.
+pub fn in_scope(allowed: Option<Vec<str>>, source: str) -> bool {
+    match allowed {
+        .None => true,
+        .Some(names) => names.contains(source),
+    }
+}
+
 priv fn invalid_call() -> jsonrpc.RpcError {
     jsonrpc.RpcError.invalid_params("tools/call params are invalid")
 }
@@ -149,11 +162,14 @@ priv fn ledger_only(source: str) -> bool needs { connector.Catalog, ledger.Ledge
     !chat && try { ledger.LedgerCatalog.sources()?.contains(source.clone()) } catch { ledger.CatalogError { .. } => false }
 }
 
-priv fn list_sources() -> Result<str, jsonrpc.RpcError> needs { connector.Catalog, ledger.LedgerCatalog } {
+priv fn list_sources(move allowed: Option<Vec<str>>) -> Result<str, jsonrpc.RpcError> needs { connector.Catalog, ledger.LedgerCatalog } {
     let names: Vec<str> = []
     let details: Vec<SourceOut> = []
     try {
         for name in connector.Catalog.sources()? {
+            if !in_scope(allowed, name) {
+                continue
+            }
             names.push(name.clone())
             details.push(SourceOut { name: name.clone(), kind: "chat" })
         }
@@ -162,6 +178,9 @@ priv fn list_sources() -> Result<str, jsonrpc.RpcError> needs { connector.Catalo
     }
     try {
         for name in ledger.LedgerCatalog.sources()? {
+            if !in_scope(allowed, name) {
+                continue
+            }
             names.push(name.clone())
             details.push(SourceOut { name: name.clone(), kind: "ledger" })
         }

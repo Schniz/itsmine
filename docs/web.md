@@ -1,9 +1,10 @@
 # Web UI and JSON API
 
-The same listener as `/mcp` serves the bundled web UI at `/` and a JSON API under `/api/`. The
-API reads archives and also exposes the sync and one-time-code commands. The web UI and API run
-the `Host`, `Origin` and `mcp.Auth` gates before any handler. The API also accepts an `Origin`
-equal to `http://<Host>` or `https://<Host>` (the bundled UI).
+The same listener as `/mcp` serves the bundled web UI at `/` and a JSON API under `/api`. The
+API reads archives and also exposes the sync, one-time-code and MCP token settings commands. The
+web UI and API run the `Host`, `Origin` and `mcp.Auth` gates before any handler. They stay
+unauthenticated: static MCP tokens protect `/mcp` only (`mcp.Auth.Tokens` admits web requests). The
+API also accepts an `Origin` equal to `http://<Host>` or `https://<Host>` (the bundled UI).
 
 ## Host and Origin rules
 
@@ -46,7 +47,7 @@ needs no `allowed_origins` entry because a strict IPv4 `Host` is accepted.
 - Ledger: `/api/accounts`, `/api/balances`, `/api/transactions`, `/api/transaction`.
 - `limit` clamps to `1..=1000`. Errors are `{"error":{"code","message"}}`; `401` from Auth is
   empty with `WWW-Authenticate`, like `/mcp`. All API answers are `Cache-Control: no-store`.
-- Sync commands (the only state-changing routes):
+- Sync commands (state-changing routes):
   - `GET /api/sync` returns `{"sources":[{"source","state","message","code_deadline","next_run","last_success"}]}`,
     where `state` is `"idle"`, `"running"` or `"needs_code"` and the three times are Unix seconds
     or `null`.
@@ -59,9 +60,21 @@ needs no `allowed_origins` entry because a strict IPv4 `Host` is accepted.
     the sync service map to `404 unknown_source`, `409 busy`, `409 not_waiting` and
     `400 bad_code`.
   - A cross-origin page cannot send `application/json` without a CORS preflight, and this server
-    never answers a preflight and never sets `Access-Control-Allow-Origin`. With the open `Auth`
-    layer, any client that can reach a non-loopback bind can still call these commands directly,
-    like `/mcp`.
+    never answers a preflight and never sets `Access-Control-Allow-Origin`. A client that can
+    reach a non-loopback bind can still call these commands directly, like `/mcp`, unless MCP
+    tokens are required.
+- MCP settings and tokens (the web UI uses these):
+  - `GET /api/mcp/settings` returns `{"require_token":false,"tokens":[{"id","name","sources","created_s"}]}`.
+  - `POST /api/mcp/settings` with `{"require_token":true}` returns the same shape.
+  - `POST /api/mcp/tokens` with `{"name":"claude","sources":["wa-main"]}` returns `201` with
+    `{"token":{"id","name","sources","created_s"},"secret":"itsm_..."}`. The secret is shown once;
+    only its SHA-256 is stored. `400` on an empty or over-100-byte name, empty sources, an unknown
+    source, or more than 100 tokens.
+  - `POST /api/mcp/tokens/revoke` with `{"id":"..."}` returns the settings shape, or `404` for an
+    unknown id.
+  - POST writes to these paths require `Content-Type: application/json` (else `415`), so a foreign
+    page needs a CORS preflight. Errors are the shared JSON envelope.
+  - Source names for the picker come from `GET /api/sources`; the MCP URL is `<origin>/mcp`.
 - `GET /api/changes?source=&cursor=&limit=` (chat sources only) returns
   `{"messages":[Message],"cursor","more","reset"}` in insertion order: new message inserts plus
   messages whose media was inserted or replaced after the cursor. With no cursor (or after a

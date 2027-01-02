@@ -21,6 +21,8 @@ pub struct McpSettings {
     pub port: u16,
     /// Exact `Origin` values a browser page may send.
     pub allowed_origins: Vec<str>,
+    /// SQLite file of the MCP token switch and static tokens, resolved against the config directory.
+    pub database: str,
 }
 
 /// One WhatsApp connector instance. Paths are already resolved against the config directory.
@@ -115,7 +117,7 @@ pub fn load(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
 pub fn parse(text: str, dir: str) -> Config fails { ConfigError } {
     let root: Vec<toml.Entry> = root_entries(text)?
     check_root(root)?
-    let settings: McpSettings = parse_mcp(root)?
+    let settings: McpSettings = parse_mcp(root, dir)?
     let connectors: Vec<ConnectorConfig> = parse_connectors(root, dir)?
     check_unique(connectors)?
     Config { mcp: settings, connectors }
@@ -421,7 +423,7 @@ priv fn required_str(entries: Vec<toml.Entry>, section: str, key: str) -> str fa
 }
 
 /// The `[mcp]` table, checked. Absent means the defaults.
-priv fn parse_mcp(root: Vec<toml.Entry>) -> McpSettings fails { ConfigError } {
+priv fn parse_mcp(root: Vec<toml.Entry>, dir: str) -> McpSettings fails { ConfigError } {
     let entries: Vec<toml.Entry> = match find(root, "mcp") {
         .None => [],
         .Some(value) => match value {
@@ -438,7 +440,8 @@ priv fn parse_mcp(root: Vec<toml.Entry>) -> McpSettings fails { ConfigError } {
         .None => fail ConfigError { message: "mcp.listen ${Rule.hint(Rule.Listen)}" },
     }
     let allowed_origins: Vec<str> = origins_value(entries)?
-    McpSettings { addr: listen.addr, port: listen.port, allowed_origins }
+    let database: str = resolve(dir, str_value(entries, "mcp", "database")? ?? MCP_DATABASE_DEFAULT)
+    McpSettings { addr: listen.addr, port: listen.port, allowed_origins, database }
 }
 
 /// `mcp.allowed_origins`, in order. Each one already passed its rule; this refuses a repeat.

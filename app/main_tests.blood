@@ -301,7 +301,7 @@ test "a WhatsApp, a Telegram and a bank config prepares all three stores and lis
         assert sources.len() == 2
         assert ledgers.len() == 1
         provide { archive.Reader(sources), ledger_archive.Reader(ledgers) } {
-            let text: str = mcp.call_tool(.Some(r#"{"name":"list_sources","arguments":{}}"#))?
+            let text: str = mcp.call_tool(.Some(r#"{"name":"list_sources","arguments":{}}"#), .None)?
             assert text.contains("\"structuredContent\":{\"sources\":[\"wa\",\"tg\",\"card\"],\"details\":[{\"name\":\"wa\",\"kind\":\"chat\"},{\"name\":\"tg\",\"kind\":\"chat\"},{\"name\":\"card\",\"kind\":\"ledger\"}]}")
             assert text.contains("\"isError\":false")
         }

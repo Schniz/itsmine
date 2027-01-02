@@ -40,9 +40,10 @@ WhatsApp ──WebSocket──▶ socket actor ──▶ connector.Sink ──�
              history worker + media workers ──HTTPS──▶ media files
 
 MCP client ──HTTP──▶ web ──▶ Auth ──▶ connector.Catalog ──▶ archive (read)
-browser ────HTTP──▶  │             ├──▶ connector.Browser ──▶ archive (read)
-                     │             ├──▶ ledger.LedgerCatalog ──▶ ledger_archive (read)
-                     │             └──▶ ledger.LedgerBrowser ──▶ ledger_archive (read)
+browser ────HTTP──▶  │       │     ├──▶ connector.Browser ──▶ archive (read)
+                     │       │     ├──▶ ledger.LedgerCatalog ──▶ ledger_archive (read)
+                     │       │     └──▶ ledger.LedgerBrowser ──▶ ledger_archive (read)
+                     │       └──▶ token_store (SQLite, /mcp tokens)
                      └──▶ mcp (protocol, tools, Auth)
 
 bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
@@ -52,10 +53,11 @@ bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 |---|---|---|
 | `connector` | Contract: events, `Sink`, `Catalog` | ✅ |
 | `archive` | SQLite store, media files, paged `Browser` reads | ✅ |
+| `token_store` | SQLite store of the MCP token switch and static tokens | ✅ |
 | `ledger` | Contract for bank and card data, paged `LedgerBrowser` | ✅ |
 | `ledger_archive` | SQLite store of one bank login, paged `LedgerBrowser` | ✅ |
-| `mcp` | MCP protocol, tools, `Auth` service | ✅ |
-| `web` | Combined HTTP app: embedded web UI, JSON API, `/mcp` routing | ✅ |
+| `mcp` | MCP protocol, tools, `Auth` service, `TokenStore` contract | ✅ |
+| `web` | Combined HTTP app: embedded web UI, JSON API, `/mcp` routing, token API | ✅ |
 | `wa_noise` | Noise XX handshake and framing | 🟢 |
 | `wa_binary` | Binary XML nodes and JIDs | 🟢 handshake path only |
 | `wa_signal` | Curve25519, XEdDSA, sessions, sender keys | ✅ (certificate check is 🟢) |
@@ -85,7 +87,7 @@ bank ──▶ ledger.LedgerSink ──▶ ledger_archive (SQLite)
 
 - A locally launched Chrome has a DevTools port on loopback with no authentication. Other local processes, of any user, can connect to it while it runs. They then control the browser and can read its cookies and what is typed.
 - A Chrome sidecar has the same port on its Docker network. See [docs/docker.md](docs/docker.md#browser-sidecar-optional).
-- The sidecar's Chrome has a route out. It can open an MCP port that is published on a host address other than loopback, and MCP has no authentication. The separate networks do not stop this. On OrbStack, they also do not stop a connection to the app's container address.
+- The sidecar's Chrome has a route out. It can open an MCP port that is published on a host address other than loopback. MCP tokens are off by default, and the web UI/API have no authentication. The separate networks do not stop this. On OrbStack, they also do not stop a connection to the app's container address.
 - No popups or new tabs, downloads, request rewriting, or worker traffic.
 - JavaScript dialogs close at once. The caller cannot handle them.
 - A click does not check whether another element covers the target.
@@ -101,6 +103,7 @@ TOML. `itsmine.schema.json` is generated from the same definitions as the parser
 |---|---|
 | `[mcp] listen` | `127.0.0.1:8765` (MCP and web UI) |
 | `[mcp] allowed_origins` | `[]` |
+| `[mcp] database` | `itsmine.mcp.db` in the config file's directory |
 | `[[whatsapp]]`, `[[telegram]]`: `name` | required, `[a-z0-9_-]+`, unique across kinds |
 | `database` | required |
 | `session` | `<database>.session.db` |
@@ -274,6 +277,12 @@ in the same transaction. Ledger files keep their own `revision` counter (migrati
 
 **Session** (one for each account): device keys, pre-keys, Signal sessions, sender keys, account pin, job queue. MCP never reads it.
 
+**MCP settings** (one file, `[mcp] database`): the "require token" switch and the static tokens.
+Owner-only (`0600`, with WAL and shared memory files). Tokens keep `id`, `name`, `sources` (explicit
+source names, chat or ledger, never a wildcard) and `created_s`; only the SHA-256 of a token secret
+is stored. A missing file is the default state: switch off, no tokens. An existing unreadable file
+makes `/mcp` answer `401` (fail closed).
+
 ### 5.1 Ledger (bank and credit card data)
 
 Built and tested offline. The app runs the bank connectors, but the ledger has not seen real bank data.
@@ -379,9 +388,16 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - `list_sources` gives the kind of each source, `chat` or `ledger`. A tool on the wrong kind returns an error. ✅
 - Read media files. ❌
 - Full-text search. ❌ (substring only, case folding for ASCII only)
-- `Auth` service decides each request. The only layer allows all. ✅
+- `Auth` service decides each request; `AuthRequest` names the endpoint (`Mcp` or `Web`) and
+  `Principal.sources` scopes a caller. `Auth.Open` admits all (tests). ✅
+- `Auth.Tokens` protects `/mcp` with static bearer tokens scoped to explicit source names; the
+  persisted "require token" switch is off by default. A presented token is always checked; bad,
+  malformed or revoked tokens are `401` with `WWW-Authenticate: Bearer realm="itsmine"`; an
+  unreadable token database is `401` (fail closed). Secrets are 256-bit random (`itsm_`), shown
+  once, stored only as SHA-256. ✅
+- A scoped caller sees only its sources in `list_sources`; every tool on an out-of-scope source
+  answers exactly as for an unknown source. ✅
 - `Origin` and loopback `Host` checks stay. ✅
-- A real authentication layer. ❌ (not designed yet)
 
 ### 6.1 Web UI and JSON API
 
@@ -389,7 +405,12 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - Read-only JSON API under `/api/`: sources, chats, contacts, messages, message detail, media,
   accounts, balances, transactions, transaction detail. Keyset pagination with opaque cursors. ✅
 - Same `Host`, `Origin` and `mcp.Auth` checks as `/mcp`; the API also accepts the request's own
-  `Host` as `Origin`, so the bundled page works without an `allowed_origins` entry. ✅
+  `Host` as `Origin`, so the bundled page works without an `allowed_origins` entry. Tokens protect
+  `/mcp` only: the web UI and `/api` stay unauthenticated. ✅
+- MCP settings and token API: `GET /api/mcp/settings`, `POST /api/mcp/settings`,
+  `POST /api/mcp/tokens`, `POST /api/mcp/tokens/revoke`. Writes require
+  `Content-Type: application/json` (else `415`); inputs are validated (name 1..100 bytes, non-empty
+  sources, existing source names, at most 100 tokens). ✅
 - Media bytes come only from the source's media directory after path and symlink checks; safe
   image/video/audio types are inline, everything else (including SVG and HTML) is an
   `application/octet-stream` attachment with `nosniff`. ✅
@@ -423,6 +444,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 - Untrusted input never stops the process. ✅
 - Protocol code has no I/O and is verified against upstream vectors. ✅
 - Session files are owner-only. ✅ Media files are owner-only. ✅ Ledger files are owner-only. ✅
+- MCP token database, WAL and shared memory files are owner-only. ✅
 - Archive database is owner-only. ❌
 - Web API and media follow the Host/Origin/Auth gates; no session, login or config data is exposed. ✅
 - Constant-time secret handling: source review only. No timing test. 🟡
@@ -448,7 +470,7 @@ Built and tested offline. The app runs the bank connectors, but the ledger has n
 4. Backup and restore instructions.
 
 **M4: access**
-1. Authentication layer.
+1. Static MCP tokens, scoped to sources, with a "require token" switch. ✅
 2. Media over MCP. 💡
 3. Full-text search. 💡
 

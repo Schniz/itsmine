@@ -4,12 +4,16 @@
 
 [mcp]
 # IPv4 address and port the MCP endpoint listens on. Optional. Default: 127.0.0.1:8765
-# The endpoint has no authentication. Any client that can reach it reads messages and bank data.
+# The web UI and /api have no authentication. /mcp tokens are off by default.
 listen = "127.0.0.1:8765"
 
 # Browser origins allowed to call the endpoint. Optional. Default: []
 # A request without an Origin header (a client, not a browser page) is always allowed.
 allowed_origins = []
+
+# SQLite file for the MCP token switch and static tokens, owner-only when created.
+# Optional. Default: itsmine.mcp.db in the directory of this file.
+# database = "itsmine.mcp.db"
 
 # One table per account. At least one [[whatsapp]], [[telegram]] or [[bank]] table is required.
 [[whatsapp]]

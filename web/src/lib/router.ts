@@ -7,6 +7,7 @@ export const EMPTY_CHAT_FILTER: ChatFilter = { q: '', kind: '', sender: '' }
 
 export type Route =
   | { view: 'root' }
+  | { view: 'mcp-settings' }
   | { view: 'chats'; source: string }
   | {
       view: 'chat'
@@ -50,6 +51,9 @@ function setList(params: URLSearchParams, key: string, values: string[]) {
 export function parseRoute(pathname: string, search: string): Route {
   const params = new URLSearchParams(search)
   let parts = pathname.split('/').filter(Boolean)
+  if (parts[0] === 'settings' && (parts.length === 1 || (parts.length === 2 && parts[1] === 'mcp'))) {
+    return { view: 'mcp-settings' }
+  }
   if (parts[0] === 's' && parts[1]) {
     const source = safeDec(parts[1])
     const section = parts[2] ?? ''
@@ -109,6 +113,8 @@ export function routeToUrl(route: Route): string {
   switch (route.view) {
     case 'root':
       return '/'
+    case 'mcp-settings':
+      return '/settings/mcp'
     case 'chats':
       return `/s/${enc(route.source)}/chats`
     case 'chat': {
@@ -154,6 +160,11 @@ export function routeToUrl(route: Route): string {
       return `/s/${enc(route.source)}/transactions${route.key ? '/' + enc(route.key) : ''}${s ? '?' + s : ''}`
     }
   }
+}
+
+/** The active source name for a source-scoped route, or null for global views. */
+export function routeSource(route: Route): string | null {
+  return route.view === 'root' || route.view === 'mcp-settings' ? null : route.source
 }
 
 /** The default view URL for a source. */

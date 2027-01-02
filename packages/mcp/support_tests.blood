@@ -61,7 +61,7 @@ priv layer HeaderGate: Auth {
     fn authenticate(req: AuthRequest) -> Principal fails { Unauthorized } {
         if req.authorization is .Some(v) {
             if v == "Bearer good" {
-                return Principal { subject: "tester" }
+                return Principal { subject: "tester", sources: .None }
             }
         }
         fail Unauthorized { challenge: "Bearer" }

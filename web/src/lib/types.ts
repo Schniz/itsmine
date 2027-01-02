@@ -121,3 +121,20 @@ export type SyncStatus = {
 export type SyncResponse = {
   sources: SyncStatus[]
 }
+
+export type McpToken = {
+  id: string
+  name: string
+  sources: string[]
+  created_s: number
+}
+
+export type McpSettings = {
+  require_token: boolean
+  tokens: McpToken[]
+}
+
+export type McpTokenCreated = {
+  token: McpToken
+  secret: string
+}

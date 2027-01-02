@@ -2,7 +2,7 @@ import { Tooltip, TooltipArrow, TooltipContent, TooltipShortcut, TooltipTrigger 
 import { useEffect, useRef } from 'react'
 import { useApp } from '../context'
 import { Icon } from '../icons'
-import { navigate, routeToUrl, useLocation, useRoute, type LocationState, type Route } from '../lib/router'
+import { navigate, routeSource, routeToUrl, useLocation, useRoute, type LocationState, type Route } from '../lib/router'
 import { defaultUrlForSource } from '../lib/router'
 import { useIsPhone } from '../lib/hooks'
 import { useStoreSelector } from '../lib/store'
@@ -26,6 +26,8 @@ type CrumbData = {
 
 function buildCrumbs(route: Route, d: CrumbData): { crumbs: Crumb[]; sourceLabel: string; sourceKind: string } {
   if (route.view === 'root') return { crumbs: [], sourceLabel: '', sourceKind: '' }
+  if (route.view === 'mcp-settings')
+    return { crumbs: [{ label: 'Settings' }, { label: 'MCP settings' }], sourceLabel: '', sourceKind: '' }
   const source = d.sources.find((s) => s.name === route.source)
   const sourceLabel = source?.name ?? route.source
   const kind = source?.kind ?? 'chat'
@@ -81,7 +83,7 @@ function buildCrumbs(route: Route, d: CrumbData): { crumbs: Crumb[]; sourceLabel
 }
 
 function backActionFor(route: Route, loc: LocationState, sourceKind: string): (() => void) | null {
-  if (route.view === 'root' || route.view === 'chats') return null
+  if (route.view === 'root' || route.view === 'chats' || route.view === 'mcp-settings') return null
   const base = `/s/${encodeURIComponent(route.source)}`
   const sourceHome = () =>
     navigate(sourceKind === 'ledger' ? `${base}/transactions` : `${base}/chats`)
@@ -114,10 +116,11 @@ export function TopBar() {
   const loc = useLocation()
   const isPhone = useIsPhone()
   const sources = useStoreSelector((s) => s.sources)
-  const chats = useStoreSelector((s) => (route.view !== 'root' ? s.data[route.source]?.chats ?? null : null))
-  const contacts = useStoreSelector((s) => (route.view !== 'root' ? s.data[route.source]?.contacts ?? null : null))
-  const accounts = useStoreSelector((s) => (route.view !== 'root' ? s.data[route.source]?.accounts ?? null : null))
-  const transactions = useStoreSelector((s) => (route.view !== 'root' ? s.data[route.source]?.transactions ?? null : null))
+  const chatSource = routeSource(route)
+  const chats = useStoreSelector((s) => (chatSource ? s.data[chatSource]?.chats ?? null : null))
+  const contacts = useStoreSelector((s) => (chatSource ? s.data[chatSource]?.contacts ?? null : null))
+  const accounts = useStoreSelector((s) => (chatSource ? s.data[chatSource]?.accounts ?? null : null))
+  const transactions = useStoreSelector((s) => (chatSource ? s.data[chatSource]?.transactions ?? null : null))
   const chatName = useStoreSelector((s) =>
     route.view === 'chat' ? s.data[route.source]?.chats?.find((c) => c.id === route.chatId)?.name ?? null : null
   )
@@ -186,7 +189,7 @@ export function TopBar() {
     filterAvailable = true
   }
 
-  const sourceName = route.view === 'root' ? null : route.source
+  const sourceName = chatSource
   const filterAnchorRef = useRef<HTMLSpanElement | null>(null)
   useEffect(() => {
     setFilterAnchor(filterAnchorRef.current)

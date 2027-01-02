@@ -18,7 +18,7 @@ import { useMemo, useRef, useState, type ReactNode } from 'react'
 import { useApp } from '../context'
 import { getFocus } from '../lib/focus'
 import { downloadMedia } from '../lib/media'
-import { navigate, routeToUrl, useRoute, EMPTY_CHAT_FILTER } from '../lib/router'
+import { navigate, routeSource, routeToUrl, useRoute, EMPTY_CHAT_FILTER } from '../lib/router'
 import { useStoreSelector } from '../lib/store'
 import { categoryLabel, EMPTY_FILTERS, type GroupBy } from '../lib/transactions'
 import { formatDateString } from '../lib/format'
@@ -115,7 +115,7 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
   const controllerRef = useRef(createCommandController())
   const controller = controllerRef.current
 
-  const sourceName = route.view === 'root' ? sources[0]?.name ?? null : route.source
+  const sourceName = routeSource(route) ?? sources[0]?.name ?? null
   const source = sources.find((s) => s.name === sourceName) ?? null
   const sourceKind = source?.kind ?? 'chat'
   const chats = useStoreSelector((s) => (sourceName ? s.data[sourceName]?.chats ?? NO_CHATS : NO_CHATS))
@@ -206,6 +206,10 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
     }
     if (value === 'nav-shortcuts') {
       act(() => app.openShortcuts())
+      return
+    }
+    if (value === 'nav-mcp-settings') {
+      act(() => navigate('/settings/mcp'))
       return
     }
     if (value === 'search-messages') {
@@ -489,6 +493,12 @@ function Palette({ initialPage, onClose }: { initialPage: string | null; onClose
             <Item value="nav-theme" label="Change theme…" icon="sun" page="theme" />
             <Item value="nav-display" label="Display options…" icon="sliders" page="display" />
             <Item value="nav-shortcuts" label="Keyboard shortcuts" icon="keyboard" flag={<Kbd keys="?" />} />
+            <Item
+              value="nav-mcp-settings"
+              label="MCP settings"
+              icon="plug"
+              keywords={['mcp', 'tokens', 'settings', 'api', 'endpoint']}
+            />
           </CommandGroup>
           {hasFilters && (
             <>

@@ -11,6 +11,9 @@ pub const LISTEN_DEFAULT: str = "127.0.0.1:8765"
 /// Largest TCP port.
 priv const MAX_PORT: u64 = 65535
 
+/// Default name of the MCP token database, in the directory of the config file.
+pub const MCP_DATABASE_DEFAULT: str = "itsmine.mcp.db"
+
 /// The JSON Schema pattern of an IPv4 address, a colon and a port from 1 to 65535. Each octet is
 /// `0` or has no leading zero, and the port has no leading zero either. Matches [[parse_listen]].
 priv const LISTEN_PATTERN: str = r#"^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]):(6553[0-5]|655[0-2][0-9]|65[0-4][0-9][0-9]|6[0-4][0-9][0-9][0-9]|[1-5][0-9][0-9][0-9][0-9]|[1-9][0-9]{0,3})$"#
@@ -138,7 +141,7 @@ pub fn mcp_keys() -> Vec<Key> {
             kind: Kind.Text,
             rule: Rule.Listen,
             fallback: Fallback.Text { value: LISTEN_DEFAULT },
-            doc: "IPv4 address and port the MCP endpoint listens on. Use 127.0.0.1 unless the endpoint must be reachable from other machines: it has no authentication.",
+            doc: "IPv4 address and port the MCP endpoint listens on. Use 127.0.0.1 unless the endpoint must be reachable from other machines: the web UI and /api have no authentication, and MCP tokens are off by default.",
         },
         Key {
             name: "allowed_origins",
@@ -146,6 +149,13 @@ pub fn mcp_keys() -> Vec<Key> {
             rule: Rule.Origin,
             fallback: Fallback.Empty,
             doc: "Browser origins allowed to call the endpoint. A request with no Origin header, such as one from a client program, is always allowed.",
+        },
+        Key {
+            name: "database",
+            kind: Kind.Text,
+            rule: Rule.NonEmpty,
+            fallback: Fallback.Derived { how: "itsmine.mcp.db in the directory of this file" },
+            doc: "SQLite file for the MCP token switch and static tokens. The web UI and /api stay unauthenticated. Relative paths resolve against the directory of this file.",
         },
     ]
 }

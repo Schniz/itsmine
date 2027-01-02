@@ -18,7 +18,7 @@ test "the shared Host check refuses no Host and foreign names on loopback" {
 }
 
 test "foreign Host and Origin are refused, same-origin UI is allowed" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         let evil_host = http.call(.Get, "/api/sources", "Host: evil.example:8765\r\n")
         assert evil_host.status == 403
         assert body_text(move evil_host).contains("\"code\":\"forbidden\"")
@@ -58,7 +58,7 @@ test "foreign Host and Origin are refused, same-origin UI is allowed" {
 }
 
 test "an allowed origin list admits that exact origin only" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(config_with_origin("http://localhost:6274"), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(config_with_origin("http://localhost:6274"), index_gzip(), ETAG.clone()) } {
         assert http.call(.Get, "/api/sources", app_headers("Origin: http://localhost:6274\r\n")).status == 200
         assert http.call(.Get, "/api/sources", app_headers("Origin: http://localhost:6275\r\n")).status == 403
         assert http.call(.Get, "/api/sources", app_headers("Origin: https://localhost:6274\r\n")).status == 403
@@ -73,7 +73,7 @@ test "off loopback the Host gate refuses foreign names and DNS rebinding on API 
         .Some(code) => assert code == 400u16,
         .None => assert false,
     }
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(any, index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(any, index_gzip(), ETAG.clone()) } {
         for host in [
             "evil.example", "evil.example:8799", "localhost.evil.example", "127.0.0.1.evil.example",
             "127.1:8799", "127.0.0.256", "1.2.3", "1.2.3.4.5", "01.2.3.4", "8.8.8",
@@ -115,7 +115,7 @@ test "off loopback accepts the host of an allowed origin behind a reverse proxy"
     let base = test_config()
     let origins: Vec<str> = ["https://itsmine.example.com"]
     let proxy = mcp.Config { addr: 0, allowed_origins: origins, ..base }
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(proxy, index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(proxy, index_gzip(), ETAG.clone()) } {
         for host in ["itsmine.example.com", "itsmine.example.com:443", "itsmine.example.com:8443", "ItsMine.Example.com"] {
             assert http.call(.Get, "/api/sources", "Host: ${host}\r\n").status == 200
         }
@@ -136,7 +136,7 @@ test "an allowed origin with an explicit port still matches its host without a H
     let base = test_config()
     let origins: Vec<str> = ["http://itsmine.example.com:8080"]
     let proxy = mcp.Config { addr: 0, allowed_origins: origins, ..base }
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(proxy, index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(proxy, index_gzip(), ETAG.clone()) } {
         assert http.call(.Get, "/api/sources", "Host: itsmine.example.com\r\n").status == 200
         assert http.call(.Get, "/api/sources", "Host: itsmine.example.com:8080\r\n").status == 200
         assert http.call(.Get, "/api/sources", "Host: itsmine.example.com:9999\r\n").status == 200
@@ -149,7 +149,7 @@ test "loopback bound keeps the stricter MCP Host rule even with an allowed origi
     let base = test_config()
     let origins: Vec<str> = ["https://itsmine.example.com"]
     let cfg = mcp.Config { allowed_origins: origins, ..base }
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, WebApp(cfg, index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, mcp.Auth.Open, NoTokens, WebApp(cfg, index_gzip(), ETAG.clone()) } {
         for host in ["8.8.8.8:8765", "192.168.1.10:8765", "[::1]:8765", "itsmine.example.com", "itsmine.example.com:8765", "127.0.0.1:9999"] {
             assert http.call(.Get, "/api/sources", "Host: ${host}\r\n").status == 403
         }
@@ -159,7 +159,7 @@ test "loopback bound keeps the stricter MCP Host rule even with an allowed origi
 }
 
 test "a refusing Auth layer answers 401 with its challenge and an empty body, before handlers" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, DenyAll, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, DenyAll, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         for target in ["/api/sources", "/api/changes?source=wa-main", "/", "/api/chats", "/api/media?source=wa-main&chat_id=c1&message_id=m-img"] {
             let res = http.call(.Get, target, app_headers(""))
             assert res.status == 401
@@ -172,7 +172,7 @@ test "a refusing Auth layer answers 401 with its challenge and an empty body, be
 }
 
 test "the Auth layer sees Authorization for API and SPA requests" {
-    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, HeaderGate, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
+    provide { FakeCatalog, FakeLedger, FakeBrowser, FakeLedgerBrowser, FakeLedgerSync, HeaderGate, NoTokens, WebApp(test_config(), index_gzip(), ETAG.clone()) } {
         assert http.call(.Get, "/api/sources", app_headers("Authorization: Bearer good\r\n")).status == 200
         assert http.call(.Get, "/", app_headers("Authorization: Bearer good\r\n")).status == 200
         assert http.call(.Get, "/api/sources", app_headers("")).status == 401

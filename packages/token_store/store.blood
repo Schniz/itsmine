@@ -1,0 +1,247 @@
+/// SQLite implementation of `mcp.TokenStore`: the persisted "require token" switch and the static
+/// tokens. Only SHA-256 digests of secrets are stored. The database, WAL and shared memory files are
+/// owner-only. No error text from SQLite reaches a caller.
+namespace token_store;
+
+/// Owner read and write, nothing for anyone else.
+priv fn owner_only() -> u32 {
+    0o600u32
+}
+
+/// How long a connection waits for a lock that another task holds, in ms.
+priv const BUSY_MS: u64 = 5000
+
+priv fn open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions { trusted: true, busy_ms: BUSY_MS }
+}
+
+/// Creates `path` with mode 0600 when it is missing, and sets 0600 on an existing file.
+priv fn ensure_private_file(path: str) needs { std.sys.Fs } fails { mcp.TokenError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, owner_only())?
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, owner_only())?
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+}
+
+/// SQLite creates the `-wal` and `-shm` files with mode 0644, so they are made first.
+priv fn create_side_files(path: str) needs { std.sys.Fs } fails { mcp.TokenError } {
+    ensure_private_file("${path}-wal")?
+    ensure_private_file("${path}-shm")?
+}
+
+/// The directory that holds `path`, or `.` when it has none.
+priv fn parent_dir(path: str) -> str {
+    let dir: str = std.path.parent(path) ?? "."
+    if dir.is_empty() { "." } else { dir }
+}
+
+/// Creates the database if it is missing (owner-only), applies migrations, and sets the mode of an
+/// existing loose file. Runs only on a write.
+priv fn prepare_file(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { mcp.TokenError } {
+    try {
+        std.sys.Fs.make_dir_all(parent_dir(path))?
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+    ensure_private_file(path)?
+    create_side_files(path)?
+    try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let steps = migrations()
+            let _ = sql.migrate(steps.view_of())?
+        }
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+}
+
+@derive(sql.Row)
+priv struct TokenRow {
+    id: str,
+    name: str,
+    sources: str,
+    created_s: i64,
+}
+
+priv fn empty_settings() -> mcp.Settings {
+    mcp.Settings { require_token: false, tokens: [] }
+}
+
+priv fn token_of_row(move row: TokenRow) -> mcp.Token fails { mcp.TokenError } {
+    let sources: Vec<str> = try {
+        std.json.decode<Vec<str>>(row.sources)?
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+    mcp.Token { id: row.id, name: row.name, sources, created_s: row.created_s }
+}
+
+priv fn tokens_of_rows(move rows: Vec<TokenRow>) -> Vec<mcp.Token> fails { mcp.TokenError } {
+    let out: Vec<mcp.Token> = []
+    for row in move rows {
+        out.push(token_of_row(move row)?)
+    }
+    out
+}
+
+/// Reads the switch and tokens. A missing file is the default state (switch off, no tokens). An
+/// existing file that cannot be read, or has no schema, fails `Storage` so callers fail closed.
+priv fn settings_at(path: str) -> mcp.Settings needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { mcp.TokenError } {
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+    if !present {
+        return empty_settings()
+    }
+    try {
+        provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+            let flag: Option<i64> = sql"SELECT require_token FROM settings WHERE id = 1".scalar_opt<i64>()?
+            let require_token: bool = match flag {
+                .Some(value) => value != 0i64,
+                .None => false,
+            }
+            let rows: Vec<TokenRow> = sql"SELECT id, name, sources, created_s FROM tokens ORDER BY rowid".query_as<TokenRow>()?
+            let tokens: Vec<mcp.Token> = tokens_of_rows(move rows)?
+            mcp.Settings { require_token, tokens }
+        }
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+}
+
+/// Persists the switch and returns the new settings.
+priv fn set_require_token_at(path: str, require: bool) -> mcp.Settings needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { mcp.TokenError } {
+    prepare_file(path)?
+    let flag: i64 = if require { 1i64 } else { 0i64 }
+    let written: i64 = try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.tx_write({ mut tx: sql.Tx =>
+                tx.exec(sql"INSERT INTO settings (id, require_token) VALUES (1, ${flag}) ON CONFLICT (id) DO UPDATE SET require_token = excluded.require_token")?
+            })?
+        }
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+    let _ = written
+    settings_at(path)?
+}
+
+/// Creates a token. The secret is generated here and only its SHA-256 is stored.
+priv fn create_at(path: str, name: str, sources: [str]) -> mcp.Created needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { mcp.TokenError } {
+    mcp.validate_name(name)?
+    mcp.validate_sources(sources)?
+    prepare_file(path)?
+    let secret: str = mcp.new_secret()?
+    let id: str = mcp.new_id()?
+    let secret_hash: str = mcp.hash_secret(secret)
+    let now_ns: i64 = std.time.wall_ns()
+    let created_s: i64 = now_ns / 1000000000i64
+    let owned: Vec<str> = []
+    for source in sources {
+        owned.push(source.clone())
+    }
+    let encoded: str = std.json.encode<Vec<str>>(owned.clone())
+    let token: mcp.Token = try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.tx_write({ mut tx: sql.Tx =>
+                let count: i64 = tx.scalar<i64>(sql"SELECT COUNT(*) FROM tokens")?
+                if count >= mcp.MAX_TOKENS.to_i64() {
+                    fail mcp.TokenError.TooManyTokens
+                }
+                let _ = tx.exec(sql"INSERT INTO tokens (id, name, secret_hash, sources, created_s) VALUES (${id}, ${name}, ${secret_hash}, ${encoded}, ${created_s})")?
+                mcp.Token { id: id.clone(), name: name.clone(), sources: owned.clone(), created_s }
+            })?
+        }
+    } catch {
+        mcp.TokenError.TooManyTokens => fail mcp.TokenError.TooManyTokens,
+        _ => fail mcp.TokenError.Storage,
+    }
+    mcp.Created { token, secret }
+}
+
+/// Revokes one token by id. A missing file or an unknown id is `NotFound`.
+priv fn revoke_at(path: str, id: str) -> mcp.Settings needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { mcp.TokenError } {
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+    if !present {
+        fail mcp.TokenError.NotFound
+    }
+    prepare_file(path)?
+    let deleted: i64 = try {
+        provide { sql.sqlite.Open(path, open_options()) } {
+            sql.tx_write({ mut tx: sql.Tx =>
+                tx.exec(sql"DELETE FROM tokens WHERE id = ${id}")?
+            })?
+        }
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+    if deleted == 0 {
+        fail mcp.TokenError.NotFound
+    }
+    settings_at(path)?
+}
+
+/// Finds the live token whose secret has this SHA-256, or `.None`. A missing file has no tokens.
+priv fn authenticate_at(path: str, secret: str) -> Option<mcp.Token> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { mcp.TokenError } {
+    if !secret.starts_with(mcp.SECRET_PREFIX) {
+        return .None
+    }
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+    if !present {
+        return .None
+    }
+    let secret_hash: str = mcp.hash_secret(secret)
+    let row: Option<TokenRow> = try {
+        provide { sql.ReadOnly, sql.sqlite.Open(path, open_options()) } {
+            sql"SELECT id, name, sources, created_s FROM tokens WHERE secret_hash = ${secret_hash}".query_opt<TokenRow>()?
+        }
+    } catch {
+        _ => fail mcp.TokenError.Storage,
+    }
+    match row {
+        .Some(found) => .Some(token_of_row(move found)?),
+        .None => .None,
+    }
+}
+
+/// The SQLite token store at `path`. Reads fail `Storage` when the file cannot be read; writes
+/// create the file (owner-only) and its parent directory. Providing the layer does not touch the
+/// disk, so a broken path still lets the server start and answer `/mcp` with `401`.
+pub layer Store(path: str): mcp.TokenStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn settings() -> mcp.Settings fails { mcp.TokenError } {
+        settings_at(path)?
+    }
+
+    fn set_require_token(require: bool) -> mcp.Settings fails { mcp.TokenError } {
+        set_require_token_at(path, require)?
+    }
+
+    fn create(name: str, sources: [str]) -> mcp.Created fails { mcp.TokenError } {
+        create_at(path, name, sources)?
+    }
+
+    fn revoke(id: str) -> mcp.Settings fails { mcp.TokenError } {
+        revoke_at(path, id)?
+    }
+
+    fn authenticate(secret: str) -> Option<mcp.Token> fails { mcp.TokenError } {
+        authenticate_at(path, secret)?
+    }
+}
