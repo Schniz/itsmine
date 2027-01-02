@@ -98,6 +98,7 @@ COPY packages/tg_live/package.blood packages/tg_live/
 COPY packages/tg_mtproto/package.blood packages/tg_mtproto/
 COPY packages/tg_store/package.blood packages/tg_store/
 COPY packages/tg_tl/package.blood packages/tg_tl/
+COPY packages/token_store/package.blood packages/token_store/
 COPY packages/wa_binary/package.blood packages/wa_binary/
 COPY packages/wa_events/package.blood packages/wa_events/
 COPY packages/wa_inbound/package.blood packages/wa_inbound/
